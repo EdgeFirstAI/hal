@@ -105,6 +105,7 @@ struct DrmGemClose {
 const DRM_IOCTL_GEM_CLOSE: nix::sys::ioctl::ioctl_num_type =
     nix::request_code_write!(DRM_IOCTL_BASE, 0x09, std::mem::size_of::<DrmGemClose>());
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/300
 /// Shared DRM render node fd: opened once, reused for all PRIME imports.
 static SHARED_DRM_FD: OnceLock<Option<OwnedFd>> = OnceLock::new();
 

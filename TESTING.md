@@ -415,6 +415,7 @@ A test that fails only in parallel has a bug: shared global state, a fixed tempo
 
 Hardware codec tests hold at most four codec sessions at once across every thread and process on the machine. Before a test opens a V4L2 or Media Foundation video codec, or a V4L2 JPEG device, it takes one slot per session it keeps open from `crates/codec/tests/common/sessions.rs`. Each slot is an exclusive `flock` on a file in the temp directory, and a test takes all its slots at once or waits. A Python test that opens a hardware codec is marked `@pytest.mark.codec_sessions(n)`, and `tests/conftest.py` takes its slots from the same files (`tests/codec_sessions.py`) for as long as it runs. A test that only needs a decoded fixture decodes it on the CPU engine: `set_engine(Engine::Cpu)` in Rust, and `EDGEFIRST_CODEC_ENGINE=cpu` for the Python image tests (`tests/image/conftest.py`), since `Engine::Auto` opens a V4L2 JPEG decoder even for a host-memory destination. The cap limits how many sessions the harness's parallelism opens on a many-core board. It is not a lock on the device: `video_concurrency.rs` opens two sessions at once on purpose, and the tests still run in parallel.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
 GL driver concurrency is handled by the HAL at run time, not by the test harness. The HAL picks a serialization policy per driver: `Full` on Vivante `galcore` (i.MX 8M Plus), Adreno (Linux KGSL), paravirtual GPUs and ANGLE, where every GL message in a process takes one global lock, and `LifecycleOnly` on Mali, V3D, Tegra and llvmpipe, where instances run GL concurrently. Separate test processes each open their own display. [`crates/image/ARCHITECTURE.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/ARCHITECTURE.md#gl-concurrency-model-serialization-policy) documents the policy.
 
 `cargo test` runs a binary's tests as threads of one process, so tests must not share process state either. No test sets an environment variable another test reads. The GL processor, `ImageProcessor`, the decoder and kernels tier overrides and the D3D11 adapter read their variables through a lookup or a settings value that tests pass directly, and the V4L2 JPEG tests pick the CPU engine with `ImageDecoder::set_engine`. A test that checks a variable itself is the only test in its binary (`env_free`, `v4l2_probe_env`, `decoded_video_import`). The GL tests that drive the crate-internal `GLProcessorST` run it on a `GLProcessorThreaded` worker through a test hook, under the same per-driver lock as every other GL message. On a board, `scripts/on-target-run.sh` runs each test binary directly at libtest's default thread count; `HAL_ONTARGET_TEST_THREADS` sets another. The Full tier's board lane runs each `board-binaries` entry as one process with one test thread, through the shared `board-run` action.
@@ -573,6 +574,7 @@ Use environment variables to isolate tests to specific backends:
 | `HAL_TEST_REQUIRE_DMA=1` | Fail, rather than skip, any DMA test that finds no usable heap. Set by the DMA heap probe when it allocates, and on a board by `HAL_ONTARGET_REQUIRE_DMA=1`. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
 | `HAL_ONTARGET_REQUIRE_DMA=1` | On a board, `scripts/on-target-run.sh` sets `HAL_TEST_REQUIRE_DMA=1` whatever the heap probe found, and fails the run as `NO-DMA` when the probe cannot allocate. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
 | `HAL_TEST_REQUIRE_VIVID=1` | Fail, rather than skip, the vivid capture-import tests when no vivid node is found. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
+| `HAL_TEST_REQUIRE_NVJPEG=1` | Fail, rather than skip, the nvJPEG decode test (`crates/image/tests/nvjpeg_decode.rs`) when libnvjpeg, the CUDA runtime or a CUDA-backed destination is missing. The board lane sets it on a board with `libnvjpeg.so.12` in a CUDA toolkit |
 | `EDGEFIRST_FORCE_BACKEND=cpu` | Force CPU-only image processing |
 | `EDGEFIRST_FORCE_BACKEND=opengl` | Force OpenGL backend |
 | `EDGEFIRST_FORCE_BACKEND=g2d` | Force G2D backend |
@@ -596,9 +598,10 @@ EDGEFIRST_DISABLE_GL=1 EDGEFIRST_DISABLE_G2D=1 \
 Two variables exist to skip tests a specific driver cannot pass. They mask real
 bugs, so set them only on the affected hardware:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
 | Variable | Effect |
 |----------|--------|
-| `EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1` | Skips `test_multiple_image_processors_separate_threads`. Its four concurrent ImageProcessor/EGL contexts trip a `double free or corruption` in the Vivante GC7000UL driver. The abort is cumulative and uncatchable, so it takes the whole suite down with it — the test passes in isolation. **Always set this when running the suite on an i.MX 8M Plus**, or an unrelated refactor will look like it caused a regression. The imx8mp CI runner sets it; the test must still pass on every other GPU. |
+| `EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1` | Skips `test_multiple_image_processors_separate_threads` and `test_parallel_processors_unique_outputs`. Their concurrent ImageProcessor/EGL contexts trip a `double free or corruption` in the Vivante GC7000UL driver. The abort is cumulative and uncatchable, so it takes the whole suite down with it — the test passes in isolation. **Always set this when running the suite on an i.MX 8M Plus**, or an unrelated refactor will look like it caused a regression. The imx8mp CI runner sets it; the test must still pass on every other GPU. |
 | `EDGEFIRST_ENABLE_NVJPEG=1` | Opts the nvJPEG decode cells into the codec benchmark on Jetson. Off by default because the library is not on the standard loader path (`make bench-nvjpeg` sets both this and `LD_LIBRARY_PATH`). |
 
 ---
@@ -671,7 +674,7 @@ i.MX 95). Tests that exercise DMA or GPU acceleration must run on
 physical hardware.
 
 **Three ways to reach hardware.** The CI hardware lane runs a selection of
-GPU/DMA binaries on four boards for every `ci:full` PR. The
+GPU/DMA binaries on five boards for every `ci:full` PR. The
 [on-demand fleet workflows](#on-demand-fleet-runs) run the whole suite, or the
 benchmarks, on any boards of the self-hosted fleet you name. This script runs
 the whole suite over ssh on any board you can reach, which is how you catch
@@ -708,6 +711,8 @@ ignored test totals. Logs, `capabilities.txt` and `summary.json` land in
 
 A few details worth knowing:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/327 -->
 - **Binaries come from cargo's JSON output**, not a `<hash>` glob. Globbing picks up stale binaries from earlier builds, so a run can test code other than what was just built.
 - **Builds use the project's declared glibc floor** (2.35 — see
   [README § Toolchain and Platform Floors](https://github.com/EdgeFirstAI/hal/blob/main/README.md#toolchain-and-platform-floors)),
@@ -923,7 +928,7 @@ environment variable from the table below and re-run with
 | `EDGEFIRST_FORCE_BACKEND=g2d` | G2D only — fails on non-i.MX | G2D-specific format pairs |
 | `EDGEFIRST_FORCE_TRANSFER=pbo` | PBO transfers even when DMA-buf is available | PBO path on Linux with DMA-buf hardware |
 | `EDGEFIRST_FORCE_TRANSFER=dmabuf` | DMA-buf transfers; fails if EGLImage import fails | DMA-buf path on systems where it normally falls back |
-| `EDGEFIRST_FORCE_TRANSFER=sync` | Memcpy upload/readback via `glTexImage2D` / `glReadnPixels` | Non-zero-copy baseline; useful for measuring fast-path cost |
+| `EDGEFIRST_FORCE_TRANSFER=sync` | Memcpy upload/readback via `glTexImage2D` / `glReadPixels` | Non-zero-copy baseline; useful for measuring fast-path cost |
 | `EDGEFIRST_TENSOR_FORCE_MEM=1` | Forces heap tensors; disables DMA / SHM | Pure-CPU regression baseline |
 
 **The four PBO correctness gates need none of these.** They allocate through

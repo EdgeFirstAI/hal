@@ -207,6 +207,7 @@ flowchart TD
     style NotSupported fill:#ffcccc
 ```
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/319 -->
 | Backend | When selected | GPU transfer | Platforms |
 |---------|---------------|--------------|-----------|
 | DMA-buf | GPU supports `EGL_EXT_image_dma_buf_import`; dtype != F32 | Zero-copy: GPU reads/writes the DMA buffer directly | NXP i.MX 95 (Mali/Panfrost), RPi 5 (V3D) |
@@ -220,6 +221,7 @@ support is absent, allocation falls through to `Mem` without error.
 then uses the CPU path — it never returns an error due to float
 capability.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/319 -->
 **Why PBO matters:** on desktop Linux with NVIDIA GPUs, DMA-buf allocation
 succeeds (`/dev/dma_heap/system`) but the NVIDIA EGL driver cannot import
 those buffers — the `verify_dma_buf_roundtrip()` check catches this at init.
@@ -252,6 +254,7 @@ assertions are available to applications.
 
 ### GL transfer backend selection
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/319 -->
 | Backend | Detection | GPU upload | GPU readback |
 |---------|-----------|------------|--------------|
 | `DmaBuf` | `verify_dma_buf_roundtrip()` passes (Linux) | `EGL_EXT_image_dma_buf_import` (zero-copy) | EGLImage export (zero-copy) |
@@ -272,6 +275,8 @@ trait — the compile-time porting contract, selected per build by the
 `Platform` type alias (static dispatch: no vtable on the per-frame
 path, no type parameters leaking into the engine):
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/319 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/323 -->
 | Contract item | Linux (`platform/linux.rs`) | macOS (`platform/angle.rs`) | Android (`platform/android.rs`) | Windows (`platform/windows.rs`) |
 |---|---|---|---|---|
 | `Display` | `GlContext` (GBM/PlatformDevice/Default EGL + surfaceless context) | `AngleDisplay` (private per-processor context on the shared ANGLE/Metal display) | `AndroidGlContext` (private per-processor context on the shared native default display) | `D3d11Display` (private per-processor context on the shared ANGLE/Direct3D 11 display, built on the tensor crate's device with `eglCreateDeviceANGLE`; the adapter is that crate's choice) |
@@ -281,7 +286,7 @@ path, no type parameters leaking into the engine):
 | `NV12_DST` / `import_nv12_dst` | `true`: a single-plane destination imports `NvDstPlanes::Combined` (one R8 EGLImage, pitch × `h + h/2`), a multiplane one `Split` (R8 luma, R8 chroma) (`dma_import.rs`) | `true`: an IOSurface destination imports `Combined` (one R8 pbuffer over the surface's physical dimensions); a multiplane one over a planar IOSurface imports `Split` (plane 0 as `GL_RED`, plane 1 as `GL_RG` at half width and height); one that starts at a buffer offset is refused | `false` / `NotSupported` | `false` / `NotSupported` |
 | `tex_binding_epoch` / `EXTERNAL_OES` | constant / `true` | the count of `end_gpu_pass` calls, so a binding is skipped within the pass that made it and re-made after the release / `false` (no `samplerExternalOES` on ANGLE — those four programs are not even built) | constant / `false` (the driver exposes external-OES, but the YUV sampling flip awaits on-device camera validation) | `None` / `false` (ANGLE has no `samplerExternalOES`; bindings are re-made on every use because ANGLE does not observe writes made to the texture outside GL and a kept binding samples stale content) |
 | `load_gl_once` | once-per-process via this display's `eglGetProcAddress` | no-op (loaded at shared-display init) | no-op (loaded at shared-display init) | no-op (loaded at shared-display init) |
-| Transfer backend | `DmaBuf` → `Pbo` on the NVIDIA verify-failure downgrade | `IOSurface` | `AHardwareBuffer` | `D3d11Texture` |
+| Transfer backend | `DmaBuf` → `Pbo` when the DMA-BUF round-trip probe fails (desktop NVIDIA) | `IOSurface` | `AHardwareBuffer` | `D3d11Texture` |
 | `native_fence_sync` / `export_completion_fence` | the display's extension string has `EGL_ANDROID_native_fence_sync` and `EGL_KHR_fence_sync` / a sync-file fd from `eglDupNativeFenceFDANDROID` (`native_fence.rs`) | `false` / none | as Linux | the device supports `ID3D11Fence` / an event handle for the signalled value |
 
 `PlatformCaps` (transfer backend, float render support, `serialize_gl`,
@@ -289,10 +294,14 @@ path, no type parameters leaking into the engine):
 feeds the pure decision tables — platform differences never appear as
 new `cfg` branches inside the engine.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/320 -->
 `serialize_gl` selects between running several processors' GL work in parallel and serializing every message process-wide, and it is decided by `requires_full_serialization` from the GL_RENDERER string. Parallelism is validated on **Mali G310, V3D and Tegra/Orin only**; Vivante (driver races), ANGLE (per-draw state lost under concurrent contexts) and Adreno on the proprietary Linux KGSL driver (foreign DMA-BUF mappings unmapped under concurrent contexts) are serialized. Adding a driver to the parallel set means running it through `tests/gl_concurrent_stress.rs` first.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/321 -->
 ANGLE over Direct3D 11 (Windows) needs one step more than the Full policy. That backend keeps a single `StateManager11` per display and only re-syncs a context's GL state onto the shared D3D device from `eglMakeCurrent`; with every processor's context permanently current on its own thread, alternating processors — even fully serialized — would render with the previous context's viewport/bindings. The trait therefore has a `begin_gpu_pass` hook the dispatch wrapper calls before every message: the Windows leaf releases and re-makes its context current whenever a different context issued the last commands (a process-global `LAST_ACTIVE_CONTEXT`); Linux, Metal and Android implement it as a no-op. Windows also takes the non-Linux message mutex around processor bring-up and teardown, because the D3D11 immediate context is not safe to drive from two threads at once (concurrent bring-up crashes with an access violation). Every context creation and destruction clears the marker as well: a new context on a recycled address would otherwise be mistaken for the one that issued the last commands, and skip the re-sync it needs.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/306 -->
 `RendererTraits::mali` is a second GL_RENDERER-derived policy bit,
 independent of `is_vivante`: on i.MX 95 the EGL DMA-BUF import silently
 samples zeros from a source whose `EGL_DMA_BUF_PLANE0_OFFSET_EXT` is not
@@ -329,6 +338,8 @@ held together by `the_gate_reads_the_offset_the_import_presents`, which asserts
 the resolver's answer equals the `plane0_offset` `from_tensor` actually puts in
 the import over five real DMA shapes.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/311 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/312 -->
 Adreno on the Linux KGSL driver misreads the same unaligned offsets (measured
 on IQ-9075: 2080, 6176 and 16416 wrong, 2048 and 16384 correct) and shares the
 gate through `misplaces_unaligned_offsets`. It differs from Mali in two more
@@ -476,6 +487,8 @@ Metal backend reference-counts the underlying Metal texture.
 Semi-planar YUV sources reach the GPU on Linux via one of two zero-copy
 DMA-BUF import paths, selected by format (`processor/mod.rs::convert_to`):
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/317 -->
 - **Path A — driver hardware-YUV (`samplerExternalOES`).** The two-plane
   DMA-BUF is imported as an `EGL_LINUX_DMA_BUF_EXT` EGLImage with a YUV DRM
   FourCC and sampled through `samplerExternalOES`; the driver does the
@@ -509,6 +522,7 @@ fallback for a DMA NV* source.
 
 A packed `Rgb` DMA-BUF source (three bytes per pixel, as the fused RGB JPEG decode writes) has no GPU texel format on most drivers, so `draw_rgb_dma_source` takes the first zero-copy import the GPU allows:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/310 -->
 1. **Native `BG24` import** (`RgbSourcePath::Native`) where `eglQueryDmaBufFormatsEXT` lists `DRM_FORMAT_BGR888` and the GPU reads it correctly (`rgb_native_import`): one RGB texel per pixel through `samplerExternalOES`, filtered by the texture unit. Mali-G310 today. Adreno lists `BG24` but its sampler reads past the end of the buffer, raising kgsl GPU page faults and multi-millisecond stalls whenever the buffer ends on a page boundary, so it is excluded. Vivante GC7000UL and V3D do not list it.
 2. **R8 view** (`RgbSourcePath::R8Import`): the buffer imported as one R8 texture `row_stride` texels wide and `height` rows tall (`DmaImportAttrs::from_tensor_nv_r8`, cached with the NV imports), each pixel assembled from its three bytes by the `RGB_R8_RGBA_*` programs (`gl/shaders_common.rs`). The program follows the `NvSampling` the draw needs:
 
@@ -520,6 +534,7 @@ A packed `Rgb` DMA-BUF source (three bytes per pixel, as the fused RGB JPEG deco
 
    Taps use `texture()` at texel centres rather than `texelFetch`, which Vivante runs about 1.8× faster; a 1/1024-texel nudge keeps the `Hardware` column taps off the previous byte, which is another channel. An EGL import is not bound by `GL_MAX_TEXTURE_SIZE` the way an upload is: V3D (limit 4096) imports and samples a 1080p row's 5760 bytes exactly.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/347 -->
 Where the driver refuses both imports (Vivante refuses a 4K row, 11520 bytes against its 8192-texel limit; Mali and Adreno an unaligned plane offset), the GL convert returns `NotSupported` and the CPU converts the buffer. It does not upload: uploading a 4K frame on Vivante costs 75 ms against 16 ms for the CPU convert.
 
 **Prefer JPEG → NV12 → `convert()`.** This route keeps an RGB source off the CPU, but it does not make the fused RGB decode the faster workflow: decoding to native NV12 and converting on the GPU stays faster end to end on every board measured (`decode_pipeline_benchmark`, BENCHMARKS.md § *Packed RGB Sources*). The NV12 decode writes half the bytes, runs on the V4L2 hardware decoder where there is one (i.MX 95, which has no RGB output), and leaves YUV→RGB to the same draw as the resize, where the fused decode does it on the CPU. HAL clients should keep decoding to NV12 and use the fused RGB decode only when they need RGB pixels from the decode itself.
@@ -554,6 +569,7 @@ A u8 `Nv12` destination renders on GL only as a zero-copy import on a platform w
 
 `Nv12DstPolicy::for_renderer` sets each GPU's policy from its `RendererTraits`, checked in the order of the rows below. A same-size conversion has no resize, crop, placement, flip or rotation; an exact YUV copy is a same-size one from an NV12, YUYV or VYUY source that resolves to the destination's matrix and range. Hard declines apply always; soft declines apply while soft declines are on (see *Backend selection*).
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/304 -->
 | GPU | Same-size | Resized | Exact YUV copies | Reason |
 |---|---|---|---|---|
 | Adreno | GL from 1920x1080 up, CPU below | GL | CPU | GL's fixed cost loses to the CPU on small frames |
@@ -621,6 +637,7 @@ YUV→RGB on every backend is driven by the source tensor's per-tensor
 [`Colorimetry`](#colorimetry-1) (matrix + range), resolved at use-time; RGB→YUV
 and YUV→YUV encode with the destination's own resolved colorimetry:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/348 -->
 - **Path B** (Linux R8 `texelFetch`, NV12/NV16/NV24) and the **macOS** NV
   shader compute the matrix *in the fragment shader* from six colorimetry
   uniforms (`y_offset`, `y_scale`, `c_vr`, `c_ug`, `c_vg`, `c_ub`) produced by
@@ -774,9 +791,10 @@ classifier `render::lower_dst(zero_copy_import, dst_memory)` picks the
 lowering and `bind_dst()` performs the GL work, returning a `DstTarget`
 that tells the engine what completes the convert.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
 | Lowering | Destination | Render target | Completion |
 |----------|-------------|---------------|------------|
-| `ZeroCopy` | DMA (with EGL dma_buf import) | dst's own EGLImage (renderbuffer on Mali, texture-FBO elsewhere) | none — render writes the buffer |
+| `ZeroCopy` | DMA (with EGL dma_buf import) | dst's own EGLImage (texture-FBO; a renderbuffer when `EDGEFIRST_OPENGL_RENDERSURFACE=1`) | none — render writes the buffer |
 | `TexturePbo` | PBO | offscreen texture seeded from the PBO via UNPACK | `glReadPixels` into the PBO PACK binding |
 | `TextureMem` | Mem/Shm (or DMA without import, or a PBO another processor allocated) | offscreen texture seeded from the mapped tensor | `glReadPixels` into the mapped tensor |
 
@@ -804,6 +822,7 @@ is subsumed by the same plan rather than gated separately.
 
 Single-pass converts share the same `bind_dst → render → readback` body for every src/dst memory combination. The two-pass functions are render strategies, not duplicated dispatch.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/342 -->
 **Source feeds.** Every draw feeds its source one of three ways, counted in
 `ConvertStats` and named by `src_feed`: `import` (a DMA-BUF attached as the
 texture's storage), `pbo` (a PBO read through `GL_PIXEL_UNPACK_BUFFER`, a
@@ -987,7 +1006,7 @@ EGLImage cache key. Per backend:
 | Backend | Destination tile lowering | Note |
 |---------|---------------------------|------|
 | OpenGL  | `glViewport`+`glScissor` to the tile rect on the parent FBO/EGLImage | scissor isolates the clear |
-| G2D     | the tile is the destination crop rectangle of the blit | the tile's byte offset/stride must meet G2D's dst alignment, else this tile falls back to CPU |
+| G2D     | the tile is the destination crop rectangle of the blit | the blit's destination address and stride come from the tile; only a row stride that isn't a whole number of pixels is rejected up front, and any other tile G2D can't take fails the blit like any G2D error |
 | CPU     | a base `offset` + the **parent's** `row_stride` into the parent buffer | the writer strides by the parent pitch, not a tile-local tight stride |
 
 **Accelerated `convert()` outputs an RGB-family colour (`Grey` / `Rgb` / `Rgba` / `Bgra`), packed `HWC` or planar `CHW`, plus `Nv12` on GL** (see *NV12 destinations*) — chroma is otherwise a *source* concern, and the G2D path renders `Yuyv` destinations and declines `Nv12`/`Nv16` ones, plus a YUV-to-YUV pair with a different matrix or range (see *Backend selection*). NPUs require packed/aligned inputs and models are trained to match. (The CPU backend also renders `Yuyv` from `Yuyv`, `Nv12`, `Rgb`, `Rgba` and `Grey`, `Vyuy` from `Vyuy`, and `Nv16` and `Nv12` from `Yuyv`, `Vyuy`, `Nv12`, `Rgb`, `Rgba` and `Grey` (`Nv12` also from `Nv16` and `Nv24`), so such a convert is correct but lands on the CPU unless the GL backend takes it. The CPU backend also takes a `Bgra` source to every destination it takes from `Rgba`, by swizzling it into an `Rgba` scratch first; `Bgra` to `Bgra` stays in `Bgra`. The GL backend refuses `Bgra` sources, so under `Auto` a `Bgra` source lands on the CPU, IOSurface-backed ones included, except that G2D can take a `Bgra` to `Bgra` blit.) The `Rgb` output uses the "4-into-3" packing trick (four RGB pixels written as three RGBA texels); `Grey` renders to `GL_RED` (see *Grey destinations*).
@@ -1220,7 +1239,7 @@ The four pass-structured flows and their intermediates:
 | Flow | Intermediate | Sync between passes |
 |---|---|---|
 | `convert_to_packed_rgb` | `packed_rgb_intermediate_tex` | none (same-context ordering) |
-| `convert_nv_to_planar_two_pass` (Vivante) | `packed_rgb_intermediate_tex` | none |
+| `convert_nv_to_planar_two_pass` | `packed_rgb_intermediate_tex` | none |
 | `convert_nv_to_planar_float_two_pass` | `packed_rgb_intermediate_tex` | none (one fence at end) |
 | `render_proto_int8_two_pass` | `proto_dequant_texture` (RGBA16F array, persistent FBO) | none |
 
@@ -1346,10 +1365,11 @@ Control quantized proto interpolation via
 `processor.set_int8_interpolation_mode(...)`.
 
 > **G2D limitation:** the NXP G2D hardware accelerator does not support
-> mask rendering. On platforms where G2D is the primary backend (e.g.
-> i.MX 8M Plus without EGL), all `draw_*` methods return
-> `NotImplemented`. Use an OpenGL-capable processor (pass an
-> `egl_display`) or fall back to CPU rendering.
+> mask rendering. It draws only zero-detection frames, with `g2d_clear` or
+> `g2d_blit`, and `ComputeBackend::Auto` sends those frames to G2D first.
+> A `draw_*` call with detections returns `NotImplemented` on G2D. Use an
+> OpenGL-capable processor (pass an `egl_display`) or fall back to CPU
+> rendering for frames with detections.
 
 #### Vivante shader performance cliff and the eager-materialize workaround
 
@@ -1392,6 +1412,7 @@ render call.
 
 On aarch64 the CPU materialize kernels take their dot products from `edgefirst_kernels::prim::neon_mask`, shared with the decoder's materialized masks, one proto-crop row at a time. `i8` coefficients with `i8` NHWC protos (per-tensor zero points) get the exact i32 logit `Σ (c − zp_c)(p − zp_p)`, `sdot` on CPUs with FEAT_DotProd (detected at run time) and `smull` + `sadalp` otherwise, with no per-frame proto-sum pass, so every mask value is the exact sign of the integer logit; zero points outside i8 or more than 32767 channels take the scalar i32 loop, exact only while the logit and its partial terms fit in i32. `f32` and `f16` protos (and `i8` protos with float coefficients) get an f32 FMA dot product, `f16` widened with `FCVTL`; a mask value can then differ from the x86 build's sequential sum only where the exact logit is within `(3K + 12)·2⁻²⁴·Σ|c·p|` of the threshold. `i16` coefficients with `i8` NHWC protos and a coefficient zero point take the shared exact wide kernel (`mask_dot_wide_nhwc_neon`, i64) at proto resolution, and sum each pixel's protos inside the image's own NEON dot product when scaled, so neither path sums every proto pixel per call; symmetric `i16` coefficients and NCHW protos keep their own NEON and channel-major kernels.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/316 -->
 ## Process-Shutdown Resource Cleanup
 
 The OpenGL headless renderer
@@ -1468,9 +1489,12 @@ HAL leaks it on purpose.
 `catch_unwind` catches Rust panics but cannot catch fatal signals
 (`SIGABRT`, `SIGSEGV`, `SIGBUS`) from heap corruption inside the C driver.
 The defense layers prevent the most common failure modes, but a
-sufficiently broken driver could still crash the process — none has been
-observed on the supported platforms (Vivante, Mali/Panfrost, Mesa x86_64).
+sufficiently broken driver can still crash the process. The Vivante EGL
+driver calls `abort()` at process exit (in coverage builds,
+`crates/tensor/src/covguard.rs` flushes the profile on that abort), and several image processors living
+at once on Vivante can abort with `double free or corruption`.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/325 -->
 ### G2D resource cleanup
 
 On NXP i.MX, `libg2d.so.2` and `libEGL.so.1` share kernel state through the
@@ -1481,12 +1505,8 @@ shared `galcore` driver become inconsistent.
 
 The first `G2DProcessor::new` in a process loads `libg2d.so.2` once more with `RTLD_NODELETE` and leaks that handle, so the `dlclose` each `G2DProcessor` drop makes never unmaps the library or the driver libraries it pulls in. Their code stays mapped for the life of the process. That covers the OpenCL helper threads libg2d starts in `g2d_open`, which keep running after `g2d_close`, and the per-thread destructors that run when a thread exits. Contexts are still closed with `g2d_close`; only the library handle is leaked.
 
-For production code, `G2DProcessor` is dropped normally; the EGL
-`Box::leak` (Layer 1) keeps shared `galcore` state intact. For benchmark
-code (where many G2D processors are created/destroyed in one process), the
-`crates/bench` harness wraps G2D processor instances in `ManuallyDrop` to
-avoid repeated `g2d_close` + `dlclose` cycles that exhaust driver
-resources.
+`G2DProcessor` is dropped normally everywhere, benchmarks included; the
+EGL `Box::leak` (Layer 1) keeps shared `galcore` state intact.
 
 ### Resource cleanup policy
 
@@ -1517,14 +1537,20 @@ thread's life) on the process-global shared display. Whether those
 workers execute GPU work **in parallel** is a per-driver policy decided
 when the worker starts:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/308 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/315 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/320 -->
 | Driver | Policy | Effect |
 |---|---|---|
 | Vivante `galcore` (i.MX 8M Plus) | `Full` | Every message acquires the global `GL_MUTEX` — all instances serialize. |
 | Adreno on Linux (proprietary KGSL driver, e.g. IQ-9075 / Adreno 663) | `Full` | Its `eglCreateImage` maps 16 KiB of every imported buffer into the process through `msm_gbm.so`. When the driver releases the image (in `eglDestroyImage`, or when a texture is re-targeted away from it), `libeglSubDriverWayland.so` unmaps that range and `msm_gbm.so` then unmaps it **again**, destroying any mapping another thread created there in between: a thread stack, `/etc/ld.so.cache`, a kgsl buffer or a tensor mapping. When the first GL processor's `GL_VENDOR` is Qualcomm and its `GL_RENDERER` is Adreno, on aarch64 Linux with both the proprietary `msm_gbm.so` and a `libeglSubDriver*.so` loaded, `gl/adreno_unmap.rs` points the `mmap`/`mmap64`/`munmap` GOT slots of `msm_gbm.so` and the `munmap` slot of each `libeglSubDriver*.so` at hooks that record `msm_gbm.so`'s mappings and drop its second `munmap` of a range the subdriver already unmapped on the same thread. Any other driver, Mesa freedreno included, and a process with only one of the two libraries loaded, is patched nowhere. `egl_image_releases_leave_other_threads_mappings_mapped` checks it. `Full` and `edgefirst_tensor::pin::with_cpu_mappings_excluded`, run around every `eglDestroyImage` against a shared lock held across every tensor `mmap` (in a `dynamic` build through `ef_tensor_with_cpu_mappings_excluded`), still apply. |
 | Virtualized GPUs (`Paravirtual`/`virtio` in `GL_RENDERER`) | `Full` | Concurrent GL across contexts mis-renders on paravirtual Metal (observed on GitHub macOS runners: ~60–86% of output bytes diverge under parallel converts). Messages serialize on a process-global mutex (macOS has no lifecycle lock — ANGLE serializes display entry points internally). |
-| Mali/Panfrost, V3D, Tegra, llvmpipe, macOS (real Apple GPU) | `LifecycleOnly` | Messages run unlocked; instances execute GL concurrently on the same GPU. |
+| ANGLE (`angle` in `GL_RENDERER`, which includes every macOS GL context) | `Full` | Messages serialize on a process-global mutex; per-draw state is lost under concurrent contexts. |
+| Mali/Panfrost, V3D, Tegra, llvmpipe | `LifecycleOnly` | Messages run unlocked; instances execute GL concurrently on the same GPU. |
 | Android (Adreno/Mali system drivers) | `LifecycleOnly` | Messages run unlocked. Android's system EGL is specification-conformant thread-safe, so there is also no Linux-style lifecycle lock around context bring-up (same reasoning as ANGLE's internal serialization); this claim is device-validated by the Device Farm harness. |
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/346 -->
 Override with `EDGEFIRST_GL_SERIALIZE=full|lifecycle` — `full` is the
 escape hatch for unknown-bad drivers (or tiny-convert-heavy
 multi-processor workloads on Tegra, below); `lifecycle` forces
@@ -1534,8 +1560,10 @@ Under `Full`, a worker completes any deferred draw it still has pending before i
 
 `tile_into_with_fence` sends all its tiles and the fence export as one message. The fence takes the place of the sync: the worker submits the batch's device signals, flushes every GL command the batch issued and exports one native fence covering them, so nothing is pending when the lock is released and another processor's GL never runs between the batch's draws and their submission. Where the platform exports no fence, or the export fails, or a tile was declined, the worker runs the blocking sync instead and the call returns no fence. On Linux the fence is the `EGL_ANDROID_native_fence_sync` sync-file fd, exported where the display's extension string has it with `EGL_KHR_fence_sync` (Vivante, Adreno and the other `Full` drivers included), so the same rule applies there: the batch is submitted before the lock is released.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
 ### Why Vivante serializes
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
 EGL/GLES specify that independent contexts on separate threads must not
 interfere; Vivante `galcore` violates this — concurrent `eglInitialize`,
 `eglCreateContext`, DMA-BUF import ioctls, and runtime GL from multiple
@@ -1547,15 +1575,15 @@ thread-exit TLS destructors that
 no userspace lock can order. That known bug keeps the
 `EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS` test skip.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/314 -->
 ### What stays globally serialized everywhere
 
 1. **Initialization** — `GLProcessorST::new()` (display probe/creation,
    context setup, the Y2Y NV program build, DMA-BUF roundtrip verification).
    Also makes the once-per-process GL function-pointer load race-free.
 2. **Teardown** — `GLProcessorST::drop()` → `GlContext::drop()`
-   (`eglDestroyContext` serialization; V3D breaks display
-   ref-counting on concurrent `eglTerminate`, which the HAL additionally
-   avoids by never terminating the shared display).
+   (`eglDestroyContext` serialization; the initialized shared display is
+   never terminated).
 3. **EGLImage create/destroy** — a dedicated short `EGL_IMAGE_MUTEX`
    (display-level EGL ops; a separate mutex because `Full`-policy
    workers already hold `GL_MUTEX` at creation time). Zero steady-state
@@ -1577,6 +1605,7 @@ baseline, NV12 720p → RGB 640×640 letterbox (DMA):
 | imx8mp (Vivante, `Full`) | 1.03 | 1.04 | flat by design |
 | macOS (Apple M2 Max, ANGLE/Metal) | 1.98 | 3.05 | per-processor ANGLE contexts; zero-copy NV12→RGBA cell S(4)=3.16, F16 model-input cell S(2)=1.52 / S(4)=3.13 |
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/346 -->
 Dispatch-dominated 64×64 converts additionally show rpi5 S(4)=2.24 and
 imx95 S(4)=1.52 — but **Tegra collapses on that degenerate cell**
 (S(2)=0.26): per-convert syncs force GPU context switches between active
@@ -1591,6 +1620,7 @@ Correctness under parallelism is pinned by
 inputs × barrier × per-processor oracles, run on every lane) and the
 ignored on-demand `stress_parallel_processors_oracle` board tool.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/341 -->
 ## GL CPU Wake Latency (Adreno on Linux)
 
 On Adreno with the Linux KGSL driver, a GL operation's completion reaches the caller through several thread wake-ups: the caller hands the message to the GL worker, the GPU completion interrupt wakes the `kgsl_dispatcher` kernel thread, which wakes `kgsl-events`, which wakes the worker blocked in `glFinish`, which replies to the caller. While the GPU runs, the cpuidle governor puts those cores into idle states whose exit latency is 1.45–1.76 ms on the IQ-9075, and each wake-up then costs 300–500 µs.
@@ -1734,7 +1764,7 @@ image.tile_one                                          [user-facing fn — rend
 | `image.convert.gl.nv12.pass2_luma`                     | Intermediate RGBA → NV12 luma rows (fill colour first when letterboxed). | |
 | `image.convert.gl.nv12.pass3_chroma`                   | Intermediate RGBA → NV12 chroma rows, 2x2 mean. | |
 | `image.convert.gl.nv_to_planar_float`                  | Fused NV12/NV16/NV24 → PlanarRgb F16 with a GPU-resident intermediate: pass 1 renders NV→RGBA with the caller's full geometry into the shared intermediate texture (`packed_rgb_intermediate_tex`), pass 2 packs it 1:1 through the RGBA16F float shader into the zero-copy destination. The pixels never visit the host between the zero-copy source and the zero-copy destination. Portable (macOS IOSurface + Linux DMA-BUF f16 targets). | Emitted by `convert_nv_to_planar_float_two_pass`. |
-| `image.convert.g2d`                                    | NXP 2D hardware engine doing format conversion + resize + rotation + flip + letterbox in one DMA-DMA blit. | Only available on i.MX 8M Plus / 8M Mini. Synchronous on the G2D driver; the span includes the driver's blocking wait. |
+| `image.convert.g2d`                                    | NXP 2D hardware engine doing format conversion + resize + rotation + flip + letterbox in one DMA-DMA blit. | Available on Linux hosts where `libg2d.so.2` loads (i.MX 8M Plus, 8M Mini, i.MX 95). Synchronous on the G2D driver; the span includes the driver's blocking wait. |
 | `image.convert.cpu.format_convert`                     | Per-pixel format conversion (e.g. NV12 → RGB, RGBA → BGRA). The `pass` field tells you whether this ran before, after, or instead of resize. | `pre_resize` indicates the source needed conversion to RGB/RGBA/GREY before `fast_image_resize` could run; `direct` indicates no resize was needed; `post_resize` indicates the destination format differed from the intermediate. |
 | `image.convert.cpu.extract_region`                     | `extract_nv_region`: copies the halo-grown crop rectangle out of an NV12/NV16/NV24 source into a small same-format tensor, so the unmodified format converters can decode just the crop instead of the whole frame. | Nested inside a `pass = "pre_resize"` `format_convert` span. Isolates the per-tile extraction cost (the SAHI tiling hot path) from the decode cost that follows it in the same `format_convert` span; see `pre_resize_region`. |
 | `image.convert.cpu.resize_flip_rotate`                 | `fast_image_resize::Resizer` + rayon parallel slice, with composed flip/rotate/letterbox geometry. | The bulk of CPU `convert()` cost. The CPU backend is selected only when neither GL nor G2D accepts the (src, dst) format pair. |
@@ -1897,7 +1927,7 @@ Python surface to supply colorimetry from the producer's signalling into
 |--------------|----------------|
 | Reuse tensors across frames | Each new tensor allocates a fresh `BufferIdentity`. The EGL image cache is keyed by `BufferIdentity.id`/`chroma_id` plus the import geometry (`width`/`height`/`row_stride`/`format`). New ID → cache miss → full `eglCreateImageKHR` import (~100–300 µs). Hold tensors alive. Batch tiles key on the parent's identity+geometry, so the destination EGLImage is imported once and reused across the tile loop. |
 | Allocate via `create_image()` | The processor selects DMA-buf, PBO, or heap based on the runtime GPU probe at `new()` time. Bypassing with `Tensor::new(memory=...)` forces a slow transfer path on every `convert()`. |
-| One `ImageProcessor` per pipeline; more pipelines = more processors | Each instance owns its OpenGL context, dedicated GL thread, and per-thread caches (the EGL display is process-global and shared). On Mali, V3D, Tegra, and llvmpipe, instances execute GPU work **in parallel** (see "GL Concurrency Model" — measured up to S(4)=2.05 aggregate scaling on Mali); only Vivante and Adreno (Linux KGSL) serialize across instances. Within one instance, work is serialized on its own thread — share a processor across threads only behind your own queue. |
+| One `ImageProcessor` per pipeline; more pipelines = more processors | Each instance owns its OpenGL context, dedicated GL thread, and per-thread caches (the EGL display is process-global and shared). On Mali, V3D, Tegra, and llvmpipe, instances execute GPU work **in parallel** (see "GL Concurrency Model" — measured up to S(4)=2.05 aggregate scaling on Mali); only Vivante, Adreno (Linux KGSL), ANGLE and virtualized GPUs serialize across instances. Within one instance, work is serialized on its own thread — share a processor across threads only behind your own queue. |
 | Native CPU feature builds (Rule 6) | A build-time concern. `RUSTFLAGS` controls whether the f16 mask kernel at [`crates/image/src/cpu/masks.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/src/cpu/masks.rs) compiles to native widening instructions or to the soft-float `__extendhfsf2` helper. Distributed binaries stay on triple baseline ISA; benchmark hosts opt in via `RUSTFLAGS` overrides. |
 
 See the [Optimization Guide](https://github.com/EdgeFirstAI/hal/blob/main/README.md#optimization-guide)
@@ -1917,6 +1947,10 @@ in the project README for the user-facing rules and validation patterns.
 
 ## Platform-Specific Notes
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/339 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/304 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/327 -->
 | Platform | Backends available | Float preprocessing | Notes |
 |----------|--------------------|---------------------|-------|
 | Linux NXP i.MX 8M Plus (Vivante GC7000UL) | OpenGL, G2D, CPU | CPU only (float disabled) | NV12/NV16/NV24 → PlanarRgb requires the two-pass workaround; single-plane NV12/NV16/NV24 use the Path B R8 shader; the GL backend declines multiplane NV12 and NV16 sources; packed RGB sources use the R8 view (libg2d rejects 24-bit sources); GPU float disabled (170–320 ms readback); NV12 destinations: a resized conversion renders on GL unless its source is YUYV or VYUY; every other conversion runs on the CPU |

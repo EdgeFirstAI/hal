@@ -30,6 +30,7 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {
         // On aarch64, link with lld when exports.map is passed.
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/337
         if env::var("CARGO_CFG_TARGET_ARCH").ok().as_deref() == Some("aarch64")
             && !skip_exports_map()
         {

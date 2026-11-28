@@ -15,9 +15,8 @@ use std::{os::fd::AsRawFd, time::Instant};
 
 /// Colorimetry-eligibility predicate for the G2D backend.
 ///
-/// G2D selects a YCbCr matrix (BT.601 or BT.709) and has no control over
-/// quantization range (limited-range only) and no BT.2020 matrix. A YUV
-/// conversion whose resolved range is `Full`, and any `Bt2020`-encoded
+/// The G2D binding selects only the BT.601 and BT.709 limited-range matrices.
+/// A YUV conversion whose resolved range is `Full`, and any `Bt2020`-encoded
 /// conversion, is declined.
 ///
 /// `src_is_yuv` is `true` when the conversion has a YUV side whose colorimetry
@@ -127,9 +126,11 @@ pub struct G2DProcessor {
 unsafe impl Send for G2DProcessor {}
 unsafe impl Sync for G2DProcessor {}
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/325
 /// Serializes `g2d_open` and `g2d_close` across the process.
 static G2D_LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/325
 /// Works around libg2d: the OpenCL helper threads `g2d_open` starts outlive `g2d_close`. Loads
 /// [`G2D_LIBRARY`] once per process with `RTLD_NODELETE` and leaks the handle, so no `dlclose`
 /// leaves those threads in unmapped code. Does nothing if the library is absent.
@@ -150,6 +151,7 @@ fn keep_g2d_library_loaded() {
 }
 
 impl Drop for G2DProcessor {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
     fn drop(&mut self) {
         let _lifecycle = G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `g2d` is dropped once, here, and not used afterwards.
@@ -165,6 +167,7 @@ impl G2DProcessor {
     /// BT.2020 conversions are declined.
     pub fn new() -> Result<Self> {
         let g2d = {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
             let _lifecycle = G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
             keep_g2d_library_loaded();
             G2D::new(G2D_LIBRARY)?
@@ -369,6 +372,7 @@ impl G2DProcessor {
             dst_surface.height = crop_rect.height as i32;
         }
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
         // ── i.MX95 DPU even-dimension workaround ──────────────────────────
         // When either side is a chroma-subsampled YUV format, both blit
         // rectangles are rounded up to even on each subsampled axis. The width
@@ -392,6 +396,7 @@ impl G2DProcessor {
                 let row_bytes = dst_surface.stride as usize * dst_fmt.channels();
                 let mapped = (row_bytes * dst_h).next_multiple_of(page);
                 let needed = row_bytes * even(dst_surface.bottom) as usize;
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
                 if crop.dst_rect.is_some() || needed > mapped {
                     return Err(Error::NotSupported(format!(
                         "G2D: odd-height {dst_fmt} destination cannot hold the padding \
@@ -2042,6 +2047,7 @@ mod g2d_tests {
                 panic!("G2D rejected odd-width (65) NV12 source: {e}");
             });
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/349
         let tol = 4u32;
         let (max_diff, first_fail) = compare_g2d_vs_cpu_rgba(&g2d_dst, &cpu_dst, w, h, tol);
         eprintln!("NV12 odd-W G2D vs CPU: max_diff={max_diff}");
@@ -2134,6 +2140,7 @@ mod g2d_tests {
                 panic!("G2D rejected odd-both (65×63) NV12 source: {e}");
             });
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/349
         let tol = 4u32;
         let (max_diff, first_fail) = compare_g2d_vs_cpu_rgba(&g2d_dst, &cpu_dst, w, h, tol);
         eprintln!("NV12 odd-both G2D vs CPU: max_diff={max_diff}");

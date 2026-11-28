@@ -168,6 +168,7 @@ where
             )));
         }
         let size = NonZero::new(mmap_size).ok_or(Error::InvalidSize(mmap_size))?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
         let ptr = unsafe {
             nix::sys::mman::mmap(
@@ -379,6 +380,7 @@ where
         // afterwards.
         let mmap_size = self.capacity_bytes();
         let size = NonZero::new(mmap_size).ok_or(Error::InvalidSize(mmap_size))?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
         let ptr = unsafe {
             nix::sys::mman::mmap(

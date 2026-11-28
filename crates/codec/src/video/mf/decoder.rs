@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/322
 //! H.264 decoding with a Media Foundation decoder transform.
 //!
 //! Microsoft's decoder is given a DXGI device manager on HAL's D3D11 device,
@@ -461,6 +462,7 @@ impl MfDecoder {
         self.park_waiting()?;
         let waiting = self.ready.iter().any(|r| matches!(r, Ready::Picture(_)));
         if all && waiting {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/322
             return Err(CodecError::PoolExhausted {
                 held: self.held_by_caller(),
                 pool: self.pool.len(),
@@ -848,6 +850,7 @@ fn copy_texture(
     // is inside the decoded picture and on even coordinates, and the
     // destination is exactly its size.
     unsafe {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/322
         context.CopySubresourceRegion(&target, 0, 0, 0, 0, texture, subresource, Some(&region))
     };
     record_write(dst);

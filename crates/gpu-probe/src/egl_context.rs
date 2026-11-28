@@ -204,6 +204,7 @@ impl GpuContext {
             &[egl::ATTRIB_NONE],
         )?;
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/309
         // Reject the device display when EGL_VENDOR names Qualcomm.
         egl.initialize(display)
             .map_err(|e| format!("eglInitialize failed: {e}"))?;

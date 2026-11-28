@@ -56,6 +56,7 @@ unsafe extern "C" fn gbm_mmap(
     mapped
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 unsafe extern "C" fn gbm_munmap(addr: *mut c_void, len: usize) -> c_int {
     let range = (addr as usize, len);
     // SAFETY: `gettid` has no preconditions.
@@ -99,6 +100,7 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 /// `Ok` when [`install`] patches for a context with this `GL_VENDOR` and
 /// `GL_RENDERER` and these loaded object paths: a Qualcomm vendor, an Adreno
 /// renderer, and both `msm_gbm.so` and a `libeglSubDriver*.so` loaded.
@@ -119,6 +121,7 @@ fn patch_decision(vendor: &str, renderer: &str, objects: &[&str]) -> Result<(), 
     Ok(())
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 /// Patches the GOT slots described in the module documentation, once per
 /// process, on aarch64 when [`patch_decision`] accepts `vendor`, `renderer`
 /// and the loaded objects. Logs at debug what it patched, or why it patched

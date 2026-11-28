@@ -611,6 +611,7 @@ where
         T: 'a,
     {
         let mmap_size = self.buf_size;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
         let ptr = unsafe {
             nix::sys::mman::mmap(
@@ -647,6 +648,7 @@ where
         T: 'a,
     {
         let mmap_size = self.buf_size;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
         let ptr = unsafe {
             nix::sys::mman::mmap(

@@ -246,6 +246,7 @@ byte-match against the MMAP path.
 
 ## Video Encoder Verification
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/333 -->
 `tests/video_encode.rs` needs a V4L2 H.264 encoder and a DMA-BUF heap, and
 prints `SKIPPED` and passes without them (every x86 CI host). On a board it
 encodes 60 frames of moving 1080p NV12 with a forced key frame, checks that

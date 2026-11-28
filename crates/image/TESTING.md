@@ -154,6 +154,7 @@ discriminator for i.MX 95 with Mali GPU. This device node indicates that
 large-offset DMA-BUF EGLImage imports are supported — these fail with
 `EGL(BadAccess)` on Vivante (i.MX 8M Plus) even without the NPU driver.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/327 -->
 G2D tests live in
 [`crates/image/src/g2d.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/src/g2d.rs)
 and always build on Linux. They check DMA and G2D availability at run time
@@ -187,7 +188,7 @@ HAL_TEST_REQUIRE_DMA=1 HAL_TEST_REQUIRE_G2D=1 cargo test -p edgefirst-image g2d
 | `EDGEFIRST_DISABLE_G2D=1` | Disable G2D even if available |
 | `EDGEFIRST_FORCE_TRANSFER=dmabuf` / `=pbo` / `=sync` | Force GL transfer backend (the `sync` value pins the non-zero-copy `glReadPixels` baseline used for benchmarking) |
 | `EDGEFIRST_NV_CONVERT_PATH=sampler` / `=shader` / `=auto` | Force the NV12 GPU conversion path (`auto` default; see BENCHMARKS.md) |
-| `EDGEFIRST_EGL_CACHE_CAPACITY=<n>` | Override the per-cache EGLImage capacity (default 64) |
+| `EDGEFIRST_EGL_CACHE_CAPACITY=<n>` | Override the per-cache EGLImage capacity (default 16) |
 
 Example — run tests without any GPU backend:
 

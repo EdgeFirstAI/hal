@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/318
 //! `dlopen` loader for the CUDA nvJPEG library.
 //!
 //! The library is opened at runtime and every entry point resolved into a
@@ -8,17 +9,19 @@
 //! absent or incomplete the table is `None` and the codec uses the V4L2/CPU
 //! decoders.
 //!
-//! The explicit CUDA paths are tried first, and `nvjpegCreateEx` must
+//! The explicit CUDA paths are tried first, and all six entry points must
 //! resolve before a library is accepted.
 
 use super::ffi::*;
 use libloading::Library;
 use std::sync::OnceLock;
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/345
 /// Environment variable enabling the nvJPEG backend, which is off by
 /// default. `1`/`true`/`yes` enable it.
 const ENV_ENABLE: &str = "EDGEFIRST_ENABLE_NVJPEG";
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/318
 /// Candidate library names/paths, in priority order: explicit CUDA install
 /// locations, then the bare soname.
 const CANDIDATES: &[&str] = &[
@@ -45,6 +48,7 @@ pub(crate) struct NvjpegLib {
 static LIB: OnceLock<Option<NvjpegLib>> = OnceLock::new();
 
 fn load() -> Option<NvjpegLib> {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/345
     if !crate::jpeg::env_flag(ENV_ENABLE) {
         log::debug!("nvjpeg off by default; set {ENV_ENABLE}=1 to enable");
         return None;
@@ -54,6 +58,7 @@ fn load() -> Option<NvjpegLib> {
         let Ok(lib) = (unsafe { Library::new(*name) }) else {
             continue;
         };
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/318
         // A library missing any required symbol is skipped in favour of the
         // next candidate.
         match resolve(&lib) {

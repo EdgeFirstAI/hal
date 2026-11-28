@@ -65,6 +65,7 @@ pub(crate) fn gpu_buffer_allocated<T, E: std::fmt::Debug>(
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/327
 /// Why a G2D test skips on this host, or `None` when it runs.
 ///
 /// `HAL_TEST_SKIP_G2D=1` skips G2D on a SoC where `libg2d.so.2` loads but G2D

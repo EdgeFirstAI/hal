@@ -87,6 +87,7 @@ impl NvJpegContext {
         }
         let stream = edgefirst_tensor::stream_create()?;
         let mut handle: NvjpegHandle = std::ptr::null_mut();
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/345
         // SAFETY: valid out-pointer; allocators null, flags 0 per nvjpeg.h.
         let st = unsafe {
             (lib.create_ex)(

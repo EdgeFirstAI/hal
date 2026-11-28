@@ -482,6 +482,7 @@ fn cuda_map_matches_the_cpu_map_and_map_mut_writes_back() {
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/324
 /// A CUDA map covers a 640x480 texture, whose allocation the driver pads.
 #[test]
 fn cuda_map_covers_a_texture_whose_allocation_the_driver_padded() {

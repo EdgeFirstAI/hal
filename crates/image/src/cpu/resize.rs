@@ -178,6 +178,7 @@ impl CPUProcessor {
             dst.map_for_write()?
         };
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/338
         // FIXME: fast_image_resize does not clamp its filter kernel at crop
         // boundaries; taps can sample 1-2 pixels beyond the crop rect.
         let options = if let Some(crop) = crop.src_rect {

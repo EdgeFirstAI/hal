@@ -22,6 +22,7 @@ fi
 mkdir -p "${dest}"
 base="https://raw.githubusercontent.com/EdgeFirstAI/.github/${sha}/.github/scripts"
 for script in generate_sbom.sh check_license_policy.py validate_notice.py \
+              detect_licenses.py generate_notice.py \
               scancode_packages_to_cyclonedx.py; do
     if ! curl -fsSL -o "${dest}/${script}" "${base}/${script}"; then
         echo "error: could not fetch ${script} from EdgeFirstAI/.github@${sha}" >&2

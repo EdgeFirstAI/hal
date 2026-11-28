@@ -117,12 +117,14 @@ selectable via the **`EDGEFIRST_NV_CONVERT_PATH`** environment variable
 | **Sampler** | `ExternalSampler` | `samplerExternalOES` EGLImage | the **GPU driver** | NV12 only (incl. multiplane). Colorimetry & chroma upsampling are the driver's. |
 | **Shader** | `ShaderR8` | R8 `texelFetch` + in-shader matrix | **HAL** (exact, per-tensor) | NV12/NV16/NV24, single-plane (combined buffer). Portable & identical across GPUs. |
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
 On a **non-DMA** backend (PBO/Sync, e.g. orin) `ShaderR8` uploads the combined
 buffer as an R8 texture (`glTexImage2D`) and runs the same shader — so the GPU
 NV path is available even without DMA-buf EGLImage import. True-multiplane NV12
 (separate Y/UV fds) has no single-buffer R8 view, so it uses `Sampler`, except on
 Vivante, where the GL backend declines it to the next backend.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/348 -->
 **Correctness (per-pixel Δ vs CPU reference, on-target):** the matrix matches on
 every GPU (solid frames ≤1); the divergence is **chroma upsampling**. `Sampler`
 uses the driver's *bilinear* chroma (≤55 at chroma edges on V3D & Mali);
@@ -245,7 +247,7 @@ All benchmarks use the `edgefirst-bench` custom harness which:
 
 **Standard parameters:** 10 warmup iterations, 100 measured iterations (adjustable per benchmark).
 
-**Table notation:** **bold** = fastest backend for this conversion; `—` = data not collected; `N/A` = not supported by this backend; `BLOCKED` = actively disabled due to hardware bug (see Known Issues).
+**Table notation:** **bold** = fastest backend for this conversion; `—` = data not collected; `N/A` = not supported by this backend.
 
 > **Tip:** Use the HAL's built-in [Performance Tracing](README.md#performance-tracing)
 > to capture per-call timing in your actual pipeline. Benchmarks measure
@@ -320,7 +322,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **OS** | EdgeFirst Yocto 2026.10.0~dev, NXP i.MX BSP 6.18.37-2.1.0 (Linux 6.18.37) |
 | **G2D** | Yes (Vivante) |
 | **DMA-buf** | Yes (CMA) |
-| **Notes** | NXP evaluation board; same SoC as maivin. **NV12→planar blocked on GL** (GPU hang, see Known Issues §9). |
+| **Notes** | NXP evaluation board; same SoC as maivin. **NV12→planar on GL renders in two passes** (the single-pass draw hangs the GPU, see [#301](https://github.com/EdgeFirstAI/hal/issues/301)). |
 
 ### imx8mp-evk
 
@@ -3299,21 +3301,27 @@ allocation.
 
 ### Missing Buffer Strategy Coverage
 
-3. **No forced Sync (memcpy) benchmarks** — No benchmark of the Sync fallback (`glTexImage2D`/`glReadnPixels` memcpy) to quantify the overhead of non-zero-copy GPU upload/readback.
+3. **No forced Sync (memcpy) benchmarks** — No benchmark of the Sync fallback (`glTexImage2D`/`glReadPixels` memcpy) to quantify the overhead of non-zero-copy GPU upload/readback.
 
 ### Known Performance Issues
 
+The driver, OS and hardware bugs and slow paths the HAL works around are in [ISSUES.md](ISSUES.md). The items here link their issue where they have one.
+
 4. ~~**rpi5-hailo 4K DMA-buf allocation fails**~~ — Resolved: the board reserves 64 MB of CMA, and a DMA-buf allocation CMA could not fit used to fail instead of trying the system heap, so 4K frames (16.6 MB YUYV) fell back to a PBO, which the GL backend then refused for YUV. Allocation now takes the system heap when CMA is full, and V3D imports it zero-copy: the GL pipeline benchmark measures every cell the other boards do.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/305 -->
 5. ~~**x86-desktop OpenGL cannot import YUV textures**~~ — Resolved for YUYV and NV12: on the NVIDIA PBO transfer backend they are uploaded from the PBO or host memory and converted by the same shaders as an import. VYUY remains CPU-only.
 
 6. **imx95-frdm GL letterbox and mask rendering on DMA-buf** — GL on imx95-frdm uses true DMA-buf import. The 1080p→640×640 YUYV→RGBA letterbox reads 1.2 ms on GL DMA-buf and 3.8 ms on G2D, and fused mask rendering (`draw_proto_masks`) reads 22.2 ms on GL. This file has no imx95-frdm PBO capture, so DMA-buf vs PBO is not measured here.
 
-7. **BGRA framebuffer CPU byte-swap overhead** — BGRA textures as framebuffer attachments have GPU-dependent swizzle behavior (some implementations don't swizzle fragment shader output). Workaround uses RGBA format internally with CPU-side R↔B byte swaps on upload and readback. In the 1080p same-size table, RGBA→BGRA is the slowest GL cell on both PBO boards: 2.6 ms on x86-desktop against 135–278 µs for its other GL cells, and 5.5 ms on jetson-orin-nano against 1.0–1.4 ms. On imx95-frdm GL DMA-buf it reads 2.8 ms, against 24.9 ms on the CPU backend.
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/344 -->
+7. **BGRA framebuffer CPU byte-swap overhead** — The GL backend renders BGRA destinations into an RGBA texture and swaps R and B on the CPU, because drivers swizzle BGRA render targets inconsistently. In the 1080p same-size table, RGBA→BGRA is the slowest GL cell on both PBO boards: 2.6 ms on x86-desktop against 135–278 µs for its other GL cells, and 5.5 ms on jetson-orin-nano against 1.0–1.4 ms. See [#344](https://github.com/EdgeFirstAI/hal/issues/344).
 
-8. **NV12→planar GPU hang on Vivante GC7000UL** — Rendering from an NV12 source texture (via `EGL_LINUX_DMA_BUF_EXT`) to a planar RGB framebuffer (MRT with 3× color attachments) causes an **unrecoverable GPU hang** on the Vivante GC7000UL (i.MX 8M Plus, galcore 6.4.11). The GPU command processor stalls permanently, the calling process enters kernel uninterruptible sleep (Ds state), cannot be killed even with SIGKILL, and the galcore driver state is corrupted system-wide — all subsequent GPU operations from any process hang until a full board reboot. YUYV→planar and NV12→packed work fine; the bug is specific to NV12 multi-plane texture + MRT output. The HAL never issues the single-pass shader: NV\* → planar always renders NV → RGBA intermediate → planar, which is now the plan on every GPU rather than a Vivante carve-out. See [crates/image/ARCHITECTURE.md § NV12/NV16/NV24 → PlanarRgb two-pass render](crates/image/ARCHITECTURE.md#nv12nv16nv24--planarrgb-two-pass-render) (EDGEAI-1180).
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
+8. **NV12→planar GPU hang on Vivante GC7000UL** — A galcore bug hangs the GPU when an NV12 import is drawn straight to planar RGB. The HAL never issues that single-pass draw: NV12, NV16 and NV24 to planar render through an RGBA intermediate on every GPU (see [crates/image/ARCHITECTURE.md § NV12/NV16/NV24 → PlanarRgb two-pass render](crates/image/ARCHITECTURE.md#nv12nv16nv24--planarrgb-two-pass-render)). See [#301](https://github.com/EdgeFirstAI/hal/issues/301).
 
-9. **rpi5-hailo GL planar at 4K is slow** — YUYV→8BPS/8BPS_i8 at 4K takes ~102ms on Mesa V3D GL, while CPU handles it in ~24ms. NV12→planar at 4K is ~26ms on GL. The bottleneck appears to be in Mesa V3D's MRT path when combined with high-resolution YUYV texture sampling.
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/343 -->
+9. **rpi5-hailo GL planar at 4K is slow** — YUYV→8BPS/8BPS_i8 at 4K takes ~102ms on Mesa V3D GL, while CPU handles it in ~24ms. NV12→planar at 4K is ~26ms on GL. The bottleneck appears to be in Mesa V3D's MRT path when combined with high-resolution YUYV texture sampling. See [#343](https://github.com/EdgeFirstAI/hal/issues/343).
 
 10. **imx8mp-frdm GL packed RGB uses two-pass approach** — Vivante GC7000UL OpenGL does not support packed RGB output natively; the two-pass packed RGB packing shader renders to an RGBA intermediate then packs to RGB using a dedicated shader. This two-pass approach is enabled and is slower than G2D's hardware blitter for packed RGB output on Vivante: on imx8mp-frdm the 1080p YUYV→RGB letterbox to 640×640 reads 11.1 ms on GL against 4.6 ms on G2D (2.4×), and the same-size 1080p YUYV→RGB convert reads 49.2 ms against 11.4 ms (4.3×).
 

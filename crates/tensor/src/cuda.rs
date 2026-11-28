@@ -1021,6 +1021,7 @@ fn d3d11_copy_is_ordered(recorded: u64, wait_queued: bool) -> bool {
     recorded == 0 || wait_queued
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/324
 /// Set once a D3D11 allocation has found that this adapter's driver pads its
 /// textures past their padding-free size; later imports then skip the tight
 /// rung of [`import_and_map_array`]'s ladder.
@@ -1028,6 +1029,7 @@ fn d3d11_copy_is_ordered(recorded: u64, wait_queued: bool) -> bool {
 static CUDA_IMPORT_SIZE_PADDED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/324
 /// Imports the texture as external memory and maps `md` out of it, returning
 /// the pair on success.
 ///

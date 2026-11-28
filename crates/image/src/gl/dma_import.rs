@@ -60,6 +60,7 @@ pub(super) struct DmaPlane1Attrs {
     pub offset: usize,
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
 /// The largest byte offset at or below `offset` that is a multiple of
 /// `align` and a whole number of `bpp`-byte pixels away from `offset`,
 /// with that distance in pixels. Bases step by `lcm(align, bpp)`.
@@ -83,6 +84,7 @@ pub(super) fn aligned_source_base(offset: usize, bpp: usize, align: usize) -> Op
     Some((base, u32::try_from((offset - base) / bpp).ok()?))
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
 /// Whether a source rebased by `x_shift_px` pixels fits the pitch it imports
 /// at: the widened row `(width_px + x_shift_px) * bpp` does not run past
 /// `plane0_pitch`. Arithmetic overflow counts as not fitting.

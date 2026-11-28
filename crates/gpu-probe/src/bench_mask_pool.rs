@@ -254,6 +254,7 @@ fn destroy_dst_fbo(fbo: u32, rbo: u32) {
 // Vivante detection
 // ---------------------------------------------------------------------------
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/340
 fn detect_vivante() -> bool {
     unsafe {
         let r = edgefirst_gl::gl::GetString(edgefirst_gl::gl::RENDERER);
@@ -461,6 +462,7 @@ impl BaselinePath {
                     null(),
                 );
 
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/340
                 if self.is_vivante {
                     edgefirst_gl::gl::Finish();
                 }

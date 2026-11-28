@@ -59,6 +59,7 @@ fn load_egl_lib() -> Result<&'static libloading::Library> {
             "failed to load libEGL.so: {e}"
         )))
     })?;
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
     let leaked: &'static libloading::Library = Box::leak(Box::new(lib));
     Ok(EGL_LIB.get_or_init(|| leaked))
 }

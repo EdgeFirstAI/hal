@@ -385,6 +385,7 @@ pub unsafe extern "C" fn ef_tensor_copy_to(t: *mut EfTensor, out: *mut u8, cap: 
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 /// Runs `f(ctx)` while no tensor CPU mapping can be created in this process.
 ///
 /// Every tensor mapping this library creates waits until `f` returns; `f`

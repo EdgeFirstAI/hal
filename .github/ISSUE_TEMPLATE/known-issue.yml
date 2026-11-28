@@ -1,0 +1,91 @@
+name: Known issue
+description: A driver, OS, library or hardware bug or slow path the HAL works around or documents
+title: "<Area>: "
+labels: [known-issue]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One issue per root cause. Link it from each workaround site with a `known-issue:` tag, and add a row to `ISSUES.md`.
+  - type: textarea
+    id: affected
+    attributes:
+      label: Affected
+      description: Vendor, driver or library, versions, SoCs and boards.
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom
+      description: What goes wrong without the workaround, or what the avoided path costs.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround
+      description: What the HAL does, or "none" if the problem is only documented.
+    validations:
+      required: true
+  - type: textarea
+    id: detection
+    attributes:
+      label: Detection
+      description: How the HAL decides to apply it (renderer or vendor string, probe, build flag, environment variable, or always).
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - Narrow (gated to the affected driver or version)
+        - Always on, negligible cost
+        - Always on, measured cost
+        - Gated wrongly
+        - Not yet assessed
+    validations:
+      required: true
+  - type: textarea
+    id: scope-detail
+    attributes:
+      label: Scope detail
+      description: Why the cost is negligible, the benchmark numbers per target, or what the gate gets wrong.
+  - type: input
+    id: override
+    attributes:
+      label: Override
+      description: Setting or environment variable that turns it off or forces it.
+  - type: textarea
+    id: sites
+    attributes:
+      label: Code sites
+      description: Repo-relative paths of the files that carry the tag.
+    validations:
+      required: true
+  - type: textarea
+    id: still-needed
+    attributes:
+      label: Still needed?
+      description: The probe, a test that would fail, or an override to flip and the failure to watch for.
+    validations:
+      required: true
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Upstream reports and references
+      description: Bug reports filed with the vendor or upstream project, or existing reports by others. Optional.
+  - type: input
+    id: last-confirmed
+    attributes:
+      label: Last confirmed
+      description: '"Not yet re-confirmed", or the BSP, driver, board and version of the last check.'
+      value: Not yet re-confirmed
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Related known issues and earlier issues.

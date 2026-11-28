@@ -2127,6 +2127,7 @@ macro_rules! api {
 			pub unsafe fn load_from_filename<P: libloading::AsFilename>(filename: P) -> Result<DynamicInstance<EGL1_0>, libloading::Error> {
 				#[cfg(target_os = "linux")]
 				let lib: libloading::Library = {
+					// known-issue: https://github.com/EdgeFirstAI/hal/issues/316
 					// On Linux, load library with `RTLD_NOW | RTLD_NODELETE` to fix a SIGSEGV
 					// See https://github.com/timothee-haudebourg/khronos-egl/issues/14 for more details.
 					libloading::os::unix::Library::open(Some(filename), 0x2 | 0x1000)?.into()
@@ -2381,6 +2382,7 @@ macro_rules! api {
 			pub unsafe fn load_required_from_filename<P: libloading::AsFilename>(filename: P) -> Result<DynamicInstance<$id>, LoadError<libloading::Error>> {
 				#[cfg(target_os = "linux")]
 				let lib: libloading::Library = {
+					// known-issue: https://github.com/EdgeFirstAI/hal/issues/316
 					// On Linux, load library with `RTLD_NOW | RTLD_NODELETE` to fix a SIGSEGV
 					// See https://github.com/timothee-haudebourg/khronos-egl/issues/14 for more details.
 					libloading::os::unix::Library::open(Some(filename), 0x2 | 0x1000).map_err(LoadError::Library)?.into()

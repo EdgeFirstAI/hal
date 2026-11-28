@@ -107,6 +107,7 @@ pub(super) fn plan_convert(
     if dst_fmt.layout() == PixelLayout::Planar && src_host {
         return ConvertPlan::TwoPassNvPlanar;
     }
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
     // A zero-copy planar destination is two-pass for NV* and packed Rgb sources.
     if dst_fmt.layout() == PixelLayout::Planar
         && matches!(

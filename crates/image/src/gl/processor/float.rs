@@ -59,6 +59,7 @@ pub(in super::super) fn float_render_support(
     f32_ext: bool,
     f16_ext: bool,
 ) -> crate::RenderDtypeSupport {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/339
     if is_vivante || float_import_refused {
         return crate::RenderDtypeSupport {
             f32: false,

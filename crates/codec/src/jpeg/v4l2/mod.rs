@@ -46,6 +46,7 @@ use format::CapKind;
 const SOURCE_CHANGE_TIMEOUT: Duration = Duration::from_millis(200);
 /// Timeout waiting for the hardware to finish a decode.
 const DECODE_TIMEOUT: Duration = Duration::from_secs(2);
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/335
 /// Maximum number of events drained by one `DQEVENT` loop.
 const MAX_EVENTS: usize = 16;
 /// Consecutive hardware failures after which the device is demoted to the CPU
@@ -435,6 +436,7 @@ impl V4l2Context {
     /// drain the pending events. Errors are ignored.
     fn await_source_change(&self) {
         let _ = events::wait(&self.device.dev, Some(SOURCE_CHANGE_TIMEOUT));
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/335
         let _ = events::drain(&self.device.dev, MAX_EVENTS);
     }
 
@@ -1139,6 +1141,7 @@ fn write_planes<T: ImagePixel>(
     })
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/328
 /// Copy `data` into the OUTPUT buffer with metadata segments stripped,
 /// returning the staged byte count.
 ///
@@ -1183,6 +1186,7 @@ fn copy_jpeg_stripped(out: &mut [u8], data: &[u8]) -> Option<usize> {
         if len < 2 || i + 2 + len > data.len() {
             return None;
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/328
         let keep = !matches!(marker, 0xE1..=0xED | 0xEF | 0xFE);
         if keep {
             let seg = &data[i..i + 2 + len];

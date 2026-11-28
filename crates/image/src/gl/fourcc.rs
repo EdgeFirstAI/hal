@@ -7,6 +7,7 @@ use crate::Error;
 use drm_fourcc::DrmFourcc;
 use edgefirst_tensor::PixelFormat;
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/317
 /// Map a [`PixelFormat`] to its DRM FourCC code. At the EGL boundary the
 /// [`DrmFourcc`] is consumed as its raw `u32` value (`EGL_LINUX_DRM_FOURCC`).
 pub(super) fn pixel_format_to_drm(fmt: PixelFormat) -> Result<DrmFourcc, Error> {

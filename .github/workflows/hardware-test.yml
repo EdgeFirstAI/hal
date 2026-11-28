@@ -77,7 +77,7 @@ jobs:
       has_boards: ${{ steps.boards.outputs.has_boards }}
     steps:
       - id: boards
-        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
         with:
           boards: ${{ inputs.boards }}
           token: ${{ secrets.FLEET_RUNNERS_TOKEN }}
@@ -130,7 +130,7 @@ jobs:
           python-version: '3.11'
 
       - name: Build wheels
-        uses: EdgeFirstAI/.github/.github/actions/maturin-build@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+        uses: EdgeFirstAI/.github/.github/actions/maturin-build@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
         with:
           features: abi3-py311
           args: --auditwheel skip --zig --compatibility manylinux2014
