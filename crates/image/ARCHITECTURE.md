@@ -833,12 +833,13 @@ texture for the YUYV program), the NV R8 combined-plane upload in
 `draw_nv_texture_2d`, and the float source feed. So a PBO or host source
 reaches the same shaders as an imported one on every plan: YUYV and NV12
 from a PBO are how a Jetson, which has no DMA-BUF import, converts camera
-formats on the GPU. Where the platform has zero-copy import,
+formats on the GPU. On a Vivante GPU with zero-copy import,
 `check_src_format_supported` declines YUYV from host memory or a PBO, and NV
-from a PBO, to the CPU: such a source is one the DMA-BUF heap could not
-place, and uploading it is slower than the CPU converter (Mesa V3D's PBO
-upload is 1.3-50x behind it). The DMA-BUF allocator takes the system
-heap when CMA is full, so that case is rare.
+from a PBO, to the CPU: uploading such a source there is up to 3.4x slower
+than the CPU converter. Mali, Adreno and V3D upload them, which is faster
+than the CPU. Such a source is one the DMA-BUF heap could not place; the
+DMA-BUF allocator takes the system heap when CMA is full, so that case is
+rare.
 
 A PBO is fed through the unpack binding only when this processor allocated
 it. GL buffer names belong to a context and each processor's context shares

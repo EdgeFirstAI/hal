@@ -3239,7 +3239,12 @@ impl GLProcessorST {
             src.memory(),
             dst.memory(),
         );
-        if !Self::check_src_format_supported(self.gl_context.transfer_backend, src, src_fmt) {
+        if !Self::check_src_format_supported(
+            self.gl_context.transfer_backend,
+            self.is_vivante,
+            src,
+            src_fmt,
+        ) {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/305
             if src_fmt == PixelFormat::Vyuy
                 && self.gl_context.transfer_backend.is_dma()
@@ -3780,6 +3785,7 @@ impl GLProcessorST {
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/305
     pub(super) fn check_src_format_supported(
         backend: TransferBackend,
+        vivante: bool,
         img: &Tensor<u8>,
         fmt: PixelFormat,
     ) -> bool {
@@ -3801,11 +3807,11 @@ impl GLProcessorST {
         } else {
             // Non-DMA: packed RGB(A)/Grey upload via draw_src_texture, plus
             // single-plane NV12/NV16/NV24 via the R8-upload ShaderR8 path. YUYV, and
-            // any NV source in a PBO, only where the platform has no zero-copy
+            // any NV source in a PBO, except on a Vivante GPU with zero-copy
             // import.
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/342
-            let uploads_yuv =
-                !backend.is_zero_copy() || edgefirst_tensor::known_issue::workaround_off(342);
+            let uploads_yuv = !(vivante && backend.is_zero_copy())
+                || edgefirst_tensor::known_issue::workaround_off(342);
             let nv_single_plane = matches!(
                 fmt,
                 PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24
