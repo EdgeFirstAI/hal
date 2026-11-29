@@ -36,9 +36,6 @@ const HD: (usize, usize) = (1280, 720);
 const FULL_HD: (usize, usize) = (1920, 1080);
 const UHD: (usize, usize) = (3840, 2160);
 
-/// Largest byte difference at which two 8-bit images count as equal.
-const TOLERANCE: u8 = 2;
-
 /// Routes `log` records to stderr at `info`, or at the level `RUST_LOG` names.
 fn init_log() {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -621,59 +618,6 @@ fn known_issue_planar_rgb_from_yuyv_4k() {
         probe::note(&format!("backend: opengl, {stats:?}"));
     } else {
         probe::note("backend: cpu");
-    }
-}
-
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/344
-#[test]
-#[ignore = "known-issue probe"]
-fn known_issue_bgra_render_target() {
-    let mut proc = match gl_only() {
-        Ok(proc) => proc,
-        Err(why) => return probe::skip(&why),
-    };
-    let src = image(&proc, FULL_HD, PixelFormat::Rgba, DType::U8, None);
-    fill(&src, &rgba_pattern(FULL_HD));
-    let mut dst = image(
-        &proc,
-        FULL_HD,
-        PixelFormat::Bgra,
-        DType::U8,
-        Some(TensorMemory::Mem),
-    );
-    probe::note(&format!("source {:?}", src.memory()));
-    match proc.convert(&src, &mut dst, None) {
-        Ok(()) => {}
-        Err(Error::NotSupported(why)) if why.contains("destination texture") => {
-            return probe::skip(&format!("no BGRA render target: {why}"));
-        }
-        Err(e) => panic!("Rgba to Bgra convert: {e}"),
-    }
-    let median = probe::median_ms(5, 30, || {
-        proc.convert(&src, &mut dst, None)
-            .expect("Rgba to Bgra convert");
-    });
-    probe::metric("median_ms", median);
-
-    let got = flat(&dst);
-    let want = flat(&cpu_reference(&src, &dst, None));
-    let exchanged: Vec<u8> = want
-        .chunks_exact(4)
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect();
-    let (max, mean) = byte_diff(&got, &want);
-    let (exchanged_max, _) = byte_diff(&got, &exchanged);
-    probe::metric("max_diff_vs_cpu", f64::from(max));
-    probe::metric("mean_diff_vs_cpu", mean);
-    if max > TOLERANCE {
-        let detail = format!(
-            "max diff {max} and mean diff {mean:.3} against the CPU, \
-             max diff {exchanged_max} against the CPU with red and blue exchanged"
-        );
-        if exchanged_max <= TOLERANCE {
-            probe::bug("bgra-swizzle", &detail);
-        }
-        panic!("the Bgra output matches the CPU in neither channel order: {detail}");
     }
 }
 

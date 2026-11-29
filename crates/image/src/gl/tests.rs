@@ -3373,12 +3373,30 @@ mod gl_tests {
     /// `draw_decoded_masks()` of segmentation into Bgra equals Rgba with R and B swapped.
     #[test]
     fn test_draw_decoded_masks_bgra() {
-        use edgefirst_tensor::Segmentation;
-
         if !is_opengl_available() {
             crate::test_support::report_skip("test_draw_decoded_masks_bgra - OpenGL not available");
             return;
         }
+        draw_decoded_masks_bgra_matches_rgba(true);
+    }
+
+    /// `draw_decoded_masks()` into Bgra equals Rgba with R and B swapped on a
+    /// processor that treats `GL_EXT_texture_format_BGRA8888` as absent.
+    #[test]
+    fn draw_decoded_masks_into_bgra_without_the_bgra_texture_extension() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(function!());
+            return;
+        }
+        draw_decoded_masks_bgra_matches_rgba(false);
+    }
+
+    /// Draws the same segmentation into an Rgba and a Bgra host image and
+    /// checks that they match with R and B swapped. `bgra_textures` false makes
+    /// the processor treat `GL_EXT_texture_format_BGRA8888` as absent for the
+    /// draw.
+    fn draw_decoded_masks_bgra_matches_rgba(bgra_textures: bool) {
+        use edgefirst_tensor::Segmentation;
 
         let seg_bytes = edgefirst_bench::testdata::read("modelpack_seg_2x160x160.bin").to_vec();
 
@@ -3431,6 +3449,9 @@ mod gl_tests {
         let rgba_src_dyn = rgba_src;
         let mut bgra_img_dyn = bgra_img;
         gl.convert(&rgba_src_dyn, &mut bgra_img_dyn, None).unwrap();
+        if !bgra_textures {
+            gl.with_st(|st| st.has_bgra = false);
+        }
         gl.draw_decoded_masks(&mut bgra_img_dyn, &[], &[make_seg()], Default::default())
             .unwrap();
 
@@ -3458,6 +3479,115 @@ mod gl_tests {
             max_diff <= 1,
             "draw_decoded_masks PixelFormat::Bgra/PixelFormat::Rgba channel mismatch > 1: max_diff={max_diff}"
         );
+    }
+
+    /// An Rgba source converted to Bgra equals the source with R and B swapped,
+    /// into a host, a PBO and a DMA-BUF destination.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn rgba_to_bgra_swaps_red_and_blue_in_every_destination_memory() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let (w, h) = (320usize, 240usize);
+        let mut gl = GLProcessorThreaded::new(None).unwrap();
+        let src = TensorDyn::image(
+            w,
+            h,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        {
+            let mut map = src.as_u8().unwrap().map().unwrap();
+            for (i, px) in map
+                .as_mut_slice()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let (x, y) = (i % w, i / w);
+                *px = [
+                    (x * 255 / (w - 1)) as u8,
+                    (y * 255 / (h - 1)) as u8,
+                    40,
+                    255,
+                ];
+            }
+        }
+        let want: Vec<u8> = {
+            let map = src.as_u8().unwrap().map().unwrap();
+            map.as_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| [px[2], px[1], px[0], px[3]])
+                .collect()
+        };
+
+        let mut destinations = vec![TensorDyn::image(
+            w,
+            h,
+            PixelFormat::Bgra,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap()];
+        if let Ok(pbo) = gl.create_pbo_image(w, h, PixelFormat::Bgra) {
+            destinations.push(pbo.into());
+        }
+        #[cfg(target_os = "linux")]
+        if crate::test_support::is_dma_available() {
+            destinations.push(
+                TensorDyn::image(
+                    w,
+                    h,
+                    PixelFormat::Bgra,
+                    DType::U8,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .unwrap(),
+            );
+        }
+        for mut dst in destinations {
+            let memory = dst.memory();
+            match gl.convert(&src, &mut dst, None) {
+                Ok(()) => {}
+                Err(crate::Error::NotSupported(why)) => {
+                    crate::test_support::report_skip(&format!(
+                        "{} - GL declined the {memory:?} destination: {why}",
+                        function!()
+                    ));
+                    continue;
+                }
+                Err(e) => panic!("Rgba to Bgra into {memory:?}: {e}"),
+            }
+            let stride = dst.effective_row_stride().unwrap_or(w * 4);
+            let map = dst.as_u8().unwrap().map().unwrap();
+            let got: Vec<u8> = (0..h)
+                .flat_map(|y| {
+                    map.as_slice()[y * stride..y * stride + w * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(g, w)| g.abs_diff(*w))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "Rgba to Bgra into {memory:?}: largest difference {max_diff}"
+            );
+        }
     }
 
     /// `draw_decoded_masks()` of boxes into a Mem Bgra destination equals Rgba, R and B swapped.

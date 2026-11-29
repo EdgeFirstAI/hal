@@ -849,19 +849,6 @@
       "needs": ["gpu"]
     },
     {
-      "issue": 344,
-      "id": "bgra-render-target",
-      "kind": "probe",
-      "boards": ["imx8mp-evk", "imx95-evk", "rpi5", "orin-nano", "iq9075-evk", "linux-x86_64", "macos", "windows"],
-      "command": ["bin/known_issue_gl_perf", "--exact", "known_issue_bgra_render_target", "--ignored", "--nocapture", "--test-threads=1"],
-      "env": {"both": {"EDGEFIRST_FORCE_BACKEND": "opengl"}},
-      "bug": {"outcome": "fail", "output": "known-issue-bug: bgra-swizzle"},
-      "repeat": 1,
-      "timeout_s": 240,
-      "hang_risk": false,
-      "needs": ["gpu"]
-    },
-    {
       "issue": 345,
       "id": "nvjpeg-decode-on-cuda-cores",
       "kind": "benchmark",

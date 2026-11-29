@@ -3314,8 +3314,7 @@ The driver, OS and hardware bugs and slow paths the HAL works around are in [ISS
 
 6. **imx95-frdm GL letterbox and mask rendering on DMA-buf** — GL on imx95-frdm uses true DMA-buf import. The 1080p→640×640 YUYV→RGBA letterbox reads 1.2 ms on GL DMA-buf and 3.8 ms on G2D, and fused mask rendering (`draw_proto_masks`) reads 22.2 ms on GL. This file has no imx95-frdm PBO capture, so DMA-buf vs PBO is not measured here.
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/344 -->
-7. **BGRA framebuffer CPU byte-swap overhead** — The GL backend renders BGRA destinations into an RGBA texture and swaps R and B on the CPU, because drivers swizzle BGRA render targets inconsistently. In the 1080p same-size table, RGBA→BGRA is the slowest GL cell on both PBO boards: 2.6 ms on x86-desktop against 135–278 µs for its other GL cells, and 5.5 ms on jetson-orin-nano against 1.0–1.4 ms. See [#344](https://github.com/EdgeFirstAI/hal/issues/344).
+7. ~~**BGRA framebuffer CPU byte-swap overhead**~~ — Resolved: the GL backend renders a BGRA destination into a BGRA texture and reads it back as BGRA, with no CPU swap, where the driver reads that format. The RGBA→BGRA cells of the 1080p same-size table predate this.
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
 8. **NV12→planar GPU hang on Vivante GC7000UL** — A galcore bug hangs the GPU when an NV12 import is drawn straight to planar RGB. The HAL never issues that single-pass draw: NV12, NV16 and NV24 to planar render through an RGBA intermediate on every GPU (see [crates/image/ARCHITECTURE.md § NV12/NV16/NV24 → PlanarRgb two-pass render](crates/image/ARCHITECTURE.md#nv12nv16nv24--planarrgb-two-pass-render)). See [#301](https://github.com/EdgeFirstAI/hal/issues/301).

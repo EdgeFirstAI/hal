@@ -64,7 +64,6 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | Issue | Affects | Code |
 |---|---|---|
 | [#348 GLES: samplerExternalOES YUV conversion is driver-defined](https://github.com/EdgeFirstAI/hal/issues/348) | Mali-G310, V3D (Mesa), Vivante GC7000UL | `BENCHMARKS.md`, `README.md`, `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
-| [#344 GLES: BGRA render targets swizzle inconsistently across drivers](https://github.com/EdgeFirstAI/hal/issues/344) | BGRA render targets; drivers not yet identified | `BENCHMARKS.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
 
 ## NVIDIA
 
