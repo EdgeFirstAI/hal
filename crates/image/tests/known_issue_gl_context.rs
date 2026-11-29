@@ -444,60 +444,6 @@ fn known_issue_dma_imports_alongside_gl_converts() {
     assert_eq!(off, 0, "{off} output bytes differ from the source colour");
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/302
-#[test]
-#[ignore = "known-issue probe"]
-fn known_issue_concurrent_processor_lifecycles() {
-    use edgefirst_image::ImageProcessor;
-    const ROUNDS: usize = 25;
-    const PROCESSORS: usize = 4;
-    let Some(first) = gl_or_skip(None, None) else {
-        return;
-    };
-    drop(first);
-
-    let lifecycle = || {
-        let mut processor = ImageProcessor::new().expect("create ImageProcessor");
-        let image = |w, h| {
-            processor
-                .create_image(
-                    w,
-                    h,
-                    PixelFormat::Rgba,
-                    DType::U8,
-                    None,
-                    CpuAccess::ReadWrite,
-                )
-                .expect("create image")
-        };
-        let src = image(640, 480);
-        let mut dst = image(320, 240);
-        for _ in 0..4 {
-            processor.convert(&src, &mut dst, None).expect("convert");
-        }
-    };
-    let concurrent = known_issue::workaround_off(302);
-    probe::note(if concurrent {
-        "processors live at once: 4"
-    } else {
-        "processors live at once: 1"
-    });
-    for _ in 0..ROUNDS {
-        let mut handles = Vec::with_capacity(PROCESSORS);
-        for _ in 0..PROCESSORS {
-            let handle = std::thread::spawn(lifecycle);
-            if concurrent {
-                handles.push(handle);
-            } else {
-                handle.join().expect("lifecycle thread panicked");
-            }
-        }
-        for handle in handles {
-            handle.join().expect("lifecycle thread panicked");
-        }
-    }
-}
-
 /// Names the role a re-executed copy of this test binary plays.
 #[cfg(target_os = "linux")]
 const CHILD_ROLE: &str = "KNOWN_ISSUE_PROBE_CHILD";

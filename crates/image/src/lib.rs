@@ -13731,16 +13731,6 @@ mod image_tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/302
-        if std::env::var_os("EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS").is_some() {
-            crate::test_support::report_skip(
-                "test_multiple_image_processors_separate_threads — known Vivante \
-                 GC7000UL concurrent-EGL-teardown double-free \
-                 (EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS set)",
-            );
-            return;
-        }
-
         const TIMEOUT: Duration = Duration::from_secs(60);
 
         let (tx, rx) = mpsc::channel::<()>();
@@ -13875,16 +13865,6 @@ mod image_tests {
         const N: usize = 4;
         const ROUNDS: usize = 25;
         const TIMEOUT: Duration = Duration::from_secs(60);
-
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/302
-        if std::env::var_os("EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS").is_some() {
-            crate::test_support::report_skip(
-                "test_parallel_processors_unique_outputs — known Vivante \
-                 GC7000UL concurrent-multi-processor driver abort \
-                 (EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS set)",
-            );
-            return;
-        }
 
         let use_dma = crate::test_support::is_dma_available();
         if !use_dma {

@@ -79,7 +79,7 @@ jobs:
       # One process per binary: the image and tensor lib binaries filtered to
       # the hardware tests, and the whole-binary GPU/DMA integration binaries.
       board-binaries: |
-        edgefirst_image=g2d,opengl
+        edgefirst_image=g2d,opengl,test_multiple_image_processors_separate_threads,test_parallel_processors_unique_outputs
         edgefirst_tensor=dma
         nvjpeg_decode
         dst_view_stride

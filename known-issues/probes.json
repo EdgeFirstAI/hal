@@ -93,18 +93,6 @@
       "needs": ["gpu", "dma", "galcore"]
     },
     {
-      "issue": 302,
-      "id": "vivante-concurrent-processor-lifecycles",
-      "kind": "probe",
-      "boards": ["imx8mp-evk"],
-      "command": ["bin/known_issue_gl_context", "--exact", "known_issue_concurrent_processor_lifecycles", "--ignored", "--nocapture", "--test-threads=1"],
-      "bug": {"outcome": "crash"},
-      "repeat": 10,
-      "timeout_s": 600,
-      "hang_risk": false,
-      "needs": ["gpu"]
-    },
-    {
       "issue": 303,
       "id": "vivante-exit-abort-coverage-profile",
       "kind": "probe",

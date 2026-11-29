@@ -593,15 +593,10 @@ EDGEFIRST_DISABLE_GL=1 EDGEFIRST_DISABLE_G2D=1 \
   cargo test --workspace
 ```
 
-### Known-bug test masks
+### Opt-in test variables
 
-Two variables exist to skip tests a specific driver cannot pass. They mask real
-bugs, so set them only on the affected hardware:
-
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
 | Variable | Effect |
 |----------|--------|
-| `EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1` | Skips `test_multiple_image_processors_separate_threads` and `test_parallel_processors_unique_outputs`. Their concurrent ImageProcessor/EGL contexts trip a `double free or corruption` in the Vivante GC7000UL driver. The abort is cumulative and uncatchable, so it takes the whole suite down with it — the test passes in isolation. **Always set this when running the suite on an i.MX 8M Plus**, or an unrelated refactor will look like it caused a regression. The imx8mp CI runner sets it; the test must still pass on every other GPU. |
 | `EDGEFIRST_ENABLE_NVJPEG=1` | Opts the nvJPEG decode cells into the codec benchmark on Jetson. Off by default because the library is not on the standard loader path (`make bench-nvjpeg` sets both this and `LD_LIBRARY_PATH`). |
 
 ---
@@ -711,7 +706,6 @@ ignored test totals. Logs, `capabilities.txt` and `summary.json` land in
 
 A few details worth knowing:
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
 - **Binaries come from cargo's JSON output**, not a `<hash>` glob. Globbing picks up stale binaries from earlier builds, so a run can test code other than what was just built.
 - **Builds use the project's declared glibc floor** (2.35 — see
   [README § Toolchain and Platform Floors](https://github.com/EdgeFirstAI/hal/blob/main/README.md#toolchain-and-platform-floors)),
@@ -720,12 +714,8 @@ A few details worth knowing:
   against a newer glibc links symbols an older loader cannot resolve, and
   that failure shows up only at run time on the oldest device you own.
   Override for a one-off with `GLIBC=<version>`.
-- **Per-host behaviour is probed, not named.** A host exposing
-  `/dev/galcore` automatically gets `EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1`,
-  because the Vivante driver has an intermittent double-free that otherwise
-  masquerades as a regression in whatever you just changed. The workaround
-  keys off the hardware, so it applies to any Vivante board. The same probe
-  arms the gates the CI board lane arms: `HAL_TEST_REQUIRE_GL=1` on a host
+- **Per-host behaviour is probed, not named.** The run arms the gates the CI
+  board lane arms from what the host has: `HAL_TEST_REQUIRE_GL=1` on a host
   with a DRM render node, and `HAL_TEST_REQUIRE_DMA=1` when
   `.github/scripts/dma-heap-setup.sh` allocates from the DMA heap, so a GL
   stack or heap that should work and does not fails the run instead of
