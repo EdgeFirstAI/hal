@@ -17,6 +17,10 @@ pub fn install() {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| unsafe {
+            #[cfg(feature = "known-issues")]
+            if crate::known_issue::workaround_off(303) {
+                return;
+            }
             libc::signal(
                 libc::SIGABRT,
                 flush_then_reraise as extern "C" fn(libc::c_int) as libc::sighandler_t,

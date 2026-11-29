@@ -48,6 +48,7 @@ and either falls back to the CPU decoder transparently. PNG decoding uses
 | `videotoolbox` | on | macOS and iOS VideoToolbox H.264 encode and decode |
 | `opencv` | off | OpenCV-backed decode, for comparison and parity testing |
 | `turbojpeg` | off | libjpeg-turbo, for benchmark comparison |
+| `known-issues` | off | Development and testing only. Lets a workaround listed in `ISSUES.md` be switched off, which makes the codec take a path known to fail on some hardware or software versions |
 
 `v4l2` and `nvjpeg` are gated to Linux, `media-foundation` to Windows and `videotoolbox` to macOS and iOS, so elsewhere they compile to nothing. `nvjpeg` is pure `dlopen` and adds no link-time CUDA dependency, so enabling it does not constrain where the binary runs.
 

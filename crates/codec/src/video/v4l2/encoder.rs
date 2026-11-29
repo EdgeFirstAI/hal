@@ -467,8 +467,8 @@ impl V4l2Encoder {
             }
         }
         dev.set_format(&mut cap).map_err(device_error)?;
-        if self.is_h264() {
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
+        if self.is_h264() && !edgefirst_tensor::known_issue::workaround_off(330) {
             self.confirm_coding_controls()?;
         }
 
@@ -1247,7 +1247,11 @@ impl V4l2Encoder {
         };
         if au.parameter_sets {
             self.parameter_sets = h264::parameter_sets(&data);
-        } else if au.idr && self.config.repeat_headers && !self.parameter_sets.is_empty() {
+        } else if au.idr
+            && self.config.repeat_headers
+            && !self.parameter_sets.is_empty()
+            && !edgefirst_tensor::known_issue::workaround_off(331)
+        {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/331
             // Prepend the parameter sets to an IDR that came without them.
             let mut with_headers = self.parameter_sets.clone();
@@ -1355,6 +1359,13 @@ impl EncoderBackend for V4l2Encoder {
             }
         }
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/329
+        #[cfg(feature = "known-issues")]
+        if self.can_stop && edgefirst_tensor::known_issue::workaround_off(329) {
+            log::debug!("{}: resuming with V4L2_ENC_CMD_START", self.path);
+            encoder_cmd(&self.device.dev, uapi::V4L2_ENC_CMD_START)?;
+            self.in_flight.clear();
+            return Ok(self.pending.drain(..).collect());
+        }
         // The next frame sets up a new stream, which opens with an IDR and its
         // parameter sets.
         self.reset();
@@ -1403,6 +1414,10 @@ fn encoder_cmd(dev: &edgefirst_v4l2::device::Device, cmd: u32) -> Result<()> {
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/333
 /// Stops both queues and frees their buffers (`VIDIOC_REQBUFS(0)`).
 fn release(m2m: &mut M2m) {
+    #[cfg(feature = "known-issues")]
+    if edgefirst_tensor::known_issue::workaround_off(333) {
+        return;
+    }
     if let Err(e) = m2m.capture_mut().free() {
         log::debug!("freeing the CAPTURE queue: {e}");
     }

@@ -41,6 +41,7 @@ Located in `crates/codec/tests/`:
 | `video_encode.rs`       | Device-gated H.264 encoding (see [Video Encoder Verification](#video-encoder-verification)) |
 | `video_decode.rs`       | Device-gated H.264 decoding (see [Video Decoder Verification](#video-decoder-verification)) |
 | `video_concurrency.rs`  | Device-gated sessions at once: two encoders on two threads, each stream decoded and compared with its own source; an encoder and a decoder on two threads; two processes encoding at once (the test runs itself again as the two children, told apart by `EDGEFIRST_CODEC_TEST_CHILD`) |
+| `known_issue_codec.rs`  | Known-issue probes for the V4L2, nvJPEG and Media Foundation workarounds: `#[ignore]`d, built only with the `known-issues` feature, run by `scripts/known-issues-audit.sh` (see [TESTING.md § Known-issue audit](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#known-issue-audit)) |
 
 ### Test Images
 

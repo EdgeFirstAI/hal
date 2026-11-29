@@ -562,9 +562,12 @@ fn run_gl_worker(
     // Linux: creation runs under the global lifecycle lock.
     #[cfg(target_os = "linux")]
     let init_result = {
-        let _guard = super::context::GL_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard =
+            (!edgefirst_tensor::known_issue::workaround_part_off(314, "lifecycle")).then(|| {
+                super::context::GL_MUTEX
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
         GLProcessorST::new(kind, capacity, &env)
     };
     // macOS, iOS and Android: creation takes no lock.
@@ -690,9 +693,12 @@ fn run_gl_worker(
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/314
     // Drop under the mutex on Linux and Windows.
     #[cfg(target_os = "linux")]
-    let _guard = super::context::GL_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard =
+        (!edgefirst_tensor::known_issue::workaround_part_off(314, "lifecycle")).then(|| {
+            super::context::GL_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
     #[cfg(target_os = "windows")]
     let _guard = NON_LINUX_GL_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     drop(gl_converter);

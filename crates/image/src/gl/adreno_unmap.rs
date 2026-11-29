@@ -133,6 +133,11 @@ pub(in crate::opengl_headless) fn install(vendor: &str, renderer: &str) {
             log::debug!("Adreno mapping bookkeeping: not installed (not aarch64)");
             return;
         }
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_part_off(308, "hook") {
+            log::debug!("Adreno mapping bookkeeping: not installed (switched off)");
+            return;
+        }
         let mut objects = Vec::new();
         for_each_object(|name, _| objects.push(name.to_owned()));
         let names: Vec<&str> = objects.iter().map(String::as_str).collect();

@@ -33,10 +33,17 @@ const CANDIDATES: &[&str] = &[
     "libnvjpeg.so.12",
 ];
 
+/// The names the default loader path resolves.
+#[cfg(feature = "known-issues")]
+const DEFAULT_PATH_NAMES: &[&str] = &["libnvjpeg.so.12", "libnvjpeg.so"];
+
 /// Resolved nvJPEG entry points. The leaked `Library` keeps the symbols valid
 /// for the process lifetime.
 pub(crate) struct NvjpegLib {
     _lib: &'static Library,
+    /// The candidate the library was opened by.
+    #[cfg(feature = "known-issues")]
+    name: &'static str,
     pub create_ex: FnCreateEx,
     pub jpeg_state_create: FnJpegStateCreate,
     pub get_image_info: FnGetImageInfo,
@@ -53,7 +60,15 @@ fn load() -> Option<NvjpegLib> {
         log::debug!("nvjpeg off by default; set {ENV_ENABLE}=1 to enable");
         return None;
     }
-    for name in CANDIDATES {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/318
+    let candidates = CANDIDATES;
+    #[cfg(feature = "known-issues")]
+    let candidates = if edgefirst_tensor::known_issue::workaround_off(318) {
+        DEFAULT_PATH_NAMES
+    } else {
+        candidates
+    };
+    for name in candidates {
         // SAFETY: dlopen of a system library.
         let Ok(lib) = (unsafe { Library::new(*name) }) else {
             continue;
@@ -74,6 +89,8 @@ fn load() -> Option<NvjpegLib> {
                 log::info!("nvjpeg loaded from {name}");
                 return Some(NvjpegLib {
                     _lib: lib,
+                    #[cfg(feature = "known-issues")]
+                    name,
                     create_ex,
                     jpeg_state_create,
                     get_image_info,
@@ -120,6 +137,13 @@ fn resolve(
 /// The resolved nvJPEG table, or `None` when the library is unavailable. Cached.
 pub(crate) fn lib() -> Option<&'static NvjpegLib> {
     LIB.get_or_init(load).as_ref()
+}
+
+/// The candidate name or path the accepted nvJPEG library was opened by, or
+/// `None` when none was accepted. Cached.
+#[cfg(feature = "known-issues")]
+pub fn library_name() -> Option<&'static str> {
+    lib().map(|l| l.name)
 }
 
 /// True iff nvJPEG is opted in (`EDGEFIRST_ENABLE_NVJPEG`) and both

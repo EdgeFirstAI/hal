@@ -230,6 +230,10 @@ pub(crate) struct MfDecoder {
     next_seq: i64,
     /// The caller's PTS by sample time.
     times: BTreeMap<i64, u64>,
+    /// The decoder's samples of the pictures in frames not yet returned, by
+    /// pool slot.
+    #[cfg(feature = "known-issues")]
+    held_samples: BTreeMap<u32, IMFSample>,
     /// The device manager given to the transform.
     _manager: Option<IMFDXGIDeviceManager>,
     /// Keeps Media Foundation started; dropped last.
@@ -315,6 +319,8 @@ impl MfDecoder {
                         pending: Vec::new(),
                         next_seq: 0,
                         times: BTreeMap::new(),
+                        #[cfg(feature = "known-issues")]
+                        held_samples: BTreeMap::new(),
                     });
                 }
                 Err(e) => {
@@ -395,6 +401,8 @@ impl MfDecoder {
         returned.extend(self.returns.take(self.generation));
         for slot in returned {
             if Arc::strong_count(&self.pool[slot as usize]) == 1 {
+                #[cfg(feature = "known-issues")]
+                self.held_samples.remove(&slot);
                 self.free.push(slot);
             } else {
                 self.releasing.push(slot);
@@ -543,6 +551,8 @@ impl MfDecoder {
             self.pool = tensors.into_iter().map(Arc::new).collect();
             self.free = (0..self.pool.len() as u32).rev().collect();
             self.releasing.clear();
+            #[cfg(feature = "known-issues")]
+            self.held_samples.clear();
         }
         let info = StreamInfo {
             width: w,
@@ -572,6 +582,11 @@ impl MfDecoder {
     /// parking texture, releasing the decoder's sample. A picture whose size has
     /// no native NV12 texture stays in its sample.
     fn park_waiting(&mut self) -> Result<()> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/322
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_off(322) {
+            return Ok(());
+        }
         let Some(context) = self.context.clone() else {
             return Ok(());
         };
@@ -641,7 +656,12 @@ impl MfDecoder {
         match (picture, gpu) {
             (Picture::Sample(sample), Some(context)) => match sample_texture(&sample) {
                 Some((texture, subresource)) => {
-                    copy_texture(context, &texture, subresource, layout, tensor)?
+                    copy_texture(context, &texture, subresource, layout, tensor)?;
+                    // known-issue: https://github.com/EdgeFirstAI/hal/issues/322
+                    #[cfg(feature = "known-issues")]
+                    if edgefirst_tensor::known_issue::workaround_off(322) {
+                        self.held_samples.insert(slot, sample);
+                    }
                 }
                 None => copy_picture(&sample, layout, tensor, size)?,
             },

@@ -38,8 +38,9 @@ pub(super) static GL_MUTEX: Mutex<()> = Mutex::new(());
 static EGL_IMAGE_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Acquire the EGLImage lifecycle lock (see [`EGL_IMAGE_MUTEX`]).
-pub(super) fn image_lifecycle_guard() -> std::sync::MutexGuard<'static, ()> {
-    EGL_IMAGE_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+pub(super) fn image_lifecycle_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    (!edgefirst_tensor::known_issue::workaround_part_off(314, "image"))
+        .then(|| EGL_IMAGE_MUTEX.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Shared EGL display — created once, reused by all `GlContext` instances,
@@ -117,7 +118,9 @@ fn init_shared_display(
 
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/309
         // Skip the PlatformDevice display on Qualcomm Adreno.
-        if kind == EglDisplayKind::PlatformDevice {
+        if kind == EglDisplayKind::PlatformDevice
+            && !edgefirst_tensor::known_issue::workaround_off(309)
+        {
             let is_qualcomm = egl
                 .query_string(Some(display), egl::VENDOR)
                 .is_ok_and(|v| v.to_string_lossy().contains("Qualcomm"));
@@ -292,10 +295,16 @@ impl GlContext {
             Rc::new(unsafe { Instance::<Dynamic<_, EGL1_4>>::load_required_from(get_egl_lib()?)? });
 
         // Get or create the shared display
-        let shared = SHARED_DISPLAY
-            .get_or_init(|| init_shared_display(&egl, kind))
-            .as_ref()
-            .map_err(|e| Error::OpenGl(e.clone()))?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/300
+        #[cfg(feature = "known-issues")]
+        let shared = if edgefirst_tensor::known_issue::workaround_part_off(300, "display") {
+            &*Box::leak(Box::new(init_shared_display(&egl, kind)))
+        } else {
+            SHARED_DISPLAY.get_or_init(|| init_shared_display(&egl, kind))
+        };
+        #[cfg(not(feature = "known-issues"))]
+        let shared = SHARED_DISPLAY.get_or_init(|| init_shared_display(&egl, kind));
+        let shared = shared.as_ref().map_err(|e| Error::OpenGl(e.clone()))?;
 
         // If caller requested a specific kind, verify it matches
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/300
@@ -569,27 +578,57 @@ impl GlContext {
 
 impl Drop for GlContext {
     fn drop(&mut self) {
+        #[cfg(feature = "known-issues")]
+        let guarded = !edgefirst_tensor::known_issue::workaround_part_off(316, "catch-unwind");
+        #[cfg(not(feature = "known-issues"))]
+        let guarded = true;
         // Silence the panic hook during teardown, unless this thread is
         // already panicking.
-        let prev_hook = (!std::thread::panicking()).then(|| {
+        let prev_hook = (guarded && !std::thread::panicking()).then(|| {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
             prev
         });
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cleanup = std::panic::AssertUnwindSafe(|| {
             let _ = self.egl.make_current(self.display, None, None, None);
 
             let _ = self.egl.destroy_context(self.display, self.ctx);
 
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
             // The process-global EGL display is not terminated.
-        }));
+            #[cfg(feature = "known-issues")]
+            if edgefirst_tensor::known_issue::workaround_part_off(316, "terminate") {
+                let _ = self.egl.terminate(self.display);
+            }
+        });
+        #[cfg(feature = "known-issues")]
+        if guarded {
+            let _ = std::panic::catch_unwind(cleanup);
+        } else {
+            cleanup();
+        }
+        #[cfg(not(feature = "known-issues"))]
+        let _ = std::panic::catch_unwind(cleanup);
         if let Some(prev_hook) = prev_hook {
             std::panic::set_hook(prev_hook);
         }
 
         // The `Rc<Egl>` (ManuallyDrop) is not dropped.
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_part_off(316, "release-thread") {
+            let _ = self.egl.release_thread();
+        }
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_part_off(316, "library") {
+            static CLOSE: std::sync::Once = std::sync::Once::new();
+            CLOSE.call_once(|| {
+                if let Some(lib) = EGL_LIB.get() {
+                    // SAFETY: the leaked handle is read out and closed once.
+                    drop(unsafe { std::ptr::read(*lib) });
+                }
+            });
+        }
     }
 }
 

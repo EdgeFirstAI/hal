@@ -19,9 +19,21 @@ pub(super) fn pixel_format_to_drm(fmt: PixelFormat) -> Result<DrmFourcc, Error> 
         PixelFormat::Rgb => Ok(DrmFourcc::Bgr888),
         PixelFormat::Grey => Ok(DrmFourcc::R8),
         PixelFormat::Nv12 => Ok(DrmFourcc::Nv12),
+        #[cfg(feature = "known-issues")]
+        PixelFormat::Nv16 if maps_nv16_nv24() => Ok(DrmFourcc::Nv16),
+        #[cfg(feature = "known-issues")]
+        PixelFormat::Nv24 if maps_nv16_nv24() => Ok(DrmFourcc::Nv24),
         PixelFormat::PlanarRgb | PixelFormat::PlanarRgba => Ok(DrmFourcc::R8),
         _ => Err(Error::NotSupported(format!(
             "PixelFormat {fmt:?} has no DRM format mapping"
         ))),
     }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/317
+/// Whether NV16 and NV24 map to their DRM FourCC codes and import as
+/// two-plane YUV images.
+#[cfg(feature = "known-issues")]
+pub(super) fn maps_nv16_nv24() -> bool {
+    edgefirst_tensor::known_issue::workaround_off(317)
 }

@@ -28,6 +28,8 @@ exclude_re = [
     'crates/tensor/src/dma\.rs:\d+:\d+: replace > with >= in <impl TensorTrait<T> for DmaTensor<T>>::from_fd$',
     # With `st_size == 0`, `max(0, byte_size)` is `byte_size` either way.
     'crates/tensor/src/dma\.rs:\d+:\d+: replace > with >= in DmaTensor<T>::new_with_byte_size$',
+    # Without the `known-issues` feature both functions are the constant `false`.
+    'crates/tensor/src/known_issue\.rs:\d+:\d+: replace workaround(_part)?_off -> bool with false$',
     # The end-of-mapping check bounds the window to `mmap_size - offset`.
     'crates/tensor/src/shm\.rs:\d+:\d+: replace - with \+ in ShmTensor<T>::map_inner$',
 ]

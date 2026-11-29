@@ -580,7 +580,7 @@ impl V4l2Decoder {
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/332
     /// Refuses a capture queue of fewer buffers than the pool needs.
     fn check_grant(&self, granted: usize, want: usize, min: usize) -> Result<()> {
-        if granted >= want {
+        if granted >= want || edgefirst_tensor::known_issue::workaround_off(332) {
             return Ok(());
         }
         Err(CodecError::InvalidConfig(match &self.pool {
@@ -775,11 +775,16 @@ impl V4l2Decoder {
                 self.reclaim_bitstream()?;
             }
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
-            if ready.event {
+            let pictures_first = edgefirst_tensor::known_issue::workaround_off(334);
+            if ready.event && !pictures_first {
                 self.handle_events()?;
             }
             if ready.capture {
                 self.collect()?;
+            }
+            #[cfg(feature = "known-issues")]
+            if ready.event && pictures_first {
+                self.handle_events()?;
             }
             // Stop at the deadline.
             if left.is_zero() {
@@ -844,7 +849,7 @@ impl V4l2Decoder {
                     let stream = self.stream.as_mut().expect("streaming");
                     if stream.capture.is_none() {
                         self.setup_capture()?;
-                    } else if stream.ended {
+                    } else if stream.ended && !edgefirst_tensor::known_issue::workaround_off(334) {
                         // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
                         // The old format's pictures are all dequeued.
                         stream.changing = true;
@@ -899,6 +904,10 @@ impl V4l2Decoder {
             if last {
                 log::debug!("{}: last buffer {} ({used} bytes)", self.path, done.index);
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
+                #[cfg(feature = "known-issues")]
+                if edgefirst_tensor::known_issue::workaround_off(334) {
+                    return self.after_last();
+                }
                 // Takes a source change reported with the last buffer.
                 self.handle_events()?;
                 return self.after_last();
@@ -1204,11 +1213,16 @@ impl V4l2Decoder {
             self.reclaim_bitstream()?;
         }
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
-        if ready.event {
+        let pictures_first = edgefirst_tensor::known_issue::workaround_off(334);
+        if ready.event && !pictures_first {
             self.handle_events()?;
         }
         if ready.capture && self.collect()? {
             return Ok(true);
+        }
+        #[cfg(feature = "known-issues")]
+        if ready.event && pictures_first {
+            self.handle_events()?;
         }
         Ok(false)
     }

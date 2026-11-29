@@ -27,6 +27,12 @@ decode = ["dep:edgefirst-decoder"]
 # `tracker` implies `decode`.
 tracker = ["decode", "edgefirst-decoder/tracker", "dep:edgefirst-tracker", "edgefirst-tracker/tensor-boxes"]
 opencv = ["dep:opencv"]
+# Lets a known-issue workaround be switched off at run time (see
+# `edgefirst_tensor::known_issue`). With a workaround off the library takes the
+# path it avoids: one known to fail on some hardware or software versions and
+# not covered by tests. For development and testing only.
+# Also builds the probes that use the switches.
+known-issues = ["edgefirst-tensor/known-issues", "edgefirst-codec?/known-issues"]
 
 [dependencies]
 edgefirst-codec = { workspace = true, optional = true, default-features = false, features = [
@@ -84,6 +90,14 @@ serde_json = { workspace = true }
 # The subscriber for the span-field capture in `gl/tests.rs`.
 tracing-subscriber = { workspace = true }
 
+[[test]]
+name = "known_issue_g2d"
+required-features = ["known-issues"]
+
+[[test]]
+name = "known_issue_cpu_resize"
+required-features = ["known-issues"]
+
 [[bench]]
 name = "image_benchmark"
 harness = false
@@ -140,3 +154,15 @@ harness = false
 name = "opencv_benchmark"
 harness = false
 required-features = ["opencv"]
+
+[[test]]
+name = "known_issue_gl_context"
+required-features = ["known-issues"]
+
+[[test]]
+name = "known_issue_gl_perf"
+required-features = ["known-issues"]
+
+[[test]]
+name = "known_issue_gl_import"
+required-features = ["known-issues"]

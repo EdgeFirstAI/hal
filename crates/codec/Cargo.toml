@@ -25,6 +25,12 @@ png = ["dep:zune-png"]
 nvjpeg = ["dep:libloading"]
 opencv = ["dep:opencv"]
 turbojpeg = ["dep:turbojpeg"]
+# Lets a known-issue workaround be switched off at run time (see
+# `edgefirst_tensor::known_issue`). With a workaround off the library takes the
+# path it avoids: one known to fail on some hardware or software versions and
+# not covered by tests. For development and testing only.
+# Also builds the probes that use the switches.
+known-issues = ["edgefirst-tensor/known-issues"]
 
 [dependencies]
 edgefirst-tensor = { workspace = true, default-features = false }
@@ -67,6 +73,10 @@ zune-png = { workspace = true }
 [[bench]]
 name = "codec_benchmark"
 harness = false
+
+[[test]]
+name = "known_issue_codec"
+required-features = ["known-issues"]
 
 [[example]]
 name = "video-encode"

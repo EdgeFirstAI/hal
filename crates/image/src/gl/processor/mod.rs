@@ -108,14 +108,15 @@ fn nv_path_for(
         return NvConvertPath::ShaderR8;
     }
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
-    if vivante {
+    if vivante && !edgefirst_tensor::known_issue::workaround_part_off(301, "sampler") {
         log::warn!(
             "EDGEFIRST_NV_CONVERT_PATH=sampler refused for {src_fmt:?} on Vivante \
              (the external sampler can lock up the GPU); using shader"
         );
         return NvConvertPath::ShaderR8;
     }
-    if src_fmt != PixelFormat::Nv12 {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/317
+    if src_fmt != PixelFormat::Nv12 && !edgefirst_tensor::known_issue::workaround_off(317) {
         log::warn!(
             "EDGEFIRST_NV_CONVERT_PATH=sampler unavailable for {src_fmt:?} \
              (no external-sampler path); using shader"
@@ -129,7 +130,10 @@ fn nv_path_for(
 /// Whether the GL backend declines a `fmt` source with separate planes
 /// (`multiplane`) on a Vivante GPU (`vivante`): multiplane NV12 and NV16.
 fn declines_sampler_only_nv(vivante: bool, fmt: PixelFormat, multiplane: bool) -> bool {
-    vivante && multiplane && matches!(fmt, PixelFormat::Nv12 | PixelFormat::Nv16)
+    vivante
+        && !edgefirst_tensor::known_issue::workaround_part_off(301, "multiplane")
+        && multiplane
+        && matches!(fmt, PixelFormat::Nv12 | PixelFormat::Nv16)
 }
 
 /// Bound destination render target for one convert, produced by
@@ -1487,7 +1491,8 @@ struct GlSupport {
 
 /// Whether `glReadPixels(format, UNSIGNED_BYTE)` is accepted on the bound
 /// read framebuffer: `RGBA` always is; anything else only when it is the
-/// implementation-defined pair (ES 3.0 § 4.3.2).
+/// implementation-defined pair (ES 3.0 § 4.3.2), or `BGRA_EXT` with
+/// `GL_EXT_read_format_bgra`.
 ///
 /// # Safety
 /// Must run on the GL thread with a complete read framebuffer bound.
@@ -1508,8 +1513,22 @@ unsafe fn direct_read_supported(format: u32) -> bool {
             &mut impl_type,
         );
     }
-    impl_fmt as u32 == format && impl_type as u32 == edgefirst_gl::gl::UNSIGNED_BYTE
+    if impl_fmt as u32 == format && impl_type as u32 == edgefirst_gl::gl::UNSIGNED_BYTE {
+        return true;
+    }
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
+    #[cfg(feature = "known-issues")]
+    if format == BGRA_EXT {
+        return edgefirst_gl::get_string(edgefirst_gl::gl::EXTENSIONS)
+            .is_ok_and(|ext| ext.contains("GL_EXT_read_format_bgra"));
+    }
+    false
 }
+
+/// `GL_BGRA_EXT`, the texture and read format of
+/// `GL_EXT_texture_format_BGRA8888`.
+#[cfg(feature = "known-issues")]
+const BGRA_EXT: u32 = 0x80E1;
 
 /// Bytes `glReadPixels` writes per pixel for a pack format.
 fn pack_channels(format: u32) -> usize {
@@ -2008,7 +2027,7 @@ impl Nv12DstPolicy {
         } else if traits.vivante {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/304
             Self {
-                packed_yuv_src_broken: true,
+                packed_yuv_src_broken: !edgefirst_tensor::known_issue::workaround_off(304),
                 ..measured
             }
         } else if traits.mali {
@@ -2446,7 +2465,9 @@ impl GLProcessorST {
         // not Adreno and `samplerExternalOES` is available.
         let rgb_native_import =
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/310
-            Platform::EXTERNAL_OES && !is_adreno && Platform::lists_packed_rgb_import(&gl_context);
+            Platform::EXTERNAL_OES
+                && (!is_adreno || edgefirst_tensor::known_issue::workaround_off(310))
+                && Platform::lists_packed_rgb_import(&gl_context);
         log::debug!("packed Rgb DMA-BUF sources import natively: {rgb_native_import}");
 
         // EGLImage cache capacity (per cache: src / dst / nv_r8 / nv_uv).
@@ -3301,7 +3322,9 @@ impl GLProcessorST {
         // A destination import at an unaligned base is not placed on Adreno.
         let places = Platform::dst_import_places(dst)
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
-            && !(self.is_adreno && unaligned_import_offset(dst_offset));
+            && !(self.is_adreno
+                && !edgefirst_tensor::known_issue::workaround_off(311)
+                && unaligned_import_offset(dst_offset));
         if !places {
             log::debug!(
                 "convert_via_engine: zero-copy destination importing at base offset \
@@ -3774,13 +3797,15 @@ impl GLProcessorST {
                         | PixelFormat::Nv16
                         | PixelFormat::Nv24
                 )
+                || (fmt == PixelFormat::Vyuy && edgefirst_tensor::known_issue::workaround_off(305))
         } else {
             // Non-DMA: packed RGB(A)/Grey upload via draw_src_texture, plus
             // single-plane NV12/NV16/NV24 via the R8-upload ShaderR8 path. YUYV, and
             // any NV source in a PBO, only where the platform has no zero-copy
             // import.
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/342
-            let uploads_yuv = !backend.is_zero_copy();
+            let uploads_yuv =
+                !backend.is_zero_copy() || edgefirst_tensor::known_issue::workaround_off(342);
             let nv_single_plane = matches!(
                 fmt,
                 PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24
@@ -4644,8 +4669,29 @@ impl GLProcessorST {
         }
         let dst_w = dst.width().ok_or(Error::NotAnImage)?;
         let dst_h = dst.height().ok_or(Error::NotAnImage)?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
+        #[cfg(feature = "known-issues")]
+        let read_bgra = {
+            let native_bgra = dst_fmt == PixelFormat::Bgra
+                && pbo_id.is_none()
+                && edgefirst_tensor::known_issue::workaround_off(344);
+            // SAFETY: on the GL thread with the rendered target bound for reading.
+            let read_bgra = native_bgra && unsafe { direct_read_supported(BGRA_EXT) };
+            if native_bgra && !read_bgra && !self.bgra_warned {
+                log::warn!(
+                    "BGRA destination: BGRA is not the render target's read format; \
+                     reading RGBA with a CPU R↔B byte-swap"
+                );
+                self.bgra_warned = true;
+            }
+            read_bgra
+        };
+        #[cfg(not(feature = "known-issues"))]
+        let read_bgra = false;
         let dest_format = match dst_fmt {
             PixelFormat::Rgb => edgefirst_gl::gl::RGB,
+            #[cfg(feature = "known-issues")]
+            PixelFormat::Bgra if read_bgra => BGRA_EXT,
             PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA,
             PixelFormat::Grey => edgefirst_gl::gl::RED,
             // A single-channel R8 target: full dst_w, dst_h stacked `channels`
@@ -4668,7 +4714,7 @@ impl GLProcessorST {
                 dst_w,
                 read_h,
                 dest_format,
-                dst_fmt == PixelFormat::Bgra,
+                dst_fmt == PixelFormat::Bgra && !read_bgra,
             ),
             Some(buffer_id) => self.read_pixels_into_pbo(
                 dst,
@@ -4708,7 +4754,11 @@ impl GLProcessorST {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         // A BGRA destination renders into an RGBA texture: its pixel data is
         // byte-swapped (R↔B) before upload, and the readback swaps back.
-        let is_bgra = !is_planar && dst_fmt == PixelFormat::Bgra;
+        #[cfg(feature = "known-issues")]
+        let native_bgra = edgefirst_tensor::known_issue::workaround_off(344);
+        #[cfg(not(feature = "known-issues"))]
+        let native_bgra = false;
+        let is_bgra = !is_planar && dst_fmt == PixelFormat::Bgra && !native_bgra;
         if is_bgra && !self.bgra_warned {
             log::warn!(
                 "BGRA destination: using RGBA internal format with CPU R↔B byte-swap workaround"
@@ -4720,6 +4770,8 @@ impl GLProcessorST {
         } else {
             match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
+                #[cfg(feature = "known-issues")]
+                PixelFormat::Bgra if native_bgra => BGRA_EXT,
                 PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA, // BGRA uses RGBA internally
                 PixelFormat::Grey => edgefirst_gl::gl::RED,
                 _ => unreachable!(),
@@ -6062,6 +6114,7 @@ impl GLProcessorST {
         }
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
         if self.is_adreno
+            && !edgefirst_tensor::known_issue::workaround_off(311)
             && dst
                 .chroma()
                 .and_then(|c| c.plane_offset())
@@ -7612,7 +7665,7 @@ impl GLProcessorST {
                     pixels.record(&mut self.convert_stats, convert_span);
                     // Uploads into a fresh texture name on Adreno.
                     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
-                    if self.is_adreno {
+                    if self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313) {
                         self.nv_r8_texture = Texture::new();
                         edgefirst_gl::gl::BindTexture(
                             edgefirst_gl::gl::TEXTURE_2D,
@@ -8077,7 +8130,8 @@ impl GLProcessorST {
         filter: u32,
     ) -> Result<(), Error> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
-        if self.is_adreno && import.is_none() {
+        if self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313) && import.is_none()
+        {
             // Replaces the texture before an upload on Adreno.
             self.nv_uv_texture = Texture::new();
         }
@@ -8234,7 +8288,10 @@ impl GLProcessorST {
             }
             // Declines a source with chroma in a separate DMA-BUF on Adreno.
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/312
-            if self.is_adreno && chroma_in_separate_buffer(img) {
+            if self.is_adreno
+                && !edgefirst_tensor::known_issue::workaround_off(312)
+                && chroma_in_separate_buffer(img)
+            {
                 return Err(crate::Error::NotSupported(
                     "Adreno misreads a semi-planar source whose chroma is a \
                      separate DMA-BUF (only the first buffer is imported)"
@@ -8839,7 +8896,7 @@ impl GLProcessorST {
 
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/340
             // Finishes after each instance on Vivante.
-            if self.is_vivante {
+            if self.is_vivante && !edgefirst_tensor::known_issue::workaround_off(340) {
                 edgefirst_gl::gl::Finish();
             }
         }
@@ -9999,7 +10056,8 @@ impl GLProcessorST {
     /// plane offset that is not [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned: Mali
     /// and Adreno.
     pub(super) fn misplaces_unaligned_offsets(&self) -> bool {
-        self.is_mali || self.is_adreno
+        (self.is_mali && !edgefirst_tensor::known_issue::workaround_off(306))
+            || (self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(311))
     }
 
     /// Whether this driver refuses every float DMA-BUF destination import:

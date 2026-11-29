@@ -84,6 +84,23 @@ pub fn nvjpeg_available() -> bool {
     }
 }
 
+/// Returns the candidate name or path the nvJPEG loader opened the library
+/// it accepted by, or `None` when it accepted none: nvJPEG is not opted in
+/// via `EDGEFIRST_ENABLE_NVJPEG`, or no candidate exports the nvJPEG entry
+/// points. Always `None` on other platforms or when the `nvjpeg` feature is
+/// disabled.
+#[cfg(feature = "known-issues")]
+pub fn nvjpeg_library() -> Option<&'static str> {
+    #[cfg(all(target_os = "linux", feature = "nvjpeg"))]
+    {
+        jpeg::nvjpeg_library()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "nvjpeg")))]
+    {
+        None
+    }
+}
+
 /// Returns `true` when a V4L2 memory-to-memory JPEG decoder is present and
 /// not opted out via `EDGEFIRST_DISABLE_V4L2`. Opens and drops the device
 /// once. Always `false` on other platforms or when the `v4l2` feature is
