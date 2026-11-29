@@ -12,8 +12,7 @@
 #   SKIP_TESTDATA=1   skip the crate testdata merge, but still export the path
 #   BOARD=1           arm the on-target gates from what the board has:
 #                     HAL_TEST_REQUIRE_GL=1 with a DRM render node,
-#                     HAL_TEST_REQUIRE_G2D=1 with libg2d.so.2 installed
-#                     (HAL_TEST_SKIP_G2D=1 instead on i.MX 95),
+#                     HAL_TEST_REQUIRE_G2D=1 with libg2d.so.2 installed,
 #                     HAL_TEST_REQUIRE_NVJPEG=1 with libnvjpeg.so.12 installed,
 #                     EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1 with /dev/galcore.
 set -euo pipefail
@@ -98,12 +97,8 @@ case "${os}" in
             if [[ -e /dev/galcore ]]; then
                 persist EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS 1
             fi
-            # Requires G2D on a board with libg2d.so.2; on an i.MX 95 the G2D
-            # tests skip.
-            # known-issue: https://github.com/EdgeFirstAI/hal/issues/327
-            if [[ "$(cat /sys/devices/soc0/soc_id 2>/dev/null)" == "i.MX95" ]]; then
-                persist HAL_TEST_SKIP_G2D 1
-            elif compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
+            # Requires G2D on a board with libg2d.so.2.
+            if compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
                 persist HAL_TEST_REQUIRE_G2D 1
             fi
             # Requires nvJPEG on a board with libnvjpeg.so.12 in a CUDA toolkit.
@@ -113,7 +108,6 @@ case "${os}" in
             echo "ci-setup: board gates HAL_TEST_REQUIRE_GL=${HAL_TEST_REQUIRE_GL:-unset}" \
                 "HAL_TEST_REQUIRE_G2D=${HAL_TEST_REQUIRE_G2D:-unset}" \
                 "HAL_TEST_REQUIRE_NVJPEG=${HAL_TEST_REQUIRE_NVJPEG:-unset}" \
-                "HAL_TEST_SKIP_G2D=${HAL_TEST_SKIP_G2D:-unset}" \
                 "EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=${EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS:-unset}"
         fi
         ;;

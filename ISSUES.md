@@ -101,7 +101,6 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 |---|---|---|
 | [#325 G2D: libg2d's helper threads outlive `g2d_close`, so unloading libg2d crashes](https://github.com/EdgeFirstAI/hal/issues/325) | libg2d-viv, i.MX 8M Plus | `crates/image/ARCHITECTURE.md`, `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
 | [#326 G2D: i.MX 95 DPU garbles chroma-subsampled blits with an odd width or height](https://github.com/EdgeFirstAI/hal/issues/326) | libg2d-dpu, i.MX 95 | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
-| [#327 G2D: resize-with-crop conversions miss the similarity bound on i.MX 95](https://github.com/EdgeFirstAI/hal/issues/327) | libg2d-dpu, i.MX 95 | `.github/scripts/ci-setup.sh`, `TESTING.md`, `crates/image/ARCHITECTURE.md`, `crates/image/TESTING.md`, `crates/image/src/test_support.rs`, `crates/image/tests/known_issue_g2d.rs`, `crates/image/tests/uncached_device_import.rs`, `scripts/on-target-run.sh` |
 | [#349 G2D: YUV to RGB output differs from the exact matrix by up to 24 levels](https://github.com/EdgeFirstAI/hal/issues/349) | libg2d-viv, i.MX 8M Plus | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
 
 ## mxc-jpeg

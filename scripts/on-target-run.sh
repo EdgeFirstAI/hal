@@ -35,8 +35,8 @@
 #                               still running
 #
 # Sets the test gates from what the board has: HAL_TEST_REQUIRE_GL with a
-# render node, HAL_TEST_REQUIRE_G2D with libg2d.so.2 (HAL_TEST_SKIP_G2D
-# instead on i.MX 95), EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS with /dev/galcore,
+# render node, HAL_TEST_REQUIRE_G2D with libg2d.so.2,
+# EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS with /dev/galcore,
 # and HAL_TEST_REQUIRE_DMA when dma-heap-setup.sh's probe allocation
 # succeeds or HAL_ONTARGET_REQUIRE_DMA=1.
 #
@@ -166,10 +166,7 @@ extra_env=()
 # known-issue: https://github.com/EdgeFirstAI/hal/issues/302
 [[ "${galcore}" == yes ]] && extra_env+=(EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1)
 [[ "${render}" -gt 0 ]] && extra_env+=(HAL_TEST_REQUIRE_GL=1)
-# known-issue: https://github.com/EdgeFirstAI/hal/issues/327
-if [[ "$(cat /sys/devices/soc0/soc_id 2>/dev/null)" == "i.MX95" ]]; then
-  extra_env+=(HAL_TEST_SKIP_G2D=1)
-elif compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
+if compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
   extra_env+=(HAL_TEST_REQUIRE_G2D=1)
 fi
 

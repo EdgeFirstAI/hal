@@ -1950,11 +1950,10 @@ in the project README for the user-facing rules and validation patterns.
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/339 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/304 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/327 -->
 | Platform | Backends available | Float preprocessing | Notes |
 |----------|--------------------|---------------------|-------|
 | Linux NXP i.MX 8M Plus (Vivante GC7000UL) | OpenGL, G2D, CPU | CPU only (float disabled) | NV12/NV16/NV24 → PlanarRgb requires the two-pass workaround; single-plane NV12/NV16/NV24 use the Path B R8 shader; the GL backend declines multiplane NV12 and NV16 sources; packed RGB sources use the R8 view (libg2d rejects 24-bit sources); GPU float disabled (170–320 ms readback); NV12 destinations: a resized conversion renders on GL unless its source is YUYV or VYUY; every other conversion runs on the CPU |
-| Linux NXP i.MX 95 (Mali-G310 / Panfrost) | OpenGL, CPU | F16 PBO + DMA-BUF; F32 PBO | Concurrent GL works; `EDGEFIRST_OPENGL_RENDERSURFACE=1` required for Neutron NPU DMA-BUF destinations; NV12 destinations render on GL at every size, including exact YUV copies |
+| Linux NXP i.MX 95 (Mali-G310 / Panfrost) | OpenGL, G2D, CPU | F16 PBO + DMA-BUF; F32 PBO | Concurrent GL works; `EDGEFIRST_OPENGL_RENDERSURFACE=1` required for Neutron NPU DMA-BUF destinations; NV12 destinations render on GL at every size, including exact YUV copies |
 | Linux Qualcomm (Adreno) | OpenGL, CPU | — | NV12 destinations render on GL from 1920x1080 up and when resized; smaller same-size conversions and exact YUV copies run on the CPU |
 | Linux RPi 5 (V3D / Broadcom) | OpenGL, CPU | F16 PBO + DMA-BUF; F32 PBO | |
 | Linux Tegra Orin / NVIDIA (orin-nano) | OpenGL (PBO path), CPU | F16 PBO; F32 PBO — **PBO → CUDA zero-copy implemented** (`cuda_map()` maps the PBO to a device pointer on the GL worker thread; TensorRT reads directly from device memory) | DMA-buf import unsupported; PBO path provides zero-copy to CUDA |
