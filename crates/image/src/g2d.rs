@@ -121,10 +121,40 @@ pub struct G2DProcessor {
     g2d: std::mem::ManuallyDrop<G2D>,
     interpolation: crate::Interpolation,
     soft_declines: bool,
+    /// Whether chroma-subsampled blits are rounded up to even dimensions.
+    even_chroma_blits: bool,
 }
 
 unsafe impl Send for G2DProcessor {}
 unsafe impl Sync for G2DProcessor {}
+
+/// The file names of the `libg2d*` libraries mapped into this process. Empty
+/// when the process's mappings cannot be read.
+fn mapped_g2d_library_names() -> Vec<String> {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut names: Vec<String> = maps
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .filter_map(|path| path.rsplit('/').next())
+        .filter(|file| file.starts_with("libg2d"))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/326
+/// Whether chroma-subsampled blits need even dimensions, given the mapped
+/// `libg2d*` file `names`: `true` for libg2d-dpu, and when no name tells the
+/// implementation (`libg2d-<implementation>.so*`) apart.
+fn needs_even_chroma_blits(names: &[String]) -> bool {
+    let mut implementations = names
+        .iter()
+        .filter_map(|name| name.strip_prefix("libg2d-"))
+        .peekable();
+    implementations.peek().is_none() || implementations.any(|rest| rest.starts_with("dpu."))
+}
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
 /// Serializes `g2d_open` and `g2d_close` across the process.
@@ -180,6 +210,7 @@ impl G2DProcessor {
             g2d: std::mem::ManuallyDrop::new(g2d),
             interpolation: crate::Interpolation::default(),
             soft_declines: true,
+            even_chroma_blits: needs_even_chroma_blits(&mapped_g2d_library_names()),
         };
         // Initial matrix; every `convert()` programs its own.
         processor.g2d.set_bt601_colorspace()?;
@@ -378,37 +409,38 @@ impl G2DProcessor {
 
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
         // ── i.MX95 DPU even-dimension workaround ──────────────────────────
-        // When either side is a chroma-subsampled YUV format, both blit
-        // rectangles are rounded up to even on each subsampled axis. The width
-        // pad lands in the 64-aligned row stride. The height pad writes one
-        // extra destination row, applied only when the destination's DMA
-        // allocation can hold it; otherwise G2D declines.
+        // On libg2d-dpu, when either side is a chroma-subsampled YUV format,
+        // both blit rectangles are rounded up to even on each subsampled axis.
+        // The width pad writes one extra destination column and the height pad
+        // one extra destination row, each applied only when the destination
+        // owns it; otherwise G2D declines.
         let (sx_src, sy_src) = chroma_subsample_shifts(src_fmt);
         let (sx_dst, sy_dst) = chroma_subsample_shifts(dst_fmt);
         let pad_w = (sx_src | sx_dst) > 0;
         let pad_h = (sy_src | sy_dst) > 0;
-        if (pad_w || pad_h) && !edgefirst_tensor::known_issue::workaround_off(326) {
-            let even = |v: i32| v + (v & 1);
-            if pad_h && even(dst_surface.bottom) != dst_surface.bottom {
-                // The padded blit writes one extra destination row: allowed when
-                // the blit starts at the destination's top and the extra row
-                // stays within the destination's page-rounded DMA mapping.
-                let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-                    n if n > 0 => n as usize,
-                    _ => 4096,
-                };
-                let row_bytes = dst_surface.stride as usize * dst_fmt.channels();
-                let mapped = (row_bytes * dst_h).next_multiple_of(page);
-                let needed = row_bytes * even(dst_surface.bottom) as usize;
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
-                if crop.dst_rect.is_some() || needed > mapped {
-                    return Err(Error::NotSupported(format!(
-                        "G2D: odd-height {dst_fmt} destination cannot hold the padding \
-                         row for the i.MX95 DPU even-dimension workaround; deferring to \
-                         GL/CPU"
-                    )));
-                }
-            }
+        if (pad_w || pad_h)
+            && self.even_chroma_blits
+            && !edgefirst_tensor::known_issue::workaround_off(326)
+        {
+            // SAFETY: `sysconf` reads a system constant.
+            let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+                n if n > 0 => n as usize,
+                _ => 4096,
+            };
+            check_even_chroma_padding(
+                dst_fmt,
+                pad_w,
+                pad_h,
+                &PaddedDestination {
+                    right: dst_surface.right,
+                    bottom: dst_surface.bottom,
+                    stride: dst_surface.stride,
+                    rows: dst_h,
+                    base: dst.plane_offset().unwrap_or(0),
+                    page,
+                    whole: crop.dst_rect.is_none() && !dst.is_view(),
+                },
+            )?;
             if pad_w {
                 src_surface.right = even(src_surface.right);
                 src_surface.width = even(src_surface.width);
@@ -618,6 +650,68 @@ fn draw_empty_frame_g2d(
     Ok(())
 }
 
+/// `v` rounded up to even.
+fn even(v: i32) -> i32 {
+    v + (v & 1)
+}
+
+/// The destination of a blit whose rectangles are rounded up to even.
+struct PaddedDestination {
+    /// Right edge of the destination rectangle, in pixels.
+    right: i32,
+    /// Bottom edge of the destination rectangle, in rows.
+    bottom: i32,
+    /// Row stride of the destination surface, in pixels.
+    stride: i32,
+    /// Rows of the destination image.
+    rows: usize,
+    /// Byte offset of the destination image in its DMA buffer.
+    base: usize,
+    /// Page size, in bytes.
+    page: usize,
+    /// Whether the blit targets a whole image: no destination rectangle and
+    /// no view.
+    whole: bool,
+}
+
+/// Checks that `dst` owns the extra column (`pad_w`) and row (`pad_h`) an
+/// even-rounded blit into it writes.
+///
+/// # Errors
+///
+/// [`Error::NotSupported`] when the blit needs an extra row and `dst` is not
+/// a whole image or the row lies past its page-rounded mapping, or when it
+/// needs an extra column and `dst` is not a whole image or the column lies
+/// past its row stride.
+fn check_even_chroma_padding(
+    dst_fmt: PixelFormat,
+    pad_w: bool,
+    pad_h: bool,
+    dst: &PaddedDestination,
+) -> Result<()> {
+    if pad_h && even(dst.bottom) != dst.bottom {
+        let row_bytes = dst.stride as usize * dst_fmt.channels();
+        let mapped = (dst.base + row_bytes * dst.rows).next_multiple_of(dst.page);
+        let needed = dst.base + row_bytes * even(dst.bottom) as usize;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
+        if !dst.whole || needed > mapped {
+            return Err(Error::NotSupported(format!(
+                "G2D: odd-height {dst_fmt} destination cannot hold the padding \
+                 row for the i.MX95 DPU even-dimension workaround; deferring to \
+                 GL/CPU"
+            )));
+        }
+    }
+    if pad_w && even(dst.right) != dst.right && (!dst.whole || even(dst.right) > dst.stride) {
+        return Err(Error::NotSupported(format!(
+            "G2D: odd-width {dst_fmt} destination cannot hold the padding \
+             column for the i.MX95 DPU even-dimension workaround; deferring to \
+             GL/CPU"
+        )));
+    }
+    Ok(())
+}
+
 /// Chroma subsampling of `fmt` as `(shift_x, shift_y)` — 1 = half resolution on
 /// that axis, 0 = full.
 fn chroma_subsample_shifts(fmt: PixelFormat) -> (u32, u32) {
@@ -710,6 +804,132 @@ fn tensor_to_g2d_surface(img: &Tensor<u8>) -> Result<G2DSurface> {
 mod g2d_predicate_tests {
     use super::*;
     use edgefirst_tensor::{ColorEncoding, ColorRange, Colorimetry};
+
+    /// A destination on 4096-byte pages starting at byte 0 of its buffer.
+    fn padded(right: i32, bottom: i32, stride: i32, whole: bool) -> PaddedDestination {
+        PaddedDestination {
+            right,
+            bottom,
+            stride,
+            rows: bottom as usize,
+            base: 0,
+            page: 4096,
+            whole,
+        }
+    }
+
+    /// The `NotSupported` message of a declined padding.
+    fn declined(r: Result<()>) -> String {
+        match r {
+            Err(Error::NotSupported(why)) => why,
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn even_destinations_need_no_padding() {
+        let dst = padded(320, 100, 320, false);
+        assert!(check_even_chroma_padding(PixelFormat::Rgba, true, true, &dst).is_ok());
+    }
+
+    #[test]
+    fn unsubsampled_axes_are_not_checked() {
+        let dst = padded(321, 101, 321, false);
+        assert!(check_even_chroma_padding(PixelFormat::Rgba, false, false, &dst).is_ok());
+    }
+
+    #[test]
+    fn an_odd_height_pads_into_the_mapping() {
+        // 101 rows of 1280 bytes end 1792 bytes short of a page boundary.
+        let dst = padded(320, 101, 320, true);
+        assert!(check_even_chroma_padding(PixelFormat::Rgba, false, true, &dst).is_ok());
+    }
+
+    #[test]
+    fn an_odd_height_declines_past_the_mapping() {
+        // 101 rows of 4096 bytes end on a page boundary.
+        let dst = padded(1024, 101, 1024, true);
+        let why = declined(check_even_chroma_padding(
+            PixelFormat::Rgba,
+            false,
+            true,
+            &dst,
+        ));
+        assert!(why.contains("odd-height"), "{why}");
+    }
+
+    #[test]
+    fn an_odd_height_counts_the_buffer_offset() {
+        // The image starts 1024 bytes into its buffer, so its 101 rows of
+        // 1280 bytes end 768 bytes short of a page boundary.
+        let dst = PaddedDestination {
+            base: 1024,
+            ..padded(320, 101, 320, true)
+        };
+        let why = declined(check_even_chroma_padding(
+            PixelFormat::Rgba,
+            false,
+            true,
+            &dst,
+        ));
+        assert!(why.contains("odd-height"), "{why}");
+    }
+
+    #[test]
+    fn an_odd_height_declines_on_a_partial_destination() {
+        let dst = padded(320, 101, 320, false);
+        let why = declined(check_even_chroma_padding(
+            PixelFormat::Rgba,
+            false,
+            true,
+            &dst,
+        ));
+        assert!(why.contains("odd-height"), "{why}");
+    }
+
+    #[test]
+    fn an_odd_width_pads_into_the_stride() {
+        let dst = padded(321, 100, 384, true);
+        assert!(check_even_chroma_padding(PixelFormat::Rgba, true, false, &dst).is_ok());
+    }
+
+    #[test]
+    fn an_odd_width_declines_past_the_stride() {
+        let dst = padded(321, 100, 321, true);
+        let why = declined(check_even_chroma_padding(
+            PixelFormat::Rgba,
+            true,
+            false,
+            &dst,
+        ));
+        assert!(why.contains("odd-width"), "{why}");
+    }
+
+    #[test]
+    fn an_odd_width_declines_on_a_partial_destination() {
+        let dst = padded(321, 100, 384, false);
+        let why = declined(check_even_chroma_padding(
+            PixelFormat::Rgba,
+            true,
+            false,
+            &dst,
+        ));
+        assert!(why.contains("odd-width"), "{why}");
+    }
+
+    #[test]
+    fn only_the_dpu_library_or_an_unnamed_one_needs_even_chroma_blits() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(needs_even_chroma_blits(&names(&["libg2d-dpu.so.2.6.0"])));
+        assert!(!needs_even_chroma_blits(&names(&["libg2d-viv.so.2.6.0"])));
+        assert!(!needs_even_chroma_blits(&names(&["libg2d-pxp.so.2.6.0"])));
+        assert!(!needs_even_chroma_blits(&names(&[
+            "libg2d-viv.so.2.6.0",
+            "libg2d.so.2"
+        ])));
+        assert!(needs_even_chroma_blits(&names(&["libg2d.so.2"])));
+        assert!(needs_even_chroma_blits(&[]));
+    }
 
     #[test]
     fn g2d_declines_full_range_and_bt2020_yuv() {

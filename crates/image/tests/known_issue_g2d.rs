@@ -10,7 +10,9 @@
 
 #![cfg(target_os = "linux")]
 
-use edgefirst_image::{CPUProcessor, Error, G2DProcessor, ImageProcessorTrait, Region};
+use edgefirst_image::{
+    CPUProcessor, ConvertOptions, Crop, Error, G2DProcessor, ImageProcessorTrait, Region,
+};
 use edgefirst_tensor::known_issue::{self, probe};
 use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
@@ -242,6 +244,93 @@ fn known_issue_g2d_library_unload() {
     }
 }
 
+/// Blits an NV12 image into `view` of a 640x480 RGBA image and checks that no
+/// byte outside the view changed. Returns a description when the output is
+/// garbled.
+///
+/// # Panics
+///
+/// When the blit writes below or to the right of the view, and when it fails
+/// other than by declining with the padding on.
+fn view_blit(
+    g2d: &mut G2DProcessor,
+    view: Region,
+    padded: bool,
+    garbled_above: u32,
+) -> Option<String> {
+    const POISON: u8 = 0x55;
+    let (pw, ph) = (640usize, 480usize);
+    let name = format!("{}x{}", view.width, view.height);
+    let src = image(
+        view.width,
+        view.height,
+        PixelFormat::Nv12,
+        TensorMemory::DmaBuf,
+    );
+    fill_patterned_nv12(&src, false);
+    let mut want = image(
+        view.width,
+        view.height,
+        PixelFormat::Rgba,
+        TensorMemory::Mem,
+    );
+    CPUProcessor::new()
+        .convert(&src, &mut want, None)
+        .expect("CPU reference");
+    let parent = image(pw, ph, PixelFormat::Rgba, TensorMemory::DmaBuf);
+    fill(&parent, POISON);
+    let blit = g2d.convert(
+        &src,
+        &mut parent.view(view).expect("destination view"),
+        None,
+    );
+    match blit {
+        Ok(()) => {
+            let pixels = flat(&parent);
+            let inside = |x: usize, y: usize| {
+                (view.x..view.x + view.width).contains(&x)
+                    && (view.y..view.y + view.height).contains(&y)
+            };
+            let mut got = Vec::with_capacity(view.width * view.height * 4);
+            let mut outside = 0usize;
+            for y in 0..ph {
+                for x in 0..pw {
+                    let px = &pixels[(y * pw + x) * 4..][..4];
+                    if inside(x, y) {
+                        got.extend_from_slice(px);
+                    } else {
+                        outside += px.iter().filter(|&&b| b != POISON).count();
+                    }
+                }
+            }
+            let diff = Diff::of(&got, &flat(&want));
+            probe::metric(&format!("max_diff_view_{name}"), f64::from(diff.max));
+            probe::metric(&format!("mean_diff_view_{name}"), diff.mean());
+            probe::metric(
+                &format!("bytes_written_outside_view_{name}"),
+                outside as f64,
+            );
+            assert_eq!(
+                outside, 0,
+                "the blit wrote {outside} bytes outside the {name} destination view"
+            );
+            (diff.max > garbled_above).then(|| {
+                format!(
+                    "{name} view: max_diff={} mean_diff={:.2}",
+                    diff.max,
+                    diff.mean()
+                )
+            })
+        }
+        Err(Error::NotSupported(why)) if padded => {
+            probe::metric(&format!("declined_view_{name}"), 1.0);
+            probe::note(&format!("{name} view: G2D declined: {why}"));
+            None
+        }
+        Err(e) => panic!("G2D failed the NV12 blit into a {name} view: {e}"),
+    }
+}
+
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/326
 #[test]
 #[ignore = "known-issue probe"]
@@ -278,63 +367,38 @@ fn known_issue_g2d_odd_chroma_blit() {
         }
     }
 
-    const POISON: u8 = 0x55;
-    let (pw, ph) = (640usize, 480usize);
-    let view = Region::new(160, 120, 320, 101);
-    let src = image(
-        view.width,
-        view.height,
-        PixelFormat::Nv12,
-        TensorMemory::DmaBuf,
-    );
+    for view in [
+        Region::new(160, 120, 320, 101),
+        Region::new(160, 120, 321, 100),
+    ] {
+        if let Some(why) = view_blit(&mut g2d, view, padded, GARBLED_ABOVE) {
+            garbled.push(why);
+        }
+    }
+
+    let pad = [200u8, 30, 90, 255];
+    let (lw, lh) = (321usize, 480usize);
+    let src = image(lw, lh, PixelFormat::Nv12, TensorMemory::DmaBuf);
     fill_patterned_nv12(&src, false);
-    let mut want = image(
-        view.width,
-        view.height,
-        PixelFormat::Rgba,
-        TensorMemory::Mem,
-    );
-    CPUProcessor::new()
-        .convert(&src, &mut want, None)
-        .expect("CPU reference");
-    let parent = image(pw, ph, PixelFormat::Rgba, TensorMemory::DmaBuf);
-    fill(&parent, POISON);
-    let blit = g2d.convert(
-        &src,
-        &mut parent.view(view).expect("destination view"),
-        None,
-    );
-    match blit {
+    let mut dst = image(640, lh, PixelFormat::Rgba, TensorMemory::DmaBuf);
+    let letterbox = ConvertOptions::new().crop(Crop::letterbox(pad));
+    match g2d.convert(&src, &mut dst, Some(letterbox)) {
         Ok(()) => {
-            let pixels = flat(&parent);
-            let row = |y: usize| {
-                let at = (y * pw + view.x) * 4;
-                &pixels[at..at + view.width * 4]
-            };
-            let got: Vec<u8> = (view.y..view.y + view.height)
-                .flat_map(|y| row(y).iter().copied())
-                .collect();
-            let diff = Diff::of(&got, &flat(&want));
-            let below = row(view.y + view.height)
-                .iter()
-                .filter(|&&b| b != POISON)
+            let pixels = flat(&dst);
+            let columns = (0..640)
+                .filter(|x| (0..lh).any(|y| pixels[(y * 640 + x) * 4..][..4] != pad))
                 .count();
-            probe::metric("max_diff_view_320x101", f64::from(diff.max));
-            probe::metric("mean_diff_view_320x101", diff.mean());
-            probe::metric("bytes_written_below_view", below as f64);
-            if diff.max > GARBLED_ABOVE {
-                garbled.push(format!(
-                    "320x101 view: max_diff={} mean_diff={:.2}",
-                    diff.max,
-                    diff.mean()
-                ));
-            }
+            probe::metric("letterbox_columns_written_321", columns as f64);
+            assert!(
+                columns <= lw,
+                "the letterbox blit wrote {columns} columns for a {lw}-wide placed image"
+            );
         }
         Err(Error::NotSupported(why)) if padded => {
-            probe::metric("declined_view_320x101", 1.0);
-            probe::note(&format!("320x101 view: G2D declined: {why}"));
+            probe::metric("declined_letterbox_321", 1.0);
+            probe::note(&format!("321-wide letterbox: G2D declined: {why}"));
         }
-        Err(e) => panic!("G2D failed the NV12 blit into a 320x101 view: {e}"),
+        Err(e) => panic!("G2D failed the 321-wide letterbox blit: {e}"),
     }
 
     if !garbled.is_empty() {
