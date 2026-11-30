@@ -96,6 +96,14 @@ fn require_post_pass_access(dst: &TensorDyn, crop: &ResolvedCrop) -> Result<()> 
     Ok(dst.cpu_access().require(needed)?)
 }
 
+/// The libg2d format of a `fmt` image.
+fn g2d_format(fmt: PixelFormat) -> Result<g2d_sys::g2d_format> {
+    if fmt == PixelFormat::Bgra {
+        return Ok(g2d_sys::g2d_format_G2D_BGRA8888);
+    }
+    Ok(G2DFormat::try_from(pixelfmt_to_fourcc(fmt))?.format())
+}
+
 /// Convert a PixelFormat to the G2D-compatible FourCharCode.
 fn pixelfmt_to_fourcc(fmt: PixelFormat) -> FourCharCode {
     use four_char_code::four_char_code;
@@ -766,7 +774,6 @@ fn tensor_to_g2d_surface(img: &Tensor<u8>) -> Result<G2DSurface> {
 
     let w = img.width().unwrap();
     let h = img.height().unwrap();
-    let fourcc = pixelfmt_to_fourcc(fmt);
 
     // G2D stride is in pixels: `effective_row_stride()` bytes divided by the
     // bytes-per-pixel.
@@ -785,7 +792,7 @@ fn tensor_to_g2d_surface(img: &Tensor<u8>) -> Result<G2DSurface> {
 
     Ok(G2DSurface {
         planes,
-        format: G2DFormat::try_from(fourcc)?.format(),
+        format: g2d_format(fmt)?,
         left: 0,
         top: 0,
         right: w as i32,
@@ -1761,11 +1768,13 @@ mod g2d_tests {
         compare_images(&reference, &cpu_dst, 0.98, "g2d_yuyv_to_rgb_reference")
     }
 
-    /// G2D src→Bgra equals G2D src→Rgba with R and B swapped, for all supported source formats.
+    /// G2D src→Bgra equals G2D src→Rgba with R and B swapped for RGBA, YUYV and NV12 sources, and a BGRA source is copied unchanged.
     #[test]
     #[cfg(target_os = "linux")]
-    #[ignore = "G2D on i.MX 8MP rejects BGRA as destination format; re-enable when supported"]
     fn test_g2d_bgra_no_resize() {
+        if !dma_and_g2d_or_skip() {
+            return;
+        }
         for src_fmt in [
             PixelFormat::Rgba,
             PixelFormat::Yuyv,
@@ -1829,6 +1838,16 @@ mod g2d_tests {
                 .map_err(|e| crate::Error::Internal(e.to_string()))?;
             TensorDyn::from(__t)
         };
+
+        if g2d_in_fmt == PixelFormat::Bgra {
+            let src_map = src2.as_typed::<u8>().unwrap().map()?;
+            let dst_map = bgra_dst.as_typed::<u8>().unwrap().map()?;
+            assert!(
+                src_map.as_slice() == dst_map.as_slice(),
+                "BGRA to PixelFormat::Bgra: the copy differs from its source",
+            );
+            return Ok(());
+        }
 
         let mut rgba_dst = TensorDyn::image(
             1280,
