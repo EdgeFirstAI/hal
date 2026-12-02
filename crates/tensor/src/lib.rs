@@ -39,7 +39,8 @@ than [`Tensor::new`]. Two things set them apart:
 - They take a [`CpuAccess`] declaration (`ReadWrite` is the default). Hardware access — GPU, NPU,
   ISP, codec — is always implied.
   A CPU map, pin or sync beyond the declaration fails with [`Error::CpuAccessDenied`].
-- DMA-backed images carry a 64-byte-aligned row stride in every layout. Read the pitch from
+- DMA-backed images carry a 64-byte-aligned row stride in every layout, and a packed image's stride
+  is also a whole number of pixels ([`PixelFormat::dma_row_stride`]). Read the pitch from
   [`Tensor::effective_row_stride`].
  */
 #[cfg(all(target_os = "android", not(edgefirst_tensor_dynamic)))]
@@ -157,7 +158,7 @@ pub use blob::{
     BlobError, BlobHeader, BlobPlane, BlobStrings, BlobView, Regions, TransportMode, HEADER_LEN,
     PLANE_RECORD_LEN,
 };
-pub use format::{ChromaLayout, PixelFormat, PixelLayout, PlaneGeometry};
+pub use format::{ChromaLayout, PixelFormat, PixelLayout, PlaneGeometry, DMA_ROW_ALIGNMENT};
 pub use lens::Element;
 use num_traits::Num;
 pub use pin::HostPin;
@@ -3160,8 +3161,10 @@ where
     /// implied. `None` keeps the allocation eligible for Android vendor tile
     /// compression; anything else pins the layout linear.
     ///
-    /// DMA-backed images get a 64-byte-aligned row stride in every layout.
-    /// [`Tensor::effective_row_stride`] reports the real pitch.
+    /// DMA-backed images get a 64-byte-aligned row stride in every layout; a
+    /// packed image's stride is also a whole number of pixels (see
+    /// [`PixelFormat::dma_row_stride`]). [`Tensor::effective_row_stride`]
+    /// reports the real pitch.
     ///
     /// For a compression request or any other less common knob, build an
     /// [`ImageDesc`] and call [`Tensor::image_desc`].
@@ -3418,7 +3421,7 @@ where
             return Ok(t);
         }
 
-        // The 64-byte-aligned row stride for every image layout.
+        // The aligned row stride for every image layout.
         //
         // The per-layout natural pitch and total row count:
         //   * SemiPlanar `[total_h, width]`     — pitch = even(width)·elem, rows = total_h
@@ -3427,15 +3430,15 @@ where
         // Allocation byte size = `aligned_stride · total_rows`.
         let elem = std::mem::size_of::<T>();
         let channels = format.channels();
+        let aligned_stride = format.dma_row_stride(width, elem)?;
         let (natural_stride, total_rows) = match format.layout() {
             PixelLayout::SemiPlanar => (width.next_multiple_of(2) * elem, shape[0]),
             PixelLayout::Packed => (width * channels * elem, height),
             PixelLayout::Planar => (width * elem, channels * height),
         };
-        let aligned_stride = natural_stride.next_multiple_of(64);
         let semi = format.layout() == PixelLayout::SemiPlanar;
 
-        // DMA buffers and semi-planar images carry the 64-aligned pitch; packed
+        // DMA buffers and semi-planar images carry the aligned pitch; packed
         // and planar images on host memory (Mem/Shm) keep the natural tight pitch.
         let host_stride = if semi { aligned_stride } else { natural_stride };
         let host_byte_size = host_stride * total_rows;
@@ -3474,7 +3477,7 @@ where
                 };
             }
             None => {
-                // Auto-select priority: DMA → Mem. DMA gets the 64-aligned pitch; the
+                // Auto-select priority: DMA → Mem. DMA gets the aligned pitch; the
                 // Mem fallback keeps the host pitch. Shm is not auto-selected.
                 #[cfg(target_os = "linux")]
                 {
@@ -3746,9 +3749,9 @@ where
         // The new geometry's stride is chosen below.
         self.row_stride = None;
 
-        // The row pitch for the new geometry: 64-byte-aligned for a DMA buffer of
-        // any layout and for semi-planar on any backing; tight for packed/planar
-        // on host memory (Mem/Shm).
+        // The row pitch for the new geometry: aligned for a DMA buffer of any
+        // layout and for semi-planar on any backing; tight for packed/planar on
+        // host memory (Mem/Shm).
         let elem = std::mem::size_of::<T>();
         let channels = format.channels();
         let (min_stride, total_rows) = match format.layout() {
@@ -3784,14 +3787,28 @@ where
             return Ok(());
         }
         // Priority:
-        //   1. The prior stride, when it is 64-aligned, >= this layout's minimum
+        //   1. The prior stride, when it is aligned, >= this layout's minimum
         //      row, and fits the allocation.
-        //   2. A fresh 64-aligned stride for the current width.
-        let aligned = min_stride.next_multiple_of(64);
+        //   2. A fresh aligned stride for the current width.
+        // The alignment is a pixel multiple for a packed Linux DMA-BUF and
+        // `DMA_ROW_ALIGNMENT` everywhere else.
+        let alignment = if cfg!(target_os = "linux") {
+            format.dma_row_alignment(elem)?
+        } else {
+            DMA_ROW_ALIGNMENT
+        };
+        let aligned = min_stride
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "configure_image: the {min_stride}-byte row of {format:?} \
+                     {width}x{height} overflows usize when aligned to {alignment} bytes"
+                ))
+            })?;
         let capacity = self.storage.capacity_bytes();
 
         let candidate = if let Some(ps) = prior_stride {
-            if ps >= min_stride && ps % 64 == 0 && ps * total_rows <= capacity {
+            if ps >= min_stride && ps.is_multiple_of(alignment) && ps * total_rows <= capacity {
                 ps
             } else {
                 aligned
@@ -6434,6 +6451,173 @@ mod image_geometry_tests {
         assert_eq!(t.row_stride(), None, "256 B rows are already aligned");
     }
 
+    #[cfg(target_os = "linux")]
+    fn dma_image<T>(width: usize, height: usize, format: PixelFormat) -> Tensor<T>
+    where
+        T: Num + Clone + fmt::Debug + Send + Sync + 'static,
+    {
+        Tensor::<T>::image(
+            width,
+            height,
+            format,
+            Some(TensorMemory::DmaBuf),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap_or_else(|e| panic!("DMA {format:?} {width}x{height}: {e}"))
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dma_rgb_image_rows_are_whole_pixels() {
+        let _lock = crate::tests::fd_lock_shared();
+        if !crate::test_support::dma_or_skip("dma_rgb_image_rows_are_whole_pixels") {
+            return;
+        }
+        for (width, stride) in [(224, 768), (416, 1344), (600, 1920), (640, 1920)] {
+            let t = dma_image::<u8>(width, 240, PixelFormat::Rgb);
+            assert_eq!(t.effective_row_stride(), Some(stride), "Rgb u8 {width}");
+            assert!(t.capacity_bytes() >= stride * 240, "Rgb u8 {width}");
+            let t = dma_image::<i8>(width, 240, PixelFormat::Rgb);
+            assert_eq!(t.effective_row_stride(), Some(stride), "Rgb i8 {width}");
+        }
+        assert_eq!(
+            dma_image::<u8>(640, 240, PixelFormat::Rgb).row_stride(),
+            None,
+            "1920 B rows are already aligned"
+        );
+
+        let t = dma_image::<f32>(600, 240, PixelFormat::Rgb);
+        let stride = t.effective_row_stride().unwrap();
+        assert_eq!(stride, 7296);
+        assert!(stride.is_multiple_of(192) && stride.is_multiple_of(12));
+        assert!(t.capacity_bytes() >= stride * 240);
+
+        let t = dma_image::<half::f16>(600, 240, PixelFormat::Rgb);
+        let stride = t.effective_row_stride().unwrap();
+        assert_eq!(stride, 3648);
+        assert!(stride.is_multiple_of(192) && stride.is_multiple_of(6));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dma_image_rows_of_power_of_two_pixels_align_to_64() {
+        let _lock = crate::tests::fd_lock_shared();
+        if !crate::test_support::dma_or_skip("dma_image_rows_of_power_of_two_pixels_align_to_64") {
+            return;
+        }
+        for (format, stride) in [
+            (PixelFormat::Rgba, 2432),
+            (PixelFormat::Bgra, 2432),
+            (PixelFormat::Grey, 640),
+            (PixelFormat::Yuyv, 1216),
+            (PixelFormat::Vyuy, 1216),
+            (PixelFormat::PlanarRgb, 640),
+            (PixelFormat::PlanarRgba, 640),
+            (PixelFormat::Nv12, 640),
+            (PixelFormat::Nv16, 640),
+            (PixelFormat::Nv24, 640),
+        ] {
+            let t = dma_image::<u8>(600, 240, format);
+            assert_eq!(t.effective_row_stride(), Some(stride), "{format:?}");
+        }
+        let t = dma_image::<u8>(601, 240, PixelFormat::Nv12);
+        assert_eq!(t.effective_row_stride(), Some(640));
+        let t = dma_image::<f32>(600, 240, PixelFormat::Rgba);
+        assert_eq!(t.effective_row_stride(), Some(9600));
+    }
+
+    #[test]
+    fn host_rgb_image_rows_stay_tight() {
+        let t = mem_image::<u8>(600, 240, PixelFormat::Rgb);
+        assert_eq!(t.row_stride(), None);
+        assert_eq!(t.effective_row_stride(), Some(1800));
+        assert_eq!(t.capacity_bytes(), 1800 * 240);
+
+        #[cfg(unix)]
+        {
+            let t = Tensor::<u8>::image(
+                600,
+                240,
+                PixelFormat::Rgb,
+                Some(TensorMemory::Shm),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            assert_eq!(t.row_stride(), None);
+            assert_eq!(t.effective_row_stride(), Some(1800));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn configure_image_on_dma_picks_whole_pixel_rgb_rows() {
+        let _lock = crate::tests::fd_lock_shared();
+        if !crate::test_support::dma_or_skip("configure_image_on_dma_picks_whole_pixel_rgb_rows") {
+            return;
+        }
+        // A 640-wide Rgba image reconfigured to 600-wide Rgb: 1800 B rows
+        // align to 1920.
+        let mut t = dma_image::<u8>(640, 480, PixelFormat::Rgba);
+        t.configure_image(600, 400, PixelFormat::Rgb).unwrap();
+        assert_eq!(t.row_stride(), Some(1920));
+
+        // A narrower Rgb image reuses the 1920 B stride.
+        t.configure_image(416, 400, PixelFormat::Rgb).unwrap();
+        assert_eq!(t.row_stride(), Some(1920));
+
+        // A 600-wide Rgba image has 2432 B rows, which 3 does not divide.
+        let mut t = dma_image::<u8>(600, 480, PixelFormat::Rgba);
+        assert_eq!(t.row_stride(), Some(2432));
+        t.configure_image(600, 400, PixelFormat::Rgb).unwrap();
+        assert_eq!(t.row_stride(), Some(1920));
+
+        // The same prior stride is reused for a format whose pixels divide it.
+        let mut t = dma_image::<u8>(600, 480, PixelFormat::Rgba);
+        t.configure_image(600, 400, PixelFormat::Grey).unwrap();
+        assert_eq!(t.row_stride(), Some(2432));
+        t.configure_image(600, 300, PixelFormat::Nv12).unwrap();
+        assert_eq!(t.row_stride(), Some(2432));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn configure_image_on_dma_does_not_reuse_a_stride_that_splits_an_rgb_pixel() {
+        let _lock = crate::tests::fd_lock_shared();
+        if !crate::test_support::dma_or_skip(
+            "configure_image_on_dma_does_not_reuse_a_stride_that_splits_an_rgb_pixel",
+        ) {
+            return;
+        }
+        // 1856 B rows hold 600 Rgb pixels and are 64-aligned, not 192-aligned.
+        let mut t = Tensor::<u8>::image_with_stride(
+            600,
+            480,
+            PixelFormat::Rgb,
+            1856,
+            Some(TensorMemory::DmaBuf),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        assert_eq!(t.row_stride(), Some(1856));
+        t.configure_image(600, 400, PixelFormat::Rgb).unwrap();
+        assert_eq!(t.row_stride(), Some(1920));
+
+        // 480 rows of 1920 B overrun the 1856 B x 480 buffer; the tight 1800 B
+        // row fits.
+        let mut t = Tensor::<u8>::image_with_stride(
+            600,
+            480,
+            PixelFormat::Rgb,
+            1856,
+            Some(TensorMemory::DmaBuf),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        t.configure_image(600, 480, PixelFormat::Rgb).unwrap();
+        assert_eq!(t.row_stride(), None);
+        assert_eq!(t.effective_row_stride(), Some(1800));
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn image_with_stride_validates_the_stride_before_the_memory() {
@@ -6639,7 +6823,7 @@ mod image_geometry_tests {
         {
             return;
         }
-        // Packed u16 Rgb at width 100: 600 B rows align to 640.
+        // Packed u16 Rgb at width 100: 600 B rows of 6 B pixels align to 768.
         let mut t = Tensor::<u16>::image(
             640,
             480,
@@ -6649,7 +6833,7 @@ mod image_geometry_tests {
         )
         .unwrap();
         t.configure_image(100, 50, PixelFormat::Rgb).unwrap();
-        assert_eq!(t.row_stride(), Some(640));
+        assert_eq!(t.row_stride(), Some(768));
 
         // Planar u16 at width 100: 200 B rows would align to 256, but 150
         // rows of 256 B overrun the 32 KiB buffer while 150 rows of 200 B fit.

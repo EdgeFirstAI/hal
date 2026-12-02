@@ -25,6 +25,10 @@ crates/image/
 │   │                       #  callsite interest per process, so a scoped one
 │   │                       #  among parallel tests is unreliable)
 │   ├── odd_dim_cpu.rs      # End-to-end odd-dimension CPU conversion
+│   ├── dma_rgb_row_stride.rs  # Rgb DMA-BUF rows are a multiple of 64 bytes and
+│   │                       # of 3; CPU and automatic converts into and out of
+│   │                       # them match host memory (Linux; skips without a
+│   │                       # DMA heap, honours HAL_TEST_REQUIRE_DMA)
 │   ├── write_only_destinations.rs  # CPU convert never reads a Write destination
 │   │                       # (pre-filled two ways through a ReadWrite alias);
 │   │                       # CPU draw/convert refuse None/Write images;

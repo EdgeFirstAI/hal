@@ -2438,7 +2438,8 @@ mod tests {
 
     #[test]
     fn effective_row_stride_padded_packed_dma() {
-        // RGB 100 px: 100 * 3 = 300, padded to 320 on a Linux DMA-BUF.
+        // RGB 100 px: 100 * 3 = 300, padded to 384 on a Linux DMA-BUF and to
+        // 320 on an IOSurface.
         let result = TensorDyn::image(
             100,
             100,
@@ -2480,8 +2481,9 @@ mod tests {
             assert!(t.effective_row_stride() >= Some(300));
             return;
         }
-        assert_eq!(t.row_stride(), Some(320));
-        assert_eq!(t.effective_row_stride(), Some(320));
+        let padded = if cfg!(target_os = "linux") { 384 } else { 320 };
+        assert_eq!(t.row_stride(), Some(padded));
+        assert_eq!(t.effective_row_stride(), Some(padded));
     }
 
     #[test]

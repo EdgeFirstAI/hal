@@ -546,7 +546,7 @@ jpeg/png ─► source ─► convert ─► (batch tile n) ─► invoke ─►
 
 1. **Decode → source.** The codec decodes an arbitrary-resolution image into a
    pre-allocated source tensor (buffer may be oversized) and sets its `shape`,
-   `row_stride` (GPU-aligned — 64 B embedded, 256 B Nvidia), and `PixelFormat`
+   `row_stride` (GPU-aligned — 64 B embedded, 192 B for packed `Rgb`, 256 B Nvidia), and `PixelFormat`
    to match the decoded content. The source EGLImage is keyed on these
    attributes, so it re-imports when they change — expected per distinct image.
 2. **Convert → tile.** A batch is built by calling `convert()` once per source
@@ -648,7 +648,7 @@ Used pervasively to avoid per-frame allocations:
 GLES 3.1, PBO availability) and initializes every viable backend
 (`gl`, `g2d`, `cpu`). The probe never re-runs after construction. Each
 `convert()` / `draw_*()` call still walks the **OpenGL → G2D → CPU**
-chain at dispatch time, falling through when a backend cannot service
+chain at dispatch time (G2D first for the unscaled RGBA conversions it leads on i.MX), falling through when a backend cannot service
 the specific (src/dst format, memory type, operation) tuple — G2D
 declines anything that requires GPU compute (e.g. mask compositing,
 fused proto draws), and the CPU backend acts as the universal floor.

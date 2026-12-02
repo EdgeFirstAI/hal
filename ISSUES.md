@@ -100,6 +100,9 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#325 G2D: libg2d's helper threads outlive `g2d_close`, so unloading libg2d crashes](https://github.com/EdgeFirstAI/hal/issues/325) | libg2d-viv, i.MX 8M Plus | `crates/image/ARCHITECTURE.md`, `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
 | [#326 G2D: i.MX 95 DPU garbles chroma-subsampled blits with an odd width or height](https://github.com/EdgeFirstAI/hal/issues/326) | libg2d-dpu, i.MX 95 | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
 | [#349 G2D: YUV to RGB output differs from the exact matrix by up to 24 levels](https://github.com/EdgeFirstAI/hal/issues/349) | libg2d-viv, i.MX 8M Plus | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
+| [#360 G2D: i.MX 8M Plus libg2d-viv ignores flips and rotations from RGBA into unpadded RGB rows](https://github.com/EdgeFirstAI/hal/issues/360) | libg2d-viv, i.MX 8M Plus | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
+| [#361 G2D: i.MX 95 libg2d-dpu mishandles a rotation combined with a flip](https://github.com/EdgeFirstAI/hal/issues/361) | libg2d-dpu, i.MX 95 | `crates/image/src/g2d.rs`, `crates/image/src/lib.rs`, `crates/image/tests/known_issue_g2d.rs` |
+| [#363 G2D: i.MX 8M Plus libg2d-viv writes RGB destination rows out to the full row pitch](https://github.com/EdgeFirstAI/hal/issues/363) | libg2d-viv, i.MX 8M Plus | `crates/image/src/g2d.rs`, `crates/image/tests/known_issue_g2d.rs` |
 
 ## mxc-jpeg
 
@@ -141,3 +144,9 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | Issue | Affects | Code |
 |---|---|---|
 | [#338 fast_image_resize: crop filter taps read pixels outside the crop rectangle](https://github.com/EdgeFirstAI/hal/issues/338) | fast_image_resize 6.0.0 | `crates/image/src/cpu/resize.rs`, `crates/image/tests/known_issue_cpu_resize.rs` |
+
+## yuv
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#362 yuv: aarch64 rgb_to_rgba writes alpha 0 for the last width % 16 pixels of each row](https://github.com/EdgeFirstAI/hal/issues/362) | yuv 0.8.20, 0.8.21 on aarch64 | `crates/image/src/cpu/convert.rs`, `crates/image/tests/known_issue_cpu_yuv.rs` |

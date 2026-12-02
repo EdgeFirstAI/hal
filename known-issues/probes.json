@@ -899,6 +899,58 @@
       "timeout_s": 300,
       "hang_risk": false,
       "needs": ["g2d", "dma"]
+    },
+    {
+      "issue": 360,
+      "id": "g2d-rgb-unpadded-transform",
+      "kind": "probe",
+      "boards": ["imx8mp-evk", "imx95-evk"],
+      "command": ["bin/known_issue_g2d", "--exact", "known_issue_g2d_rgb_unpadded_transform", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"HAL_TEST_REQUIRE_G2D": "1"}},
+      "bug": {"outcome": "fail", "output": "known-issue-bug: rgb-unpadded-transform"},
+      "repeat": 1,
+      "timeout_s": 300,
+      "hang_risk": false,
+      "needs": ["g2d", "dma"]
+    },
+    {
+      "issue": 361,
+      "id": "g2d-rotate-with-flip",
+      "kind": "probe",
+      "boards": ["imx8mp-evk", "imx95-evk"],
+      "command": ["bin/known_issue_g2d", "--exact", "known_issue_g2d_rotate_with_flip", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"HAL_TEST_REQUIRE_G2D": "1"}},
+      "bug": {"outcome": "fail", "output": "known-issue-bug: rotate-with-flip"},
+      "repeat": 1,
+      "timeout_s": 300,
+      "hang_risk": false,
+      "needs": ["g2d", "dma"]
+    },
+    {
+      "issue": 363,
+      "id": "g2d-rgb-row-spill",
+      "kind": "probe",
+      "boards": ["imx8mp-evk", "imx95-evk"],
+      "command": ["bin/known_issue_g2d", "--exact", "known_issue_g2d_rgb_row_spill", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"HAL_TEST_REQUIRE_G2D": "1"}},
+      "bug": {"outcome": "fail", "output": "known-issue-bug: rgb-row-spill"},
+      "repeat": 1,
+      "timeout_s": 300,
+      "hang_risk": false,
+      "needs": ["g2d", "dma"]
+    },
+    {
+      "issue": 362,
+      "id": "cpu-yuv-rgb-tail-alpha",
+      "kind": "probe",
+      "boards": ["imx8mp-evk", "imx95-evk", "rpi5", "orin-nano", "iq9075-evk"],
+      "command": ["bin/known_issue_cpu_yuv", "--exact", "known_issue_cpu_yuv_rgb_tail_alpha", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: rgb-tail-alpha"},
+      "workaround": false,
+      "repeat": 1,
+      "timeout_s": 120,
+      "hang_risk": false,
+      "needs": []
     }
   ],
   "board_facts": {

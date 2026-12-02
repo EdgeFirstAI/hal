@@ -131,6 +131,18 @@ pub struct G2DProcessor {
     soft_declines: bool,
     /// Whether chroma-subsampled blits are rounded up to even dimensions.
     even_chroma_blits: bool,
+    /// Whether an RGBA to RGB rotation or flip into unpadded rows is declined.
+    declines_unpadded_rgb_transforms: bool,
+    /// Whether a rotation combined with a flip is declined.
+    declines_rotation_with_flip: bool,
+    /// Whether an `Rgb` destination must start on a
+    /// [`RGB_DESTINATION_ALIGN`]-byte boundary of its DMA-BUF.
+    aligned_rgb_destinations: bool,
+    /// Whether a blit into an `Rgb` destination must cover whole rows of its
+    /// image.
+    whole_row_rgb_destinations: bool,
+    /// The destination formats of an `Rgba` source G2D leads for.
+    lead_formats: &'static [PixelFormat],
 }
 
 unsafe impl Send for G2DProcessor {}
@@ -152,16 +164,142 @@ fn mapped_g2d_library_names() -> Vec<String> {
     names
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/326
-/// Whether chroma-subsampled blits need even dimensions, given the mapped
-/// `libg2d*` file `names`: `true` for libg2d-dpu, and when no name tells the
-/// implementation (`libg2d-<implementation>.so*`) apart.
-fn needs_even_chroma_blits(names: &[String]) -> bool {
+/// The implementation the mapped `libg2d*` file `names` identify
+/// (`libg2d-<implementation>.so*`), or `None` when they name none, or more
+/// than one.
+fn g2d_implementation(names: &[String]) -> Option<&str> {
     let mut implementations = names
         .iter()
         .filter_map(|name| name.strip_prefix("libg2d-"))
-        .peekable();
-    implementations.peek().is_none() || implementations.any(|rest| rest.starts_with("dpu."))
+        .filter_map(|rest| rest.split('.').next());
+    let first = implementations.next()?;
+    implementations.all(|other| other == first).then_some(first)
+}
+
+/// Whether the mapped `libg2d*` file `names` identify `implementation`, or
+/// identify no single implementation.
+fn may_be_g2d_implementation(names: &[String], implementation: &str) -> bool {
+    g2d_implementation(names).is_none_or(|found| found == implementation)
+}
+
+/// The destination formats auto mode tries G2D for before OpenGL, given the
+/// mapped `libg2d*` file `names`: `Rgb`, `Rgba` and `Bgra` for libg2d-viv,
+/// `Rgb` for libg2d-dpu, and none otherwise.
+fn lead_formats(names: &[String]) -> &'static [PixelFormat] {
+    match g2d_implementation(names) {
+        Some("viv") => &[PixelFormat::Rgb, PixelFormat::Rgba, PixelFormat::Bgra],
+        Some("dpu") => &[PixelFormat::Rgb],
+        _ => &[],
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/326
+/// Whether chroma-subsampled blits need even dimensions, given the mapped
+/// `libg2d*` file `names`: `true` for libg2d-dpu, and when no name tells the
+/// implementation apart.
+fn needs_even_chroma_blits(names: &[String]) -> bool {
+    may_be_g2d_implementation(names, "dpu")
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/360
+/// Whether an RGBA to RGB rotation or flip into unpadded rows is declined,
+/// given the mapped `libg2d*` file `names`: `true` for libg2d-viv, and when no
+/// name tells the implementation apart.
+fn declines_unpadded_rgb_transforms(names: &[String]) -> bool {
+    may_be_g2d_implementation(names, "viv")
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/361
+/// Whether a rotation combined with a flip is declined, given the mapped
+/// `libg2d*` file `names`: `true` for libg2d-dpu, and when no name tells the
+/// implementation apart.
+fn declines_rotation_with_flip(names: &[String]) -> bool {
+    may_be_g2d_implementation(names, "dpu")
+}
+
+/// The byte alignment libg2d-viv requires of an `Rgb` destination's start.
+const RGB_DESTINATION_ALIGN: usize = 64;
+
+/// Whether an `Rgb` destination must start on a [`RGB_DESTINATION_ALIGN`]-byte
+/// boundary, given the mapped `libg2d*` file `names`: `true` for libg2d-viv,
+/// and when no name tells the implementation apart.
+fn needs_aligned_rgb_destinations(names: &[String]) -> bool {
+    may_be_g2d_implementation(names, "viv")
+}
+
+/// Whether a blit into the `Rgb` image `dst` at `dst_rect` (`None`: all of
+/// `dst`) starts off a [`RGB_DESTINATION_ALIGN`]-byte boundary of its buffer.
+fn is_unaligned_rgb_destination(dst: &TensorDyn, dst_rect: Option<crate::Rect>) -> bool {
+    if dst.format() != Some(PixelFormat::Rgb) {
+        return false;
+    }
+    let stride = dst.effective_row_stride().unwrap_or(0);
+    let shift = dst_rect.map_or(0, |r| r.top * stride + r.left * 3);
+    !(dst.plane_offset().unwrap_or(0) + shift).is_multiple_of(RGB_DESTINATION_ALIGN)
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/363
+/// Whether a blit into an `Rgb` destination must cover whole rows of its
+/// image, given the mapped `libg2d*` file `names`: `true` for libg2d-viv, and
+/// when no name tells the implementation apart.
+fn needs_whole_row_rgb_destinations(names: &[String]) -> bool {
+    may_be_g2d_implementation(names, "viv")
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/363
+/// Whether a blit into the `Rgb` image `dst` at `dst_rect` (`None`: all of
+/// `dst`) covers less than whole rows of the image `dst` belongs to: it starts
+/// right of column 0, or is narrower than the image's visible width.
+fn is_partial_row_rgb_destination(dst: &TensorDyn, dst_rect: Option<crate::Rect>) -> bool {
+    let (Some(PixelFormat::Rgb), Some(dst_w)) = (dst.format(), dst.width()) else {
+        return false;
+    };
+    let (left, width) = dst_rect.map_or((0, dst_w), |r| (r.left, r.width));
+    let (x, image_w) = dst
+        .view_origin()
+        .map_or((0, dst_w), |o| (o.x, o.parent_width));
+    x + left != 0 || width != image_w
+}
+
+/// Whether a G2D leading for `lead_formats` leads for a `format`/`dtype`
+/// destination in `memory`: a `u8` or `i8` DMA-BUF in one of the formats.
+fn leads_into(
+    lead_formats: &[PixelFormat],
+    memory: TensorMemory,
+    format: PixelFormat,
+    dtype: DType,
+) -> bool {
+    memory == TensorMemory::DmaBuf
+        && matches!(dtype, DType::U8 | DType::I8)
+        && lead_formats.contains(&format)
+}
+
+/// Whether a G2D leading for `lead_formats` leads for converting `src` into
+/// `dst` under `options`: a `u8` `Rgba` DMA-BUF source into a destination
+/// [`leads_into`] covers, without resizing.
+fn leads_with(
+    lead_formats: &[PixelFormat],
+    src: &TensorDyn,
+    dst: &TensorDyn,
+    options: &crate::ConvertOptions,
+) -> bool {
+    let (Some(src_w), Some(src_h), Some(dst_w), Some(dst_h), Some(dst_fmt)) = (
+        src.width(),
+        src.height(),
+        dst.width(),
+        dst.height(),
+        dst.format(),
+    ) else {
+        return false;
+    };
+    src.format() == Some(PixelFormat::Rgba)
+        && src.dtype() == DType::U8
+        && src.memory() == TensorMemory::DmaBuf
+        && leads_into(lead_formats, dst.memory(), dst_fmt, dst.dtype())
+        && options
+            .get_crop()
+            .resolve(src_w, src_h, dst_w, dst_h, options.get_placement())
+            .is_ok_and(|crop| !crop.resizes((src_w, src_h), (dst_w, dst_h), options.get_rotation()))
 }
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
@@ -214,11 +352,17 @@ impl G2DProcessor {
             }
             G2D::new(G2D_LIBRARY)?
         };
+        let names = mapped_g2d_library_names();
         let mut processor = Self {
             g2d: std::mem::ManuallyDrop::new(g2d),
             interpolation: crate::Interpolation::default(),
             soft_declines: true,
-            even_chroma_blits: needs_even_chroma_blits(&mapped_g2d_library_names()),
+            even_chroma_blits: needs_even_chroma_blits(&names),
+            declines_unpadded_rgb_transforms: declines_unpadded_rgb_transforms(&names),
+            declines_rotation_with_flip: declines_rotation_with_flip(&names),
+            aligned_rgb_destinations: needs_aligned_rgb_destinations(&names),
+            whole_row_rgb_destinations: needs_whole_row_rgb_destinations(&names),
+            lead_formats: lead_formats(&names),
         };
         // Initial matrix; every `convert()` programs its own.
         processor.g2d.set_bt601_colorspace()?;
@@ -250,6 +394,59 @@ impl G2DProcessor {
     /// resize.
     pub fn set_interpolation(&mut self, mode: crate::Interpolation) {
         self.interpolation = mode;
+    }
+
+    /// Whether auto mode tries G2D before OpenGL for a `format`/`dtype`
+    /// destination in `memory`, for some source.
+    pub(crate) fn leads_into(
+        &self,
+        memory: TensorMemory,
+        format: PixelFormat,
+        dtype: DType,
+    ) -> bool {
+        memory == TensorMemory::DmaBuf
+            && matches!(dtype, DType::U8 | DType::I8)
+            && self.lead_formats.contains(&format)
+    }
+
+    /// Whether auto mode tries G2D before OpenGL for converting `src` into
+    /// `dst` under `options` (see [`leads_with`]), excluding an `Rgb`
+    /// destination this library declines.
+    pub(crate) fn leads(
+        &self,
+        src: &TensorDyn,
+        dst: &TensorDyn,
+        options: &crate::ConvertOptions,
+    ) -> bool {
+        leads_with(self.lead_formats, src, dst, options)
+            && self.rgb_destination_decline(dst, None).is_none()
+    }
+
+    /// The reason an `Rgb` destination `dst`, blitted at `dst_rect` (`None`:
+    /// all of `dst`), is declined, or `None` when it is not.
+    fn rgb_destination_decline(
+        &self,
+        dst: &TensorDyn,
+        dst_rect: Option<crate::Rect>,
+    ) -> Option<String> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/363
+        if self.whole_row_rgb_destinations
+            && is_partial_row_rgb_destination(dst, dst_rect)
+            && !edgefirst_tensor::known_issue::workaround_off(363)
+        {
+            return Some(
+                "G2D: libg2d-viv writes RGB rows out to the row pitch; a destination \
+                 narrower than whole rows of its image goes to GL/CPU"
+                    .into(),
+            );
+        }
+        if self.aligned_rgb_destinations && is_unaligned_rgb_destination(dst, dst_rect) {
+            return Some(format!(
+                "G2D: libg2d-viv refuses an RGB destination that does not start on a \
+                 {RGB_DESTINATION_ALIGN}-byte boundary"
+            ));
+        }
+        None
     }
 
     /// Returns the G2D library version as defined by _G2D_VERSION in the shared
@@ -305,6 +502,34 @@ impl G2DProcessor {
             )));
         }
         require_post_pass_access(dst_dyn, &crop)?;
+        if let Some(why) = self.rgb_destination_decline(dst_dyn, crop.dst_rect) {
+            return Err(Error::NotSupported(why));
+        }
+        let transformed = rotation != Rotation::None || flip != Flip::None;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/360
+        if self.declines_unpadded_rgb_transforms
+            && transformed
+            && (src_fmt, dst_fmt) == (PixelFormat::Rgba, PixelFormat::Rgb)
+            && dst_dyn.effective_row_stride() == dst_dyn.width().map(|w| w * 3)
+            && !edgefirst_tensor::known_issue::workaround_off(360)
+        {
+            return Err(Error::NotSupported(
+                "G2D: libg2d-viv does not rotate or flip RGBA into unpadded RGB rows; \
+                 deferring to GL/CPU"
+                    .into(),
+            ));
+        }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/361
+        if self.declines_rotation_with_flip
+            && rotation != Rotation::None
+            && flip != Flip::None
+            && !edgefirst_tensor::known_issue::workaround_off(361)
+        {
+            return Err(Error::NotSupported(
+                "G2D: libg2d-dpu does not combine a rotation with a flip; deferring to GL/CPU"
+                    .into(),
+            ));
+        }
 
         // ── Per-conversion colorspace matrix ─────────────────────────
         // Programs the matrix for the colorimetry of the YUV side of this
@@ -430,6 +655,15 @@ impl G2DProcessor {
             && self.even_chroma_blits
             && !edgefirst_tensor::known_issue::workaround_off(326)
         {
+            check_even_chroma_geometry(
+                (sx_src > 0, sy_src > 0),
+                (sx_dst > 0, sy_dst > 0),
+                (src_surface.left, src_surface.top),
+                crop.dst_rect.map(|r| (r.left as i32, r.top as i32)),
+                (src_surface.right, src_surface.bottom),
+                (dst_surface.right, dst_surface.bottom),
+                transformed,
+            )?;
             // SAFETY: `sysconf` reads a system constant.
             let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
                 n if n > 0 => n as usize,
@@ -691,6 +925,55 @@ struct PaddedDestination {
 /// a whole image or the row lies past its page-rounded mapping, or when it
 /// needs an extra column and `dst` is not a whole image or the column lies
 /// past its row stride.
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/326
+/// Checks a blit's geometry against what the even-dimension padding can fix.
+///
+/// `src_sub` and `dst_sub` say which axes (x, y) of each side are
+/// chroma-subsampled. `src_origin` and `dst_origin` are the blit rectangles'
+/// top-left corners (`None` for a whole destination), `src_end` and `dst_end`
+/// their right and bottom edges, and `transformed` whether the blit rotates
+/// or flips.
+///
+/// # Errors
+///
+/// [`Error::NotSupported`] when an origin is odd on a subsampled axis of its
+/// side, or when an edge is odd on an axis subsampled on either side and the
+/// blit rotates or flips.
+fn check_even_chroma_geometry(
+    src_sub: (bool, bool),
+    dst_sub: (bool, bool),
+    src_origin: (i32, i32),
+    dst_origin: Option<(i32, i32)>,
+    src_end: (i32, i32),
+    dst_end: (i32, i32),
+    transformed: bool,
+) -> Result<()> {
+    let odd = |v: i32| v % 2 != 0;
+    let (dst_left, dst_top) = dst_origin.unwrap_or((0, 0));
+    let odd_origin = (src_sub.0 && odd(src_origin.0))
+        || (src_sub.1 && odd(src_origin.1))
+        || (dst_sub.0 && odd(dst_left))
+        || (dst_sub.1 && odd(dst_top));
+    if odd_origin {
+        return Err(Error::NotSupported(
+            "G2D: a chroma-subsampled blit rectangle starts at an odd pixel, which the \
+             i.MX95 DPU even-dimension workaround cannot pad; deferring to GL/CPU"
+                .into(),
+        ));
+    }
+    let (sub_x, sub_y) = (src_sub.0 || dst_sub.0, src_sub.1 || dst_sub.1);
+    let odd_end = (sub_x && (odd(src_end.0) || odd(dst_end.0)))
+        || (sub_y && (odd(src_end.1) || odd(dst_end.1)));
+    if odd_end && transformed {
+        return Err(Error::NotSupported(
+            "G2D: the i.MX95 DPU even-dimension workaround does not pad a rotated or \
+             flipped blit; deferring to GL/CPU"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_even_chroma_padding(
     dst_fmt: PixelFormat,
     pad_w: bool,
@@ -936,6 +1219,276 @@ mod g2d_predicate_tests {
         ])));
         assert!(needs_even_chroma_blits(&names(&["libg2d.so.2"])));
         assert!(needs_even_chroma_blits(&[]));
+    }
+
+    #[test]
+    fn transform_declines_follow_the_mapped_library() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let viv = names(&["libg2d-viv.so.2.6.0", "libg2d.so.2"]);
+        let dpu = names(&["libg2d-dpu.so.2.6.0"]);
+        let pxp = names(&["libg2d-pxp.so.2.6.0"]);
+        let unnamed = names(&["libg2d.so.2"]);
+        assert!(declines_unpadded_rgb_transforms(&viv));
+        assert!(!declines_unpadded_rgb_transforms(&dpu));
+        assert!(!declines_unpadded_rgb_transforms(&pxp));
+        assert!(declines_unpadded_rgb_transforms(&unnamed));
+        assert!(!declines_rotation_with_flip(&viv));
+        assert!(declines_rotation_with_flip(&dpu));
+        assert!(!declines_rotation_with_flip(&pxp));
+        assert!(declines_rotation_with_flip(&unnamed));
+        assert!(!declines_rotation_with_flip(&names(&["libg2d-dpux.so.1"])));
+        let both = names(&["libg2d-dpu.so.2.6.0", "libg2d-viv.so.2.6.0"]);
+        assert!(declines_unpadded_rgb_transforms(&both));
+        assert!(declines_rotation_with_flip(&both));
+    }
+
+    #[test]
+    fn g2d_leads_unscaled_rgba_dma_converts_into_its_formats() {
+        use crate::{ConvertOptions, Crop, Region};
+        if !edgefirst_tensor::is_dma_available() {
+            eprintln!("WARNING: SKIPPED: G2D lead rule - no DMA heap");
+            return;
+        }
+        let img = |w, h, format, dtype, memory| {
+            TensorDyn::image(
+                w,
+                h,
+                format,
+                dtype,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let dma = TensorMemory::DmaBuf;
+        let rgb = [PixelFormat::Rgb];
+        let src = img(640, 480, PixelFormat::Rgba, DType::U8, dma);
+        let same = img(640, 480, PixelFormat::Rgb, DType::U8, dma);
+        let same_i8 = img(640, 480, PixelFormat::Rgb, DType::I8, dma);
+        let turned = img(480, 640, PixelFormat::Rgb, DType::U8, dma);
+        let square = img(640, 640, PixelFormat::Rgb, DType::U8, dma);
+        let small = img(320, 240, PixelFormat::Rgb, DType::U8, dma);
+        let plain = ConvertOptions::new();
+        let lead = |src: &TensorDyn, dst: &TensorDyn, options: ConvertOptions| {
+            leads_with(&rgb, src, dst, &options)
+        };
+
+        assert!(lead(&src, &same, plain));
+        assert!(lead(&src, &same_i8, plain.flip(crate::Flip::Horizontal)));
+        assert!(lead(&src, &turned, plain.rotation(Rotation::Clockwise90)));
+        assert!(lead(&src, &square, plain.letterbox([0, 0, 0, 255])));
+        let crop = Crop::new().with_source(Some(Region::new(100, 80, 320, 240)));
+        assert!(lead(&src, &small, plain.crop(crop)));
+
+        assert!(!lead(&src, &small, plain));
+        assert!(!lead(&src, &turned, plain));
+        assert!(!leads_with(&[], &src, &same, &plain));
+        let rgba_dst = img(640, 480, PixelFormat::Rgba, DType::U8, dma);
+        assert!(!lead(&src, &rgba_dst, plain));
+        let mem_src = img(640, 480, PixelFormat::Rgba, DType::U8, TensorMemory::Mem);
+        assert!(!lead(&mem_src, &same, plain));
+        let mem_dst = img(640, 480, PixelFormat::Rgb, DType::U8, TensorMemory::Mem);
+        assert!(!lead(&src, &mem_dst, plain));
+        let nv12 = img(640, 480, PixelFormat::Nv12, DType::U8, dma);
+        assert!(!lead(&nv12, &same, plain));
+    }
+
+    #[test]
+    fn only_the_viv_library_or_an_unnamed_one_needs_aligned_rgb_destinations() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(needs_aligned_rgb_destinations(&names(&[
+            "libg2d-viv.so.2.6.0"
+        ])));
+        assert!(!needs_aligned_rgb_destinations(&names(&[
+            "libg2d-dpu.so.2.6.0"
+        ])));
+        assert!(!needs_aligned_rgb_destinations(&names(&[
+            "libg2d-pxp.so.2.6.0"
+        ])));
+        assert!(needs_aligned_rgb_destinations(&names(&["libg2d.so.2"])));
+        assert!(needs_aligned_rgb_destinations(&[]));
+    }
+
+    #[test]
+    fn rgb_destinations_off_a_64_byte_boundary_are_unaligned() {
+        let image = |format: PixelFormat| {
+            TensorDyn::image(
+                600,
+                400,
+                format,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let rgb = image(PixelFormat::Rgb);
+        let stride = rgb.effective_row_stride().unwrap();
+        assert!(!is_unaligned_rgb_destination(&rgb, None));
+        assert!(is_unaligned_rgb_destination(
+            &rgb,
+            Some(crate::Rect::new(100, 0, 400, 400))
+        ));
+        assert!(!is_unaligned_rgb_destination(
+            &rgb,
+            Some(crate::Rect::new(64, 0, 472, 400))
+        ));
+        for (x, y, unaligned) in [
+            (0, 0, false),
+            (1, 0, true),
+            (16, 0, true),
+            (64, 0, false),
+            (0, 1, stride % 64 != 0),
+            (100, 100, true),
+        ] {
+            let view = rgb.view(crate::Region::new(x, y, 200, 100)).unwrap();
+            assert_eq!(view.plane_offset().unwrap_or(0), y * stride + x * 3);
+            assert_eq!(
+                is_unaligned_rgb_destination(&view, None),
+                unaligned,
+                "view at ({x}, {y})"
+            );
+        }
+        let rgba = image(PixelFormat::Rgba);
+        assert!(!is_unaligned_rgb_destination(
+            &rgba.view(crate::Region::new(1, 1, 200, 100)).unwrap(),
+            None
+        ));
+    }
+
+    #[test]
+    fn only_the_viv_library_or_an_unnamed_one_needs_whole_row_rgb_destinations() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(needs_whole_row_rgb_destinations(&names(&[
+            "libg2d-viv.so.2.6.0"
+        ])));
+        assert!(!needs_whole_row_rgb_destinations(&names(&[
+            "libg2d-dpu.so.2.6.0"
+        ])));
+        assert!(!needs_whole_row_rgb_destinations(&names(&[
+            "libg2d-pxp.so.2.6.0"
+        ])));
+        assert!(needs_whole_row_rgb_destinations(&names(&["libg2d.so.2"])));
+        assert!(needs_whole_row_rgb_destinations(&[]));
+    }
+
+    #[test]
+    fn rgb_destinations_narrower_than_whole_rows_are_partial() {
+        let image = |format: PixelFormat| {
+            TensorDyn::image(
+                600,
+                400,
+                format,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let rgb = image(PixelFormat::Rgb);
+        assert!(!is_partial_row_rgb_destination(&rgb, None));
+        assert!(!is_partial_row_rgb_destination(
+            &rgb,
+            Some(crate::Rect::new(0, 100, 600, 200))
+        ));
+        assert!(is_partial_row_rgb_destination(
+            &rgb,
+            Some(crate::Rect::new(100, 0, 400, 400))
+        ));
+        assert!(is_partial_row_rgb_destination(
+            &rgb,
+            Some(crate::Rect::new(0, 0, 599, 400))
+        ));
+        for (x, y, w, partial) in [
+            (0, 100, 600, false),
+            (0, 0, 200, true),
+            (64, 300, 200, true),
+            (64, 0, 536, true),
+        ] {
+            let view = rgb.view(crate::Region::new(x, y, w, 100)).unwrap();
+            assert_eq!(
+                is_partial_row_rgb_destination(&view, None),
+                partial,
+                "view at ({x}, {y}), {w} wide"
+            );
+        }
+        let band = rgb.view(crate::Region::new(0, 100, 600, 200)).unwrap();
+        assert!(is_partial_row_rgb_destination(
+            &band,
+            Some(crate::Rect::new(10, 0, 580, 200))
+        ));
+        let rgba = image(PixelFormat::Rgba);
+        assert!(!is_partial_row_rgb_destination(
+            &rgba.view(crate::Region::new(1, 1, 200, 100)).unwrap(),
+            None
+        ));
+    }
+
+    #[test]
+    fn lead_formats_follow_the_mapped_library() {
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            lead_formats(&names(&["libg2d-viv.so.2.6.0", "libg2d.so.2"])),
+            &[PixelFormat::Rgb, PixelFormat::Rgba, PixelFormat::Bgra]
+        );
+        assert_eq!(
+            lead_formats(&names(&["libg2d-dpu.so.2.6.0"])),
+            &[PixelFormat::Rgb]
+        );
+        assert!(lead_formats(&names(&["libg2d-pxp.so.2.6.0"])).is_empty());
+        assert!(lead_formats(&names(&["libg2d.so.2"])).is_empty());
+        assert!(lead_formats(&names(&["libg2d-dpu.so.2", "libg2d-viv.so.2"])).is_empty());
+        assert!(lead_formats(&[]).is_empty());
+    }
+
+    #[test]
+    fn even_chroma_geometry_declines_odd_origins_and_padded_transforms() {
+        let nv12 = (true, true);
+        let rgb = (false, false);
+        let check = |origin, end, transformed| {
+            check_even_chroma_geometry(nv12, rgb, origin, None, end, end, transformed)
+        };
+        assert!(check((320, 40), (960, 680), false).is_ok());
+        assert!(check((320, 40), (960, 680), true).is_ok());
+        assert!(check((0, 0), (65, 64), false).is_ok());
+        assert!(matches!(
+            check((321, 40), (922, 440), false),
+            Err(Error::NotSupported(_))
+        ));
+        assert!(matches!(
+            check((320, 41), (920, 441), false),
+            Err(Error::NotSupported(_))
+        ));
+        assert!(matches!(
+            check((0, 0), (65, 64), true),
+            Err(Error::NotSupported(_))
+        ));
+        assert!(matches!(
+            check((0, 0), (64, 63), true),
+            Err(Error::NotSupported(_))
+        ));
+
+        let yuyv = (true, false);
+        assert!(check_even_chroma_geometry(
+            rgb,
+            yuyv,
+            (0, 0),
+            Some((3, 1)),
+            (64, 64),
+            (64, 64),
+            false
+        )
+        .is_err());
+        assert!(check_even_chroma_geometry(
+            rgb,
+            yuyv,
+            (1, 1),
+            Some((2, 1)),
+            (64, 63),
+            (64, 63),
+            true
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1222,6 +1775,123 @@ mod g2d_tests {
         }
     }
 
+    /// An unscaled `Rgba` to `Rgb` convert into a view of an `Rgb` DMA-BUF
+    /// image matches the CPU, byte for byte across the whole image, for a view
+    /// of whole rows, and for any other view either matches or is declined.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn rgb_destination_views_match_the_cpu_or_are_declined() {
+        if !dma_and_g2d_or_skip() {
+            return;
+        }
+        let (sw, sh) = (640usize, 480usize);
+        let src = TensorDyn::image(
+            sw,
+            sh,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::DmaBuf),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        {
+            let u8s = src.as_typed::<u8>().unwrap();
+            let mut map = u8s.map().unwrap();
+            let stride = src.effective_row_stride().unwrap_or(sw * 4);
+            for (y, row) in map
+                .as_mut_slice()
+                .chunks_exact_mut(stride)
+                .take(sh)
+                .enumerate()
+            {
+                for (x, px) in row[..sw * 4].chunks_exact_mut(4).enumerate() {
+                    px.copy_from_slice(&[
+                        (x * 7 + y) as u8,
+                        (y * 5 + x / 3) as u8,
+                        ((x ^ y) * 3) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let crop = |w| {
+            crate::ConvertOptions::new()
+                .crop(crate::Crop::new().with_source(Some(crate::Region::new(0, 30, w, 100))))
+        };
+        let mut cpu = CPUProcessor::new();
+        let mut g2d = G2DProcessor::new().unwrap();
+        let image = || {
+            let t = TensorDyn::image(
+                600,
+                400,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            t.as_typed::<u8>()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .fill(77);
+            t
+        };
+        let stride = image().effective_row_stride().unwrap();
+        for (x, y, w) in [
+            (0usize, 0usize, 600usize),
+            (0, 1, 600),
+            (0, 100, 600),
+            (0, 300, 600),
+            (0, 0, 200),
+            (64, 0, 200),
+            (64, 64, 200),
+            (1, 0, 200),
+            (16, 0, 200),
+            (100, 100, 200),
+        ] {
+            let region = crate::Region::new(x, y, w, 100);
+            let options = crop(w);
+            let whole_rows =
+                x == 0 && w == 600 && (y * stride).is_multiple_of(RGB_DESTINATION_ALIGN);
+            let want = image();
+            cpu.convert(&src, &mut want.view(region).unwrap(), Some(options))
+                .unwrap();
+            let got = image();
+            match g2d.convert(&src, &mut got.view(region).unwrap(), Some(options)) {
+                Ok(()) => {}
+                Err(Error::NotSupported(why)) if !whole_rows => {
+                    crate::test_support::report_skip(&format!(
+                        "{}: view at ({x}, {y}) declined: {why}",
+                        crate::test_support::current_test()
+                    ));
+                    continue;
+                }
+                Err(e) => panic!("{w}-wide view at ({x}, {y}): {e:?}"),
+            }
+            let visible = |t: &TensorDyn| {
+                let map = t.as_u8().unwrap().map().unwrap();
+                map.as_slice()
+                    .chunks(stride)
+                    .take(400)
+                    .flat_map(|row| row[..600 * 3].to_vec())
+                    .collect::<Vec<u8>>()
+            };
+            let (got, want) = (visible(&got), visible(&want));
+            let max = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                max, 0,
+                "{w}-wide view at ({x}, {y}): G2D is {max} levels from the CPU"
+            );
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_g2d_formats_with_resize_dst_crop() {
@@ -1447,6 +2117,71 @@ mod g2d_tests {
             )));
         }
         Ok(())
+    }
+
+    /// G2D takes a HAL-allocated `Rgb` DMA destination at widths whose natural row is not 64-byte aligned, and its output matches the CPU's.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn g2d_converts_into_hal_allocated_rgb_destinations() {
+        if !dma_and_g2d_or_skip() {
+            return;
+        }
+        for (width, height) in [(224, 224), (416, 416), (600, 400)] {
+            skip_decline_or_panic(
+                PixelFormat::Rgba,
+                PixelFormat::Rgb,
+                g2d_rgb_destination_matches_cpu(width, height),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn g2d_rgb_destination_matches_cpu(width: usize, height: usize) -> Result<(), crate::Error> {
+        let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            Some(TensorMemory::DmaBuf),
+        )?;
+
+        let mut g2d_dst = TensorDyn::image(
+            width,
+            height,
+            PixelFormat::Rgb,
+            DType::U8,
+            Some(TensorMemory::DmaBuf),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )?;
+        let stride = g2d_dst.effective_row_stride().unwrap();
+        assert!(
+            stride.is_multiple_of(64) && stride.is_multiple_of(3),
+            "{width}x{height} Rgb: a {stride} B stride is not a multiple of 64 and of 3"
+        );
+        let surface =
+            tensor_to_g2d_surface(g2d_dst.as_typed::<u8>().unwrap()).unwrap_or_else(|e| {
+                panic!("{width}x{height} Rgb at a {stride} B stride was refused: {e:?}")
+            });
+        assert_eq!(surface.stride as usize * 3, stride);
+
+        let mut g2d_converter = G2DProcessor::new()?;
+        g2d_converter.convert(&src, &mut g2d_dst, None)?;
+
+        let mut cpu_dst = TensorDyn::image(
+            width,
+            height,
+            PixelFormat::Rgb,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )?;
+        CPUProcessor::new().convert(&src, &mut cpu_dst, None)?;
+
+        compare_images(
+            &g2d_dst,
+            &cpu_dst,
+            0.97,
+            &format!("g2d_rgb_destination_{width}x{height}"),
+        )
     }
 
     /// The image's bytes without row padding.

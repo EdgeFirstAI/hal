@@ -505,6 +505,44 @@ impl DmaImportAttrs {
         })
     }
 
+    /// Import attributes for a packed `Yuyv` tensor as an `ABGR8888` image of
+    /// half its width: one texel per pixel pair, with (Y0, U, Y1, V) in
+    /// (R, G, B, A).
+    ///
+    /// # Errors
+    ///
+    /// `NotSupported` for a tensor that is not `Yuyv`, is multiplane or has an
+    /// odd width, and `NotImplemented` for one without a DMA-BUF.
+    pub fn from_tensor_yuyv_pairs(src: &Tensor<u8>) -> Result<Self, Error> {
+        if src.format() != Some(PixelFormat::Yuyv) || src.is_multiplane() {
+            return Err(Error::NotSupported(
+                "YUYV pair import: not a single-plane YUYV tensor".into(),
+            ));
+        }
+        let width = src.width().ok_or(Error::NotAnImage)?;
+        let height = src.height().ok_or(Error::NotAnImage)?;
+        if !width.is_multiple_of(2) {
+            return Err(Error::NotSupported(format!(
+                "YUYV pair import: width {width} is odd"
+            )));
+        }
+        let fd = dma_fd(src, "YUYV pair import")?;
+        Ok(DmaImportAttrs {
+            width: width / 2,
+            height,
+            drm_fourcc: DrmFourcc::Abgr8888,
+            plane0_fd: fd,
+            plane0_pitch: src.effective_row_stride().unwrap_or(width * 2),
+            plane0_offset: src.plane_offset().unwrap_or(0),
+            x_shift_px: 0,
+            plane1: None,
+            is_yuv: false,
+            // The shader applies the YUV->RGB matrix; the import carries raw bytes.
+            yuv_encoding: ColorEncoding::Bt709,
+            yuv_range: ColorRange::Limited,
+        })
+    }
+
     /// Import attributes for a single-plane NV12 destination as one R8 render
     /// target: `width` = the row pitch, `height` = `h + h / 2` (luma rows,
     /// then chroma rows), at the tensor's plane offset.
@@ -1372,10 +1410,8 @@ mod tests {
             );
             return;
         }
-        use crate::{align_pitch_bytes_to_gpu_alignment, primary_plane_bpp};
         for &w in &[375usize, 427, 443] {
-            let bpp = primary_plane_bpp(PixelFormat::Rgba, 1).unwrap();
-            let aligned = align_pitch_bytes_to_gpu_alignment(w * bpp).unwrap();
+            let aligned = PixelFormat::Rgba.dma_row_stride(w, 1).unwrap();
             let Some(t) = crate::test_support::dma_allocated(
                 Tensor::<u8>::image_with_stride(
                     w,
@@ -1411,9 +1447,7 @@ mod tests {
             );
             return;
         }
-        use crate::{align_pitch_bytes_to_gpu_alignment, primary_plane_bpp};
-        let bpp = primary_plane_bpp(PixelFormat::Bgra, 1).unwrap();
-        let aligned = align_pitch_bytes_to_gpu_alignment(375 * bpp).unwrap();
+        let aligned = PixelFormat::Bgra.dma_row_stride(375, 1).unwrap();
         let Some(t) = crate::test_support::dma_allocated(
             Tensor::<u8>::image_with_stride(
                 375,
@@ -1774,7 +1808,7 @@ mod tests {
             (PixelFormat::Rgba, 64, 64, Some(32)),
             // An aligned window offset.
             (PixelFormat::Rgba, 64, 64, Some(64)),
-            // Rgb, whose 64-padded stride is not a multiple of 3.
+            // Rgb at a 320 B stride, which is not a multiple of 3.
             (PixelFormat::Rgb, 100, 8, Some(323)),
             // A format the rebase does not cover.
             (PixelFormat::Nv12, 64, 64, Some(32)),
@@ -1782,7 +1816,22 @@ mod tests {
         let total = cases.len();
         let mut compared = 0usize;
         for (fmt, w, h, whole_offset) in cases {
-            let Some(mut parent) = dma_parent(w, h, fmt) else {
+            let parent = if fmt == PixelFormat::Rgb {
+                crate::test_support::dma_allocated(
+                    Tensor::<u8>::image_with_stride(
+                        w,
+                        h,
+                        fmt,
+                        320,
+                        Some(TensorMemory::DmaBuf),
+                        edgefirst_tensor::CpuAccess::ReadWrite,
+                    ),
+                    "100x8 Rgb image_with_stride",
+                )
+            } else {
+                dma_parent(w, h, fmt)
+            };
+            let Some(mut parent) = parent else {
                 return;
             };
             if fmt == PixelFormat::Rgb {

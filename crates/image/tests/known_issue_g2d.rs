@@ -11,7 +11,8 @@
 #![cfg(target_os = "linux")]
 
 use edgefirst_image::{
-    CPUProcessor, ConvertOptions, Crop, Error, G2DProcessor, ImageProcessorTrait, Region,
+    CPUProcessor, ConvertOptions, Crop, Error, Flip, G2DProcessor, ImageProcessorTrait, Region,
+    Rotation,
 };
 use edgefirst_tensor::known_issue::{self, probe};
 use edgefirst_tensor::{
@@ -133,6 +134,64 @@ fn fill_patterned_nv12(t: &TensorDyn, in_gamut: bool) {
             buf[at + 1] = if in_gamut { 104 + v % 49 } else { v % 256 } as u8;
         }
     }
+}
+
+/// Fills an RGBA image with a pattern that varies along both axes and per
+/// channel: `R = (3r + 5c) % 256`, `G = (7r + 2c + 60) % 256`,
+/// `B = (r + 11c + 120) % 256` and `A = 255`.
+fn fill_patterned_rgba(t: &TensorDyn) {
+    let w = t.width().expect("width");
+    let h = t.height().expect("height");
+    let stride = t.effective_row_stride().expect("row stride");
+    let typed = t.as_typed::<u8>().expect("u8 image");
+    let mut map = typed.map().expect("map");
+    let buf = map.as_mut_slice();
+    for r in 0..h {
+        for c in 0..w {
+            let at = r * stride + c * 4;
+            buf[at] = ((r * 3 + c * 5) % 256) as u8;
+            buf[at + 1] = ((r * 7 + c * 2 + 60) % 256) as u8;
+            buf[at + 2] = ((r + c * 11 + 120) % 256) as u8;
+            buf[at + 3] = 255;
+        }
+    }
+}
+
+/// Percentage of the colour values of two tight `channels`-byte-pixel
+/// buffers that differ by more than 8.
+fn percent_off_by_more_than_8(a: &[u8], b: &[u8], channels: usize) -> f64 {
+    assert_eq!(a.len(), b.len(), "compared images differ in size");
+    let (mut off, mut values) = (0u64, 0u64);
+    for (pa, pb) in a.chunks_exact(channels).zip(b.chunks_exact(channels)) {
+        for ch in 0..3 {
+            off += u64::from(pa[ch].abs_diff(pb[ch]) > 8);
+            values += 1;
+        }
+    }
+    100.0 * off as f64 / values.max(1) as f64
+}
+
+/// Converts `src` under `options` with G2D into a `w`x`h` `format` DMA-BUF
+/// image and with the CPU into host memory, and returns the percentage of
+/// colour values that differ by more than 8.
+fn g2d_vs_cpu(
+    g2d: &mut G2DProcessor,
+    src: &TensorDyn,
+    (w, h): (usize, usize),
+    format: PixelFormat,
+    options: ConvertOptions,
+) -> Result<f64, Error> {
+    let mut want = image(w, h, format, TensorMemory::Mem);
+    CPUProcessor::new()
+        .convert(src, &mut want, Some(options))
+        .expect("CPU reference");
+    let mut got = image(w, h, format, TensorMemory::DmaBuf);
+    g2d.convert(src, &mut got, Some(options))?;
+    Ok(percent_off_by_more_than_8(
+        &flat(&got),
+        &flat(&want),
+        format.channels(),
+    ))
 }
 
 /// Differences between two tight RGBA buffers over the colour channels.
@@ -401,6 +460,54 @@ fn known_issue_g2d_odd_chroma_blit() {
         Err(e) => panic!("G2D failed the 321-wide letterbox blit: {e}"),
     }
 
+    const WRONG_ABOVE_PERCENT: f64 = 0.01;
+    let src = image(960, 540, PixelFormat::Nv12, TensorMemory::DmaBuf);
+    fill_patterned_nv12(&src, true);
+    let cases = [
+        (
+            "odd_origin",
+            Region::new(321, 41, 600, 398),
+            Rotation::None,
+            Flip::None,
+            (600, 398),
+        ),
+        (
+            "odd_width_flip",
+            Region::new(320, 40, 601, 398),
+            Rotation::None,
+            Flip::Horizontal,
+            (601, 398),
+        ),
+        (
+            "odd_width_rotation",
+            Region::new(320, 40, 601, 398),
+            Rotation::Clockwise90,
+            Flip::None,
+            (398, 601),
+        ),
+    ];
+    for (name, region, rotation, flip, dims) in cases {
+        let options = ConvertOptions::new()
+            .source(Some(region))
+            .rotation(rotation)
+            .flip(flip);
+        match g2d_vs_cpu(&mut g2d, &src, dims, PixelFormat::Rgb, options) {
+            Ok(percent) => {
+                probe::metric(&format!("percent_off_by_more_than_8_{name}"), percent);
+                if percent > WRONG_ABOVE_PERCENT {
+                    garbled.push(format!(
+                        "{name}: {percent:.3}% of values off by more than 8"
+                    ));
+                }
+            }
+            Err(Error::NotSupported(why)) if padded => {
+                probe::metric(&format!("declined_{name}"), 1.0);
+                probe::note(&format!("{name}: G2D declined: {why}"));
+            }
+            Err(e) => panic!("G2D failed the {name} NV12 to RGB blit: {e}"),
+        }
+    }
+
     if !garbled.is_empty() {
         probe::bug("odd-chroma-garbled", &garbled.join("; "));
     }
@@ -454,5 +561,188 @@ fn known_issue_g2d_yuv_rgb_exactness() {
             probe::bug("yuv-rgb-inexact", &detail);
         }
         panic!("G2D NV12 to RGBA differs grossly from the CPU: {detail}");
+    }
+}
+
+/// Converts a patterned RGBA DMA-BUF image under each `(name, size,
+/// rotation, flip)` case into `format` with G2D and with the CPU. Returns a
+/// description of each case where more than 1% of the colour values differ by
+/// more than 8.
+///
+/// # Panics
+///
+/// When G2D fails a case other than by declining while `declining` is set.
+fn transform_cases(
+    g2d: &mut G2DProcessor,
+    format: PixelFormat,
+    declining: bool,
+    cases: &[(&str, (usize, usize), Rotation, Flip)],
+) -> Vec<String> {
+    const WRONG_ABOVE_PERCENT: f64 = 1.0;
+    let mut wrong = Vec::new();
+    for &(name, (w, h), rotation, flip) in cases {
+        let src = image(w, h, PixelFormat::Rgba, TensorMemory::DmaBuf);
+        fill_patterned_rgba(&src);
+        let dims = match rotation {
+            Rotation::Clockwise90 | Rotation::CounterClockwise90 => (h, w),
+            _ => (w, h),
+        };
+        let options = ConvertOptions::new().rotation(rotation).flip(flip);
+        match g2d_vs_cpu(g2d, &src, dims, format, options) {
+            Ok(percent) => {
+                probe::metric(&format!("percent_off_by_more_than_8_{name}"), percent);
+                if percent > WRONG_ABOVE_PERCENT {
+                    wrong.push(format!(
+                        "{name}: {percent:.1}% of values off by more than 8"
+                    ));
+                }
+            }
+            Err(Error::NotSupported(why)) if declining => {
+                probe::metric(&format!("declined_{name}"), 1.0);
+                probe::note(&format!("{name}: G2D declined: {why}"));
+            }
+            Err(e) => panic!("G2D failed the {name} RGBA to {format:?} blit: {e}"),
+        }
+    }
+    wrong
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/360
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_g2d_rgb_unpadded_transform() {
+    if !dma_or_skip() {
+        return;
+    }
+    let Some(mut g2d) = g2d_or_skip() else {
+        return;
+    };
+    let wrong = transform_cases(
+        &mut g2d,
+        PixelFormat::Rgb,
+        !known_issue::workaround_off(360),
+        &[
+            (
+                "flip_h_640x480",
+                (640, 480),
+                Rotation::None,
+                Flip::Horizontal,
+            ),
+            ("flip_v_640x480", (640, 480), Rotation::None, Flip::Vertical),
+            (
+                "rotate_180_640x480",
+                (640, 480),
+                Rotation::Rotate180,
+                Flip::None,
+            ),
+            (
+                "rotate_90_320x320",
+                (320, 320),
+                Rotation::Clockwise90,
+                Flip::None,
+            ),
+            (
+                "rotate_270_320x320",
+                (320, 320),
+                Rotation::CounterClockwise90,
+                Flip::None,
+            ),
+        ],
+    );
+    if !wrong.is_empty() {
+        probe::bug("rgb-unpadded-transform", &wrong.join("; "));
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/361
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_g2d_rotate_with_flip() {
+    if !dma_or_skip() {
+        return;
+    }
+    let Some(mut g2d) = g2d_or_skip() else {
+        return;
+    };
+    let wrong = transform_cases(
+        &mut g2d,
+        PixelFormat::Rgba,
+        !known_issue::workaround_off(361),
+        &[
+            (
+                "rotate_90_flip_h",
+                (640, 480),
+                Rotation::Clockwise90,
+                Flip::Horizontal,
+            ),
+            (
+                "rotate_180_flip_v",
+                (640, 480),
+                Rotation::Rotate180,
+                Flip::Vertical,
+            ),
+            (
+                "rotate_270_flip_v",
+                (640, 480),
+                Rotation::CounterClockwise90,
+                Flip::Vertical,
+            ),
+        ],
+    );
+    if !wrong.is_empty() {
+        probe::bug("rotate-with-flip", &wrong.join("; "));
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/363
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_g2d_rgb_row_spill() {
+    if !dma_or_skip() {
+        return;
+    }
+    let Some(mut g2d) = g2d_or_skip() else {
+        return;
+    };
+    const POISON: u8 = 0x55;
+    let (pw, ph) = (600usize, 400usize);
+    let view = Region::new(0, 0, 200, 100);
+    let src = image(640, 480, PixelFormat::Rgba, TensorMemory::DmaBuf);
+    fill_patterned_rgba(&src);
+    let parent = image(pw, ph, PixelFormat::Rgb, TensorMemory::DmaBuf);
+    fill(&parent, POISON);
+    let options =
+        ConvertOptions::new().crop(Crop::new().with_source(Some(Region::new(0, 0, 200, 100))));
+    let blit = g2d.convert(
+        &src,
+        &mut parent.view(view).expect("destination view"),
+        Some(options),
+    );
+    match blit {
+        Ok(()) => {
+            let pixels = flat(&parent);
+            let mut outside = 0usize;
+            for y in 0..ph {
+                for x in 0..pw {
+                    if x < view.width && y < view.height {
+                        continue;
+                    }
+                    let px = &pixels[(y * pw + x) * 3..][..3];
+                    outside += px.iter().filter(|&&b| b != POISON).count();
+                }
+            }
+            probe::metric("bytes_changed_outside_view_200x100", outside as f64);
+            if outside > 0 {
+                probe::bug(
+                    "rgb-row-spill",
+                    &format!("the blit changed {outside} visible bytes outside the 200x100 view"),
+                );
+            }
+        }
+        Err(Error::NotSupported(why)) if !known_issue::workaround_off(363) => {
+            probe::metric("declined_view_200x100", 1.0);
+            probe::note(&format!("200x100 view: G2D declined: {why}"));
+        }
+        Err(e) => panic!("G2D failed the RGBA blit into a 200x100 RGB view: {e}"),
     }
 }

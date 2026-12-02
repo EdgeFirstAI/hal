@@ -203,7 +203,7 @@ void main() {
 /// `texCoord` (location 1).
 pub(crate) const VERTEX_SHADER: &str = "\
 #version 300 es
-precision mediump float;
+precision highp float;
 layout(location = 0) in vec3 pos;
 layout(location = 1) in vec2 texCoord;
 
@@ -366,6 +366,7 @@ highp vec3 quantize(highp vec3 v) {
     highp vec3 q = clamp(floor(v * q_scale + q_offset), q_lo, q_hi);
     return q * (1.0 / 255.0) + q_zero + step(q, q_wrap) * (256.0 / 255.0);
 }
+
 #else
 // The plain XOR 0x80 bias, `(q + 128) mod 256`, as the CPU `byte ^ 0x80`.
 highp vec3 quantize(highp vec3 v) {
@@ -377,6 +378,206 @@ highp vec3 quantize(highp vec3 v) {
 "
     };
 }
+
+/// Vertex shader of the NV programs for hardware-sampled draws that do not
+/// rescale: `luv` and `cuv` are `tc` on the luma and chroma textures.
+pub(crate) const NV_HW_NEAREST_VERTEX_SHADER: &str = "\
+#version 300 es
+precision highp float;
+layout(location = 0) in vec3 pos;
+layout(location = 1) in vec2 texCoord;
+uniform vec2 luma_scale;
+uniform vec2 chroma_scale;
+out vec2 luv;
+out vec2 cuv;
+
+void main() {
+    luv = texCoord * luma_scale;
+    cuv = texCoord * chroma_scale;
+    gl_Position = vec4(pos, 1.0);
+}
+";
+
+/// Declarations shared by the NV programs over
+/// [`NV_HW_NEAREST_VERTEX_SHADER`]: luma on unit 0, the (U, V) chroma view
+/// on unit 1, each read once at its interpolated coordinate.
+macro_rules! nv_hw_nearest_header {
+    () => {
+        concat!(
+            "#version 300 es
+precision mediump float;
+uniform mediump sampler2D src;
+uniform mediump sampler2D uv_tex;
+",
+            nv_colorimetry!(),
+            nv_yuv_to_rgb_fn!(),
+            "in highp vec2 luv;
+in highp vec2 cuv;
+out vec4 color;
+
+"
+        )
+    };
+}
+
+/// NV->RGBA fragment shader for hardware-sampled draws that do not rescale.
+pub(crate) const NV_RGBA_HW_NEAREST_FRAGMENT: &str = concat!(
+    nv_hw_nearest_header!(),
+    "void main() {
+    vec2 c = texture(uv_tex, cuv).rg;
+    color = vec4(nv_yuv_to_rgb(texture(src, luv).r, c.r, c.g), 1.0);
+}
+"
+);
+
+/// Int8 variant of [`NV_RGBA_HW_NEAREST_FRAGMENT`].
+pub(crate) const NV_RGBA_HW_NEAREST_INT8_FRAGMENT: &str = concat!(
+    nv_hw_nearest_header!(),
+    int_quantize!(),
+    "void main() {
+    vec2 c = texture(uv_tex, cuv).rg;
+    color = vec4(quantize(nv_yuv_to_rgb(texture(src, luv).r, c.r, c.g)), 1.0);
+}
+"
+);
+
+/// Declarations shared by the YUYV pair program and its int8 twin. The
+/// source is a YUYV image bound as RGBA at half its width: each texel is one
+/// pair, (Y0, U, Y1, V). `src_size` is the texture's size in texels.
+macro_rules! yuyv_pairs_2d_header {
+    () => {
+        r#"#version 300 es
+precision mediump float;
+uniform mediump sampler2D tex;
+uniform highp vec2 src_size;
+uniform float y_offset;
+uniform float y_scale;
+uniform float c_vr;
+uniform float c_ug;
+uniform float c_vg;
+uniform float c_ub;
+in highp vec2 tc;
+out vec4 color;
+
+"#
+    };
+}
+
+/// `main()` statements shared by the YUYV pair program and its int8 twin:
+/// samples the pair at `tc`, takes Y0 or Y1 by the column's parity, and
+/// leaves the pixel in `r`, `g`, `b`.
+macro_rules! yuyv_pairs_rgb_body {
+    () => {
+        r#"    vec4 pair = texture(tex, tc);
+    highp float odd = step(0.5, fract(tc.x * src_size.x));
+    float y = mix(pair.r, pair.b, odd);
+    float u = pair.g;
+    float v = pair.a;
+    float yp = max((y - y_offset) * y_scale, 0.0);
+    float up = u - 128.0 / 255.0;
+    float vp = v - 128.0 / 255.0;
+    float r = clamp(yp + c_vr * vp, 0.0, 1.0);
+    float g = clamp(yp - c_ug * up - c_vg * vp, 0.0, 1.0);
+    float b = clamp(yp + c_ub * up, 0.0, 1.0);
+"#
+    };
+}
+
+/// YUYV->RGBA fragment shader over a half-width RGBA view of the source, for
+/// draws that sample one source pixel per output pixel.
+pub(crate) const YUYV_PAIRS_2D_FRAGMENT: &str = concat!(
+    yuyv_pairs_2d_header!(),
+    "void main() {\n",
+    yuyv_pairs_rgb_body!(),
+    "    color = vec4(r, g, b, 1.0);\n}\n"
+);
+
+/// Int8 variant of [`YUYV_PAIRS_2D_FRAGMENT`].
+pub(crate) const YUYV_PAIRS_2D_INT8_FRAGMENT: &str = concat!(
+    yuyv_pairs_2d_header!(),
+    int_quantize!(),
+    "void main() {\n",
+    yuyv_pairs_rgb_body!(),
+    "    color = vec4(quantize(vec3(r, g, b)), 1.0);\n}\n"
+);
+
+/// Declarations shared by the bilinear YUYV pair program and its int8 twin.
+/// The source is bound as in [`YUYV_PAIRS_2D_FRAGMENT`]; `src_extent` is the
+/// crop's half-pixel-inset rectangle, normalized to the image.
+macro_rules! yuyv_pairs_bilinear_2d_header {
+    () => {
+        r#"#version 300 es
+precision highp float;
+uniform highp sampler2D tex;
+uniform vec2 src_size;
+uniform vec4 src_extent;
+uniform float y_offset;
+uniform float y_scale;
+uniform float c_vr;
+uniform float c_ug;
+uniform float c_vg;
+uniform float c_ub;
+in vec2 tc;
+out vec4 color;
+
+"#
+    };
+}
+
+/// `main()` statements shared by the bilinear YUYV pair program and its int8
+/// twin: half-pixel-centred bilinear over four pixels, each converted with its
+/// own pair's chroma and clamped before the blend, with every tap clamped to
+/// the crop. The four taps are converted together, one per vector lane, and
+/// the result is left in `rgb`.
+macro_rules! yuyv_pairs_bilinear_body {
+    () => {
+        r#"    vec2 px_size = vec2(src_size.x * 2.0, src_size.y);
+    vec2 lo = floor(src_extent.xy * px_size);
+    vec2 hi = floor(src_extent.zw * px_size);
+    vec2 p = tc * px_size - 0.5;
+    vec2 p0 = floor(p);
+    vec2 f = p - p0;
+    vec2 i0 = clamp(p0, lo, hi);
+    vec2 i1 = clamp(p0 + 1.0, lo, hi);
+    vec2 cols = vec2(i0.x, i1.x);
+    vec2 pair_x = floor(cols * 0.5);
+    vec2 odd = cols - 2.0 * pair_x;
+    vec2 u = (pair_x + 0.5) / src_size.x;
+    vec2 v = (vec2(i0.y, i1.y) + 0.5) / src_size.y;
+    vec4 a = texture(tex, vec2(u.x, v.x));
+    vec4 b = texture(tex, vec2(u.y, v.x));
+    vec4 c = texture(tex, vec2(u.x, v.y));
+    vec4 d = texture(tex, vec2(u.y, v.y));
+    vec4 y = mix(vec4(a.r, b.r, c.r, d.r), vec4(a.b, b.b, c.b, d.b), odd.xyxy);
+    vec4 yp = max((y - y_offset) * y_scale, 0.0);
+    vec4 up = vec4(a.g, b.g, c.g, d.g) - 128.0 / 255.0;
+    vec4 vp = vec4(a.a, b.a, c.a, d.a) - 128.0 / 255.0;
+    vec2 g = 1.0 - f;
+    vec4 w = vec4(g.x * g.y, f.x * g.y, g.x * f.y, f.x * f.y);
+    vec3 rgb = vec3(dot(clamp(yp + c_vr * vp, 0.0, 1.0), w),
+                    dot(clamp(yp - c_ug * up - c_vg * vp, 0.0, 1.0), w),
+                    dot(clamp(yp + c_ub * up, 0.0, 1.0), w));
+"#
+    };
+}
+
+/// YUYV->RGBA fragment shader over a half-width RGBA view of the source, for
+/// draws that rescale the crop under bilinear interpolation.
+pub(crate) const YUYV_PAIRS_BILINEAR_2D_FRAGMENT: &str = concat!(
+    yuyv_pairs_bilinear_2d_header!(),
+    "void main() {\n",
+    yuyv_pairs_bilinear_body!(),
+    "    color = vec4(rgb, 1.0);\n}\n"
+);
+
+/// Int8 variant of [`YUYV_PAIRS_BILINEAR_2D_FRAGMENT`].
+pub(crate) const YUYV_PAIRS_BILINEAR_2D_INT8_FRAGMENT: &str = concat!(
+    yuyv_pairs_bilinear_2d_header!(),
+    int_quantize!(),
+    "void main() {\n",
+    yuyv_pairs_bilinear_body!(),
+    "    color = vec4(quantize(rgb), 1.0);\n}\n"
+);
 
 /// Declarations shared by the YUYV->RGBA program and its int8 twin.
 macro_rules! yuyv_rgba_2d_header {

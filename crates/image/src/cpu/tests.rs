@@ -186,6 +186,135 @@ mod cpu_tests {
         }
     }
 
+    /// Every rotation and flip into a destination with padded rows writes the same pixels as into a tight one and leaves the row padding untouched.
+    #[test]
+    fn rotate_and_flip_into_a_padded_destination_match_a_tight_one() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        const PAD: usize = 40;
+        const SENTINEL: u8 = 0xA5;
+        let (sw, sh) = (320usize, 240usize);
+        let src_px = |x: usize, y: usize| {
+            [
+                (x * 7 + y) as u8,
+                (y * 5 + x / 3) as u8,
+                ((x ^ y) * 3) as u8,
+                255,
+            ]
+        };
+        let src = TensorDyn::image(
+            sw,
+            sh,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        {
+            let t = src.as_u8().unwrap();
+            let mut map = t.map().unwrap();
+            for (i, px) in map.as_mut_slice().chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % sw, i / sw);
+                px.copy_from_slice(&src_px(x, y));
+            }
+        }
+        // The source flipped, then rotated, into a `w`x`h` image of `c` channels.
+        let reference = |rotation: Rotation, flip: Flip, w: usize, h: usize, c: usize| {
+            let mut out = Vec::with_capacity(w * h * c);
+            for y in 0..h {
+                for x in 0..w {
+                    let (fx, fy) = match rotation {
+                        Rotation::None => (x, y),
+                        Rotation::Clockwise90 => (y, sh - 1 - x),
+                        Rotation::Rotate180 => (sw - 1 - x, sh - 1 - y),
+                        Rotation::CounterClockwise90 => (sw - 1 - y, x),
+                    };
+                    let (sx, sy) = match flip {
+                        Flip::None => (fx, fy),
+                        Flip::Horizontal => (sw - 1 - fx, fy),
+                        Flip::Vertical => (fx, sh - 1 - fy),
+                    };
+                    out.extend_from_slice(&src_px(sx, sy)[..c]);
+                }
+            }
+            out
+        };
+        let rotations = [
+            Rotation::None,
+            Rotation::Clockwise90,
+            Rotation::Rotate180,
+            Rotation::CounterClockwise90,
+        ];
+        let mut cpu = CPUProcessor::new();
+        for fmt in [PixelFormat::Rgb, PixelFormat::Rgba] {
+            let c = fmt.channels();
+            for rotation in rotations {
+                for flip in [Flip::None, Flip::Horizontal, Flip::Vertical] {
+                    let turned = matches!(
+                        rotation,
+                        Rotation::Clockwise90 | Rotation::CounterClockwise90
+                    );
+                    let same = if turned { (sh, sw) } else { (sw, sh) };
+                    for (w, h) in [same, (200, 160), (240, 240)] {
+                        let opts = crate::ConvertOptions::new().rotation(rotation).flip(flip);
+                        let mut tight = TensorDyn::image(
+                            w,
+                            h,
+                            fmt,
+                            DType::U8,
+                            Some(TensorMemory::Mem),
+                            CpuAccess::ReadWrite,
+                        )
+                        .unwrap();
+                        cpu.convert(&src, &mut tight, Some(opts)).unwrap();
+
+                        let stride = (w + PAD) * c;
+                        let mut padded = TensorDyn::image(
+                            w + PAD,
+                            h,
+                            fmt,
+                            DType::U8,
+                            Some(TensorMemory::Mem),
+                            CpuAccess::ReadWrite,
+                        )
+                        .unwrap();
+                        padded
+                            .as_u8()
+                            .unwrap()
+                            .map()
+                            .unwrap()
+                            .as_mut_slice()
+                            .fill(SENTINEL);
+                        padded.configure_image(w, h, fmt).unwrap();
+                        padded.set_row_stride(stride).unwrap();
+                        cpu.convert(&src, &mut padded, Some(opts)).unwrap();
+
+                        let what = format!("{fmt} {w}x{h} {rotation:?} {flip:?}");
+                        let mut want = vec![0u8; w * h * c];
+                        tight.as_u8().unwrap().copy_to_flat(&mut want).unwrap();
+                        let mut got = vec![0u8; w * h * c];
+                        padded.as_u8().unwrap().copy_to_flat(&mut got).unwrap();
+                        assert!(got == want, "{what}: padded rows differ from tight rows");
+                        if (w, h) == same {
+                            assert!(
+                                want == reference(rotation, flip, w, h, c),
+                                "{what}: wrong pixels"
+                            );
+                        }
+                        let map = padded.as_u8().unwrap().map_read().unwrap();
+                        for (y, row) in map.as_slice().chunks_exact(stride).take(h).enumerate() {
+                            assert!(
+                                row[w * c..].iter().all(|&b| b == SENTINEL),
+                                "{what}: row {y} padding was written"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The buffer-geometry guards reject undersized and overflowing inputs with `InvalidShape`.
     #[test]
     fn buffer_geometry_guards_reject_bad_input() {
@@ -557,6 +686,54 @@ mod cpu_tests {
             PixelFormat::Rgba,
             "camera720p.rgba"
         )
+    }
+
+    #[test]
+    fn rgb_to_rgba_and_bgra_are_opaque_and_exact_at_every_width() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        let image = |w: usize, h: usize, fmt: PixelFormat| {
+            TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let mut cpu = CPUProcessor::new();
+        for w in [600usize, 601, 615, 640] {
+            let h = 4;
+            let src = image(w, h, PixelFormat::Rgb);
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+            src.as_u8()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice(&rgb);
+            for (fmt, order) in [
+                (PixelFormat::Rgba, [0, 1, 2]),
+                (PixelFormat::Bgra, [2, 1, 0]),
+            ] {
+                let mut dst = image(w, h, fmt);
+                cpu.convert(&src, &mut dst, None).unwrap();
+                let t = dst.as_u8().unwrap();
+                let map = t.map().unwrap();
+                for (i, (px, want)) in map
+                    .as_slice()
+                    .chunks_exact(4)
+                    .zip(rgb.chunks_exact(3))
+                    .enumerate()
+                {
+                    let got = [px[order[0]], px[order[1]], px[order[2]]];
+                    assert_eq!(got, want, "{fmt:?} width {w}: pixel {i} colour");
+                    assert_eq!(px[3], 255, "{fmt:?} width {w}: pixel {i} alpha");
+                }
+            }
+        }
     }
 
     #[test]

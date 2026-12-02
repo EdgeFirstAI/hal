@@ -2141,6 +2141,65 @@ mod gl_tests {
         compare_images(&reference, &cpu_dst, 0.98, "opengl_yuyv_to_rgba_reference");
     }
 
+    /// An unscaled crop from a 1920-wide `Rgba` image copies the source's
+    /// pixels exactly, at offsets whose texture coordinates fp16 cannot hold.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unscaled_source_crops_of_a_wide_image_copy_exactly() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let (sw, sh) = (1920usize, 1080usize);
+        let bytes = edgefirst_bench::testdata::read("camera1080p.rgba");
+        let memory = if is_gpu_image_buffer_available() {
+            TensorMemory::DmaBuf
+        } else {
+            TensorMemory::Mem
+        };
+        let src = load_raw_image(sw, sh, PixelFormat::Rgba, Some(memory), &bytes).unwrap();
+        let mut gl = GLProcessorThreaded::new(None).unwrap();
+        for region in [
+            crate::Region::new(320, 40, 640, 640),
+            crate::Region::new(321, 41, 601, 399),
+            crate::Region::new(1237, 300, 640, 480),
+        ] {
+            let mut dst = TensorDyn::image(
+                region.width,
+                region.height,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            gl.convert(
+                &src,
+                &mut dst,
+                Some(crate::ConvertOptions::new().crop(Crop::new().with_source(Some(region)))),
+            )
+            .unwrap();
+            let got = tight_rows(&dst, region.width * 4, region.height);
+            let mut max = 0u8;
+            for y in 0..region.height {
+                let want = &bytes[((region.y + y) * sw + region.x) * 4..][..region.width * 4];
+                let row = &got[y * region.width * 4..][..region.width * 4];
+                max = max.max(
+                    row.iter()
+                        .zip(want)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(
+                max, 0,
+                "{}x{} crop at ({}, {}) is {max} levels from the source",
+                region.width, region.height, region.x, region.y
+            );
+        }
+    }
+
     /// Two `plane_offset` sub-views of one DMA-BUF each render as a standalone convert does.
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -8909,6 +8968,246 @@ mod gl_tests {
                     }
                 }
             }
+        });
+    }
+
+    /// A YUYV DMA-BUF source draws through its pair import and matches
+    /// the CPU within 3 levels under BT.601 and BT.709, unscaled, cropped at an
+    /// odd offset, rotated with a flip, downscaled and letterboxed. An upscale
+    /// converts through the staging image, and only an upscale; it matches
+    /// the CPU within 5 levels, and a region smaller than an earlier one
+    /// reuses the staging image.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_yuyv_dma_source_draws_through_its_pair_import() {
+        use crate::{CPUProcessor, Flip, Rotation};
+        let Some(worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !crate::test_support::is_gpu_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        worker.with_st(|gl| {
+            // 640x480 untagged is BT.601 and 1280x720 is BT.709.
+            for (sw, sh) in [(640usize, 480usize), (1280, 720)] {
+                let mut yuyv = Vec::with_capacity(sw * sh * 2);
+                for y in 0..sh {
+                    for x in 0..sw {
+                        yuyv.push((16 + (x * 3 + y * 5) % 220) as u8);
+                        yuyv.push(if x % 2 == 0 {
+                            (24 + (x * 7 + y * 3) % 208) as u8
+                        } else {
+                            (24 + (x * 11 + y * 13) % 208) as u8
+                        });
+                    }
+                }
+                let src =
+                    load_raw_image(sw, sh, PixelFormat::Yuyv, Some(TensorMemory::DmaBuf), &yuyv)
+                        .unwrap();
+                let tile = Some(crate::Region::new(101, 53, 320, 180));
+                let small = Some(crate::Region::new(7, 9, 100, 60));
+                let plain = crate::ConvertOptions::new;
+                let cases = [
+                    ("whole", None, plain(), (sw, sh)),
+                    ("odd tile", tile, plain(), (320, 180)),
+                    (
+                        "odd tile turned and mirrored",
+                        tile,
+                        plain()
+                            .rotation(Rotation::Clockwise90)
+                            .flip(Flip::Horizontal),
+                        (180, 320),
+                    ),
+                    ("downscaled", None, plain(), (sw * 2 / 5, sh * 2 / 5)),
+                    ("odd tile upscaled", tile, plain(), (480, 270)),
+                    ("upscaled", None, plain(), (sw * 3 / 2, sh * 3 / 2)),
+                    ("small tile upscaled", small, plain(), (300, 180)),
+                    (
+                        "letterboxed",
+                        None,
+                        plain().letterbox([114, 114, 114, 255]),
+                        (320, 320),
+                    ),
+                ];
+                // The reference converts each pixel with its own pair's chroma,
+                // then resamples the crop as a standalone image, so every tap
+                // stays inside the crop.
+                let mut whole_rgba = TensorDyn::image(
+                    sw,
+                    sh,
+                    PixelFormat::Rgba,
+                    DType::U8,
+                    Some(TensorMemory::Mem),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .unwrap();
+                CPUProcessor::new()
+                    .convert(&src, &mut whole_rgba, None)
+                    .unwrap();
+                let whole_rgba = whole_rgba
+                    .as_u8()
+                    .unwrap()
+                    .map()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                for (name, crop, options, (dw, dh)) in cases {
+                    let image = || {
+                        TensorDyn::image(
+                            dw,
+                            dh,
+                            PixelFormat::Rgba,
+                            DType::U8,
+                            Some(TensorMemory::Mem),
+                            edgefirst_tensor::CpuAccess::ReadWrite,
+                        )
+                        .unwrap()
+                    };
+                    let region = crop.unwrap_or(crate::Region::new(0, 0, sw, sh));
+                    let mut cut = Vec::with_capacity(region.width * region.height * 4);
+                    for y in region.y..region.y + region.height {
+                        cut.extend_from_slice(
+                            &whole_rgba[(y * sw + region.x) * 4..][..region.width * 4],
+                        );
+                    }
+                    let cut = load_raw_image(
+                        region.width,
+                        region.height,
+                        PixelFormat::Rgba,
+                        Some(TensorMemory::Mem),
+                        &cut,
+                    )
+                    .unwrap();
+                    let mut want = image();
+                    CPUProcessor::new()
+                        .convert(&cut, &mut want, Some(options))
+                        .unwrap();
+                    let options = options.source(crop);
+                    let mut got = image();
+                    let allocations = gl.yuyv_stage_allocations;
+                    gl.convert(&src, &mut got, Some(options)).unwrap();
+                    if crop == small {
+                        assert_eq!(
+                            gl.yuyv_stage_allocations, allocations,
+                            "{name}: a smaller region reuses the staging image"
+                        );
+                    }
+                    if !gl.last_yuyv_pairs {
+                        crate::test_support::report_skip(&format!(
+                            "{} - the driver refuses the YUYV pair import",
+                            function!()
+                        ));
+                        return;
+                    }
+                    assert_eq!(
+                        gl.last_yuyv_staged,
+                        name.ends_with("upscaled"),
+                        "{name}: an upscale, and only an upscale, converts through the staging image"
+                    );
+                    let (got, want) = (
+                        got.as_u8().unwrap().map().unwrap().as_slice().to_vec(),
+                        want.as_u8().unwrap().map().unwrap().as_slice().to_vec(),
+                    );
+                    let max = got
+                        .chunks_exact(4)
+                        .zip(want.chunks_exact(4))
+                        .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
+                        .max()
+                        .unwrap_or(0);
+                    let bound = if gl.last_yuyv_staged { 5 } else { 3 };
+                    assert!(
+                        max <= bound,
+                        "{sw}x{sh} {name}: GL is {max} levels from the CPU"
+                    );
+                }
+            }
+        });
+    }
+
+    /// An unscaled NV12 DMA-BUF import takes `Hardware` sampling and writes
+    /// within 1 level of the `Single` draw.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_nv12_unscaled_import_hardware_matches_single() {
+        use crate::opengl_headless::processor::NvSampling;
+        use crate::{Flip, Rotation};
+        let Some(worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !crate::test_support::is_gpu_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        worker.with_st(|gl| {
+            let (sw, sh, nv12) = detailed_nv12();
+            let src = load_raw_image(sw, sh, PixelFormat::Nv12, Some(TensorMemory::DmaBuf), &nv12)
+                .unwrap();
+            let tile = Crop::new().with_source(Some(crate::Region::new(101, 53, 320, 180)));
+            let cases = [
+                ("whole", crate::ConvertOptions::new(), (sw, sh)),
+                (
+                    "odd tile",
+                    crate::ConvertOptions::new().crop(tile),
+                    (320, 180),
+                ),
+                (
+                    "odd tile turned and mirrored",
+                    crate::ConvertOptions::new()
+                        .crop(tile)
+                        .rotation(Rotation::Clockwise90)
+                        .flip(Flip::Horizontal),
+                    (180, 320),
+                ),
+            ];
+            for (name, options, (dw, dh)) in cases {
+                let mut drawn = Vec::new();
+                for hw in [false, true] {
+                    gl.set_nv_hw_filter(hw);
+                    let mut dst = TensorDyn::image(
+                        dw,
+                        dh,
+                        PixelFormat::Rgba,
+                        DType::U8,
+                        Some(TensorMemory::Mem),
+                        edgefirst_tensor::CpuAccess::ReadWrite,
+                    )
+                    .unwrap();
+                    gl.convert(&src, &mut dst, Some(options)).unwrap();
+                    let sampling = gl.last_nv_sampling.expect("an NV draw ran");
+                    if hw && sampling == NvSampling::Single {
+                        gl.set_nv_hw_filter(true);
+                        crate::test_support::report_skip(&format!(
+                            "{} - the import binds no chroma view",
+                            function!()
+                        ));
+                        return;
+                    }
+                    let want = if hw {
+                        NvSampling::Hardware
+                    } else {
+                        NvSampling::Single
+                    };
+                    assert_eq!(sampling, want, "{name}: sampling with hw={hw}");
+                    drawn.push(dst.as_u8().unwrap().map().unwrap().as_slice().to_vec());
+                }
+                let max = drawn[0]
+                    .chunks_exact(4)
+                    .zip(drawn[1].chunks_exact(4))
+                    .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+                    .max()
+                    .unwrap_or(0);
+                assert!(max <= 1, "{name}: Hardware is {max} levels from Single");
+            }
+            gl.set_nv_hw_filter(true);
         });
     }
 

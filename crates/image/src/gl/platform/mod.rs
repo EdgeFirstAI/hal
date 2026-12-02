@@ -291,6 +291,18 @@ pub(super) trait GlPlatform {
         )))
     }
 
+    /// Import a packed `Yuyv` tensor as an RGBA texture of half its width,
+    /// one texel per pixel pair: (Y0, U, Y1, V). Platforms without it return
+    /// `NotSupported`.
+    fn import_buffer_yuyv_pairs(
+        _display: &Self::Display,
+        _img: &Tensor<u8>,
+    ) -> crate::Result<Self::Import> {
+        Err(crate::Error::NotSupported(
+            "no YUYV pair import on this platform".into(),
+        ))
+    }
+
     /// Whether [`Self::import_nv12_dst`] is implemented.
     const NV12_DST: bool = false;
 

@@ -217,6 +217,7 @@ jobs:
         v4l2_jpeg_reconfigure
         nvjpeg_decode
         dst_view_stride
+        dma_rgb_row_stride
         offset_nv_source_upload
         offset_source_view_alignment
         gl_concurrent_stress

@@ -111,6 +111,8 @@ For anything past the four common parameters — notably a compression request �
 
 Every DMA-backed image tensor has a 64-byte-aligned row stride, in packed, planar, and semi-planar layouts alike. Mali rejects an `eglCreateImage` DMA-BUF import at an unaligned pitch with `EGL_BAD_ALLOC`, and Vivante with `EGL_BAD_ACCESS`; neither error mentions the stride.
 
+A packed image's row stride is also a whole number of pixels: the natural row rounded up to a multiple of `lcm(64, bytes per pixel)`. `Rgb` rows step by 192 bytes (600 pixels of `u8` `Rgb` is 1800 bytes and gets a 1920-byte stride), and every 1, 2, 4, 8 or 16-byte pixel steps by 64 (600 pixels of `Rgba` gets 2432). `PixelFormat::dma_row_stride` computes the stride for a format, width and element size.
+
 The alignment holds in both `image()` (allocation) and `configure_image()`
 (reconfiguring a pooled tensor for a new geometry). If you touch either path,
 keep it. Widths that are merely not a multiple of 16 are enough to trip it —

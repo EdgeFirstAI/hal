@@ -336,17 +336,25 @@ with no side effects.
 
 **Every DMA-backed image tensor carries a 64-byte-aligned row stride, in every layout — packed, planar, and semi-planar.** Mali rejects an `eglCreateImage` DMA-BUF import whose row pitch is not 64-byte aligned with `EGL_BAD_ALLOC`; Vivante rejects it with `EGL_BAD_ACCESS`. Neither error names the stride.
 
+**A packed image's row stride is also a whole number of pixels.** The stride is the natural row (`width × channels × size_of::<T>()`) rounded up to a multiple of `lcm(64, channels × size_of::<T>())`. `Rgb` at one, two or four bytes per element (3, 6 and 12-byte pixels) steps by 192 bytes; every 1, 2, 4, 8 and 16-byte pixel steps by 64. The i.MX G2D blitter takes its stride in pixels, and a GL upload or readback expresses a padded row through `GL_UNPACK_ROW_LENGTH` / `GL_PACK_ROW_LENGTH`, also in pixels. Semi-planar and planar rows align to 64 bytes.
+
+| Image (`u8`) | Natural row | Row stride |
+|---|---|---|
+| `Rgb` 224 wide | 672 | 768 |
+| `Rgb` 416 wide | 1248 | 1344 |
+| `Rgb` 600 wide | 1800 | 1920 |
+| `Rgb` 640 wide | 1920 | 1920 |
+| `Rgba` 600 wide | 2400 | 2432 |
+| `Grey`, `PlanarRgb`, `Nv12` 600 wide | 600 | 640 |
+
+The rule has one definition: `PixelFormat::dma_row_alignment` and `PixelFormat::dma_row_stride` in `format.rs`, over the `DMA_ROW_ALIGNMENT` constant.
+
 The alignment has to hold at **both** of the places a stride is decided:
 
-- **Allocation** (`Tensor::image` and friends) — the natural pitch is rounded
-  up with `next_multiple_of(64)` and the allocation is sized
-  `aligned_stride × total_rows`, not the shape product. The shape product
-  reflects only the logical width and under-allocates the padding.
-- **Reconfiguration** (`configure_image`) — the easy site to miss, because it
-  is the recycle path rather than the allocate path. A pooled tensor being
-  re-pointed at a new geometry recomputes the aligned stride, reusing the prior
-  stride only when that stride is itself 64-aligned, wide enough for the new
-  layout, and still inside the allocation.
+- **Allocation** (`Tensor::image` and friends) — the row stride is `PixelFormat::dma_row_stride` and the allocation is sized `aligned_stride × total_rows`, not the shape product. The shape product reflects only the logical width and under-allocates the padding.
+- **Reconfiguration** (`configure_image`) — the easy site to miss, because it is the recycle path rather than the allocate path. A pooled tensor being re-pointed at a new geometry recomputes the aligned stride, reusing the prior stride only when that stride is itself a multiple of the new format's `dma_row_alignment`, wide enough for the new layout, and still inside the allocation. A 2432-byte `Rgba` stride is not reused for `Rgb`, which 3 does not divide.
+
+`Tensor::image_with_stride` and `set_row_stride` take the caller's stride as given, and an imported buffer keeps its producer's stride; such a stride need not be a whole number of pixels.
 
 Host-only backings (Mem, Shm) keep the tight natural pitch for packed and planar images so the many flat CPU consumers are unaffected; semi-planar takes the aligned pitch on every backend because its chroma-plane offset arithmetic assumes it. On macOS, IOSurface picks its own 64-aligned `bytesPerRow` and the tensor records whatever the surface reports.
 

@@ -100,7 +100,15 @@ The `opengl` field on
 shape stays uniform.
 
 `ImageProcessor` dispatch priority is **OpenGL (GPU) → G2D (where supported)
-→ CPU (always available)**. Environment variables `EDGEFIRST_DISABLE_GL`,
+→ CPU (always available)**, except where G2D leads: G2D is tried before OpenGL for a `u8` `Rgba` DMA-BUF source into a `u8` or `i8` DMA-BUF destination that the convert does not resize, into `Rgb` on libg2d-viv (i.MX 8M Plus) and libg2d-dpu (i.MX 95), and also into `Rgba` and `Bgra` on libg2d-viv. On those boards G2D matches the CPU exactly there and is the fastest backend:
+
+| 1920x1080 `Rgba` source, unscaled | i.MX 8M Plus GL / CPU / G2D | i.MX 95 GL / CPU / G2D |
+|---|---|---|
+| into `Rgb` `u8` | 15 / 14 / 7.1 ms | 5.9 / 12 / 4.7 ms |
+| into `Rgb` `i8` | 34 / 26 / 17 ms | 12 / 19 / 11 ms |
+| into `Rgba` `u8` | 7.5 / 19 / 4.3 ms | 2.9 / 15 / 4.9 ms |
+
+`G2DProcessor::leads` holds the rule, from the `libg2d*` file mapped into the process; an unrecognised library leads for nothing. `convert`, `convert_deferred`, `convert_with_fence` and the tiling batch all follow it, and `create_image` predicts G2D's CPU access for a destination it may lead for. A G2D decline continues to OpenGL and then the CPU. G2D does not lead for a convert that resizes, since its scaling filter differs from GL's and the CPU's. On libg2d-viv, G2D blits into an `Rgb` destination only where the blit covers whole rows of its image from a 64-byte boundary of its DMA-BUF: libg2d-viv writes `Rgb` rows out to the full row pitch, and refuses a destination that starts off that boundary. A view or letterbox narrower than its image's rows is declined, and G2D does not lead for it. Environment variables `EDGEFIRST_DISABLE_GL`,
 `EDGEFIRST_DISABLE_G2D`, `EDGEFIRST_DISABLE_CPU` and `EDGEFIRST_FORCE_BACKEND`
 override this chain at runtime; see [`README.md` Environment
 Variables](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/README.md#environment-variables).
@@ -133,7 +141,9 @@ element storage. Width / height / channels are **not stored** — they
 are computed from shape + format on every access. Row stride is set whenever the physical pitch differs from the logical minimum:
 always for semi-planar (NV12/NV16/NV24) tensors, which carry a 64-byte-aligned
 `row_stride` from `configure_image`/`image()`; and for packed formats whose
-natural pitch is not 64-byte-aligned (e.g. odd-width RGBA on macOS IOSurface).
+natural pitch is not the aligned one (e.g. odd-width RGBA on macOS IOSurface, or
+a 600-wide `Rgb` DMA-BUF, whose 1800-byte row gets a 1920-byte stride: a packed
+DMA-BUF row is a multiple of 64 bytes and of the pixel size).
 The canonical accessor is `effective_row_stride()` — it returns the stored stride
 when set, or the tight minimum otherwise.  Several callers name the same concept
 differently: `grid_row_stride`, `row_stride`, `bytes_per_row`, `tex_width`, and
@@ -233,7 +243,7 @@ zero-copy shader pipeline used on DMA platforms.
 
 `create_image` and `alloc_tile_batch` add to the caller's declaration what this processor's own convert may do to the destination on the CPU. Each backend reports its need through a `dst_cpu_access` (`gl/threaded.rs`, `g2d.rs`, `cpu::convert_dst_access`), and `ImageProcessor::producer_access` combines them through `predicted_cpu_access`; the rules are in the `create_image` rustdoc. A write-only map is valid only for a pass that overwrites the whole buffer, so partial writes (views, a G2D `Rgb` letterbox border, a placement with no fill colour) and read-back passes (`I8` bias, BGRA swizzle) need `ReadWrite`. A GPU-rendered destination keeps the caller's declaration, so `None` stays compression-eligible. The backends check caller tensors up front, and when GL or G2D declines a convert whose CPU fallback is refused, the auto chain returns `Error::CpuFallbackDenied` with the GPU's reasons.
 
-`create_image_desc(&ImageDesc)` is the full-featured variant: without a compression or contiguous request it is exactly `create_image` (the negotiation above applies). With `Compression::{Any, Scheme(..)}` the allocation goes straight to the platform allocator — the layout decision belongs to gralloc, and the request's guards and fallback counting live in `Tensor::image_desc`. A compression request with auto memory promotes to the platform's zero-copy allocation first. A contiguous request (`ImageDesc::with_contiguous`) also skips the negotiation: it is a DMA-BUF from the Linux CMA heap at the same 64-byte pitch, or an error naming the heap, with no fallback to the system heap, a PBO or host memory.
+`create_image_desc(&ImageDesc)` is the full-featured variant: without a compression or contiguous request it is exactly `create_image` (the negotiation above applies). With `Compression::{Any, Scheme(..)}` the allocation goes straight to the platform allocator — the layout decision belongs to gralloc, and the request's guards and fallback counting live in `Tensor::image_desc`. A compression request with auto memory promotes to the platform's zero-copy allocation first. A contiguous request (`ImageDesc::with_contiguous`) also skips the negotiation: it is a DMA-BUF from the Linux CMA heap at the same row pitch, or an error naming the heap, with no fallback to the system heap, a PBO or host memory.
 
 ### Zero-copy telemetry
 
@@ -322,8 +332,9 @@ into the sampling rectangle beside the extent it already folded
 uses). The rebase runs on every driver rather than only Mali, so the path is
 exercised wherever an unaligned source runs; an aligned offset yields a zero
 shift. Two declines remain: an offset that is
-not a whole number of pixels (a 64-byte-padded pitch need not be a multiple of
-3) and a widened row that would run past the pitch (`rebase_fits_pitch`).
+not a whole number of pixels (an imported or caller-set pitch need not be a
+multiple of 3; a HAL-allocated one is) and a widened row that would run past
+the pitch (`rebase_fits_pitch`).
 
 `rejects_unaligned_import_offset` therefore guards only the imports the rebase
 could not move, and it is asked about the offset the import will actually
@@ -550,7 +561,7 @@ A `Grey` render target (`GL_RED`) keeps only the red channel of a draw, so a col
 | `Rgb`, `Rgba` | BT.601 full-range luma | `ConvertPlan::TwoPassGrey`: pass 1 renders the RGBA intermediate through the ordinary packed convert, whatever route the source takes; pass 2 (`LUMA_2D_*`) writes its luma 1:1 into the destination |
 | `Nv12`, `Nv16`, `Nv24` (single plane) | Y, limited range expanded to full | one pass through the NV programs with the chroma coefficients zeroed (`YuvToRgbCoeffs::luma_only`), always `ShaderR8`: the external sampler returns the driver's RGB, and on Vivante the sampler into an R8 target hangs the GPU |
 | `Yuyv` DMA-BUF (Linux) | as NV | the R8 view of the buffer through the `YUYV_LUMA_R8_*` programs, which read each pixel's Y byte with the packed-RGB sampling bodies; a refused import declines to the CPU |
-| `Yuyv` upload or IOSurface attach | as NV | the `GL_RG` YUYV program with the chroma coefficients zeroed |
+| `Yuyv` upload or IOSurface attach | as NV | the YUYV program with the chroma coefficients zeroed: the pair programs for an even-width upload, the `GL_RG` program for an odd-width upload or an IOSurface attach |
 | `Grey` | a copy | one pass |
 | multiplane `Nv12` | as NV | declines to the CPU: only the external sampler reads it |
 
@@ -652,8 +663,22 @@ and YUV→YUV encode with the destination's own resolved colorimetry:
 - Packed **YUYV/VYUY**: the **macOS** YUYV shader threads the same six
   colorimetry uniforms as the NV path (`yuv_to_rgb_coeffs`), so an untagged
   720p source resolves to BT.709 limited and matches the camera fixture (~0.997
-  on ANGLE). On **Linux** packed YUYV has no in-shader path and relies on the
-  Path A EGL hints, falling back to the colorimetry-correct CPU path otherwise.
+  on ANGLE). On **Linux** a single-plane YUYV DMA-BUF is imported as RGBA at half its
+  width, one texel per pixel pair (Y0, U, Y1, V), and the pair programs thread
+  the same six uniforms: `YUYV_PAIRS_2D_*` reads one pair per output pixel
+  with `NEAREST` sampling, and `YUYV_PAIRS_BILINEAR_2D_*`, for a draw that
+  rescales under bilinear interpolation, converts the four pixels around the
+  sample point, each with its own pair's chroma, and blends them in RGB with
+  every tap clamped to the crop. A convert that resamples a zero-copy YUYV
+  DMA-BUF into more destination pixels than its source region holds first
+  converts the region unscaled into a view at the origin of an RGBA DMA-BUF
+  staging image the processor keeps, then resamples that rectangle of the
+  staging image as an `Rgba` source. The staging image grows to the widest and
+  tallest region converted so far and is reused for every smaller one, so
+  regions of changing sizes share one allocation and one import. An even-width
+  upload takes the same programs.
+  An odd-width YUYV DMA-BUF, or one whose pair import the driver refuses, takes
+  Path A with the EGL hints.
 
 See the [Colorimetry](#colorimetry-1) section for the full design.
 
@@ -690,10 +715,11 @@ Alpha maps to `x / 255` for float destinations and stays the raw byte for intege
 
   `Hardware` interpolates chroma on its own grid, centred on the luma pixels each sample covers (JPEG siting). `Shader` and the CPU backend instead replicate each chroma sample across its luma pixels before blending. The two agree closely on natural content and part on chroma that changes every one or two samples.
 - **GL packed RGB sources** read through the R8 view take the same three samplings with their own programs (see *Linux packed RGB source → GPU*); the hardware-assisted one blends rows in the texture unit and columns in the shader.
+- **GL YUYV pairs** are sampled `NEAREST`. A draw that rescales under `Bilinear` takes the bilinear pair program, which converts the four pixels around the sample point and blends them in RGB, as NV `Shader` does; every other draw reads one pair per output pixel. A zero-copy YUYV DMA-BUF resampled into more pixels than its source region holds is converted unscaled into an RGBA staging image first, and the staging image is resampled through `LINEAR`.
 - **G2D** scales with a fixed hardware filter. Under `Nearest` it declines converts that resize, so GL or the CPU backend runs them.
 - **CPU** uses `fast_image_resize`: `Nearest`, or `Interpolation(Bilinear)` for `Bilinear`. Its kernel keeps two taps per axis at every scale, so it matches `INTER_LINEAR` and the GL paths on downscale as well as upscale (the adaptive `Convolution(Bilinear)` would anti-alias below 1×, as PIL does).
 
-**Source crops.** A crop's texture coordinates span its true edges, so a crop drawn 1:1 (a SAHI tile) samples exactly on its texels. What keeps a `LINEAR` kernel inside the crop is a clamp of each sample point to the crop's half-texel-inset rectangle (`render::sample_clamp_rect_within`, the `src_extent` uniform), not an inset of the coordinates. An inset changes the crop's scale: it shifts every sample of a 1:1 crop by up to half a texel and stretches a resized one. The NV programs clamp each tap to the crop in the same way.
+**Source crops.** A crop's texture coordinates span its true edges, so a crop drawn 1:1 (a SAHI tile) samples exactly on its texels. What keeps a `LINEAR` kernel inside the crop is a clamp of each sample point to the crop's half-texel-inset rectangle (`render::sample_clamp_rect_within`, the `src_extent` uniform), not an inset of the coordinates. An inset changes the crop's scale: it shifts every sample of a 1:1 crop by up to half a texel and stretches a resized one. A draw that does not rescale samples an RGB-family source `NEAREST`, so a 1:1 crop copies its texels on GPUs whose `LINEAR` weights blend a neighbour into a sample a fraction of a texel off centre. The NV programs clamp each tap to the crop in the same way.
 
 ### ANGLE constant gotchas
 
@@ -828,8 +854,8 @@ Single-pass converts share the same `bind_dst → render → readback` body for 
 texture's storage), `pbo` (a PBO read through `GL_PIXEL_UNPACK_BUFFER`, a
 copy the GPU makes), or `upload` (a CPU map uploaded with `TexImage2D`). The
 last two share one primitive, `Texture::upload` with an `UploadSource`, used
-by the packed arm of `draw_src_texture` (RGB, RGBA, Grey, and YUYV as an RG8
-texture for the YUYV program), the NV R8 combined-plane upload in
+by the packed arm of `draw_src_texture` (RGB, RGBA, Grey, and YUYV as an
+RGBA pair texture at an even width, or an RG8 texture at an odd one), the NV R8 combined-plane upload in
 `draw_nv_texture_2d`, and the float source feed. So a PBO or host source
 reaches the same shaders as an imported one on every plan: YUYV and NV12
 from a PBO are how a Jetson, which has no DMA-BUF import, converts camera
@@ -974,7 +1000,7 @@ jpeg/png ─► source ─► convert ─► (batch tile n) ─► invoke ─►
 
 - **Source.** The codec decodes an arbitrary-resolution JPEG/PNG into a
   pre-allocated source tensor whose buffer may be larger than needed, then sets
-  that tensor's `shape`, `row_stride` (GPU-aligned: 64 B embedded, 256 B Nvidia),
+  that tensor's `shape`, `row_stride` (GPU-aligned: 64 B embedded, 192 B for packed `Rgb`, 256 B Nvidia),
   and `PixelFormat` to match what was decoded (`Nv12`/`Nv16`/`Nv24`/`Grey`, or
   `Rgb` for PNG). A distinct (dims, stride, format) source legitimately mints a
   fresh source EGLImage.
@@ -1883,7 +1909,7 @@ re-encoding returns `NotSupported`.
 |---------|--------|-------|-------|
 | CPU (`cpu/convert.rs`) | BT.601 / BT.709 / BT.2020 | Full / Limited | Fully correct — YUV→RGB and the NV12/NV16 encoders pass the resolved matrix + range to the `yuv` crate; the YUYV encoder uses `YuyvEncodeCoeffs`, which is built from `rgb_to_yuv_coeffs` |
 | GL NV12/NV16/NV24 (Path B, Linux R8 + macOS) | BT.601 / BT.709 / BT.2020 | Full / Limited | Fully correct — YUV→RGB is computed **in the fragment shader** from six per-tensor colorimetry uniforms (`yuv_to_rgb_coeffs`); the combined semi-planar buffer is imported as one R8 `texelFetch` texture. Verified on Vivante GC7000UL, Mali-G310, and V3D. |
-| GL Path A / YUYV (driver `samplerExternalOES`) | driver-selected via EGL hints | Full / Limited (driver-honored) | The import sets `YUV_COLOR_SPACE_HINT` / `SAMPLE_RANGE_HINT` from the resolved colorimetry. Hint-honoring drivers (e.g. Tegra) are correct; on hint-ignoring drivers (Vivante) single-plane NV12 takes Path B, and packed YUYV/VYUY falls back to the colorimetry-correct CPU path. |
+| GL Path A / YUYV (driver `samplerExternalOES`) | driver-selected via EGL hints | Full / Limited (driver-honored) | The import sets `YUV_COLOR_SPACE_HINT` / `SAMPLE_RANGE_HINT` from the resolved colorimetry. Hint-honoring drivers (e.g. Tegra) are correct; on hint-ignoring drivers (Vivante) single-plane NV12 takes Path B. A single-plane even-width YUYV DMA-BUF takes the pair programs, which compute the matrix from the source's colorimetry. |
 | GL RGB→NV12 destination (`ThreePassNv12`) | BT.601 / BT.709 / BT.2020 | Full / Limited | RGB→YUV in the fragment shader from `rgb_to_yuv_coeffs` of the destination's effective colorimetry. |
 | G2D (`g2d.rs`) | BT.601 / BT.709 | — | **Limitation:** `g2d-sys` exposes only `set_bt601_colorspace()` / `set_bt709_colorspace()` (matrix only). Full-range and BT.2020 YUV cannot be expressed. G2D **declines** full-range or BT.2020 YUV conversions, and a YUV→YUV pair whose matrix or range differ, unless soft declines are off and the destination is untagged (see *Backend selection*); the dispatch falls through to GL or CPU. |
 
