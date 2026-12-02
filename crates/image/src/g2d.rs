@@ -1090,6 +1090,21 @@ mod g2d_tests {
         false
     }
 
+    /// Reports a declined conversion as a skip and panics on any other error.
+    #[cfg(target_os = "linux")]
+    fn skip_decline_or_panic(i: PixelFormat, o: PixelFormat, res: Result<()>) {
+        match res {
+            Ok(()) => {}
+            Err(e @ (Error::NotSupported(_) | Error::NotImplemented(_))) => {
+                crate::test_support::report_skip(&format!(
+                    "{}: {i} to {o} declined: {e:?}",
+                    crate::test_support::current_test()
+                ));
+            }
+            Err(e) => panic!("{i} to {o} failed: {e:?}"),
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_g2d_formats_no_resize() {
@@ -1109,13 +1124,7 @@ mod g2d_tests {
                 PixelFormat::Rgb,
                 PixelFormat::Grey,
             ] {
-                let res = test_g2d_format_no_resize_(i, o);
-                if let Err(e) = res {
-                    crate::test_support::report_skip(&format!(
-                        "{}: {i} to {o} failed: {e:?}",
-                        crate::test_support::current_test()
-                    ));
-                }
+                skip_decline_or_panic(i, o, test_g2d_format_no_resize_(i, o));
             }
         }
     }
@@ -1208,13 +1217,7 @@ mod g2d_tests {
                 PixelFormat::Rgb,
                 PixelFormat::Grey,
             ] {
-                let res = test_g2d_format_with_resize_(i, o);
-                if let Err(e) = res {
-                    crate::test_support::report_skip(&format!(
-                        "{}: {i} to {o} failed: {e:?}",
-                        crate::test_support::current_test()
-                    ));
-                }
+                skip_decline_or_panic(i, o, test_g2d_format_with_resize_(i, o));
             }
         }
     }
@@ -1238,13 +1241,7 @@ mod g2d_tests {
                 PixelFormat::Rgb,
                 PixelFormat::Grey,
             ] {
-                let res = test_g2d_format_with_resize_dst_crop(i, o);
-                if let Err(e) = res {
-                    crate::test_support::report_skip(&format!(
-                        "{}: {i} to {o} failed: {e:?}",
-                        crate::test_support::current_test()
-                    ));
-                }
+                skip_decline_or_panic(i, o, test_g2d_format_with_resize_dst_crop(i, o));
             }
         }
     }
@@ -1416,12 +1413,65 @@ mod g2d_tests {
         )?;
         cpu_converter.convert(&g2d_dst, &mut cpu_dst, None)?;
 
+        let name = format!("{g2d_in_fmt}_to_{g2d_out_fmt}_resized_dst_crop");
+        compare_images(&reference, &cpu_dst, 0.98, &name)?;
+
+        let mut whole = TensorDyn::image(
+            region.width,
+            region.height,
+            g2d_out_fmt,
+            DType::U8,
+            Some(TensorMemory::DmaBuf),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )?;
+        g2d_converter.convert(&src2_dyn, &mut whole, None)?;
+        let mut whole_rgb = TensorDyn::image(
+            region.width,
+            region.height,
+            PixelFormat::Rgb,
+            DType::U8,
+            None,
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )?;
+        cpu_converter.convert(&whole, &mut whole_rgb, None)?;
         compare_images(
-            &reference,
-            &cpu_dst,
-            0.98,
-            &format!("{g2d_in_fmt}_to_{g2d_out_fmt}_resized_dst_crop"),
-        )
+            &whole_rgb,
+            &cpu_dst.view(region)?,
+            0.999,
+            &format!("{name}_region"),
+        )?;
+        let surround = max_diff_outside(&reference, &cpu_dst, region);
+        if surround > 4 {
+            return Err(Error::Internal(format!(
+                "{name}: pixels outside the region differ by up to {surround}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The image's bytes without row padding.
+    fn packed_bytes(img: &TensorDyn) -> Vec<u8> {
+        let t = img.as_typed::<u8>().unwrap();
+        let mut out = vec![0u8; t.shape().iter().product::<usize>()];
+        t.copy_to_flat(&mut out).unwrap();
+        out
+    }
+
+    /// The largest channel difference between two RGB images outside `region`.
+    fn max_diff_outside(a: &TensorDyn, b: &TensorDyn, region: crate::Region) -> u8 {
+        let width = a.width().unwrap();
+        let (a, b) = (packed_bytes(a), packed_bytes(b));
+        let inside = |x: usize, y: usize| {
+            (region.x..region.x + region.width).contains(&x)
+                && (region.y..region.y + region.height).contains(&y)
+        };
+        a.chunks_exact(3)
+            .zip(b.chunks_exact(3))
+            .enumerate()
+            .filter(|(i, _)| !inside(i % width, i / width))
+            .flat_map(|(_, (p, q))| p.iter().zip(q).map(|(c, d)| c.abs_diff(*d)))
+            .max()
+            .unwrap_or(0)
     }
 
     fn compare_images(
@@ -1445,13 +1495,13 @@ mod g2d_tests {
             PixelFormat::Rgb => image::RgbImage::from_vec(
                 img1.width().unwrap() as u32,
                 img1.height().unwrap() as u32,
-                img1.as_typed::<u8>().unwrap().map().unwrap().to_vec(),
+                packed_bytes(img1),
             )
             .unwrap(),
             PixelFormat::Rgba => image::RgbaImage::from_vec(
                 img1.width().unwrap() as u32,
                 img1.height().unwrap() as u32,
-                img1.as_typed::<u8>().unwrap().map().unwrap().to_vec(),
+                packed_bytes(img1),
             )
             .unwrap()
             .convert(),
@@ -1463,13 +1513,13 @@ mod g2d_tests {
             PixelFormat::Rgb => image::RgbImage::from_vec(
                 img2.width().unwrap() as u32,
                 img2.height().unwrap() as u32,
-                img2.as_typed::<u8>().unwrap().map().unwrap().to_vec(),
+                packed_bytes(img2),
             )
             .unwrap(),
             PixelFormat::Rgba => image::RgbaImage::from_vec(
                 img2.width().unwrap() as u32,
                 img2.height().unwrap() as u32,
-                img2.as_typed::<u8>().unwrap().map().unwrap().to_vec(),
+                packed_bytes(img2),
             )
             .unwrap()
             .convert(),
