@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **V4L2 encoder sessions (`edgefirst-codec`).** Dropping or resetting an encoder frees its buffers before it closes the device. `msm_vidc` on the IQ-9075 kept every encoder session closed with buffers allocated, and refused new ones after 32.
 - **Two-plane tensors in Python calls that release the GIL (`edgefirst.image`, `edgefirst.codec`).** Within one package, `ImageProcessor.convert`, `convert_with_fence`, `convert_deferred`, `tile_into`, `tile_into_with_fence` and `VideoEncoder.encode` read a tensor whose chroma plane is a separate tensor as a one-plane image two thirds of its height. They now use it as it is, holding the GIL for the call.
 - **G2D blits past an odd-sized destination (`edgefirst-image`).** With libg2d-dpu, a chroma-subsampled G2D blit into an odd-height or odd-width destination `view()`, or into a letterbox placement with an odd width, no longer writes one row or column outside it; G2D declines it and the next backend converts it.
+- **G2D BGRA destinations (`edgefirst-image`).** G2D converts RGBA, YUYV, NV12 and BGRA sources into BGRA destinations. Every such conversion used to fail in G2D with `InvalidFormat("BGRA")` and fall back to the next backend.
 
 ## [0.41.0] - 2026-11-16
 
