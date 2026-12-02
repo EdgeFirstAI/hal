@@ -13051,7 +13051,8 @@ mod gl_tests {
             dst_mems.push(TensorMemory::DmaBuf);
         }
         let access = edgefirst_tensor::CpuAccess::ReadWrite;
-        let uploads_yuv = !gl.transfer_backend().is_zero_copy();
+        let uploads_yuv =
+            !(gl.transfer_backend().is_zero_copy() && gl.with_st(|st| st.is_vivante()));
         let mut cpu = CPUProcessor::new();
         let mut failures = Vec::new();
         let mut checked = 0;
@@ -13091,8 +13092,8 @@ mod gl_tests {
                         if declined {
                             if !matches!(result, Err(crate::Error::NotSupported(_))) {
                                 failures.push(format!(
-                                    "{case}: expected a NotSupported decline on a zero-copy \
-                                     platform, got {result:?}"
+                                    "{case}: expected a NotSupported decline on a Vivante \
+                                     zero-copy platform, got {result:?}"
                                 ));
                             }
                             checked += 1;
@@ -14081,6 +14082,7 @@ mod gl_tests {
                         let src = nv12_dst_test_source(w, h, fmt, mem, cm);
                         let takes_src = crate::opengl_headless::processor::GLProcessorST::check_src_format_supported(
                         backend,
+                        gl.is_vivante(),
                         src.as_u8().unwrap(),
                         fmt,
                     );
@@ -14231,6 +14233,7 @@ mod gl_tests {
                     let takes_src =
                     crate::opengl_headless::processor::GLProcessorST::check_src_format_supported(
                         backend,
+                        gl.is_vivante(),
                         src.as_u8().unwrap(),
                         fmt,
                     );
@@ -14410,8 +14413,13 @@ mod gl_tests {
             .with_encoding(edgefirst_tensor::ColorEncoding::Bt709)
             .with_range(edgefirst_tensor::ColorRange::Full);
         let worker = GLProcessorThreaded::new(None).unwrap();
-        let (transfer_backend, renders_nv12_dst) =
-            worker.with_st(|gl| (gl.gl_context.transfer_backend, gl.renders_nv12_dst()));
+        let (transfer_backend, renders_nv12_dst, vivante) = worker.with_st(|gl| {
+            (
+                gl.gl_context.transfer_backend,
+                gl.renders_nv12_dst(),
+                gl.is_vivante(),
+            )
+        });
         let gl_renders =
             memory == TensorMemory::DmaBuf && transfer_backend.is_zero_copy() && renders_nv12_dst;
         if !gl_renders {
@@ -14428,6 +14436,7 @@ mod gl_tests {
             let takes_src =
                 crate::opengl_headless::processor::GLProcessorST::check_src_format_supported(
                     transfer_backend,
+                    vivante,
                     src.as_u8().unwrap(),
                     fmt,
                 );
