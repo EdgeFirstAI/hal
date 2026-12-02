@@ -573,19 +573,6 @@
       "needs": ["g2d", "dma"]
     },
     {
-      "issue": 327,
-      "id": "g2d-resize-crop-similarity",
-      "kind": "probe",
-      "boards": ["imx8mp-evk", "imx95-evk"],
-      "command": ["bin/known_issue_g2d", "--exact", "known_issue_g2d_resize_crop_similarity", "--ignored", "--nocapture", "--test-threads=1"],
-      "env": {"off": {"HAL_TEST_SKIP_G2D": "0", "HAL_TEST_REQUIRE_G2D": "1"}, "on": {"HAL_TEST_SKIP_G2D": "1"}},
-      "bug": {"outcome": "fail", "output": "known-issue-bug: similarity-below-bound"},
-      "repeat": 1,
-      "timeout_s": 900,
-      "hang_risk": false,
-      "needs": ["g2d", "dma"]
-    },
-    {
       "issue": 328,
       "id": "mxc-jpeg-markers-in-appn",
       "kind": "probe",
