@@ -174,9 +174,16 @@ format-capi-modular:
 lint: lint-rust lint-tensor-dynamic lint-python lint-python-abi3-py38 lint-capi-modular lint-backend-scope lint-known-issues
 	@echo "✓ All linting complete"
 
+# Checks the known-issue tags against ISSUES.md, and lints the crates with the
+# `known-issues` feature, which no other target builds.
 .PHONY: lint-known-issues
 lint-known-issues:
 	@bash scripts/check-known-issues.sh --offline
+	@echo "Running clippy with the known-issues feature..."
+	@cargo clippy -p edgefirst-tensor -p edgefirst-codec -p edgefirst-image --all-targets \
+		--features edgefirst-tensor/known-issues,edgefirst-codec/known-issues,edgefirst-image/known-issues \
+		-- -D warnings
+	@echo "✓ Clippy passed with the known-issues feature"
 
 .PHONY: lint-rust
 lint-rust:

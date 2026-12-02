@@ -766,6 +766,40 @@ secret (read access to self-hosted runners) is set. Board prerequisites and
 how a new board is validated before it gets a label are on the Confluence
 page "Self-Hosted Runner Fleet Inventory".
 
+### Known-issue audit
+
+Every row of [`ISSUES.md`](https://github.com/EdgeFirstAI/hal/blob/main/ISSUES.md) has a probe that re-proves it on hardware. A probe runs twice: with the workaround on, where it must pass, and with the workaround off, where a board that still has the bug shows the failure the issue documents. Probes are `#[ignore]`d tests named `known_issue_*`, in each crate's `tests/known_issue_*.rs`, built only with the `known-issues` cargo feature. That feature also compiles the switches that turn a workaround off (`edgefirst_tensor::known_issue`) and the code each switch selects; without it the switches are constant `false` and that code is not built, so no shipped build can disable a workaround. With a workaround off the library deliberately takes a path known to fail on some hardware or software versions, and those paths are not covered by tests: the feature is for development and testing only.
+
+[`known-issues/probes.json`](https://github.com/EdgeFirstAI/hal/blob/main/known-issues/probes.json) lists the probes: the issue, the boards it applies to, the command, the environment for each mode, how the bug shows (`fail`, `crash`, `hang` or an output pattern), the timeout, and whether the `off` mode can wedge the board (`hang_risk`). A benchmark probe times the path a platform avoids against the one it prefers and reports a metric for each. `bug` may be a list when an issue documents more than one symptom, and a probe with `"workaround": false` documents a problem the code does not work around, so it runs once.
+
+```bash
+# Build the audit bundle, park each board's CI runner, run, fetch, restore.
+./scripts/known-issues-sweep.sh imx95-evk=<ssh-host> rpi5=<ssh-host>
+ISSUES="306 317" ./scripts/known-issues-sweep.sh imx95-evk=<ssh-host>
+
+# On a board, from a deployed bundle:
+./scripts/known-issues-audit.sh --board imx95-evk --list
+./scripts/known-issues-audit.sh --board imx95-evk --issue 306 --out /tmp/report
+
+# On the development host, from a checkout:
+cargo test --release -p edgefirst-image --features known-issues --no-run
+./scripts/known-issues-audit.sh --board linux-x86_64 --bin-dir target/release/deps
+```
+
+[`scripts/known-issues-sweep.sh`](https://github.com/EdgeFirstAI/hal/blob/main/scripts/known-issues-sweep.sh) takes `<board>=<ssh-host>` pairs, where `<board>` is a board name from the manifest. It takes the same per-host lock as `on-target-test.sh`, leaves a board alone when its CI runner is executing a job, stops the runner service for the run and starts it again afterwards, and writes `target/known-issues-audit/<board>/report.json` with one log per probe and mode. [`scripts/known-issues-audit.sh`](https://github.com/EdgeFirstAI/hal/blob/main/scripts/known-issues-audit.sh) is the board-side runner; it needs `python3` 3.8 or newer.
+
+| Verdict | Meaning |
+|---------|---------|
+| `reproduced` | `on` passed and `off` showed the documented failure |
+| `not-reproduced` | `on` and `off` both passed |
+| `workaround-ineffective` | `on` showed the documented failure |
+| `different-failure` | `off` failed, but not the way the issue documents |
+| `measured` | a benchmark produced a metric in both modes |
+| `error` | `on` failed, the probe ran no test, or its binary is missing |
+| `skipped` | hang risk without `ALLOW_HANG=1`, hardware the board lacks, or the probe's own skip; `reason` says which |
+
+Probes marked `hang_risk` are skipped unless `ALLOW_HANG=1` (`--allow-hang` on the board). The mark covers a probe whose `off` mode can wedge the GPU or makes a kernel driver fault. Run them one probe at a time (`IDS=<id>`), one board at a time, with someone able to power-cycle it. A GPU wedged in an uninterruptible wait survives `SIGKILL` and hangs every later GPU process until the board reboots. So when a hang-risk probe hangs, or any probe leaves a process that cannot be killed, the runner skips the board's remaining probes and writes `needs_reboot` into the report, and the sweep reports the board as `NEEDS-REBOOT` and leaves its CI runner service disabled. It does the same when an `ALLOW_HANG=1` run is interrupted or ends without a readable report. Reboot the board, check that it works, enable the service again (`systemctl enable --now <unit>`), then run the next probe. One `not-reproduced` is evidence, not a decision: a workaround is a removal candidate only when every board its issue lists reports it on current software.
+
 ### What a given board can actually exercise
 
 The script records each host's device nodes to

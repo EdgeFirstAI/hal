@@ -5,7 +5,8 @@
 #   changes    reads the changed paths, labels and dispatch inputs and selects the tiers
 #   quick      shared Quick tier (rust-quick.yml)
 #   notice     `make sbom`: NOTICE names every shipped component
-#   capi-lint  clippy and checks on the C-API crates, the tensor backends and the benchmarks
+#   capi-lint  clippy and checks on the C-API crates, the tensor backends, the benchmarks
+#              and the known-issues feature
 #   full       shared Full tier (rust-full.yml), including the boards
 #   hal-full   hal's own Full lanes (hal-full.yml)
 #   sonar      SonarCloud scan (sonar.yml)
@@ -150,7 +151,7 @@ jobs:
         run: make sbom
 
   # Lints the C-API crates, checks the libraries against both tensor backends,
-  # and type-checks the benchmarks workspace.
+  # type-checks the benchmarks workspace and lints the known-issues feature.
   capi-lint:
     name: C-API lint
     needs: changes
@@ -178,6 +179,8 @@ jobs:
         run: make check-backend-guards
       - name: The workspace-excluded benchmarks compile against the libraries
         run: make check-benchmarks
+      - name: The known-issue tags are consistent and the known-issues feature builds
+        run: make lint-known-issues
 
   full:
     needs: changes

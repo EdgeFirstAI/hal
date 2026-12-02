@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 # SPDX-License-Identifier: Apache-2.0
 #
-# Checks that the known-issue tags in the tracked files, the ISSUES.md index
-# and the issue tracker agree. Prints a PASS line for each check that holds and a
+# Checks that the known-issue tags in the tracked files, the ISSUES.md index,
+# the probe manifest and the issue tracker agree. Prints a PASS line for each check that holds and a
 # WARN line for each problem found, as a warning annotation under GitHub Actions.
 # Exits 0 whatever it finds.
 #
@@ -149,12 +149,26 @@ else
   pass "index: no duplicate rows"
 fi
 
+# 5. Every row has a probe in the manifest, and every probe's issue has a row.
+PROBES="known-issues/probes.json"
+if [[ -f "${PROBES}" ]]; then
+  grep -o '"issue": *[0-9][0-9]*' "${PROBES}" | grep -o '[0-9][0-9]*$' | sort -u > "${WORK}/probed" || true
+  drift=0
+  for n in $(comm -23 "${WORK}/indexed" "${WORK}/probed"); do
+    warn "${PROBES}" "" "probes: #${n} has a row in ${INDEX} but no probe in ${PROBES}"; drift=1
+  done
+  for n in $(comm -13 "${WORK}/indexed" "${WORK}/probed"); do
+    warn "${PROBES}" "" "probes: ${PROBES} has a probe for #${n}, which has no row in ${INDEX}"; drift=1
+  done
+  [[ ${drift} -eq 0 ]] && pass "probes: every row has a probe"
+fi
+
 if [[ ${OFFLINE} -eq 1 ]]; then
   echo "SKIP online checks (--offline)"
   finish
 fi
 
-# 5. Every referenced number is an open issue labelled known-issue.
+# 6. Every referenced number is an open issue labelled known-issue.
 if ! gh issue list --repo "${REPO}" --label known-issue --state all --limit 1000 \
     --json number,state --jq '.[] | "\(.number)\t\(.state)"' > "${WORK}/remote"; then
   warn "" "" "tracker: cannot list known-issue issues in ${REPO}"
@@ -177,7 +191,7 @@ for n in $(cat "${WORK}/referenced"); do
 done
 [[ ${bad} -eq 0 ]] && pass "tracker: every referenced issue is open and labelled known-issue"
 
-# 6. Every open known-issue has a row.
+# 7. Every open known-issue has a row.
 unlisted="$(awk -F'\t' '$2 == "OPEN" {print $1}' "${WORK}/remote" | sort -u | comm -23 - "${WORK}/indexed")"
 if [[ -n "${unlisted}" ]]; then
   for n in ${unlisted}; do warn "${INDEX}" "" "index: open known-issue #${n} has no row in ${INDEX}"; done

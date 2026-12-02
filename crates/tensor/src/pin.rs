@@ -135,8 +135,9 @@ static CPU_MAPPING_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Shared side of [`CPU_MAPPING_GUARD`], held across each `mmap`.
 #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
-pub(crate) fn cpu_mapping_shared() -> std::sync::RwLockReadGuard<'static, ()> {
-    CPU_MAPPING_GUARD.read().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn cpu_mapping_shared() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    (!crate::known_issue::workaround_part_off(308, "lock"))
+        .then(|| CPU_MAPPING_GUARD.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Runs `f` while no tensor CPU mapping can be created in this process.
@@ -147,7 +148,8 @@ pub(crate) fn cpu_mapping_shared() -> std::sync::RwLockReadGuard<'static, ()> {
 #[cfg(not(edgefirst_tensor_dynamic))]
 pub fn with_cpu_mappings_excluded<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(unix)]
-    let _guard = CPU_MAPPING_GUARD.write().unwrap_or_else(|e| e.into_inner());
+    let _guard = (!crate::known_issue::workaround_part_off(308, "lock"))
+        .then(|| CPU_MAPPING_GUARD.write().unwrap_or_else(|e| e.into_inner()));
     f()
 }
 
@@ -241,5 +243,22 @@ mod tests {
         assert!(text.contains("HostPin"), "{text}");
         assert!(text.contains("len: 7"), "{text}");
         assert!(text.contains("alignment: 64"), "{text}");
+    }
+
+    /// The exclusive side cannot be taken while a shared mapping guard lives.
+    #[test]
+    #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
+    fn a_shared_mapping_guard_holds_off_the_exclusive_side() {
+        let guard = cpu_mapping_shared();
+        assert!(guard.is_some());
+        assert!(CPU_MAPPING_GUARD.try_write().is_err());
+    }
+
+    /// The shared side cannot be taken while an exclusion's closure runs.
+    #[test]
+    #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
+    fn an_exclusion_holds_off_the_shared_side_while_its_closure_runs() {
+        let shared_taken = with_cpu_mappings_excluded(|| CPU_MAPPING_GUARD.try_read().is_ok());
+        assert!(!shared_taken);
     }
 }

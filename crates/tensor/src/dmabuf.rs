@@ -141,6 +141,21 @@ fn shared_drm_fd() -> Option<BorrowedFd<'static>> {
 #[derive(Debug)]
 pub(crate) struct DrmAttachment {
     gem_handle: u32,
+    /// The render-node fd the GEM handle belongs to, when it is not the
+    /// shared one.
+    #[cfg(feature = "known-issues")]
+    own_fd: Option<OwnedFd>,
+}
+
+/// Opens `/dev/dri/renderD128` read-write, close-on-exec.
+#[cfg(feature = "known-issues")]
+fn open_render_node() -> Option<OwnedFd> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .ok()
+        .map(OwnedFd::from)
 }
 
 impl DrmAttachment {
@@ -150,6 +165,19 @@ impl DrmAttachment {
     /// `imported` is true (the fd came from an external source) and at WARN
     /// otherwise.
     pub(crate) fn new(dma_buf_fd: &OwnedFd, imported: bool) -> Option<Self> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/300
+        #[cfg(feature = "known-issues")]
+        let own_fd = if crate::known_issue::workaround_part_off(300, "drm-fd") {
+            Some(open_render_node()?)
+        } else {
+            None
+        };
+        #[cfg(feature = "known-issues")]
+        let drm_fd = match &own_fd {
+            Some(fd) => std::os::fd::AsFd::as_fd(fd),
+            None => shared_drm_fd()?,
+        };
+        #[cfg(not(feature = "known-issues"))]
         let drm_fd = shared_drm_fd()?;
 
         let mut prime = DrmPrimeHandle {
@@ -174,12 +202,23 @@ impl DrmAttachment {
 
         Some(Self {
             gem_handle: prime.handle,
+            #[cfg(feature = "known-issues")]
+            own_fd,
         })
     }
 }
 
 impl Drop for DrmAttachment {
     fn drop(&mut self) {
+        #[cfg(feature = "known-issues")]
+        if let Some(own_fd) = &self.own_fd {
+            let close = DrmGemClose {
+                handle: self.gem_handle,
+                pad: 0,
+            };
+            unsafe { libc::ioctl(own_fd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE, &close) };
+            return;
+        }
         if let Some(drm_fd) = shared_drm_fd() {
             let close = DrmGemClose {
                 handle: self.gem_handle,

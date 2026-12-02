@@ -153,7 +153,8 @@ fn keep_g2d_library_loaded() {
 impl Drop for G2DProcessor {
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
     fn drop(&mut self) {
-        let _lifecycle = G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let _lifecycle = (!edgefirst_tensor::known_issue::workaround_part_off(325, "lock"))
+            .then(|| G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: `g2d` is dropped once, here, and not used afterwards.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.g2d) };
     }
@@ -168,8 +169,11 @@ impl G2DProcessor {
     pub fn new() -> Result<Self> {
         let g2d = {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/325
-            let _lifecycle = G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
-            keep_g2d_library_loaded();
+            let _lifecycle = (!edgefirst_tensor::known_issue::workaround_part_off(325, "lock"))
+                .then(|| G2D_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()));
+            if !edgefirst_tensor::known_issue::workaround_part_off(325, "pin") {
+                keep_g2d_library_loaded();
+            }
             G2D::new(G2D_LIBRARY)?
         };
         let mut processor = Self {
@@ -383,7 +387,7 @@ impl G2DProcessor {
         let (sx_dst, sy_dst) = chroma_subsample_shifts(dst_fmt);
         let pad_w = (sx_src | sx_dst) > 0;
         let pad_h = (sy_src | sy_dst) > 0;
-        if pad_w || pad_h {
+        if (pad_w || pad_h) && !edgefirst_tensor::known_issue::workaround_off(326) {
             let even = |v: i32| v + (v & 1);
             if pad_h && even(dst_surface.bottom) != dst_surface.bottom {
                 // The padded blit writes one extra destination row: allowed when

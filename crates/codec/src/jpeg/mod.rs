@@ -33,6 +33,10 @@ mod nvjpeg;
 #[cfg(all(target_os = "linux", feature = "nvjpeg"))]
 pub(crate) use nvjpeg::is_nvjpeg_available as nvjpeg_available;
 
+/// The name or path the nvJPEG library was loaded by, when one was accepted.
+#[cfg(all(target_os = "linux", feature = "nvjpeg", feature = "known-issues"))]
+pub(crate) use nvjpeg::library_name as nvjpeg_library;
+
 /// Runtime probe: `true` when a V4L2 JPEG decoder device is present (and not
 /// opted out via `EDGEFIRST_DISABLE_V4L2`). Opens and drops the device once.
 #[cfg(all(target_os = "linux", feature = "v4l2"))]

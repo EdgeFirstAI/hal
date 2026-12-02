@@ -1048,7 +1048,14 @@ fn import_and_map_array(
     const PAGE: usize = 4096;
     let tight = layout.tight_bytes();
     let start = usize::from(CUDA_IMPORT_SIZE_PADDED.load(std::sync::atomic::Ordering::Relaxed));
-    for multiple in [1usize, 2, 4].into_iter().skip(start) {
+    let rungs = 3;
+    #[cfg(feature = "known-issues")]
+    let rungs = if crate::known_issue::workaround_off(324) {
+        1
+    } else {
+        rungs
+    };
+    for multiple in [1usize, 2, 4].into_iter().skip(start).take(rungs) {
         let size = tight.max(PAGE).saturating_mul(multiple);
         // SAFETY: every field is an integer or a raw pointer, so all-zero is a
         // valid bit pattern; the named fields below are then set.

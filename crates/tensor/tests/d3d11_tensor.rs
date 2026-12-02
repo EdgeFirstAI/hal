@@ -528,6 +528,73 @@ fn cuda_map_covers_a_texture_whose_allocation_the_driver_padded() {
     assert_eq!(host, pattern);
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/324
+#[test]
+#[ignore = "known-issue probe"]
+#[cfg(feature = "known-issues")]
+fn known_issue_cuda_d3d11_padded_texture_import() {
+    use edgefirst_tensor::known_issue::probe;
+
+    const NAME: &str = "known_issue_cuda_d3d11_padded_texture_import";
+    let _ = env_logger::try_init();
+    if edgefirst_tensor::d3d11::device().is_ok_and(|d| d.is_warp()) {
+        probe::skip("the WARP adapter has no CUDA device");
+        return;
+    }
+    let required = std::env::var("HAL_TEST_REQUIRE_CUDA").as_deref() == Ok("1");
+    let cuda = edgefirst_tensor::is_cuda_available();
+    if !cuda_require::decide(cuda, required, NAME, "no CUDA runtime") {
+        probe::skip("no CUDA runtime");
+        return;
+    }
+
+    let mut rejected = Vec::new();
+    for (w, h) in [(256usize, 128usize), (640, 480), (1920, 1080)] {
+        let t = Tensor::<u8>::image(
+            w,
+            h,
+            PixelFormat::Rgba,
+            Some(TensorMemory::DmaBuf),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let pattern: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        {
+            let mut m = t.map().unwrap();
+            copy_rows(
+                m.as_mut_slice(),
+                &pattern,
+                w * 4,
+                t.row_stride().unwrap_or(w * 4),
+            );
+        }
+        let Some(cm) = t.cuda_map() else {
+            probe::metric(&format!("cuda_mapped_{w}x{h}"), 0.0);
+            rejected.push(format!("{w}x{h} ({} tight bytes)", w * h * 4));
+            continue;
+        };
+        probe::metric(&format!("cuda_mapped_{w}x{h}"), 1.0);
+        assert_eq!(cm.len(), w * h * 4);
+        let mut host = vec![0u8; cm.len()];
+        // SAFETY: `host` holds `cm.len()` writable bytes and `cm.device_ptr()` is
+        // the live CUDA buffer of exactly that size while `cm` lives.
+        assert!(unsafe {
+            edgefirst_tensor::memcpy_device_to_host(
+                host.as_mut_ptr().cast(),
+                cm.device_ptr(),
+                host.len(),
+            )
+        });
+        assert!(host == pattern, "{w}x{h}: the CUDA map reads other bytes");
+    }
+    if !rejected.is_empty() {
+        probe::bug(
+            "padded-texture-import-rejected",
+            &format!("no CUDA map for {}", rejected.join(", ")),
+        );
+    }
+}
+
 /// A CUDA map reads an NV12 texture as the combined plane, and `map_mut` writes both planes back.
 #[test]
 fn cuda_map_reads_the_nv12_combined_plane() {

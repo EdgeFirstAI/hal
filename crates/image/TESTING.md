@@ -33,6 +33,10 @@ crates/image/
 │   │                       # None/Write DMA-BUF images; runs where a probe
 │   │                       # allocation is served uncached, honours
 │   │                       # HAL_TEST_REQUIRE_{DMA,GL,G2D}
+│   ├── known_issue_*.rs    # Known-issue probes (gl_import, gl_perf, gl_context,
+│   │                       # g2d, cpu_resize): #[ignore]d, built only with the
+│   │                       # known-issues feature, run by
+│   │                       # scripts/known-issues-audit.sh
 │   └── data/               # crop_golden.{aarch64,x86_64}.json
 └── benches/
     ├── image_benchmark.rs       # Convert/resize/rotate throughput

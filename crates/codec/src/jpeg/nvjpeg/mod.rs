@@ -20,6 +20,8 @@ mod ffi;
 mod loader;
 
 pub use loader::is_nvjpeg_available;
+#[cfg(feature = "known-issues")]
+pub use loader::library_name;
 
 use crate::error::CodecError;
 use crate::jpeg::markers::JpegHeaders;

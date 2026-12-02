@@ -10,6 +10,7 @@
 # Usage:
 #   ./scripts/on-target-bundle.sh tests <arch> <out-dir>
 #   ./scripts/on-target-bundle.sh bench <arch> <out-dir>
+#   ./scripts/on-target-bundle.sh audit <arch> <out-dir>
 #
 # <arch> is aarch64 or x86_64. <out-dir> is replaced.
 #
@@ -30,13 +31,22 @@
 #   bin/                  the benchmark binaries
 #   scripts/              on-target-bench.sh
 #   testdata/, MANIFEST   as above
+# audit bundle:
+#   bin/                  the Rust test binaries of CRATES, built with the
+#                         known-issues feature
+#   known-issues/         probes.json
+#   scripts/              known-issues-audit.sh, known_issues_audit.py
+#   testdata/, MANIFEST   as above
 #
 # Env:
 #   CRATES        tests: cargo packages to test (default: every crate with tests)
+#                 audit: the packages with probes (default: edgefirst-tensor,
+#                 edgefirst-codec and edgefirst-image)
 #   CAPI_CRATES   tests: the -capi leaves to build (default: all of them)
 #   FEATURES      tests: cargo features for the test build, space- or comma-
 #                 separated; `<pkg>/<feature>` when more than one package is
-#                 selected (default: none)
+#                 selected (default: none). audit: defaults to the
+#                 known-issues feature of each package in CRATES
 #   GLIBC         glibc floor the binaries link against (default: 2.35, the
 #                 project floor; see README "Toolchain and Platform Floors")
 #   TESTDATA      1 to include testdata/ (default: 1). scripts/on-target-test.sh
@@ -53,12 +63,19 @@ cd "${ROOT}"
 
 MODE="${1:-}"; ARCH="${2:-}"; OUT="${3:-}"
 if [[ -z "${MODE}" || -z "${ARCH}" || -z "${OUT}" ]]; then
-  echo "usage: $0 <tests|bench> <aarch64|x86_64> <out-dir>" >&2
+  echo "usage: $0 <tests|bench|audit> <aarch64|x86_64> <out-dir>" >&2
   exit 2
 fi
-case "${MODE}" in tests|bench) ;; *) echo "unknown mode '${MODE}'" >&2; exit 2 ;; esac
+case "${MODE}" in tests|bench|audit) ;; *) echo "unknown mode '${MODE}'" >&2; exit 2 ;; esac
 case "${ARCH}" in aarch64|x86_64) ;; *) echo "unsupported arch '${ARCH}'" >&2; exit 2 ;; esac
 
+if [[ "${MODE}" == audit ]]; then
+  CRATES="${CRATES:-edgefirst-tensor edgefirst-codec edgefirst-image}"
+  if [[ -z "${FEATURES:-}" ]]; then
+    FEATURES=""
+    for c in ${CRATES}; do FEATURES+="${FEATURES:+,}${c}/known-issues"; done
+  fi
+fi
 CRATES="${CRATES:-edgefirst-tensor edgefirst-codec edgefirst-image edgefirst-decoder edgefirst-tracker edgefirst-kernels}"
 # Each -capi leaf is its own workspace, built by `--manifest-path`.
 CAPI_CRATES="${CAPI_CRATES:-tensor-capi image-capi codec-capi decoder-capi tracker-capi kernels-capi}"
@@ -266,6 +283,14 @@ if [[ "${MODE}" == tests ]]; then
   if [[ -n "${PYTHON_WHEELS}" ]]; then
     bundle_python "${PYTHON_WHEELS}"
   fi
+elif [[ "${MODE}" == audit ]]; then
+  build_tests
+  while IFS= read -r bin; do
+    [[ -n "${bin}" ]] && cp "${bin}" "${OUT}/bin/"
+  done < "${LOGS}/tests-${ARCH}.txt"
+  mkdir -p "${OUT}/known-issues"
+  cp known-issues/probes.json "${OUT}/known-issues/"
+  cp scripts/known-issues-audit.sh scripts/known_issues_audit.py "${OUT}/scripts/"
 else
   build_benches
   while IFS= read -r bin; do
@@ -281,6 +306,7 @@ fi
 
 {
   echo "commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
   echo "dirty=$([[ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]] && echo yes || echo no)"
   echo "mode=${MODE}"
   echo "arch=${ARCH}"

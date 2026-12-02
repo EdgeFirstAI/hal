@@ -77,6 +77,8 @@ mod iosurface_planes;
     not(edgefirst_tensor_dynamic)
 ))]
 mod iosurface;
+#[doc(hidden)]
+pub mod known_issue;
 pub mod lens;
 #[cfg(not(edgefirst_tensor_dynamic))]
 mod mem;

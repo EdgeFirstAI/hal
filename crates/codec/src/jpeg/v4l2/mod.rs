@@ -437,6 +437,16 @@ impl V4l2Context {
     fn await_source_change(&self) {
         let _ = events::wait(&self.device.dev, Some(SOURCE_CHANGE_TIMEOUT));
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/335
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_part_off(335, "cap") {
+            let until_empty = edgefirst_tensor::known_issue::workaround_part_off(335, "pending");
+            while let Ok(Some(ev)) = events::dequeue(&self.device.dev) {
+                if !until_empty && ev.pending() == 0 {
+                    break;
+                }
+            }
+            return;
+        }
         let _ = events::drain(&self.device.dev, MAX_EVENTS);
     }
 
@@ -1187,7 +1197,8 @@ fn copy_jpeg_stripped(out: &mut [u8], data: &[u8]) -> Option<usize> {
             return None;
         }
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/328
-        let keep = !matches!(marker, 0xE1..=0xED | 0xEF | 0xFE);
+        let keep = edgefirst_tensor::known_issue::workaround_off(328)
+            || !matches!(marker, 0xE1..=0xED | 0xEF | 0xFE);
         if keep {
             let seg = &data[i..i + 2 + len];
             out.get_mut(o..o + seg.len())?.copy_from_slice(seg);

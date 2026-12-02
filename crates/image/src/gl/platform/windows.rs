@@ -819,7 +819,7 @@ impl GlPlatform for AngleD3d11 {
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/323
     fn tex_binding_epoch(_display: &D3d11Display) -> Option<u64> {
         // The engine re-attaches the EGLImage on every use.
-        None
+        edgefirst_tensor::known_issue::workaround_off(323).then_some(0)
     }
 
     /// Every zero-copy float destination: planar F16 and F32, interleaved
@@ -1047,6 +1047,10 @@ impl GlPlatform for AngleD3d11 {
 
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/321
     fn begin_gpu_pass(display: &D3d11Display) {
+        #[cfg(feature = "known-issues")]
+        if edgefirst_tensor::known_issue::workaround_off(321) {
+            return;
+        }
         // When a different context issued the last commands, release this
         // one and make it current again.
         let ctx = display.context.as_ptr();

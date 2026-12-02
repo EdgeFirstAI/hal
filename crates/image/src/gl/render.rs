@@ -114,6 +114,8 @@ pub(super) fn plan_convert(
             src_fmt,
             PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24 | PixelFormat::Rgb
         )
+        && !(src_fmt == PixelFormat::Nv12
+            && edgefirst_tensor::known_issue::workaround_part_off(301, "planar"))
     {
         return ConvertPlan::TwoPassNvPlanar;
     }

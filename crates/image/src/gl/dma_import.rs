@@ -150,7 +150,10 @@ pub(super) fn resolve_source_plane0(
     let Some(bpp) = rebase_bpp(src_fmt) else {
         return (plane_offset, 0);
     };
-    if plane_offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN) {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+    if plane_offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN)
+        || edgefirst_tensor::known_issue::workaround_off(306)
+    {
         return (plane_offset, 0);
     }
     aligned_source_base(plane_offset, bpp, DMA_IMPORT_OFFSET_ALIGN)
@@ -167,6 +170,13 @@ pub(super) fn resolved_source_plane0_offset(src: &Tensor<u8>, src_fmt: PixelForm
         .effective_row_stride()
         .unwrap_or_else(|| tight_plane0_pitch(src_fmt, width, import_plane0_channels(src_fmt)));
     resolve_source_plane0(src_fmt, width, pitch, src.plane_offset().unwrap_or(0)).0
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/317
+/// Whether `src_fmt` is NV16 or NV24 importing as a two-plane YUV image.
+#[cfg(feature = "known-issues")]
+fn two_plane_nv16_nv24(src_fmt: PixelFormat) -> bool {
+    matches!(src_fmt, PixelFormat::Nv16 | PixelFormat::Nv24) && super::fourcc::maps_nv16_nv24()
 }
 
 /// `NotSupported` unless an R8 render target's row `pitch` is a multiple of 4.
@@ -305,9 +315,18 @@ impl DmaImportAttrs {
         let width = width + x_shift_px as usize;
 
         // NV12 carries a second plane of interleaved CbCr: ceil(H/2) rows of W bytes.
-        let plane1 = if src_fmt == PixelFormat::Nv12 {
-            let chroma_h = height.div_ceil(2);
-            let default_chroma_pitch = plane0_pitch;
+        // NV16 carries H rows of W bytes and NV24 H rows of 2W bytes.
+        let two_plane = src_fmt == PixelFormat::Nv12;
+        #[cfg(feature = "known-issues")]
+        let two_plane = two_plane || two_plane_nv16_nv24(src_fmt);
+        let plane1 = if two_plane {
+            let (chroma_h, default_chroma_pitch) = match src_fmt {
+                #[cfg(feature = "known-issues")]
+                PixelFormat::Nv16 => (height, plane0_pitch),
+                #[cfg(feature = "known-issues")]
+                PixelFormat::Nv24 => (height, plane0_pitch * 2),
+                _ => (height.div_ceil(2), plane0_pitch),
+            };
             let (plane1_fd, uv_offset) = if let Some(chroma_fd) = uv_fd {
                 // Multiplane: the UV plane is a separate DMA-BUF at the chroma
                 // tensor's plane offset, or 0.
