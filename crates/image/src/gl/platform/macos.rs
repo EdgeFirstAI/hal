@@ -78,6 +78,7 @@ impl ApplePlatform {
             return Ok(lib);
         }
         let lib = Self::load_egl_lib_inner()?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
         let leaked: &'static libloading::Library = Box::leak(Box::new(lib));
         Ok(EGL_LIB.get_or_init(|| leaked))
     }

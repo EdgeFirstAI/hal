@@ -558,6 +558,7 @@ fn run_gl_worker(
     mut recv: tokio::sync::mpsc::Receiver<GLProcessorMessage>,
     create_ctx_send: tokio::sync::oneshot::Sender<Result<super::platform::PlatformCaps, Error>>,
 ) {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/314
     // Linux: creation runs under the global lifecycle lock.
     #[cfg(target_os = "linux")]
     let init_result = {
@@ -608,9 +609,11 @@ fn run_gl_worker(
     let _gl_worker_slot = GlWorkerSlot;
     // Per-message serialization policy: `caps.serialize_gl`, overridden by
     // `EDGEFIRST_GL_SERIALIZE` (`full` or `lifecycle`).
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
     let serialize_per_msg = match env.serialize.as_deref() {
         Some("full") => true,
         Some("lifecycle") => {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/321
             #[cfg(target_os = "windows")]
             log::warn!(
                 "EDGEFIRST_GL_SERIALIZE=lifecycle drops the per-message lock the ANGLE/D3D11 context re-sync relies on; concurrent GL across processors is not supported on this backend"
@@ -633,6 +636,7 @@ fn run_gl_worker(
         }
     });
     while let Some(msg) = recv.blocking_recv() {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
         // Full policy: one processor's message at a time, process-wide.
         #[cfg(target_os = "linux")]
         let _guard = serialize_per_msg.then(|| {
@@ -640,6 +644,8 @@ fn run_gl_worker(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/315
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/320
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -656,9 +662,11 @@ fn run_gl_worker(
         }
 
         // Platform pre-message hook, under the lock taken above.
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/321
         gl_converter.begin_gpu_pass();
         handle_gl_message(msg, &mut gl_converter, &mut poisoned);
         // Fold in a panic from a re-entrant inline PBO op.
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
         poisoned |= GL_WORKER_POISON.with(|p| p.replace(false));
         // Full policy: no GL work is left pending once the lock is released or
         // the message is answered, including after a panic in this message. A
@@ -679,6 +687,7 @@ fn run_gl_worker(
         gl_converter.end_gpu_pass_if_synced();
         send_held_replies();
     }
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/314
     // Drop under the mutex on Linux and Windows.
     #[cfg(target_os = "linux")]
     let _guard = super::context::GL_MUTEX
@@ -1161,6 +1170,7 @@ impl GLProcessorThreaded {
             Ok(Ok(caps)) => caps,
         };
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
         let cpu_latency = super::cpu_latency::enabled(caps.cpu_latency_qos);
         log::debug!(
             "GL CPU wake-latency request: {}",
@@ -1176,6 +1186,7 @@ impl GLProcessorThreaded {
         })
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
     /// The CPU wake-latency request for one GPU-bound message, when enabled.
     fn hold_cpu_latency(&self) -> Option<super::cpu_latency::CpuLatencyHold> {
         self.cpu_latency.then(super::cpu_latency::hold).flatten()

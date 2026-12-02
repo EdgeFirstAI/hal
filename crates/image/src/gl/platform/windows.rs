@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/321
 /// The EGL context that issued the most recent GL commands on the shared
 /// display (see [`GlPlatform::begin_gpu_pass`]).
 static LAST_ACTIVE_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -96,6 +97,7 @@ impl WindowsPlatform {
             return Ok(lib);
         }
         let lib = Self::load_egl_lib_inner()?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
         let leaked: &'static libloading::Library = Box::leak(Box::new(lib));
         Ok(EGL_LIB.get_or_init(|| leaked))
     }
@@ -814,6 +816,7 @@ impl GlPlatform for AngleD3d11 {
     type Import = D3d11EglImage;
     type ImportHandle = egl::Image;
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/323
     fn tex_binding_epoch(_display: &D3d11Display) -> Option<u64> {
         // The engine re-attaches the EGLImage on every use.
         None
@@ -1042,6 +1045,7 @@ impl GlPlatform for AngleD3d11 {
         Ok(())
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/321
     fn begin_gpu_pass(display: &D3d11Display) {
         // When a different context issued the last commands, release this
         // one and make it current again.
@@ -1226,6 +1230,7 @@ mod tests {
         );
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/321
     /// Destroying a context clears the last-active context another processor recorded.
     #[test]
     fn destroying_a_context_forgets_another_processors_last_active_context() {

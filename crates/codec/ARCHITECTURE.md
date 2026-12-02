@@ -88,6 +88,7 @@ reconfigures the destination to `Rgb` itself.
 
 ### nvJPEG Backend Module Map (`jpeg/nvjpeg/`, Linux + `nvjpeg` feature)
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/318 -->
 | Module        | Purpose                                                |
 |---------------|--------------------------------------------------------|
 | `mod.rs`      | `NvJpegProbe` lifecycle, persistent `NvJpegContext` (handle/state/stream), `try_decode()` tri-state, decode-into-PBO-device-pointer (RGB), circuit breaker |
@@ -598,12 +599,14 @@ to the CPU decoder. There is no cheap MMAP alternative: `S_FMT` returns
 - **rebuild** — first frame, OUTPUT overflow, or recovery: full teardown and
   setup of both queues.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/335 -->
 Per-image lifecycle: stage the JPEG into the OUTPUT buffer (see metadata
 stripping below) → bounded `DQEVENT` drain after `SOURCE_CHANGE` (an unbounded
 drain hangs — capped at `MAX_EVENTS`) → `G_FMT(CAPTURE)` for the driver-chosen
 format and MCU-rounded dimensions → queue the CAPTURE dmabuf → poll/`DQBUF` →
 copy out if needed (cropped to the logical image) → recycle the OUTPUT buffer.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/328 -->
 ### JPEG staging strips metadata segments
 
 The i.MX `mxc-jpeg` bitstream parser does not skip APPn payloads by their
@@ -655,6 +658,9 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 
 `video::VideoEncoder` is a thin front over an internal `EncoderBackend` trait, with a V4L2 backend on Linux, a Media Foundation backend on Windows (see [Media Foundation backend](#media-foundation-backend-windows)) and a VideoToolbox backend on macOS and iOS (see [VideoToolbox backend](#videotoolbox-backend-macos-and-ios)). The Linux backend (`video/v4l2/encoder.rs`) drives a V4L2 stateful encoder (`dev-encoder.rst`) through `edgefirst-v4l2`.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/329 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/331 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/333 -->
 - **Discovery is by capability.** Any streaming M2M node whose CAPTURE queue
   lists H.264 and whose OUTPUT queue lists the input format qualifies. Names are
   never used: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs name empty.
@@ -723,6 +729,7 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 
 `video::VideoDecoder` fronts an internal `DecoderBackend` trait in the same way. The V4L2 backend (`video/v4l2/decoder.rs`) drives a stateful decoder (`dev-decoder.rst`).
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/334 -->
 - **Resolution changes.** The driver reports `V4L2_EVENT_SOURCE_CHANGE` and flags the last CAPTURE buffer of the old format with `V4L2_BUF_FLAG_LAST`. Drivers deliver the two in either order, or in the same wake-up (`msm_vidc` on the IQ-9075), so the backend reads pending events before it dequeues pictures and again when it dequeues the last buffer. A change that arrives after the last buffer is applied at once. Only then is the CAPTURE queue freed and set up for the new format.
 - **Held frames.** A frame of the old format keeps its buffer. A provided buffer that a held frame still shows is left out of the new queue until that frame drops.
 
@@ -734,6 +741,7 @@ MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the sta
 
 `video/mf/` implements `EncoderBackend` and `DecoderBackend`, the traits the V4L2 backend implements, with the Media Foundation H.264 transforms.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/322 -->
 - **Loading.** `mfplat.dll` is opened from System32 at run time and its six
   flat functions resolved, so the crate has no load-time Media Foundation
   import (checked with `dumpbin /imports`). Windows N without the Media Feature
@@ -786,9 +794,9 @@ MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the sta
   when the visible size, stride or colorimetry differs. If the caller holds
   no frame and a drain releases more pictures than the pool has free, an
   allocated pool grows by one rather than fail on every call.
-- **Provided pools** must be NV12 images of the visible size: a D3D11 texture
+- **Provided pools** must be NV12 images of the visible size. A D3D11 texture
   cannot be described as a smaller image, so the pool cannot follow a size
-  change.
+  change; the VideoToolbox backend refuses a size change the same way.
 
 ## VideoToolbox backend (macOS and iOS)
 
@@ -816,6 +824,8 @@ dependency, so one binary runs on Jetson (nvJPEG), i.MX (V4L2), and a laptop
 
 ### Discovery (dlopen, capability-based)
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/345 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/318 -->
 `loader.rs` opens `libnvjpeg.so.12`, trying explicit CUDA install paths first
 (the soname is not on JetPack's default loader path) and **requiring** the
 `nvjpeg*` symbols to resolve — this rejects the libjpeg-turbo *decoy*
@@ -854,6 +864,7 @@ packed RGB write is bounds-checked against the mapping length explicitly —
 NV12-sized buffer too small for 3 B/px RGB falls back to V4L2/CPU rather than
 erroring.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/345 -->
 ### Orin: GPU_HYBRID, not the NVJPG ASIC
 
 On Orin the dedicated-hardware backend (`NVJPEG_BACKEND_HARDWARE`) is

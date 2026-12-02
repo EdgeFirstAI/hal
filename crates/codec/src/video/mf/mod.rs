@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/322
 //! H.264 through the Windows Media Foundation transforms (MFTs).
 //!
 //! The encoder prefers a hardware MFT (NVENC, Quick Sync, AMF) and falls back

@@ -146,13 +146,15 @@ Backend selection:
 
 Memory and transfer:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
 - `EDGEFIRST_TENSOR_FORCE_MEM` — Set to `1` to force heap memory (disables DMA/SHM).
 - `EDGEFIRST_FORCE_TRANSFER` — Force the GPU transfer method: `dmabuf`, `pbo`, or `sync`.
-- `EDGEFIRST_EGL_CACHE_CAPACITY` — Per-cache EGLImage capacity (default 64).
-- `EDGEFIRST_OPENGL_RENDERSURFACE` — Set to `1` to use renderbuffer-backed EGLImages for DMA destinations. Required on i.MX 95 / Mali-G310 with Neutron NPU DMA-BUF destinations. Defaults to `0` (texture path).
+- `EDGEFIRST_EGL_CACHE_CAPACITY` — Per-cache EGLImage capacity (default 16).
+- `EDGEFIRST_OPENGL_RENDERSURFACE` — Set to `1` to use renderbuffer-backed EGLImages for DMA destinations. Needed for zero-copy rendering into i.MX 95 / Mali-G310 Neutron NPU DMA-BUF destinations; without it a refused texture attachment falls back to a mapped-texture readback. Defaults to `0` (texture path).
 
 Conversion behaviour:
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
 - `EDGEFIRST_INTERPOLATION` — `bilinear` (default) or `nearest`: how `convert()` resamples when it resizes, overriding `ImageProcessorConfig::interpolation` and every per-convert `ConvertOptions::interpolation`. Read when the processor is created. See [ARCHITECTURE.md § Resampling and source crops](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/ARCHITECTURE.md#resampling-and-source-crops).
 - `EDGEFIRST_NV_CONVERT_PATH` — `auto` (default), `sampler`, or `shader`. Pins the NV12 GPU conversion path for A/B measurement. Vivante refuses `sampler` and uses the shader. On Vivante the GL backend declines a multiplane NV12 or NV16 source (separate luma and chroma planes), whatever this is set to; the conversion falls through to the next backend.
 - `EDGEFIRST_GL_SERIALIZE` — `full` or `lifecycle`. Overrides the per-driver GL serialization policy.

@@ -422,6 +422,7 @@ MUST update the affected documents to stay in sync with the implementation.
 | Document | Scope |
 |----------|-------|
 | [`ARCHITECTURE.md`](../ARCHITECTURE.md) | **Cross-crate** architecture: shared design patterns, platform support matrix (Linux / macOS / iOS / Android), performance-tracing infrastructure, DMA-BUF + AHardwareBuffer identity, tensor caching, source organization |
+| [`ISSUES.md`](../ISSUES.md) | Known driver, OS, library and hardware bugs and slow paths the HAL works around: one `known-issue` GitHub issue each, with the files that carry its tag |
 | [`crates/tensor/ARCHITECTURE.md`](../crates/tensor/ARCHITECTURE.md) | Backend dispatch (`Tensor<T>` → DMA-BUF/IOSurface/AHardwareBuffer/SHM/Mem/PBO), multi-plane DMA-BUF, `BufferIdentity` cache key + Android getId interning, CPU access declaration (`CpuAccess`), tile-compression metadata |
 | [`crates/codec/ARCHITECTURE.md`](../crates/codec/ARCHITECTURE.md) | Image decode pipeline, strided output strategy, `ImageLoad` trait, multi-dtype support, allocation profiling |
 | [`crates/image/ARCHITECTURE.md`](../crates/image/ARCHITECTURE.md) | GL/G2D/CPU backend chain, `GlPlatform` porting seam (Linux / macOS-ANGLE / Android), EGL image cache, zero-copy telemetry counters, `GL_MUTEX`, Vivante workarounds, shutdown safety |

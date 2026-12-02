@@ -512,6 +512,7 @@ impl V4l2Decoder {
             }
             Err(e) => return Err(e),
         };
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/332
         self.check_grant(capture.slots.len(), want, min)?;
         // The buffers no frame of an earlier pool still shows.
         let free: Vec<u32> = (0..capture.slots.len() as u32)
@@ -576,6 +577,7 @@ impl V4l2Decoder {
         Ok(())
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/332
     /// Refuses a capture queue of fewer buffers than the pool needs.
     fn check_grant(&self, granted: usize, want: usize, min: usize) -> Result<()> {
         if granted >= want {
@@ -772,6 +774,7 @@ impl V4l2Decoder {
             if ready.output {
                 self.reclaim_bitstream()?;
             }
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
             if ready.event {
                 self.handle_events()?;
             }
@@ -842,6 +845,7 @@ impl V4l2Decoder {
                     if stream.capture.is_none() {
                         self.setup_capture()?;
                     } else if stream.ended {
+                        // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
                         // The old format's pictures are all dequeued.
                         stream.changing = true;
                         self.after_last()?;
@@ -894,6 +898,7 @@ impl V4l2Decoder {
             }
             if last {
                 log::debug!("{}: last buffer {} ({used} bytes)", self.path, done.index);
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
                 // Takes a source change reported with the last buffer.
                 self.handle_events()?;
                 return self.after_last();
@@ -1198,6 +1203,7 @@ impl V4l2Decoder {
         if ready.output {
             self.reclaim_bitstream()?;
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/334
         if ready.event {
             self.handle_events()?;
         }

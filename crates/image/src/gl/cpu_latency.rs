@@ -12,6 +12,7 @@ const HELD_US: i32 = 0;
 const RELEASED_US: i32 = 2_000_000_000;
 /// Environment override: `on` or `off`.
 const ENV: &str = "EDGEFIRST_GL_CPU_LATENCY";
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/341
 /// Path of the kernel's CPU latency request device.
 #[cfg(target_os = "linux")]
 const PATH: &str = "/dev/cpu_dma_latency";

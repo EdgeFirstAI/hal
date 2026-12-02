@@ -32,6 +32,7 @@ static EGL_LIB: OnceLock<&'static libloading::Library> = OnceLock::new();
 /// unset selects the per-driver default.
 pub(super) static GL_MUTEX: Mutex<()> = Mutex::new(());
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/314
 /// Lock serializing EGLImage create/destroy across processors. Separate
 /// from `GL_MUTEX`.
 static EGL_IMAGE_MUTEX: Mutex<()> = Mutex::new(());
@@ -67,6 +68,7 @@ enum SharedDisplayResources {
 unsafe impl Send for SharedEglDisplay {}
 unsafe impl Sync for SharedEglDisplay {}
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/300
 static SHARED_DISPLAY: OnceLock<Result<SharedEglDisplay, String>> = OnceLock::new();
 
 /// Opens one kind of EGL display.
@@ -113,6 +115,7 @@ fn init_shared_display(
             continue;
         }
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/309
         // Skip the PlatformDevice display on Qualcomm Adreno.
         if kind == EglDisplayKind::PlatformDevice {
             let is_qualcomm = egl
@@ -185,6 +188,7 @@ pub(super) fn get_egl_lib() -> Result<&'static libloading::Library, crate::Error
     } else {
         let egl = unsafe { libloading::Library::new("libEGL.so.1")? };
         // Leak the library.
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
         let egl: &'static libloading::Library = Box::leak(Box::new(egl));
         Ok(EGL_LIB.get_or_init(|| egl))
     }
@@ -192,6 +196,7 @@ pub(super) fn get_egl_lib() -> Result<&'static libloading::Library, crate::Error
 
 pub(super) use super::Egl;
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/300
 /// Probe for available EGL displays supporting headless OpenGL ES 3.0.
 ///
 /// When a shared display exists, returns only that display's kind.
@@ -260,6 +265,7 @@ pub(super) struct GlContext {
     /// Whether the display exports native sync-fence fds
     /// (`EGL_ANDROID_native_fence_sync` with `EGL_KHR_fence_sync`).
     pub(super) native_fence: bool,
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
     /// Wrapped in `ManuallyDrop` and never dropped.
     pub(super) egl: ManuallyDrop<Rc<Egl>>,
 }
@@ -292,6 +298,7 @@ impl GlContext {
             .map_err(|e| Error::OpenGl(e.clone()))?;
 
         // If caller requested a specific kind, verify it matches
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/300
         if let Some(requested) = kind {
             if requested != shared.kind {
                 return Err(Error::OpenGl(format!(
@@ -569,11 +576,13 @@ impl Drop for GlContext {
             std::panic::set_hook(Box::new(|_| {}));
             prev
         });
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = self.egl.make_current(self.display, None, None, None);
 
             let _ = self.egl.destroy_context(self.display, self.ctx);
 
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/316
             // The process-global EGL display is not terminated.
         }));
         if let Some(prev_hook) = prev_hook {

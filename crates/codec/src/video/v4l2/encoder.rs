@@ -468,6 +468,7 @@ impl V4l2Encoder {
         }
         dev.set_format(&mut cap).map_err(device_error)?;
         if self.is_h264() {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
             self.confirm_coding_controls()?;
         }
 
@@ -586,6 +587,7 @@ impl V4l2Encoder {
         }
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
     /// Sets the profile and level again where setting the CAPTURE format
     /// changed the value the device reports.
     fn confirm_coding_controls(&self) -> Result<()> {
@@ -756,6 +758,7 @@ impl V4l2Encoder {
             Ok(count) => count,
             Err(e) => {
                 drop(capture_maps);
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/333
                 release(&mut m2m);
                 return Err(e);
             }
@@ -789,6 +792,7 @@ impl V4l2Encoder {
         }
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/333
     /// Stops streaming and frees the buffers; the next frame starts again.
     fn reset(&mut self) {
         if let Some(Stream {
@@ -1244,6 +1248,7 @@ impl V4l2Encoder {
         if au.parameter_sets {
             self.parameter_sets = h264::parameter_sets(&data);
         } else if au.idr && self.config.repeat_headers && !self.parameter_sets.is_empty() {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/331
             // Prepend the parameter sets to an IDR that came without them.
             let mut with_headers = self.parameter_sets.clone();
             with_headers.extend_from_slice(&data);
@@ -1349,6 +1354,7 @@ impl EncoderBackend for V4l2Encoder {
                 }
             }
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/329
         // The next frame sets up a new stream, which opens with an IDR and its
         // parameter sets.
         self.reset();
@@ -1394,6 +1400,7 @@ fn encoder_cmd(dev: &edgefirst_v4l2::device::Device, cmd: u32) -> Result<()> {
         })
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/333
 /// Stops both queues and frees their buffers (`VIDIOC_REQBUFS(0)`).
 fn release(m2m: &mut M2m) {
     if let Err(e) = m2m.capture_mut().free() {

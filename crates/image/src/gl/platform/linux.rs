@@ -40,6 +40,7 @@ impl Drop for EglImage {
             // Display-level EGL op, under the image lifecycle lock.
             let _image_guard = super::super::context::image_lifecycle_guard();
             // Destroy the image with tensor CPU mappings excluded.
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
             let e = edgefirst_tensor::pin::with_cpu_mappings_excluded(|| {
                 GlContext::egl_destroy_image_with_fallback(&self.egl, self.display, self.egl_image)
             });

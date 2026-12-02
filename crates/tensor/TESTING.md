@@ -212,6 +212,7 @@ cargo test -p edgefirst-tensor cuda
 
 ### Windows D3D11 CUDA interop tests
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/324 -->
 `crates/tensor/tests/d3d11_tensor.rs` (Windows-only, static backend)
 has three tests exercising CUDA's external-memory import of a D3D11 texture
 tensor (`cuda_map_matches_the_cpu_map_and_map_mut_writes_back`,

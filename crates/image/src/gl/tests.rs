@@ -317,6 +317,7 @@ mod gl_tests {
         crate::test_support::is_gpu_buffer_available()
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/307
     /// Returns true on an i.MX 95 board with a Mali GPU, detected by `/dev/neutron0`.
     #[cfg(target_os = "linux")]
     fn is_neutron_available() -> bool {
@@ -506,6 +507,7 @@ mod gl_tests {
         Ok(())
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
     /// Releasing EGLImages leaves the anonymous mappings other threads hold in place.
     #[test]
     #[cfg(target_os = "linux")]
@@ -3962,6 +3964,7 @@ mod gl_tests {
         }
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
     /// On Vivante, asserts that `result` is the GL backend's decline of a multiplane NV source
     /// and returns `true`; elsewhere returns `false`.
     #[cfg(target_os = "linux")]
@@ -6619,6 +6622,7 @@ mod gl_tests {
     // ── float_render_support unit tests ─────────────────────────────────────
     // These are pure-logic tests; no GPU is required.
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/339
     #[test]
     fn vivante_disables_gl_float() {
         use super::super::processor::float_render_support;
@@ -7389,7 +7393,7 @@ mod gl_tests {
 
         if !proc.supported_render_dtypes().f16 {
             crate::test_support::report_skip(&format!(
-                "{} - F16 render not supported (Vivante?)",
+                "{} - F16 render not supported on this driver",
                 function!()
             ));
             return;
@@ -8311,6 +8315,7 @@ mod gl_tests {
                 assert_eq!(
                     p,
                     NvConvertPath::ShaderR8,
+                    // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
                     "Vivante must refuse a forced sampler and use ShaderR8"
                 );
             } else {
@@ -8454,6 +8459,7 @@ mod gl_tests {
             assert_eq!(
                 gl.last_nv_convert_path,
                 NvConvertPath::ShaderR8,
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
                 "NV12→PlanarRgb must use the ShaderR8 two-pass, not the driver sampler"
             );
 
@@ -15104,6 +15110,7 @@ mod gl_tests {
         let r = gl.convert(&src, &mut dst, None);
         assert!(matches!(r, Err(crate::Error::NotSupported(_))), "{r:?}");
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/304
         if gl.nv12_dst_policy().unwrap().packed_yuv_src_broken {
             let src =
                 nv12_dst_test_source(1280, 720, PixelFormat::Yuyv, TensorMemory::DmaBuf, None);

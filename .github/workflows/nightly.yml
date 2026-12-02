@@ -22,18 +22,34 @@ concurrency:
 
 jobs:
   changed:
-    uses: EdgeFirstAI/.github/.github/workflows/nightly-gate.yml@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+    uses: EdgeFirstAI/.github/.github/workflows/nightly-gate.yml@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
     with:
       force: ${{ inputs.force || false }}
 
   # Runs every night.
+  known-issues:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          lfs: false
+      - name: Warn when tags, ISSUES.md and issue states disagree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-known-issues.sh
+
+  # Runs every night.
   advisories:
-    uses: EdgeFirstAI/.github/.github/workflows/advisories.yml@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+    uses: EdgeFirstAI/.github/.github/workflows/advisories.yml@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
 
   nightly:
     needs: changed
     if: needs.changed.outputs.run == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
     with:
       lanes: all
       nightly: true
@@ -44,7 +60,7 @@ jobs:
         --exclude edgefirst-python-image --exclude edgefirst-python-decoder
         --exclude edgefirst-python-tracker --exclude edgefirst-python-kernels --exclude edgefirst-python-common
       # One job per board identity.
-      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano
+      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano,iq9075-evk
       archive-glibc: "2.35"
       lfs: true
       python: false
@@ -58,11 +74,14 @@ jobs:
       runner-class-linux-arm: larger
       pre-command: bash .github/scripts/ci-setup.sh
       board-pre-command: BOARD=1 SKIP_PACKAGES=1 SKIP_TESTDATA=1 bash .github/scripts/ci-setup.sh
+      # One test at a time in each board binary.
+      board-binary-args: --test-threads=1
       # One process per binary: the image and tensor lib binaries filtered to
       # the hardware tests, and the whole-binary GPU/DMA integration binaries.
       board-binaries: |
         edgefirst_image=g2d,opengl
         edgefirst_tensor=dma
+        nvjpeg_decode
         dst_view_stride
         offset_nv_source_upload
         offset_source_view_alignment

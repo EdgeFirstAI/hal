@@ -1,3 +1,4 @@
+# known-issue: https://github.com/EdgeFirstAI/hal/issues/336
 """Shipped Mach-O images must have an 8-byte-aligned LINKEDIT string pool.
 
 The cases run the checker on synthesised Mach-O headers, and on real build output when

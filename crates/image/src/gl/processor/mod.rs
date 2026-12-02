@@ -96,6 +96,7 @@ fn nv_path_for(
     render_fmt: PixelFormat,
     vivante: bool,
 ) -> NvConvertPath {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/348
     if pref != NvPathPref::ForceSampler {
         return NvConvertPath::ShaderR8;
     }
@@ -106,6 +107,7 @@ fn nv_path_for(
         );
         return NvConvertPath::ShaderR8;
     }
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
     if vivante {
         log::warn!(
             "EDGEFIRST_NV_CONVERT_PATH=sampler refused for {src_fmt:?} on Vivante \
@@ -123,6 +125,7 @@ fn nv_path_for(
     NvConvertPath::ExternalSampler
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/301
 /// Whether the GL backend declines a `fmt` source with separate planes
 /// (`multiplane`) on a Vivante GPU (`vivante`): multiplane NV12 and NV16.
 fn declines_sampler_only_nv(vivante: bool, fmt: PixelFormat, multiplane: bool) -> bool {
@@ -1087,8 +1090,8 @@ fn warn_slow_path_once(call_site: &str, failing_setup: &str, err: &crate::Error)
         log::warn!(
             "{call_site}: GL DMA-BUF fast path unavailable, falling back to CPU \
              readback (10–20× slower). Cause: {failing_setup} returned {err:?}. \
-             On Mali Valhall (i.MX 95) this is usually because the destination \
-             tensor's row pitch is not 64-byte aligned — see \
+             Mali Valhall (i.MX 95) and Vivante refuse a destination whose \
+             row pitch is not 64-byte aligned; see \
              `ImageProcessor::create_image` for automatic alignment. \
              Subsequent fallbacks will be logged at debug level."
         );
@@ -1316,7 +1319,7 @@ impl ImageProcessorTrait for GLProcessorST {
 }
 
 /// Whether `EDGEFIRST_ALLOW_SOFTWARE_GL=1` is set, opting in to running the GL
-/// backend on a software renderer (Mesa llvmpipe/softpipe/swrast).
+/// backend on a software renderer (llvmpipe, softpipe, swrast, D3D11 WARP).
 fn software_gl_override_enabled() -> bool {
     std::env::var_os("EDGEFIRST_ALLOW_SOFTWARE_GL").is_some_and(|v| v == "1")
 }
@@ -1339,10 +1342,24 @@ fn resolve_egl_cache_capacity(config: Option<usize>, env: Option<&str>) -> usize
         .unwrap_or(DEFAULT_EGL_CACHE_CAPACITY)
 }
 
-/// Whether to reject an initialized GL context for being a software
-/// renderer: when the renderer is software and the override is not enabled.
-fn should_reject_software_gl(is_software_renderer: bool, override_enabled: bool) -> bool {
-    is_software_renderer && !override_enabled
+/// Refuses an initialized GL context on a software renderer unless the
+/// override is enabled.
+///
+/// # Errors
+///
+/// [`Error::NotSupported`] for a software renderer without the override.
+fn reject_software_gl(is_software_renderer: bool, override_enabled: bool) -> Result<(), Error> {
+    if is_software_renderer && !override_enabled {
+        return Err(Error::NotSupported(
+            "software OpenGL renderer detected (llvmpipe, softpipe, swrast \
+             or D3D11 WARP); \
+             GL backend disabled — check EGL ICD configuration if a \
+             hardware GPU is expected (set EDGEFIRST_ALLOW_SOFTWARE_GL=1 \
+             to override, e.g. for coverage on Mesa llvmpipe)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The environment variables a GL processor reads when it is built.
@@ -1432,7 +1449,7 @@ struct RendererTraits {
     vivante: bool,
     /// Arm Mali.
     mali: bool,
-    /// Software rasterizer (llvmpipe/softpipe/swrast).
+    /// Software rasterizer (llvmpipe, softpipe, swrast, D3D11 WARP).
     software: bool,
     /// Virtualized/paravirtual GPU.
     virtual_gpu: bool,
@@ -1442,6 +1459,9 @@ struct RendererTraits {
     adreno: bool,
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/299
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/315
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/320
 /// Whether this driver needs per-message global serialization
 /// (`SerializationPolicy::Full`) rather than the parallel `LifecycleOnly`
 /// policy: Vivante, virtualized GPUs, ANGLE and Adreno.
@@ -1917,7 +1937,9 @@ unsafe fn set_external_gb_swizzle(g: u32, b: u32) {
 fn classify_renderer(renderer: &str) -> RendererTraits {
     let lower = renderer.to_ascii_lowercase();
     RendererTraits {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
         vivante: lower.contains("vivante") || lower.contains("gc7000") || lower.contains("galcore"),
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
         mali: lower.contains("mali"),
         software: lower.contains("llvmpipe")
             || lower.contains("softpipe")
@@ -1925,8 +1947,11 @@ fn classify_renderer(renderer: &str) -> RendererTraits {
             || lower.contains("software rasterizer")
             // D3D11 WARP.
             || lower.contains("basic render driver"),
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/315
         virtual_gpu: lower.contains("paravirtual") || lower.contains("virtio"),
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/320
         angle: lower.contains("angle"),
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         adreno: lower.contains("adreno"),
     }
 }
@@ -1981,6 +2006,7 @@ impl Nv12DstPolicy {
                 ..measured
             }
         } else if traits.vivante {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/304
             Self {
                 packed_yuv_src_broken: true,
                 ..measured
@@ -2024,6 +2050,7 @@ pub(super) fn nv12_dst_decline(
     if !Platform::NV12_DST || !policy.gpu_renders {
         return Some((DeclineClass::Hard, gpu()));
     }
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/304
     if policy.packed_yuv_src_broken && matches!(src_fmt, PixelFormat::Yuyv | PixelFormat::Vyuy) {
         return Some((
             DeclineClass::Hard,
@@ -2060,6 +2087,7 @@ pub(super) fn nv12_dst_decline(
     None
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
 /// The plane-offset alignment, in bytes, checked for a DMA-BUF import on
 /// drivers that misplace unaligned offsets.
 pub(super) const DMA_IMPORT_OFFSET_ALIGN: usize = 64;
@@ -2261,23 +2289,16 @@ impl GLProcessorST {
             angle: is_angle,
             adreno: is_adreno,
         } = renderer;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         #[cfg(target_os = "linux")]
         super::adreno_unmap::install(
             &edgefirst_gl::get_string(edgefirst_gl::gl::VENDOR).unwrap_or_default(),
             &renderer_name,
         );
 
-        // Rejects software renderers (llvmpipe, softpipe, swrast) unless
-        // `EDGEFIRST_ALLOW_SOFTWARE_GL=1`.
-        if should_reject_software_gl(is_software_renderer, software_gl_override_enabled()) {
-            return Err(crate::Error::NotSupported(
-                "software OpenGL renderer detected (llvmpipe/softpipe/swrast); \
-                 GL backend disabled — check EGL ICD configuration if a \
-                 hardware GPU is expected (set EDGEFIRST_ALLOW_SOFTWARE_GL=1 \
-                 to override, e.g. for coverage on Mesa llvmpipe)"
-                    .into(),
-            ));
-        }
+        // Rejects software renderers (llvmpipe, softpipe, swrast, D3D11
+        // WARP) unless `EDGEFIRST_ALLOW_SOFTWARE_GL=1`.
+        reject_software_gl(is_software_renderer, software_gl_override_enabled())?;
         if is_software_renderer {
             log::warn!(
                 "software OpenGL renderer in use (EDGEFIRST_ALLOW_SOFTWARE_GL=1); \
@@ -2424,6 +2445,7 @@ impl GLProcessorST {
         // Native packed-RGB import where the display lists `BG24`, the GPU is
         // not Adreno and `samplerExternalOES` is available.
         let rgb_native_import =
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/310
             Platform::EXTERNAL_OES && !is_adreno && Platform::lists_packed_rgb_import(&gl_context);
         log::debug!("packed Rgb DMA-BUF sources import natively: {rgb_native_import}");
 
@@ -2508,6 +2530,7 @@ impl GLProcessorST {
             nv12_policy: Nv12DstPolicy::for_renderer(renderer),
             soft_declines: true,
             renderer_name,
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/307
             use_renderbuffer: std::env::var("EDGEFIRST_OPENGL_RENDERSURFACE")
                 .map(|v| v == "1")
                 .unwrap_or(false),
@@ -2601,6 +2624,7 @@ impl GLProcessorST {
             }
         );
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/319
         // Verify that a DMA-buf render round-trips.
         if converter.gl_context.transfer_backend.is_dma() && !converter.verify_dma_buf_roundtrip() {
             log::info!("DMA-buf verification failed — falling back to PBO transfers");
@@ -2630,6 +2654,7 @@ impl GLProcessorST {
         Ok(converter)
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/319
     /// Verify that DMA-buf EGLImage round-trip works on this GPU.
     ///
     /// Renders a solid red quad to a 64x64 DMA-buf-backed RGBA texture via
@@ -2809,6 +2834,7 @@ impl GLProcessorST {
         self.convert_stats
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
     /// `NotSupported` for a source [`declines_sampler_only_nv`] declines on
     /// this GPU, whether or not soft declines are on. Logs a warning the
     /// first time for each format and size, and at debug after that.
@@ -2856,6 +2882,7 @@ impl GLProcessorST {
         dst: &mut TensorDyn,
         options: &crate::ConvertOptions,
     ) -> crate::Result<()> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
         self.decline_sampler_only_nv(src)?;
         let (rotation, flip, crop) = (
             options.get_rotation(),
@@ -3192,6 +3219,7 @@ impl GLProcessorST {
             dst.memory(),
         );
         if !Self::check_src_format_supported(self.gl_context.transfer_backend, src, src_fmt) {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/305
             if src_fmt == PixelFormat::Vyuy
                 && self.gl_context.transfer_backend.is_dma()
                 && src.memory() == TensorMemory::DmaBuf
@@ -3272,6 +3300,7 @@ impl GLProcessorST {
         let dst_offset = view_collapsed_dst_base(dst.view_origin(), dst.plane_offset());
         // A destination import at an unaligned base is not placed on Adreno.
         let places = Platform::dst_import_places(dst)
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
             && !(self.is_adreno && unaligned_import_offset(dst_offset));
         if !places {
             log::debug!(
@@ -3725,6 +3754,7 @@ impl GLProcessorST {
         drawn
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/305
     pub(super) fn check_src_format_supported(
         backend: TransferBackend,
         img: &Tensor<u8>,
@@ -3749,6 +3779,7 @@ impl GLProcessorST {
             // single-plane NV12/NV16/NV24 via the R8-upload ShaderR8 path. YUYV, and
             // any NV source in a PBO, only where the platform has no zero-copy
             // import.
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/342
             let uploads_yuv = !backend.is_zero_copy();
             let nv_single_plane = matches!(
                 fmt,
@@ -3771,6 +3802,7 @@ impl GLProcessorST {
         has_bgra: bool,
         nv12_dst: bool,
     ) -> bool {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         if fmt == PixelFormat::Bgra && !has_bgra {
             return false;
         }
@@ -3828,12 +3860,15 @@ impl GLProcessorST {
             angle: is_angle,
             adreno: is_adreno,
         } = traits;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
         if is_vivante {
             log::warn!(
-                "Vivante GPU detected — NV12 → planar RGB conversions will use \
-                 two-pass workaround to avoid GPU hang"
+                "Vivante GPU detected — processors serialize GL per-message \
+                 by default (Full policy; override with \
+                 EDGEFIRST_GL_SERIALIZE=lifecycle)"
             );
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
         if is_mali {
             log::info!(
                 "Mali GPU detected — a source DMA-BUF whose plane offset is not \
@@ -3844,11 +3879,12 @@ impl GLProcessorST {
         }
         if is_software_renderer {
             log::warn!(
-                "Software OpenGL renderer detected — GPU backend will be disabled. \
-                 Image processing will use the CPU backend instead. \
-                 Check EGL ICD configuration if a hardware GPU is expected."
+                "Software OpenGL renderer detected — the GL backend is rejected \
+                 unless EDGEFIRST_ALLOW_SOFTWARE_GL=1. Check EGL ICD \
+                 configuration if a hardware GPU is expected."
             );
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/315
         if is_virtual_gpu {
             log::warn!(
                 "Virtualized GPU detected — concurrent GL across contexts \
@@ -3858,6 +3894,7 @@ impl GLProcessorST {
                  EDGEFIRST_GL_SERIALIZE=lifecycle."
             );
         } else if is_angle {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/320
             log::info!(
                 "ANGLE detected — a deferred draw does not reliably execute \
                  with the per-draw state its own processor programmed while \
@@ -3867,6 +3904,7 @@ impl GLProcessorST {
                  with EDGEFIRST_GL_SERIALIZE=lifecycle."
             );
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
         if is_adreno {
             log::info!(
                 "Adreno GPU detected — processors will serialize per-message \
@@ -4455,6 +4493,7 @@ impl GLProcessorST {
             read_pixels_into(width, rows, format, &mut self.readback_scratch, out, stride);
         }
         check_gl_error(function!(), line!())?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         if swap_rb {
             // Swaps row by row, skipping the padding between rows.
             for y in 0..rows {
@@ -4666,6 +4705,7 @@ impl GLProcessorST {
             (dst_w as i32, dst_h as i32)
         };
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         // A BGRA destination renders into an RGBA texture: its pixel data is
         // byte-swapped (R↔B) before upload, and the readback swaps back.
         let is_bgra = !is_planar && dst_fmt == PixelFormat::Bgra;
@@ -4702,6 +4742,7 @@ impl GLProcessorST {
             std::ptr::null()
         } else {
             map = dst.map_read()?;
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
             if is_bgra {
                 // Swap R↔B to convert BGRA→RGBA for the RGBA texture.
                 swapped_buf = map.as_slice().to_vec();
@@ -5027,6 +5068,7 @@ impl GLProcessorST {
         if !shader_capable {
             return NvConvertPath::ExternalSampler;
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
         nv_path_for(self.nv_path_pref, src_fmt, render_fmt, self.is_vivante)
     }
 
@@ -6018,6 +6060,7 @@ impl GLProcessorST {
                 )));
             }
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
         if self.is_adreno
             && dst
                 .chroma()
@@ -7568,6 +7611,7 @@ impl GLProcessorST {
                     let pixels = SrcPixels::open(src, &self.owned_pbos)?;
                     pixels.record(&mut self.convert_stats, convert_span);
                     // Uploads into a fresh texture name on Adreno.
+                    // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
                     if self.is_adreno {
                         self.nv_r8_texture = Texture::new();
                         edgefirst_gl::gl::BindTexture(
@@ -7729,6 +7773,7 @@ impl GLProcessorST {
         };
         let r8_src = match import {
             Ok(img) => img,
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/347
             Err(e) => {
                 self.convert_stats.zero_copy_declines += 1;
                 let (w, h) = (src.width().unwrap_or(0), src.height().unwrap_or(0));
@@ -8031,6 +8076,7 @@ impl GLProcessorST {
         chroma_h: usize,
         filter: u32,
     ) -> Result<(), Error> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
         if self.is_adreno && import.is_none() {
             // Replaces the texture before an upload on Adreno.
             self.nv_uv_texture = Texture::new();
@@ -8176,6 +8222,7 @@ impl GLProcessorST {
                 Some(("plane 0", offset)),
                 chroma_offset.map(|o| ("chroma plane", o)),
             ];
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
             if let Some((which, bad)) = planes.into_iter().flatten().find(|&(_, o)| {
                 rejects_unaligned_import_offset(self.misplaces_unaligned_offsets(), o)
             }) {
@@ -8186,6 +8233,7 @@ impl GLProcessorST {
                 )));
             }
             // Declines a source with chroma in a separate DMA-BUF on Adreno.
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/312
             if self.is_adreno && chroma_in_separate_buffer(img) {
                 return Err(crate::Error::NotSupported(
                     "Adreno misreads a semi-planar source whose chroma is a \
@@ -8215,6 +8263,7 @@ impl GLProcessorST {
         let egl_image_obj = Platform::import_buffer(&self.gl_context, img, img_fmt, for_dst)?;
 
         // Creates a GL renderbuffer backed by this EGLImage for use as an FBO
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/307
         // color attachment when EDGEFIRST_OPENGL_RENDERSURFACE=1.
         let rbo = if cache == CacheKind::Dst && self.use_renderbuffer {
             let mut rbo: u32 = 0;
@@ -8788,6 +8837,7 @@ impl GLProcessorST {
                 vertices_index.as_ptr() as *const c_void,
             );
 
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/340
             // Finishes after each instance on Vivante.
             if self.is_vivante {
                 edgefirst_gl::gl::Finish();
@@ -9943,6 +9993,8 @@ impl GLProcessorST {
         Platform::begin_gpu_pass(&self.gl_context);
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
     /// Whether this driver's DMA-BUF import reads from the wrong place for a
     /// plane offset that is not [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned: Mali
     /// and Adreno.
@@ -9983,6 +10035,7 @@ impl GLProcessorST {
             external_oes: Platform::EXTERNAL_OES,
             native_fence_sync: Platform::native_fence_sync(&self.gl_context),
             has_bgra: self.has_bgra,
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
             cpu_latency_qos: self.is_adreno,
         }
     }
@@ -10307,8 +10360,8 @@ mod tests {
     }
 
     use super::{
-        pack_row_length, padded_readback_bytes, plan_pbo_readback, resolve_egl_cache_capacity,
-        should_reject_software_gl, spread_rows, unpack_row_length, Error,
+        pack_row_length, padded_readback_bytes, plan_pbo_readback, reject_software_gl,
+        resolve_egl_cache_capacity, spread_rows, unpack_row_length, Error,
         DEFAULT_EGL_CACHE_CAPACITY,
     };
 
@@ -10685,18 +10738,23 @@ mod tests {
 
     #[test]
     fn software_gl_rejected_by_default() {
-        assert!(should_reject_software_gl(true, false));
+        let err = reject_software_gl(true, false).unwrap_err();
+        assert!(matches!(err, Error::NotSupported(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("EDGEFIRST_ALLOW_SOFTWARE_GL=1"),
+            "{err}"
+        );
     }
 
     #[test]
     fn software_gl_allowed_with_override() {
-        assert!(!should_reject_software_gl(true, true));
+        assert!(reject_software_gl(true, true).is_ok());
     }
 
     #[test]
     fn hardware_gl_never_rejected() {
-        assert!(!should_reject_software_gl(false, false));
-        assert!(!should_reject_software_gl(false, true));
+        assert!(reject_software_gl(false, false).is_ok());
+        assert!(reject_software_gl(false, true).is_ok());
     }
 
     // Checks the traits `classify_renderer` reports for known GL_RENDERER strings.

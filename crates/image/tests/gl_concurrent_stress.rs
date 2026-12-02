@@ -155,6 +155,7 @@ fn run_stress(threads: usize, iters: usize, img_w: usize) {
 /// Iterations per thread on the concurrent legs.
 const CONCURRENT_ITERS: usize = 250;
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/320
 /// 8 concurrent processors, narrow source (tile crops are a strict sub-rect).
 #[test]
 #[ignore = "GL concurrency stress — a race, run manually with --ignored"]

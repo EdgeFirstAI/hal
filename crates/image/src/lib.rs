@@ -1338,13 +1338,14 @@ fn predicted_cpu_access(
         .fold(CpuAccess::None, CpuAccess::union)
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/339
 /// Reports which float-color-buffer extensions the GPU backend detected.
 /// Returned by [`ImageProcessor::supported_render_dtypes`]; the two flags
 /// are independent.
 ///
 /// **Linux:** reflects the probe results from `GL_EXT_color_buffer_half_float`
-/// and `GL_EXT_color_buffer_float`. On Vivante GC7000UL both are forced
-/// `false`.
+/// and `GL_EXT_color_buffer_float`. Both are forced `false` on Vivante
+/// and on Adreno with a zero-copy transfer backend.
 ///
 /// **macOS (ANGLE):** `f16 == true` gates the RGBA16F-packed IOSurface
 /// path for F16 `PlanarRgb` destinations. `f32` reflects the GL extension
@@ -13730,6 +13731,7 @@ mod image_tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/302
         if std::env::var_os("EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS").is_some() {
             crate::test_support::report_skip(
                 "test_multiple_image_processors_separate_threads — known Vivante \
@@ -13874,6 +13876,7 @@ mod image_tests {
         const ROUNDS: usize = 25;
         const TIMEOUT: Duration = Duration::from_secs(60);
 
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/302
         if std::env::var_os("EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS").is_some() {
             crate::test_support::report_skip(
                 "test_parallel_processors_unique_outputs — known Vivante \

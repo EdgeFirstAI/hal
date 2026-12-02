@@ -127,6 +127,7 @@ impl Check {
         }
         let before = self.gl.egl_cache_stats().unwrap().src.misses;
         match self.gl.convert(src, &mut self.dst, None) {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
             Ok(()) => {}
             Err(edgefirst_image::Error::NotSupported(m))
                 if src.is_multiplane() && m.contains("Vivante external sampler") =>

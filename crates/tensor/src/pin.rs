@@ -126,6 +126,7 @@ impl MmapOwner {
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 /// Orders CPU mappings against GPU-driver calls that unmap an address range
 /// twice: mappings are established under the shared side and such driver calls
 /// run under the exclusive side.

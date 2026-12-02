@@ -8,6 +8,7 @@
 //! No-op unless built with `-Cinstrument-coverage` (the `coverage` cfg, set by
 //! build.rs) on Linux.
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/303
 /// Install the coverage flush-on-abort handler. Idempotent; safe to call from
 /// multiple artifact constructors. No-op outside instrumented Linux builds.
 pub fn install() {
@@ -24,6 +25,7 @@ pub fn install() {
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/303
 #[cfg(all(coverage, target_os = "linux"))]
 extern "C" fn flush_then_reraise(_sig: libc::c_int) {
     extern "C" {

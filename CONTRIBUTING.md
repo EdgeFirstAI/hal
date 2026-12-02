@@ -446,6 +446,16 @@ When contributing hardware-specific code:
 - Use feature flags for platform-specific code
 - Consider power efficiency and performance trade-offs
 
+### Known Issues and Workarounds
+
+When the HAL works around a bug or a slow path in a driver, OS, library or hardware, or knowingly departs from a spec because implementations disagree with it, the workaround is tracked as a known issue. A path that works but is slow or inexact enough that a platform prefers not to use it counts too, and its issue records why. [`ISSUES.md`](ISSUES.md) lists them all. Something a platform clearly doesn't support, such as a DMA heap it lacks or a format a driver refuses, isn't a known issue: ordinary capability checks handle it.
+
+- **Adding one:** open an issue with the **Known issue** form, which applies the `known-issue` label. Use one issue per root cause. On its own comment line directly above the check that detects the problem and above the code the workaround changes, add the tag `known-issue: https://github.com/EdgeFirstAI/hal/issues/<N>`. The tag is the whole comment, and the reasoning goes in the issue. Then add the issue's row to `ISSUES.md`.
+- **Skipping or relaxing a test because of one:** tag the test too, and make sure the library's default on that platform doesn't use the path the test skips.
+- **Retiring one:** remove the workaround, its tags and its `ISSUES.md` row in the same PR, and close the issue from that PR. A vendor fix alone doesn't retire it while a supported platform still runs an affected version.
+
+`make lint` runs `scripts/check-known-issues.sh --offline`, which warns when a tag is malformed or the tags and `ISSUES.md` disagree. In CI it also warns when a referenced issue is closed or isn't labelled `known-issue`. The warnings show on the PR and never fail the build, so fix them in the PR that caused them.
+
 ## Pull Request Review Process
 
 ### What to Expect

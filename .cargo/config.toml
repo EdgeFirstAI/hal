@@ -7,6 +7,7 @@
 #
 # `strip=none` + `-Wl,-x`: rustc does not strip, and Apple's linker discards
 # local symbols.
+# known-issue: https://github.com/EdgeFirstAI/hal/issues/336
 [target.aarch64-apple-darwin]
 rustflags = [
     "-C", "target-feature=+fp16,+dotprod,+i8mm",

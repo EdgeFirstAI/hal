@@ -171,8 +171,12 @@ format-capi-modular:
 # ===========================================================================
 
 .PHONY: lint
-lint: lint-rust lint-tensor-dynamic lint-python lint-python-abi3-py38 lint-capi-modular lint-backend-scope
+lint: lint-rust lint-tensor-dynamic lint-python lint-python-abi3-py38 lint-capi-modular lint-backend-scope lint-known-issues
 	@echo "✓ All linting complete"
+
+.PHONY: lint-known-issues
+lint-known-issues:
+	@bash scripts/check-known-issues.sh --offline
 
 .PHONY: lint-rust
 lint-rust:
@@ -361,6 +365,7 @@ package: capi-libs-$(PACKAGE_PROFILE)
 MACHO_DIRS ?= target/release target/wheels
 
 .PHONY: check-macho
+# known-issue: https://github.com/EdgeFirstAI/hal/issues/336
 check-macho:
 	@built=""; \
 	for d in $(MACHO_DIRS); do [ -e "$$d" ] && built="$$built $$d"; done; \

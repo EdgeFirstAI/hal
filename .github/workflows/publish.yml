@@ -79,7 +79,7 @@ jobs:
       publishing: ${{ steps.resolve.outputs.publishing }}
     steps:
       - id: resolve
-        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@c7876194b9fe9f7f72daf0efadaf32d7dff1b257
+        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@a9bbc5f1911b3cf98322dd896f1f1dc76e5c5157
         with:
           build-workflow: release.yml
           tag: ${{ inputs.tag }}

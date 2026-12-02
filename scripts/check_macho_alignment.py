@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# known-issue: https://github.com/EdgeFirstAI/hal/issues/336
 """Assert every Mach-O we ship has an 8-byte-aligned LINKEDIT string pool.
 
 dyld on macOS 26+ refuses to load a binary whose string table offset

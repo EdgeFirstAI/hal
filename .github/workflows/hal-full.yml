@@ -487,6 +487,7 @@ jobs:
               --auditwheel skip)
           done
           # Checks the wheels' Mach-O LINKEDIT string-pool alignment.
+          # known-issue: https://github.com/EdgeFirstAI/hal/issues/336
           python3 scripts/check_macho_alignment.py target/wheels
           venv/bin/pip install --no-deps --force-reinstall target/wheels/*.whl
           PY=$(python3 -c "import os; print(os.path.realpath('venv/bin/python3'))")

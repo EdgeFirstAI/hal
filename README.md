@@ -421,13 +421,15 @@ for *why* the rule exists, and
 [TESTING.md](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#validating-optimizations)
 for how to verify your integration follows it.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/315 -->
 | Rule | Why it matters | Measured penalty when broken |
 |------|----------------|------------------------------|
 | Reuse tensors across frames | Each new tensor mints a fresh `BufferIdentity`; the EGL image cache misses every frame | 1.7–3.3× slower preprocessing on Vivante / Mali |
 | Allocate via `ImageProcessor::create_image()` | Auto-selects DMA-buf / PBO / heap based on the active GPU; bypassing forces a slow transfer path | Forced `glTexSubImage2D` upload or full CPU readback |
 | Cache imported camera tensors by **inode**, not by fd | V4L2 / libcamera recycle fd numbers across a small buffer pool; an fd-keyed cache misses on every frame even when the physical buffer is the same | Full EGL re-import per frame (≈0.5–1.5 ms on Vivante, doubled with chroma planes) |
 | Build `Decoder` once, decode many | Decoder construction parses model metadata and allocates working buffers | Parse + alloc cost per frame |
-| One `ImageProcessor` per pipeline | Each instance owns its own GL context, EGL display, and per-thread caches | On Vivante / Adreno (Linux) / paravirtual GPUs multiple contexts serialize on the global `GL_MUTEX`; on Mali / V3D / Tegra / Apple they run concurrently (one per thread is the portable rule) |
+| One `ImageProcessor` per pipeline | Each instance owns its own GL context and per-thread caches; the EGL display is shared process-wide | On Vivante / Adreno (Linux) / ANGLE (macOS) / paravirtual GPUs multiple contexts serialize on the global `GL_MUTEX`; on Mali / V3D / Tegra they run concurrently (one per thread is the portable rule) |
 | Use native fp16 / AVX build overrides only on supporting CPUs | These flags unlock native widening / vector paths for local perf testing | Unsupported targets may SIGILL or fail to build; portability loss |
 | Pass numpy arrays straight to `Tensor.from_numpy()` — do not pre-`ascontiguousarray()` | HAL detects strided sources and materializes via numpy's vectorized C strided→contig pass; a manual workaround above HAL adds a redundant copy | Redundant pre-copy on every call (≈ 1.5 ms on a `(1, 116, 8400)` f32 view, rpi5-hailo) |
 | For COCO/IoU evaluation use `MaskResolution::Scaled { width, height }`, not `Proto` | `Scaled` upsamples the proto plane *before* thresholding (clean sub-pixel edges); `Proto` thresholds at proto resolution and callers typically nearest-upsample (blocky) | Mask mAP regression of up to 0.04–0.05 absolute when `Proto` is nearest-upsampled |
@@ -574,15 +576,18 @@ frame.
 
 ### Rule 5 — One `ImageProcessor` per pipeline
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/315 -->
 `ImageProcessor` owns its OpenGL context, dedicated GL thread, and EGL
 image cache. The EGL **display** itself is process-global (a shared
 `SharedEglDisplay` initialized once and never terminated), so additional
 processors don't pay the display-creation cost — but each one still
 creates a fresh context and per-instance caches. Whether GL operations
 across processors run in parallel is a per-driver policy: on Vivante
-(i.MX 8M Plus) and virtualized/paravirtual GPUs every command serializes
-on a global `GL_MUTEX`; on Mali, V3D, Tegra, llvmpipe, and real Apple
-GPUs they execute concurrently (override with `EDGEFIRST_GL_SERIALIZE`).
+(i.MX 8M Plus), Adreno (Linux), ANGLE (macOS), and virtualized/paravirtual
+GPUs every command serializes on a global `GL_MUTEX`; on Mali, V3D, Tegra,
+and llvmpipe they execute concurrently (override with
+`EDGEFIRST_GL_SERIALIZE`).
 Construct one per pipeline (or one per worker thread for parallel
 pipelines) and share it across all `convert()`, `draw_*()`, and
 `create_image()` calls.
@@ -936,12 +941,14 @@ loop must yield or sleep between attempts, because on the WARP software
 adapter the CPU threads *are* the GPU and a tight loop starves the copy it is
 waiting for.
 
-Semi-planar textures (NV12, NV16, NV24) are allocated as wide as the driver's
-staging row pitch, always an even width, and that width is the tensor's
-`row_stride()`. An external semi-planar texture handed to
-`from_d3d11_texture` / `from_d3d11_shared_handle` (or the C and Python
-constructors) is accepted only when its width is even and equal to its own
-staging pitch; anything else is refused with an error naming both numbers.
+Combined-plane semi-planar textures (NV16, NV24, and NV12 at an odd size) are
+allocated as wide as the driver's staging row pitch, always an even width, and
+that width is the tensor's `row_stride()`. NV12 at an even size is a native
+two-plane texture and is not widened. An external combined-plane texture
+handed to `from_d3d11_texture` / `from_d3d11_shared_handle` (or the C and
+Python constructors) is accepted only when its width is even and equal to its
+own staging pitch; anything else is refused with an error naming both
+numbers.
 A D3D12 or CUDA producer that needs one should allocate through the HAL, or
 match that pitch.
 
@@ -1075,11 +1082,12 @@ Both are built by CI with `EDGEFIRST_ANGLE_PATH` set at build time; a local
 `maturin build` / `scripts/package-capi.sh` bundles ANGLE the same way when
 the variable is set, and produces a CPU-only artifact when it is not.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/341 -->
 ## Qualcomm Adreno on Linux
 
 The OpenGL backend runs on Adreno GPUs with Qualcomm's proprietary KGSL driver, for example the Dragonwing IQ-9075 (Adreno 663), and imports DMA-BUF buffers zero-copy. The HAL recognizes Adreno from `GL_RENDERER` and applies its Adreno handling automatically; the GPU stays the preferred backend.
 
-### Known issue: completion latency from idle CPU cores
+### Completion latency from idle CPU cores
 
 On this driver a GPU operation's completion reaches the application through a chain of threads: the GPU's interrupt wakes a driver kernel thread, which wakes a second one, which wakes the HAL's GL worker, which wakes the caller. While the GPU is busy, those CPU cores drop into their deepest idle states, whose exit latency is 1.45–1.76 ms on the IQ-9075, and each wake-up in the chain then costs a few hundred microseconds. Left alone, every GL operation costs 1–3 ms more than the GPU work it does, whatever the image size or GPU clock, and running several `ImageProcessor`s in parallel hides little of it.
 
@@ -1432,6 +1440,10 @@ and the sibling `*-capi` READMEs.
 
 ## Environment Variables
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/348 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/345 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
 | Variable | Description |
 |----------|-------------|
 | `EDGEFIRST_TENSOR_FORCE_MEM` | `1` forces heap memory (disables DMA / SHM) |
@@ -1445,7 +1457,7 @@ and the sibling `*-capi` READMEs.
 | `EDGEFIRST_GL_SERIALIZE` | `full` or `lifecycle` — pin the GL command serialization policy instead of using the per-driver default (see [Rule 5](#rule-5--one-imageprocessor-per-pipeline)) |
 | `EDGEFIRST_GL_CPU_LATENCY` | `on` or `off` — whether GL operations hold a CPU wake-latency request on `/dev/cpu_dma_latency` (Linux) while they run; on by default for Adreno. The process needs write access to the device (see [Qualcomm Adreno on Linux](#qualcomm-adreno-on-linux)) |
 | `EDGEFIRST_ENABLE_NVJPEG` | `1` opts into the nvJPEG GPU JPEG decoder on CUDA hosts (off by default so it never silently contends with the inference engine) |
-| `EDGEFIRST_EGL_CACHE_CAPACITY` | Override the per-cache EGLImage capacity (default 64) for high-cardinality varied-geometry streams |
+| `EDGEFIRST_EGL_CACHE_CAPACITY` | Override the per-cache EGLImage capacity (default 16) for high-cardinality varied-geometry streams |
 | `EDGEFIRST_ALLOW_SOFTWARE_GL` | `1` opts in to running the GL backend on a software renderer (otherwise rejected); for CI / headless bring-up |
 | `EDGEFIRST_OPENGL_RENDERSURFACE` | `1` enables EGL renderbuffer path for non-`dma_heap` DMA-BUF (i.MX 95 Neutron NPU) |
 | `EDGEFIRST_PROTO_COMPUTE` | `1` enables GLES 3.1 compute shader for HWC→CHW proto repack |
