@@ -210,7 +210,7 @@ jobs:
       # the hardware tests, the whole-binary GPU/DMA integration binaries, and
       # the codec's V4L2 JPEG and MJPEG tests.
       board-binaries: |
-        edgefirst_image=g2d,opengl
+        edgefirst_image=g2d,opengl,test_multiple_image_processors_separate_threads,test_parallel_processors_unique_outputs
         edgefirst_tensor=dma
         edgefirst_codec=v4l2
         v4l2_jpeg

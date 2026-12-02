@@ -1563,17 +1563,11 @@ Under `Full`, a worker completes any deferred draw it still has pending before i
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/299 -->
 ### Why Vivante serializes
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/302 -->
 EGL/GLES specify that independent contexts on separate threads must not
 interfere; Vivante `galcore` violates this — concurrent `eglInitialize`,
 `eglCreateContext`, DMA-BUF import ioctls, and runtime GL from multiple
 threads corrupt driver-internal state (SIGSEGV at offset `0x18` in
-`galcore` ioctl, futex deadlocks). Separately, concurrent multi-processor
-*lifecycles* can abort intermittently (`double free or corruption`) even
-when fully serialized under `Full` policy, which points at driver
-thread-exit TLS destructors that
-no userspace lock can order. That known bug keeps the
-`EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS` test skip.
+`galcore` ioctl, futex deadlocks).
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/314 -->
 ### What stays globally serialized everywhere

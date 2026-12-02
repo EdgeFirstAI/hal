@@ -13,8 +13,7 @@
 #   BOARD=1           arm the on-target gates from what the board has:
 #                     HAL_TEST_REQUIRE_GL=1 with a DRM render node,
 #                     HAL_TEST_REQUIRE_G2D=1 with libg2d.so.2 installed,
-#                     HAL_TEST_REQUIRE_NVJPEG=1 with libnvjpeg.so.12 installed,
-#                     EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=1 with /dev/galcore.
+#                     HAL_TEST_REQUIRE_NVJPEG=1 with libnvjpeg.so.12 installed.
 set -euo pipefail
 
 persist() {
@@ -88,14 +87,9 @@ case "${os}" in
         bash "$(dirname "${BASH_SOURCE[0]}")/vivid-setup.sh" \
             || echo "::warning::vivid-setup.sh failed; vivid tests may skip"
         if [[ "${BOARD:-0}" == "1" ]]; then
-            # Requires GL on a board with a render node, and skips the known
-            # Vivante driver bugs on a board with /dev/galcore.
+            # Requires GL on a board with a render node.
             if compgen -G "/dev/dri/renderD*" >/dev/null; then
                 persist HAL_TEST_REQUIRE_GL 1
-            fi
-            # known-issue: https://github.com/EdgeFirstAI/hal/issues/302
-            if [[ -e /dev/galcore ]]; then
-                persist EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS 1
             fi
             # Requires G2D on a board with libg2d.so.2.
             if compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
@@ -107,8 +101,7 @@ case "${os}" in
             fi
             echo "ci-setup: board gates HAL_TEST_REQUIRE_GL=${HAL_TEST_REQUIRE_GL:-unset}" \
                 "HAL_TEST_REQUIRE_G2D=${HAL_TEST_REQUIRE_G2D:-unset}" \
-                "HAL_TEST_REQUIRE_NVJPEG=${HAL_TEST_REQUIRE_NVJPEG:-unset}" \
-                "EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS=${EDGEFIRST_SKIP_VIVANTE_KNOWN_BUGS:-unset}"
+                "HAL_TEST_REQUIRE_NVJPEG=${HAL_TEST_REQUIRE_NVJPEG:-unset}"
         fi
         ;;
     Darwin*)
