@@ -1516,18 +1516,13 @@ unsafe fn direct_read_supported(format: u32) -> bool {
     if impl_fmt as u32 == format && impl_type as u32 == edgefirst_gl::gl::UNSIGNED_BYTE {
         return true;
     }
-    // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
-    #[cfg(feature = "known-issues")]
-    if format == BGRA_EXT {
-        return edgefirst_gl::get_string(edgefirst_gl::gl::EXTENSIONS)
-            .is_ok_and(|ext| ext.contains("GL_EXT_read_format_bgra"));
-    }
-    false
+    format == BGRA_EXT
+        && edgefirst_gl::get_string(edgefirst_gl::gl::EXTENSIONS)
+            .is_ok_and(|ext| ext.contains("GL_EXT_read_format_bgra"))
 }
 
 /// `GL_BGRA_EXT`, the texture and read format of
 /// `GL_EXT_texture_format_BGRA8888`.
-#[cfg(feature = "known-issues")]
 const BGRA_EXT: u32 = 0x80E1;
 
 /// Bytes `glReadPixels` writes per pixel for a pack format.
@@ -3432,7 +3427,7 @@ impl GLProcessorST {
             super::render::ConvertPlan::SinglePass => {}
         }
 
-        let (target, bound) = self.bind_dst(dst, dst_fmt, crop, lowering)?;
+        let (target, bound) = self.bind_dst(dst, dst_fmt, lowering)?;
         // Re-plans against the lowering that was bound; a plan other than
         // `SinglePass` binds the destination itself.
         let replanned = super::render::plan_convert(src_fmt, src_host, dst_fmt, bound);
@@ -3548,7 +3543,7 @@ impl GLProcessorST {
                     if let Some(buffer_id) = pbo_buffer_id {
                         self.setup_renderbuffer_from_pbo(dst, dst_fmt, buffer_id)?;
                     } else {
-                        self.setup_renderbuffer_non_dma(dst, dst_fmt, ResolvedCrop::no_crop())?;
+                        self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                     }
                     false
                 }
@@ -3564,7 +3559,7 @@ impl GLProcessorST {
                 if log::log_enabled!(log::Level::Trace) {
                     log::trace!("draw_decoded_masks: non-DMA fallback (memory={memory:?})");
                 }
-                self.setup_renderbuffer_non_dma(dst, dst_fmt, ResolvedCrop::no_crop())?;
+                self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                 false
             }
         };
@@ -3664,7 +3659,7 @@ impl GLProcessorST {
                     if let Some(buffer_id) = pbo_buffer_id {
                         self.setup_renderbuffer_from_pbo(dst, dst_fmt, buffer_id)?;
                     } else {
-                        self.setup_renderbuffer_non_dma(dst, dst_fmt, ResolvedCrop::no_crop())?;
+                        self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                     }
                     false
                 }
@@ -3680,7 +3675,7 @@ impl GLProcessorST {
                 if log::log_enabled!(log::Level::Trace) {
                     log::trace!("draw_proto_masks: non-DMA fallback (memory={memory:?})");
                 }
-                self.setup_renderbuffer_non_dma(dst, dst_fmt, ResolvedCrop::no_crop())?;
+                self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                 false
             }
         };
@@ -3833,7 +3828,6 @@ impl GLProcessorST {
         has_bgra: bool,
         nv12_dst: bool,
     ) -> bool {
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         if fmt == PixelFormat::Bgra && !has_bgra {
             return false;
         }
@@ -4091,7 +4085,6 @@ impl GLProcessorST {
         &mut self,
         dst: &Tensor<u8>,
         dst_fmt: PixelFormat,
-        crop: ResolvedCrop,
         lowering: super::render::DstLowering,
     ) -> crate::Result<(DstTarget, super::render::DstLowering)> {
         let effective = match lowering {
@@ -4102,7 +4095,7 @@ impl GLProcessorST {
                     Err(e) if self.probe_dst_import_only => return Err(e),
                     Err(e) => {
                         self.note_dst_import_fallback(dst, dst_fmt, &e, TEXTURE_READBACK);
-                        self.setup_renderbuffer_non_dma(dst, dst_fmt, crop)?;
+                        self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                         (
                             DstTarget::Texture {
                                 readback: DstReadback::Mem,
@@ -4132,7 +4125,7 @@ impl GLProcessorST {
                 )
             }
             super::render::DstLowering::TextureMem => {
-                self.setup_renderbuffer_non_dma(dst, dst_fmt, crop)?;
+                self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                 (
                     DstTarget::Texture {
                         readback: DstReadback::Mem,
@@ -4524,7 +4517,6 @@ impl GLProcessorST {
             read_pixels_into(width, rows, format, &mut self.readback_scratch, out, stride);
         }
         check_gl_error(function!(), line!())?;
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
         if swap_rb {
             // Swaps row by row, skipping the padding between rows.
             for y in 0..rows {
@@ -4675,28 +4667,18 @@ impl GLProcessorST {
         }
         let dst_w = dst.width().ok_or(Error::NotAnImage)?;
         let dst_h = dst.height().ok_or(Error::NotAnImage)?;
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
-        #[cfg(feature = "known-issues")]
-        let read_bgra = {
-            let native_bgra = dst_fmt == PixelFormat::Bgra
-                && pbo_id.is_none()
-                && edgefirst_tensor::known_issue::workaround_off(344);
-            // SAFETY: on the GL thread with the rendered target bound for reading.
-            let read_bgra = native_bgra && unsafe { direct_read_supported(BGRA_EXT) };
-            if native_bgra && !read_bgra && !self.bgra_warned {
-                log::warn!(
-                    "BGRA destination: BGRA is not the render target's read format; \
-                     reading RGBA with a CPU R↔B byte-swap"
-                );
-                self.bgra_warned = true;
-            }
-            read_bgra
-        };
-        #[cfg(not(feature = "known-issues"))]
-        let read_bgra = false;
+        let bgra = dst_fmt == PixelFormat::Bgra;
+        // SAFETY: on the GL thread with the rendered target bound for reading.
+        let read_bgra = bgra && unsafe { direct_read_supported(BGRA_EXT) };
+        if bgra && !read_bgra && !self.bgra_warned {
+            log::warn!(
+                "BGRA destination: BGRA is not the render target's read format; \
+                 reading RGBA with a CPU R↔B byte-swap"
+            );
+            self.bgra_warned = true;
+        }
         let dest_format = match dst_fmt {
             PixelFormat::Rgb => edgefirst_gl::gl::RGB,
-            #[cfg(feature = "known-issues")]
             PixelFormat::Bgra if read_bgra => BGRA_EXT,
             PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA,
             PixelFormat::Grey => edgefirst_gl::gl::RED,
@@ -4715,20 +4697,16 @@ impl GLProcessorST {
             dst_h
         };
         match pbo_id {
-            None => self.read_pixels_into_tensor(
-                dst,
-                dst_w,
-                read_h,
-                dest_format,
-                dst_fmt == PixelFormat::Bgra && !read_bgra,
-            ),
+            None => {
+                self.read_pixels_into_tensor(dst, dst_w, read_h, dest_format, bgra && !read_bgra)
+            }
             Some(buffer_id) => self.read_pixels_into_pbo(
                 dst,
                 buffer_id,
                 dst_w,
                 read_h,
                 dest_format,
-                dst_fmt == PixelFormat::Bgra,
+                bgra && !read_bgra,
             ),
         }
     }
@@ -4737,7 +4715,6 @@ impl GLProcessorST {
         &mut self,
         dst: &Tensor<u8>,
         dst_fmt: PixelFormat,
-        crop: ResolvedCrop,
     ) -> crate::Result<()> {
         let dst_w = dst.width().ok_or(Error::NotAnImage)?;
         let dst_h = dst.height().ok_or(Error::NotAnImage)?;
@@ -4757,28 +4734,13 @@ impl GLProcessorST {
             (dst_w as i32, dst_h as i32)
         };
 
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
-        // A BGRA destination renders into an RGBA texture: its pixel data is
-        // byte-swapped (R↔B) before upload, and the readback swaps back.
-        #[cfg(feature = "known-issues")]
-        let native_bgra = edgefirst_tensor::known_issue::workaround_off(344);
-        #[cfg(not(feature = "known-issues"))]
-        let native_bgra = false;
-        let is_bgra = !is_planar && dst_fmt == PixelFormat::Bgra && !native_bgra;
-        if is_bgra && !self.bgra_warned {
-            log::warn!(
-                "BGRA destination: using RGBA internal format with CPU R↔B byte-swap workaround"
-            );
-            self.bgra_warned = true;
-        }
         let format = if is_planar {
             edgefirst_gl::gl::RED
         } else {
             match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
-                #[cfg(feature = "known-issues")]
-                PixelFormat::Bgra if native_bgra => BGRA_EXT,
-                PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA, // BGRA uses RGBA internally
+                PixelFormat::Bgra if self.has_bgra => BGRA_EXT,
+                PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA,
                 PixelFormat::Grey => edgefirst_gl::gl::RED,
                 _ => unreachable!(),
             }
@@ -4787,31 +4749,6 @@ impl GLProcessorST {
         let start = Instant::now();
         self.convert_fbo.bind();
 
-        let map;
-        let mut swapped_buf;
-
-        // Seeds the render target with the destination's current pixels when a
-        // partial destination rectangle has no fill colour.
-        let seeded = crop.dst_color.is_none()
-            && crop.dst_rect.is_some_and(|c| {
-                c.top != 0 || c.left != 0 || c.height != dst_h || c.width != dst_w
-            });
-        let pixels = if !seeded {
-            std::ptr::null()
-        } else {
-            map = dst.map_read()?;
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/344
-            if is_bgra {
-                // Swap R↔B to convert BGRA→RGBA for the RGBA texture.
-                swapped_buf = map.as_slice().to_vec();
-                for chunk in swapped_buf.as_chunks_mut::<4>().0 {
-                    chunk.swap(0, 2);
-                }
-                swapped_buf.as_ptr() as *const c_void
-            } else {
-                map.as_ptr() as *const c_void
-            }
-        };
         unsafe {
             edgefirst_gl::gl::UseProgram(self.texture_program.id()?);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
@@ -4827,7 +4764,7 @@ impl GLProcessorST {
                 0,
                 format,
                 edgefirst_gl::gl::UNSIGNED_BYTE,
-                pixels,
+                std::ptr::null(),
             );
             // Drops the EGLImage binding the upload replaced.
             self.render_texture.invalidate_egl_binding();
@@ -5912,7 +5849,7 @@ impl GLProcessorST {
             dst_h
         )
         .entered();
-        let (target, _bound) = self.bind_dst(dst, dst_fmt, crop, lowering)?;
+        let (target, _bound) = self.bind_dst(dst, dst_fmt, lowering)?;
         Self::record_dst_feed(convert_span, target);
 
         // Pass 2 is a fullscreen blit from the intermediate to the planar
@@ -5983,7 +5920,7 @@ impl GLProcessorST {
 
         let _pass2 =
             tracing::trace_span!("image.convert.gl.grey.pass2_luma", dst_w, dst_h).entered();
-        let (target, _bound) = self.bind_dst(dst, PixelFormat::Grey, crop, lowering)?;
+        let (target, _bound) = self.bind_dst(dst, PixelFormat::Grey, lowering)?;
         Self::record_dst_feed(convert_span, target);
         let program = if is_int8 {
             self.luma_2d_int8_program.id()?
