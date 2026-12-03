@@ -6533,8 +6533,8 @@ mod image_geometry_tests {
         assert_eq!(t.effective_row_stride(), Some(1800));
         assert_eq!(t.capacity_bytes(), 1800 * 240);
 
-        #[cfg(unix)]
-        {
+        let _lock = crate::tests::fd_lock_shared();
+        if is_shm_available() {
             let t = Tensor::<u8>::image(
                 600,
                 240,
