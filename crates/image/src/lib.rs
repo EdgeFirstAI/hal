@@ -103,9 +103,11 @@ static __EDGEFIRST_COV_INSTALL: extern "C" fn() = {
 /// as EGLImages by the GL backend.
 ///
 /// Applied inside [`ImageProcessor::create_image`] when the allocation is
-/// `TensorMemory::DmaBuf`. [`align_width_for_gpu_pitch`] computes a width
-/// whose row stride satisfies this requirement.
-pub const GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES: usize = 64;
+/// `TensorMemory::DmaBuf`; a packed image's pitch is also a whole number of
+/// pixels (see [`PixelFormat::dma_row_stride`]).
+/// [`align_width_for_gpu_pitch`] computes a width whose natural row is
+/// already such a pitch.
+pub const GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES: usize = edgefirst_tensor::DMA_ROW_ALIGNMENT;
 
 /// Round `width` (in pixels) up so the resulting row stride
 /// `width * bpp` is a multiple of [`GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES`]
@@ -182,22 +184,6 @@ pub fn align_width_for_gpu_pitch(width: usize, bpp: usize) -> usize {
     }
 }
 
-/// Round `min_pitch_bytes` up to the next multiple of
-/// [`GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES`]. Returns `None` if the rounded
-/// value would overflow `usize`. Returns `Some(0)` for input 0.
-#[cfg(target_os = "linux")]
-pub(crate) fn align_pitch_bytes_to_gpu_alignment(min_pitch_bytes: usize) -> Option<usize> {
-    let alignment = GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES;
-    if min_pitch_bytes == 0 {
-        return Some(0);
-    }
-    let remainder = min_pitch_bytes % alignment;
-    if remainder == 0 {
-        return Some(min_pitch_bytes);
-    }
-    min_pitch_bytes.checked_add(alignment - remainder)
-}
-
 /// Overflow-safe least common multiple. Returns `None` when `(a / gcd) * b`
 /// would wrap.
 fn checked_num_integer_lcm(a: usize, b: usize) -> Option<usize> {
@@ -240,38 +226,6 @@ pub fn primary_plane_bpp(format: PixelFormat, elem: usize) -> Option<usize> {
         // the same pitch in bytes.
         PixelLayout::SemiPlanar => Some(elem),
         _ => None,
-    }
-}
-
-/// Return the GPU-aligned pitch in bytes when a DMA-backed image of
-/// `width × fmt` would need row-stride padding, or `None` when the
-/// natural pitch already satisfies `GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES`
-/// or the caller has explicitly requested non-DMA memory.
-#[cfg(all(target_os = "linux", test))]
-pub(crate) fn padded_dma_pitch_for(
-    fmt: PixelFormat,
-    width: usize,
-    memory: &Option<TensorMemory>,
-) -> Option<usize> {
-    // Pads when the caller requested DMA, or left the choice to the
-    // allocator and DMA is available.
-    match memory {
-        Some(TensorMemory::DmaBuf) => {}
-        None if edgefirst_tensor::is_dma_available() => {}
-        _ => return None,
-    }
-    // Only packed layouts are padded here; `Tensor::image` pads semi-planar
-    // and planar rows itself.
-    if fmt.layout() != PixelLayout::Packed {
-        return None;
-    }
-    let bpp = primary_plane_bpp(fmt, 1)?;
-    let natural = width.checked_mul(bpp)?;
-    let aligned = align_pitch_bytes_to_gpu_alignment(natural)?;
-    if aligned > natural {
-        Some(aligned)
-    } else {
-        None
     }
 }
 
@@ -913,7 +867,8 @@ pub trait ImageProcessorTrait {
     /// - [`Error::NotSupported`] if an `Nv12` destination has an odd width or
     ///   height.
     /// - [`Error::NoConverter`] if no backend accepts the format pair; the
-    ///   dispatch tries OpenGL, then G2D, then CPU.
+    ///   dispatch tries OpenGL, then G2D, then CPU, or G2D first for a
+    ///   convert it leads.
     /// - [`Error::Tensor`] with [`CpuAccessDenied`](edgefirst_tensor::Error::CpuAccessDenied)
     ///   if a CPU pass needs access a tensor's declaration does not cover
     ///   (source `Read`; destination `Write`, or `ReadWrite` for a view or a
@@ -1312,13 +1267,15 @@ fn with_gpu_declines(e: Error, declined: Vec<(&'static str, Error)>) -> Error {
 /// (`Some`) or declines it (`None`).
 ///
 /// A forced backend is the only one that runs. Otherwise a GL render that
-/// needs no CPU access ends the chain, while G2D and the CPU fallback may
-/// each still run, so their needs are all included.
+/// needs no CPU access ends the chain unless G2D may run before it
+/// (`g2d_leads`), while G2D and the CPU fallback may each still run, so their
+/// needs are all included.
 fn predicted_cpu_access(
     forced: Option<ForcedBackend>,
     gl: Option<Option<edgefirst_tensor::CpuAccess>>,
     g2d: Option<Option<edgefirst_tensor::CpuAccess>>,
     cpu: Option<Option<edgefirst_tensor::CpuAccess>>,
+    g2d_leads: bool,
 ) -> edgefirst_tensor::CpuAccess {
     use edgefirst_tensor::CpuAccess;
     let only = |b: Option<Option<CpuAccess>>| b.flatten().unwrap_or(CpuAccess::None);
@@ -1329,7 +1286,7 @@ fn predicted_cpu_access(
         None => {}
     }
     let gl = gl.flatten();
-    if gl == Some(CpuAccess::None) {
+    if gl == Some(CpuAccess::None) && !g2d_leads {
         return CpuAccess::None;
     }
     [gl, g2d.flatten(), cpu.flatten()]
@@ -1512,7 +1469,7 @@ impl ImageProcessor {
     /// (no native fence on this platform or display, or a non-GL backend
     /// handled the frame) — the destination is already safe. Semantics are otherwise
     /// identical to [`convert`](ImageProcessorTrait::convert), including
-    /// the GL→G2D→CPU fallback chain.
+    /// its backend order.
     ///
     /// The fence also covers the GPU's reads of the source: keep `src`
     /// unmodified, and do not hand its buffer back to its producer (a V4L2
@@ -1539,7 +1496,8 @@ impl ImageProcessor {
         #[cfg(feature = "opengl")]
         {
             let gl_forced = matches!(self.forced_backend, Some(ForcedBackend::OpenGl));
-            if self.forced_backend.is_none() || gl_forced {
+            let gl_first = self.forced_backend.is_none() && !self.g2d_leads(src, dst, &options);
+            if gl_first || gl_forced {
                 if let Some(opengl) = self.opengl.as_mut() {
                     match opengl.convert_with_fence(src, dst, Some(options)) {
                         Ok(fd) => return Ok(fd),
@@ -1553,7 +1511,8 @@ impl ImageProcessor {
                 }
             }
         }
-        // Blocking chain: G2D/CPU, forced non-GL, or non-GL builds.
+        // Blocking chain: G2D/CPU, a convert G2D leads, forced non-GL, or
+        // non-GL builds.
         self.convert(src, dst, Some(options))?;
         Ok(None)
     }
@@ -2250,6 +2209,66 @@ impl ImageProcessor {
         Ok(())
     }
 
+    /// Whether auto mode tries G2D before OpenGL for converting `src` into
+    /// `dst` under `options` (see `G2DProcessor::leads`).
+    #[allow(unused_variables)]
+    fn g2d_leads(&self, src: &TensorDyn, dst: &TensorDyn, options: &ConvertOptions) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.forced_backend.is_none() {
+            return self
+                .g2d
+                .as_ref()
+                .is_some_and(|g2d| g2d.leads(src, dst, options));
+        }
+        false
+    }
+
+    /// Runs the auto-mode G2D attempt of a convert. Returns `true` when G2D
+    /// converted; otherwise notes the refusal and adds it to `declined`. G2D is
+    /// skipped when the colorimetry of the conversion's YUV side, the source's
+    /// for YUV to RGB and the destination's for RGB to YUV, is full-range or
+    /// BT.2020.
+    #[cfg(target_os = "linux")]
+    fn auto_g2d(
+        &mut self,
+        src: &TensorDyn,
+        dst: &mut TensorDyn,
+        options: ConvertOptions,
+        declined: &mut Vec<(&'static str, Error)>,
+    ) -> bool {
+        let Some(g2d) = self.g2d.as_mut() else {
+            return false;
+        };
+        let src_is_yuv = src.format().is_some_and(|f| f.is_yuv());
+        let dst_is_yuv = dst.format().is_some_and(|f| f.is_yuv());
+        if src_is_yuv || dst_is_yuv {
+            let cm = if src_is_yuv {
+                crate::colorimetry::effective_colorimetry(src)
+            } else {
+                crate::colorimetry::effective_colorimetry(dst)
+            };
+            if !crate::g2d::g2d_can_handle(&cm, true) {
+                self.fallback_log.note(
+                    "g2d",
+                    src,
+                    dst,
+                    &Error::NotSupported(
+                        "G2D does not express full-range or BT.2020 colorimetry".into(),
+                    ),
+                );
+                return false;
+            }
+        }
+        match g2d.convert(src, dst, Some(options)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.fallback_log.note("g2d", src, dst, &e);
+                declined.push(("g2d", e));
+                false
+            }
+        }
+    }
+
     /// The declaration [`create_image`](Self::create_image) allocates a
     /// `memory` destination with: the caller's `access` plus whatever this
     /// processor's own convert may need on the CPU (see
@@ -2296,11 +2315,19 @@ impl ImageProcessor {
             .map(|_| g2d::dst_cpu_access(memory, format, dtype));
         #[cfg(not(target_os = "linux"))]
         let g2d = None;
+        #[cfg(target_os = "linux")]
+        let g2d_leads = self.forced_backend.is_none()
+            && self
+                .g2d
+                .as_ref()
+                .is_some_and(|g2d| g2d.leads_into(memory, format, dtype));
+        #[cfg(not(target_os = "linux"))]
+        let g2d_leads = false;
         let cpu = self
             .cpu
             .as_ref()
             .map(|_| Some(cpu::convert_dst_access(None, format, dtype)));
-        let needed = predicted_cpu_access(self.forced_backend, gl, g2d, cpu);
+        let needed = predicted_cpu_access(self.forced_backend, gl, g2d, cpu, g2d_leads);
         let needed = if views && needed.writes() {
             CpuAccess::ReadWrite
         } else {
@@ -2316,7 +2343,7 @@ impl ImageProcessor {
     /// [`create_image`](Self::create_image). With one, the allocation goes
     /// through [`Tensor::image_desc`](edgefirst_tensor::Tensor::image_desc)
     /// without the processor's memory negotiation. A contiguous request is a
-    /// CMA DMA-BUF at the same 64-byte GPU pitch `create_image` uses, or an
+    /// CMA DMA-BUF at the same row pitch `create_image` uses, or an
     /// error; it never falls back to a PBO or host memory. Its CPU access gets
     /// the same widening as `create_image`; a compression request's
     /// `CpuAccess::None` does not.
@@ -2453,13 +2480,17 @@ impl ImageProcessor {
     /// # Pitch alignment for DMA-backed allocations
     ///
     /// A `TensorMemory::DmaBuf` allocation is padded so every row pitch is a
-    /// multiple of [`GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES`]. `tensor.width()`
-    /// returns the requested `width`; the padding is carried by
-    /// [`TensorDyn::row_stride`] / `effective_row_stride()`. Byte offsets are
-    /// computed from the stride, not `width × bytes_per_pixel`; the CPU
+    /// multiple of [`GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES`]. A packed image's
+    /// pitch is also a whole number of pixels: it is a multiple of
+    /// `lcm(64, bytes_per_pixel)`, which is 192 bytes for `Rgb` and 64 bytes
+    /// for a 1, 2, 4, 8 or 16-byte pixel. A 600-wide `Rgb` `U8` image has a
+    /// 1920-byte pitch and a 600-wide `Rgba` `U8` image a 2432-byte pitch.
+    /// `tensor.width()` returns the requested `width`; the padding is carried
+    /// by [`TensorDyn::row_stride`] / `effective_row_stride()`. Byte offsets
+    /// are computed from the stride, not `width × bytes_per_pixel`; the CPU
     /// mapping spans `stride × height` bytes.
     ///
-    /// A planar image pads each row of each plane: a plane is
+    /// A planar image pads each row of each plane to 64 bytes: a plane is
     /// `stride × height` bytes and the next plane starts there. A 672×512
     /// `PlanarRgb` image has a 704-byte pitch and three 704×512 planes.
     /// [`TensorDyn::copy_to_flat`] copies out the tight `[C, H, W]` bytes.
@@ -2484,9 +2515,8 @@ impl ImageProcessor {
         self.create_image_with(width, height, format, dtype, memory, access, false)
     }
 
-    /// A DMA image for [`create_image_with`](Self::create_image_with), its
-    /// rows padded to the GPU pitch alignment when that exceeds the natural
-    /// pitch. The tensor's `row_stride()` reports the pitch.
+    /// A DMA image for [`create_image_with`](Self::create_image_with). The
+    /// tensor's `row_stride()` reports a pitch that exceeds the natural row.
     #[cfg(target_os = "linux")]
     fn create_dma_image(
         &self,
@@ -2498,29 +2528,14 @@ impl ImageProcessor {
         views: bool,
     ) -> Result<TensorDyn> {
         let dma_access = self.producer_access(access, format, dtype, TensorMemory::DmaBuf, views);
-        let natural =
-            primary_plane_bpp(format, dtype.size()).and_then(|bpp| width.checked_mul(bpp));
-        let padded = natural
-            .and_then(align_pitch_bytes_to_gpu_alignment)
-            .filter(|&stride| {
-                format.layout() == edgefirst_tensor::PixelLayout::Packed
-                    && natural.is_some_and(|n| stride > n)
-            });
-        let memory = Some(edgefirst_tensor::TensorMemory::DmaBuf);
-        match padded {
-            Some(stride) => {
-                log::debug!(
-                    "create_image: padding row stride for {format:?} {width}x{height} \
-                     from natural pitch to {stride} bytes for GPU alignment"
-                );
-                Ok(TensorDyn::image_with_stride(
-                    width, height, format, dtype, stride, memory, dma_access,
-                )?)
-            }
-            None => Ok(TensorDyn::image(
-                width, height, format, dtype, memory, dma_access,
-            )?),
-        }
+        Ok(TensorDyn::image(
+            width,
+            height,
+            format,
+            dtype,
+            Some(TensorMemory::DmaBuf),
+            dma_access,
+        )?)
     }
 
     /// A u8/i8 PBO image for [`create_image_with`](Self::create_image_with),
@@ -3015,7 +3030,8 @@ impl ImageProcessor {
     /// completes them all. On the OpenGL backend the converts and the GPU
     /// sync run as one worker message; a destination GL declines, or every
     /// destination when the batch itself fails, converts eagerly on the next
-    /// backend, unless GL is forced.
+    /// backend, unless GL is forced. When G2D leads for every destination,
+    /// each converts eagerly.
     ///
     /// With `fenced`, a batch GL renders whole returns the native fence that
     /// replaces its GPU sync, where the platform exports one. `None` means
@@ -3039,7 +3055,11 @@ impl ImageProcessor {
         #[cfg(feature = "opengl")]
         {
             let gl_forced = matches!(self.forced_backend, Some(ForcedBackend::OpenGl));
-            if gl_forced || self.forced_backend.is_none() {
+            let gl_first = self.forced_backend.is_none()
+                && !items
+                    .iter()
+                    .all(|(dst, options)| self.g2d_leads(src, dst, options));
+            if gl_forced || gl_first {
                 if let Some(opengl) = self.opengl.as_mut() {
                     match opengl.convert_batch(src, items, fenced) {
                         Ok((results, fence)) => {
@@ -3161,9 +3181,20 @@ impl ImageProcessorTrait for ImageProcessor {
             };
         }
 
-        // ── Auto fallback chain: OpenGL → G2D → CPU ──────────────────
+        // ── Auto fallback chain: OpenGL → G2D → CPU, or G2D → OpenGL → CPU
+        // where G2D leads ─────────────────────────────────────────────
         #[allow(unused_mut)]
         let mut declined: Vec<(&'static str, Error)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let g2d_leads = self.g2d_leads(src, dst, &options);
+        #[cfg(target_os = "linux")]
+        if g2d_leads && self.auto_g2d(src, dst, options, &mut declined) {
+            log::trace!(
+                "convert: auto selected=g2d for {src_fmt:?}→{dst_fmt:?} ({:?})",
+                start.elapsed()
+            );
+            return Ok(());
+        }
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
@@ -3191,46 +3222,12 @@ impl ImageProcessorTrait for ImageProcessor {
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(g2d) = self.g2d.as_mut() {
-            // Skips G2D when the colorimetry of the conversion's YUV side is
-            // full-range or BT.2020. YUV→RGB uses the source colorimetry, RGB→YUV
-            // the destination.
-            let src_is_yuv = src.format().is_some_and(|f| f.is_yuv());
-            let dst_is_yuv = dst.format().is_some_and(|f| f.is_yuv());
-            let g2d_eligible = if src_is_yuv || dst_is_yuv {
-                let cm = if src_is_yuv {
-                    crate::colorimetry::effective_colorimetry(src)
-                } else {
-                    crate::colorimetry::effective_colorimetry(dst)
-                };
-                crate::g2d::g2d_can_handle(&cm, true)
-            } else {
-                true
-            };
-            if !g2d_eligible {
-                self.fallback_log.note(
-                    "g2d",
-                    src,
-                    dst,
-                    &Error::NotSupported(
-                        "G2D does not express full-range or BT.2020 colorimetry".into(),
-                    ),
-                );
-            } else {
-                match g2d.convert(src, dst, Some(options)) {
-                    Ok(_) => {
-                        log::trace!(
-                            "convert: auto selected=g2d for {src_fmt:?}→{dst_fmt:?} ({:?})",
-                            start.elapsed()
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.fallback_log.note("g2d", src, dst, &e);
-                        declined.push(("g2d", e));
-                    }
-                }
-            }
+        if !g2d_leads && self.auto_g2d(src, dst, options, &mut declined) {
+            log::trace!(
+                "convert: auto selected=g2d for {src_fmt:?}→{dst_fmt:?} ({:?})",
+                start.elapsed()
+            );
+            return Ok(());
         }
 
         if let Some(cpu) = self.cpu.as_mut() {
@@ -3258,8 +3255,9 @@ impl ImageProcessorTrait for ImageProcessor {
         options: Option<ConvertOptions>,
     ) -> Result<()> {
         let options = self.resolve_interpolation(options.unwrap_or_default());
-        // Uses the GL backend's deferred path when GL is forced or
-        // auto-selectable, and an eager convert when GL declines.
+        // Uses the GL backend's deferred path when GL is forced, or when auto
+        // mode tries GL first, and an eager convert otherwise or when GL
+        // declines.
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
@@ -3270,7 +3268,8 @@ impl ImageProcessorTrait for ImageProcessor {
         #[cfg(feature = "opengl")]
         {
             let gl_forced = matches!(self.forced_backend, Some(ForcedBackend::OpenGl));
-            if gl_forced || self.forced_backend.is_none() {
+            let gl_first = self.forced_backend.is_none() && !self.g2d_leads(src, dst, &options);
+            if gl_forced || gl_first {
                 if let Some(opengl) = self.opengl.as_mut() {
                     match opengl.convert_deferred(src, dst, Some(options)) {
                         Ok(()) => return Ok(()),
@@ -3737,32 +3736,6 @@ pub(crate) fn load_image_test_helper(
     decoder.set_engine(edgefirst_codec::Engine::Cpu);
 
     // Decodes into a tensor allocated for the native layout.
-    #[cfg(target_os = "linux")]
-    let native_src = {
-        if let Some(aligned_pitch) = padded_dma_pitch_for(native_fmt, w, &memory) {
-            let mut dma = Tensor::<u8>::image_with_stride(
-                w,
-                h,
-                native_fmt,
-                aligned_pitch,
-                Some(TensorMemory::DmaBuf),
-                edgefirst_tensor::CpuAccess::ReadWrite,
-            )?;
-            dma.load_image(&mut decoder, image)?;
-            TensorDyn::from(dma)
-        } else {
-            let mut img = Tensor::<u8>::image(
-                w,
-                h,
-                native_fmt,
-                memory,
-                edgefirst_tensor::CpuAccess::ReadWrite,
-            )?;
-            img.load_image(&mut decoder, image)?;
-            TensorDyn::from(img)
-        }
-    };
-    #[cfg(not(target_os = "linux"))]
     let native_src = {
         let mut img = Tensor::<u8>::image(
             w,
@@ -3952,6 +3925,30 @@ mod alignment_tests {
     fn align_width_zero_inputs() {
         assert_eq!(align_width_for_gpu_pitch(0, 4), 0);
         assert_eq!(align_width_for_gpu_pitch(640, 0), 640);
+    }
+
+    #[test]
+    fn align_width_agrees_with_the_dma_row_stride_of_packed_formats() {
+        for fmt in [
+            PixelFormat::Rgb,
+            PixelFormat::Rgba,
+            PixelFormat::Bgra,
+            PixelFormat::Grey,
+            PixelFormat::Yuyv,
+        ] {
+            for elem in [1usize, 2, 4] {
+                let bpp = crate::primary_plane_bpp(fmt, elem).unwrap();
+                for w in [
+                    1usize, 17, 64, 100, 224, 416, 600, 601, 640, 641, 1281, 3004,
+                ] {
+                    assert_eq!(
+                        align_width_for_gpu_pitch(w, bpp) * bpp,
+                        fmt.dma_row_stride(w, elem).unwrap(),
+                        "{fmt:?} x{elem} at width {w}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4796,9 +4793,9 @@ mod image_tests {
         }
     }
 
-    /// Every tile of a `tile_into` or `tile_into_with_fence` batch from a GPU buffer source into a
-    /// GPU buffer parent samples the source's import and renders into the parent's import, and
-    /// matches the CPU.
+    /// On the OpenGL backend, every tile of a `tile_into` or `tile_into_with_fence` batch from a
+    /// GPU buffer source into a GPU buffer parent samples the source's import and renders into the
+    /// parent's import, and matches the CPU.
     #[cfg(all(
         any(target_os = "linux", target_os = "macos", target_os = "windows"),
         feature = "opengl"
@@ -4806,7 +4803,10 @@ mod image_tests {
     #[test]
     fn a_tile_batch_keeps_every_tile_zero_copy() {
         use edgefirst_tensor::CpuAccess;
-        let mut proc = match ImageProcessor::new() {
+        let mut proc = match ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) {
             Ok(p) if p.opengl.is_some() => p,
             Ok(_) => {
                 crate::test_support::report_skip(&format!("{} — no OpenGL backend", function!()));
@@ -5952,7 +5952,7 @@ mod image_tests {
             let loaded =
                 crate::load_image_test_helper(&jpeg, Some(PixelFormat::Rgba), None).unwrap();
             let natural = (w as usize) * 4;
-            let aligned = crate::align_pitch_bytes_to_gpu_alignment(natural).unwrap();
+            let aligned = PixelFormat::Rgba.dma_row_stride(w as usize, 1).unwrap();
             assert!(
                 aligned > natural,
                 "test sanity: width {w} should be unaligned"
@@ -6033,57 +6033,6 @@ mod image_tests {
             !crate::library_not_found(broken.to_str().unwrap(), &reported),
             "{reported}"
         );
-    }
-
-    /// `padded_dma_pitch_for` pads for an explicit DMA request, never for `Mem` or `Shm`, and for `None` only when DMA is available.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_padded_dma_pitch_for_respects_memory_choice() {
-        use crate::test_support::is_dma_available;
-        use edgefirst_tensor::TensorMemory;
-
-        // 500×4 = 2000 bytes pads to 2048.
-        let unaligned_w = 500;
-
-        // `Mem` and `Shm`: no padding.
-        assert_eq!(
-            crate::padded_dma_pitch_for(PixelFormat::Rgba, unaligned_w, &Some(TensorMemory::Mem),),
-            None,
-            "Mem must never trigger DMA padding"
-        );
-        assert_eq!(
-            crate::padded_dma_pitch_for(PixelFormat::Rgba, unaligned_w, &Some(TensorMemory::Shm),),
-            None,
-            "Shm must never trigger DMA padding"
-        );
-
-        // An explicit DMA request pads.
-        assert_eq!(
-            crate::padded_dma_pitch_for(
-                PixelFormat::Rgba,
-                unaligned_w,
-                &Some(TensorMemory::DmaBuf),
-            ),
-            Some(2048),
-            "explicit Dma must pad regardless of runtime DMA availability"
-        );
-
-        // `None` pads only when DMA is available.
-        let none_result = crate::padded_dma_pitch_for(PixelFormat::Rgba, unaligned_w, &None);
-        if is_dma_available() {
-            assert_eq!(
-                none_result,
-                Some(2048),
-                "memory=None + DMA available → pad (will route through DMA)"
-            );
-        } else {
-            assert_eq!(
-                none_result, None,
-                "memory=None + DMA unavailable → must NOT pad (would force \
-                 image_with_stride into a DMA-only allocation that fails). \
-                 Regression: padded_dma_pitch_for ignored is_dma_available()."
-            );
-        }
     }
 
     // Builds a greyscale PNG of `(width, height)` with a deterministic ramp.
@@ -6726,7 +6675,12 @@ mod image_tests {
                     .convert(
                         &src_dyn,
                         &mut cpu_dst_dyn,
-                        Some(crate::ConvertOptions::new().crop(crop)),
+                        Some(
+                            crate::ConvertOptions::new()
+                                .crop(crop)
+                                .rotation(rot)
+                                .flip(flip),
+                        ),
                     )
                     .unwrap();
                 cpu_dst = {
@@ -6736,13 +6690,25 @@ mod image_tests {
                 };
 
                 let mut g2d_dst_dyn = g2d_dst;
-                g2d_converter
-                    .convert(
-                        &src_dyn,
-                        &mut g2d_dst_dyn,
-                        Some(crate::ConvertOptions::new().crop(crop)),
-                    )
-                    .unwrap();
+                let converted = g2d_converter.convert(
+                    &src_dyn,
+                    &mut g2d_dst_dyn,
+                    Some(
+                        crate::ConvertOptions::new()
+                            .crop(crop)
+                            .rotation(rot)
+                            .flip(flip),
+                    ),
+                );
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/361
+                if rot != Rotation::None
+                    && flip != Flip::None
+                    && matches!(converted, Err(Error::NotSupported(_)))
+                {
+                    g2d_dst = g2d_dst_dyn;
+                    continue;
+                }
+                converted.unwrap();
                 g2d_dst = {
                     let mut __t = g2d_dst_dyn.into_u8().unwrap();
                     __t.set_format(PixelFormat::Rgba).unwrap();
@@ -8213,7 +8179,12 @@ mod image_tests {
                         .convert(
                             &src_dyn,
                             &mut cpu_dst_dyn,
-                            Some(crate::ConvertOptions::new().crop(crop)),
+                            Some(
+                                crate::ConvertOptions::new()
+                                    .crop(crop)
+                                    .rotation(rot)
+                                    .flip(flip),
+                            ),
                         )
                         .unwrap();
                     let cpu_dst = {
@@ -8227,7 +8198,12 @@ mod image_tests {
                         .convert(
                             &src_dyn,
                             &mut gl_dst_dyn,
-                            Some(crate::ConvertOptions::new().crop(crop)),
+                            Some(
+                                crate::ConvertOptions::new()
+                                    .crop(crop)
+                                    .rotation(rot)
+                                    .flip(flip),
+                            ),
                         )
                         .map_err(|e| {
                             log::error!("error mem {m:?} rot {rot:?} error: {e:?}");
@@ -14810,7 +14786,7 @@ mod image_tests {
     #[test]
     fn predicted_cpu_access_unions_the_backends_that_may_run() {
         use edgefirst_tensor::CpuAccess::{self, None as No, Read, ReadWrite, Write};
-        let p = predicted_cpu_access;
+        let p = |forced, gl, g2d, cpu| predicted_cpu_access(forced, gl, g2d, cpu, false);
         let takes = |a: CpuAccess| Some(Some(a));
         let declines = Some(None);
         // A forced backend.
@@ -14849,6 +14825,20 @@ mod image_tests {
         assert_eq!(p(None, declines, takes(ReadWrite), None), ReadWrite);
         assert_eq!(p(None, None, None, takes(Read)), Read);
         assert_eq!(p(None, None, None, None), No);
+        // A G2D that leads may run before a GL render that needs no access.
+        let leads = |gl, g2d, cpu| predicted_cpu_access(None, gl, g2d, cpu, true);
+        assert_eq!(leads(takes(No), takes(ReadWrite), takes(No)), ReadWrite);
+        assert_eq!(leads(takes(No), takes(No), takes(Write)), Write);
+        assert_eq!(
+            predicted_cpu_access(
+                Some(ForcedBackend::OpenGl),
+                takes(No),
+                takes(ReadWrite),
+                None,
+                true
+            ),
+            No
+        );
     }
 
     /// A float destination GL cannot render is predicted for the CPU fallback.

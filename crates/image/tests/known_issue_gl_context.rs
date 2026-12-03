@@ -19,7 +19,9 @@
 ))]
 
 use edgefirst_image::{ConvertOptions, EglDisplayKind, GLProcessorThreaded, ImageProcessorTrait};
-use edgefirst_tensor::known_issue::{self, probe};
+#[cfg(target_os = "linux")]
+use edgefirst_tensor::known_issue;
+use edgefirst_tensor::known_issue::probe;
 use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, Region, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
 };

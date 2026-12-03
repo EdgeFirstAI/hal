@@ -85,6 +85,17 @@ pub(super) enum NvPathPref {
     ForceShader,
 }
 
+/// The flip that, mirrored in the destination's frame, gives the image of
+/// `flip` applied to the source before `rotation`.
+fn flip_in_output_frame(rotation: crate::Rotation, flip: Flip) -> Flip {
+    use crate::Rotation::{Clockwise90, CounterClockwise90};
+    match (rotation, flip) {
+        (Clockwise90 | CounterClockwise90, Flip::Horizontal) => Flip::Vertical,
+        (Clockwise90 | CounterClockwise90, Flip::Vertical) => Flip::Horizontal,
+        (_, flip) => flip,
+    }
+}
+
 /// The NV* path for a `src_fmt` source that `ShaderR8` can read, under
 /// `pref`, drawing into a `render_fmt` target on a Vivante GPU when `vivante`
 /// is set. `Auto` and `ForceShader` take `ShaderR8`. `ForceSampler` takes
@@ -378,9 +389,11 @@ struct Int8Set {
     planar: Option<LazyProgram<i32>>,
     planar_2d: LazyProgram,
     yuyv_2d: LazyProgram<[i32; 8]>,
+    yuyv_pairs_2d: LazyProgram<[i32; 8]>,
+    yuyv_pairs_bilinear_2d: LazyProgram<[i32; 8]>,
     packed_rgba8_2d: LazyProgram,
     /// In [`NvSampling::program`] order, int8 entries only.
-    nv_r8: [LazyProgram<NvUniformState>; 3],
+    nv_r8: [LazyProgram<NvUniformState>; 4],
     nv_y2y: Option<LazyProgram<NvUniformState>>,
     /// In [`NvSampling::program`] order, int8 entries only.
     rgb_r8: [LazyProgram<PackedR8Locs>; 3],
@@ -423,11 +436,24 @@ impl Int8Set {
                 quant,
                 |p| Ok(yuyv_2d_locs(p)),
             ),
-            packed_rgba8_2d: sampling(generate_packed_rgba8_int8_shader_2d(), c"tex", 1),
+            yuyv_pairs_2d: int8_program(
+                super::shaders_common::YUYV_PAIRS_2D_INT8_FRAGMENT,
+                quant,
+                |p| Ok(yuyv_2d_locs(p)),
+            ),
+            yuyv_pairs_bilinear_2d: int8_program(
+                super::shaders_common::YUYV_PAIRS_BILINEAR_2D_INT8_FRAGMENT,
+                quant,
+                |p| Ok(yuyv_2d_locs(p)),
+            ),
+            packed_rgba8_2d: sampling(generate_packed_rgba8_int8_shader_2d(), c"tex", 1)
+                .with_vertex(super::shaders::generate_packed_rgba8_vertex_shader()),
             nv_r8: [
                 nv(generate_nv_to_rgba_int8_shader_2d()),
                 nv(generate_nv_to_rgba_bilinear_int8_shader_2d()),
                 nv(generate_nv_to_rgba_hw_bilinear_int8_shader_2d()),
+                nv(super::shaders_common::NV_RGBA_HW_NEAREST_INT8_FRAGMENT)
+                    .with_vertex(super::shaders_common::NV_HW_NEAREST_VERTEX_SHADER),
             ],
             nv_y2y,
             rgb_r8: [
@@ -605,13 +631,14 @@ fn y2y_pays_off(src_pixels: usize, dst_pixels: usize) -> bool {
 /// How an `nv_r8` draw samples the source, which selects its program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NvSampling {
-    /// One texel per pixel: a draw that does not rescale, or
-    /// [`crate::Interpolation::Nearest`].
+    /// One texel per pixel through `texelFetch`: a draw that does not
+    /// rescale, or [`crate::Interpolation::Nearest`], without a chroma view.
     Single = 0,
     /// Bilinear blended in the shader from four single-texel conversions.
     Shader = 1,
-    /// Bilinear through the texture units' LINEAR filter, on the combined
-    /// plane for luma and a (U, V) view of the chroma plane.
+    /// Through the texture units, on the combined plane for luma and a (U, V)
+    /// view of the chroma plane: LINEAR for a bilinear rescale, NEAREST
+    /// otherwise.
     Hardware = 2,
     /// Bilinear through the texture unit from one NV12 import sampled as raw
     /// YUV (`GL_EXT_YUV_target`). Drawn by the Y2Y programs, not
@@ -635,8 +662,9 @@ struct NvSamplingInputs {
 }
 
 impl NvSampling {
-    /// The sampling for a draw that can bind `inputs`: `Single` without
-    /// bilinear, `Hardware` for an upload or an import with a chroma view,
+    /// The sampling for a draw that can bind `inputs`: without bilinear,
+    /// `Hardware` for an import with a chroma view and `Single` otherwise;
+    /// with it, `Hardware` for an upload or an import with a chroma view,
     /// `HardwareYuv` where Y2Y is available, `Shader` otherwise.
     fn choose(inputs: NvSamplingInputs) -> Self {
         let NvSamplingInputs {
@@ -647,7 +675,11 @@ impl NvSampling {
             y2y,
         } = inputs;
         if !bilinear {
-            NvSampling::Single
+            if hw_filter && imported && chroma_view {
+                NvSampling::Hardware
+            } else {
+                NvSampling::Single
+            }
         } else if hw_filter && (!imported || chroma_view) {
             NvSampling::Hardware
         } else if hw_filter && y2y {
@@ -662,6 +694,10 @@ impl NvSampling {
         self as usize * 2 + usize::from(is_int8)
     }
 }
+
+/// The index in `nv_r8_programs` of the u8 program for [`NvSampling::Hardware`]
+/// draws that do not rescale; its int8 twin follows it.
+const NV_HW_NEAREST_PROGRAM: usize = 6;
 
 /// Uniform locations for one packed R8-view program (see
 /// [`NvUniformLocs`]). `y_offset`/`y_scale` exist only in the YUYV luma
@@ -925,6 +961,17 @@ pub struct GLProcessorST {
     yuyv_program_2d: LazyProgram<[i32; 8]>,
     /// `yuyv_program_2d` plus the int8 XOR-0x80 bias.
     yuyv_int8_program_2d: LazyProgram<[i32; 8]>,
+    /// YUYV → RGBA over a half-width RGBA view of the source, one pixel pair
+    /// per texel: a DMA-BUF pair import on Linux, and an upload everywhere.
+    /// Uniform locations as `yuyv_program_2d`.
+    yuyv_pairs_program_2d: LazyProgram<[i32; 8]>,
+    /// `yuyv_pairs_program_2d` plus the int8 XOR-0x80 bias.
+    yuyv_pairs_int8_program_2d: LazyProgram<[i32; 8]>,
+    /// `yuyv_pairs_program_2d` for draws that rescale under bilinear
+    /// interpolation: four pixels converted and blended in RGB.
+    yuyv_pairs_bilinear_program_2d: LazyProgram<[i32; 8]>,
+    /// `yuyv_pairs_bilinear_program_2d` plus the int8 XOR-0x80 bias.
+    yuyv_pairs_bilinear_int8_program_2d: LazyProgram<[i32; 8]>,
     /// Shader: packed RGB -> RGBA8 packing (2D texture source, pass 2).
     packed_rgba8_program_2d: LazyProgram,
     /// Shader: packed RGB int8 -> RGBA8 packing with XOR 0x80 (2D texture source, pass 2).
@@ -952,15 +999,33 @@ pub struct GLProcessorST {
     float_render_tex_dims: (usize, usize, u32),
     /// NV12/NV16/NV24 R8 → RGBA8 shaders, indexed by
     /// [`NvSampling::program`]: one per sampling, u8 or int8 (XOR 0x80 bias)
-    /// output.
+    /// output, then the pair at [`NV_HW_NEAREST_PROGRAM`].
     /// Each holds its uniform locations and last uploaded colorimetry.
-    nv_r8_programs: [LazyProgram<NvUniformState>; 6],
+    nv_r8_programs: [LazyProgram<NvUniformState>; 8],
     /// The chroma plane of an NV source as (U, V) texels, for
     /// [`NvSampling::Hardware`]: an upload, or a view of the source's
     /// DMA-BUF.
     nv_uv_texture: Texture,
-    /// Chroma-plane imports for `nv_uv_texture`, keyed like `nv_r8_egl_cache`.
+    /// Secondary-view imports, keyed like `nv_r8_egl_cache`: NV chroma planes
+    /// for `nv_uv_texture`, and `Yuyv` pair views for `camera_normal_texture`.
     nv_uv_egl_cache: ImportCache<PlatformImport>,
+    /// A `Yuyv` pair import was refused; YUYV sources take the external
+    /// sampler.
+    yuyv_pairs_import_refused: bool,
+    /// Whether the last YUYV colour draw read the source through the pair
+    /// import.
+    #[cfg(test)]
+    pub(super) last_yuyv_pairs: bool,
+    /// RGBA DMA-BUF image a magnified YUYV region is converted into before
+    /// it is resampled, as large in each axis as the largest region so far
+    /// (see [`Self::convert_magnified_yuyv`]).
+    yuyv_stage: Option<TensorDyn>,
+    /// Whether the last convert took [`Self::convert_magnified_yuyv`].
+    #[cfg(test)]
+    pub(super) last_yuyv_staged: bool,
+    /// How many times `yuyv_stage` has been allocated.
+    #[cfg(test)]
+    pub(super) yuyv_stage_allocations: usize,
     /// Y2Y NV programs (u8, int8), linked at creation, where
     /// `GL_EXT_YUV_target` is available ([`NvSampling::HardwareYuv`]).
     nv_y2y_programs: Option<[LazyProgram<NvUniformState>; 2]>,
@@ -2340,6 +2405,14 @@ impl GLProcessorST {
         let yuyv_program_2d = LazyProgram::new(super::shaders_common::YUYV_RGBA_2D_FRAGMENT, |p| {
             Ok(yuyv_2d_locs(p))
         });
+        let yuyv_pairs_program_2d =
+            LazyProgram::new(super::shaders_common::YUYV_PAIRS_2D_FRAGMENT, |p| {
+                Ok(yuyv_2d_locs(p))
+            });
+        let yuyv_pairs_bilinear_program_2d = LazyProgram::new(
+            super::shaders_common::YUYV_PAIRS_BILINEAR_2D_FRAGMENT,
+            |p| Ok(yuyv_2d_locs(p)),
+        );
 
         let draw_uniforms = std::rc::Rc::new(std::cell::RefCell::new(DrawUniforms {
             colors: DEFAULT_COLORS,
@@ -2373,7 +2446,8 @@ impl GLProcessorST {
 
         // RGB packing shaders (2D only), for pass 2 of the two-pass pipeline.
         let packed_rgba8_program_2d =
-            LazyProgram::sampling(generate_packed_rgba8_shader_2d(), c"tex", 1);
+            LazyProgram::sampling(generate_packed_rgba8_shader_2d(), c"tex", 1)
+                .with_vertex(super::shaders::generate_packed_rgba8_vertex_shader());
 
         // Float render programs: full-viewport fragment shaders driven by
         // `gl_FragCoord`. Crop and letterbox are uniform-driven (src_rect_uv/
@@ -2390,8 +2464,10 @@ impl GLProcessorST {
             planar: texture_program_planar_int8,
             planar_2d: texture_program_planar_int8_2d,
             yuyv_2d: yuyv_int8_program_2d,
+            yuyv_pairs_2d: yuyv_pairs_int8_program_2d,
+            yuyv_pairs_bilinear_2d: yuyv_pairs_bilinear_int8_program_2d,
             packed_rgba8_2d: packed_rgba8_int8_program_2d,
-            nv_r8: [nv_int8, nv_bilinear_int8, nv_hw_bilinear_int8],
+            nv_r8: [nv_int8, nv_bilinear_int8, nv_hw_bilinear_int8, nv_hw_nearest_int8],
             nv_y2y: y2y_int8,
             rgb_r8: [rgb_int8, rgb_bilinear_int8, rgb_hw_bilinear_int8],
             yuyv_luma_r8: [yuyv_int8, yuyv_bilinear_int8, yuyv_hw_bilinear_int8],
@@ -2406,6 +2482,9 @@ impl GLProcessorST {
             nv_bilinear_int8,
             nv(generate_nv_to_rgba_hw_bilinear_shader_2d()),
             nv_hw_bilinear_int8,
+            nv(super::shaders_common::NV_RGBA_HW_NEAREST_FRAGMENT)
+                .with_vertex(super::shaders_common::NV_HW_NEAREST_VERTEX_SHADER),
+            nv_hw_nearest_int8,
         ];
         // Packed RGB from an R8 view, indexed like `nv_r8_programs`.
         let rgb_r8_programs = [
@@ -2490,6 +2569,10 @@ impl GLProcessorST {
             texture_program_planar_int8,
             yuyv_program_2d,
             yuyv_int8_program_2d,
+            yuyv_pairs_program_2d,
+            yuyv_pairs_int8_program_2d,
+            yuyv_pairs_bilinear_program_2d,
+            yuyv_pairs_bilinear_int8_program_2d,
             packed_rgba8_program_2d,
             packed_rgba8_int8_program_2d,
             texture_program_planar_2d,
@@ -2580,6 +2663,14 @@ impl GLProcessorST {
             nv_uv_texture: Texture::new(),
             nv_uv_egl_cache: ImportCache::new(egl_cache_capacity),
             nv_uv_import_refused: false,
+            yuyv_pairs_import_refused: false,
+            #[cfg(test)]
+            last_yuyv_pairs: false,
+            yuyv_stage: None,
+            #[cfg(test)]
+            last_yuyv_staged: false,
+            #[cfg(test)]
+            yuyv_stage_allocations: 0,
             nv_y2y_programs,
             last_nv_convert_path: NvConvertPath::None,
             last_nv_sampling: None,
@@ -2886,8 +2977,115 @@ impl GLProcessorST {
         if let Some(mode) = options.get_interpolation() {
             self.interpolation = mode;
         }
-        let result = self.convert_resampling(src, dst, options);
+        #[cfg(test)]
+        {
+            self.last_yuyv_staged = false;
+        }
+        let result = match self.magnified_yuyv_region(src, dst, options) {
+            Ok(Some(region)) => self.convert_magnified_yuyv(src, dst, options, region),
+            Ok(None) => self.convert_resampling(src, dst, options),
+            Err(e) => Err(e),
+        };
         self.interpolation = processor_mode;
+        result
+    }
+
+    /// The source region of a convert that draws a zero-copy YUYV DMA-BUF
+    /// through its pair import and resamples it under bilinear interpolation
+    /// into more destination pixels than the region holds; `None` for any
+    /// other convert.
+    fn magnified_yuyv_region(
+        &self,
+        src: &TensorDyn,
+        dst: &TensorDyn,
+        options: &crate::ConvertOptions,
+    ) -> crate::Result<Option<crate::Region>> {
+        let (Some(sw), Some(sh), Some(dw), Some(dh)) =
+            (src.width(), src.height(), dst.width(), dst.height())
+        else {
+            return Ok(None);
+        };
+        if src.format() != Some(PixelFormat::Yuyv)
+            || src.memory() != TensorMemory::DmaBuf
+            || src.is_multiplane()
+            || sw % 2 != 0
+            || !Platform::EXTERNAL_OES
+            || !self.gl_context.transfer_backend.is_zero_copy()
+            || self.yuyv_pairs_import_refused
+            || self.nv_path_pref == NvPathPref::ForceSampler
+            || self.interpolation.supported() != crate::Interpolation::Bilinear
+            || dst.format() == Some(PixelFormat::Grey)
+            || !matches!(
+                dst.dtype(),
+                edgefirst_tensor::DType::U8 | edgefirst_tensor::DType::I8
+            )
+        {
+            return Ok(None);
+        }
+        let crop = options
+            .get_crop()
+            .resolve(sw, sh, dw, dh, options.get_placement())?;
+        let region = crop.src_rect.map_or(crate::Region::new(0, 0, sw, sh), |r| {
+            crate::Region::new(r.left, r.top, r.width, r.height)
+        });
+        let (cw, ch) = crop.dst_rect.map_or((dw, dh), |r| (r.width, r.height));
+        Ok((cw * ch > region.width * region.height).then_some(region))
+    }
+
+    /// Converts `region` of a YUYV source unscaled into a view at the origin
+    /// of the RGBA staging image, then that view's rectangle of the staging
+    /// image into `dst` under the rest of `options`. The staging image is
+    /// reallocated only when `region` is wider or taller than it.
+    fn convert_magnified_yuyv(
+        &mut self,
+        src: &TensorDyn,
+        dst: &mut TensorDyn,
+        options: &crate::ConvertOptions,
+        region: crate::Region,
+    ) -> crate::Result<()> {
+        let held = self
+            .yuyv_stage
+            .as_ref()
+            .and_then(|t| Some((t.width()?, t.height()?)))
+            .unwrap_or((0, 0));
+        let stage = match self.yuyv_stage.take() {
+            Some(t) if held.0 >= region.width && held.1 >= region.height => t,
+            _ => {
+                #[cfg(test)]
+                {
+                    self.yuyv_stage_allocations += 1;
+                }
+                TensorDyn::image(
+                    held.0.max(region.width),
+                    held.1.max(region.height),
+                    PixelFormat::Rgba,
+                    edgefirst_tensor::DType::U8,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::None,
+                )?
+            }
+        };
+        let area = crate::Region::new(0, 0, region.width, region.height);
+        let mut view = stage.view(area)?;
+        let staged = self.convert_resampling(
+            src,
+            &mut view,
+            &crate::ConvertOptions::new().source(Some(region)),
+        );
+        drop(view);
+        if staged.is_ok() && self.pending_flush {
+            self.wait_unless_deferred(true, edgefirst_gl::apis::finish);
+        }
+        #[cfg(test)]
+        let pairs = self.last_yuyv_pairs;
+        let result =
+            staged.and_then(|()| self.convert_resampling(&stage, dst, &options.source(Some(area))));
+        #[cfg(test)]
+        {
+            self.last_yuyv_pairs = pairs;
+            self.last_yuyv_staged = result.is_ok();
+        }
+        self.yuyv_stage = Some(stage);
         result
     }
 
@@ -2900,11 +3098,8 @@ impl GLProcessorST {
     ) -> crate::Result<()> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
         self.decline_sampler_only_nv(src)?;
-        let (rotation, flip, crop) = (
-            options.get_rotation(),
-            options.get_flip(),
-            options.get_crop(),
-        );
+        let (rotation, crop) = (options.get_rotation(), options.get_crop());
+        let flip = flip_in_output_frame(rotation, options.get_flip());
         // Declines a view()/batch() destination that is not a u8/i8 DMA buffer
         // on a zero-copy backend.
         if dst.view_origin().is_some()
@@ -4337,6 +4532,11 @@ impl GLProcessorST {
         swap(&mut self.texture_program_planar_int8, &mut set.planar);
         swap(&mut self.texture_program_planar_int8_2d, &mut set.planar_2d);
         swap(&mut self.yuyv_int8_program_2d, &mut set.yuyv_2d);
+        swap(&mut self.yuyv_pairs_int8_program_2d, &mut set.yuyv_pairs_2d);
+        swap(
+            &mut self.yuyv_pairs_bilinear_int8_program_2d,
+            &mut set.yuyv_pairs_bilinear_2d,
+        );
         swap(
             &mut self.packed_rgba8_int8_program_2d,
             &mut set.packed_rgba8_2d,
@@ -4816,6 +5016,7 @@ impl GLProcessorST {
                 0,
                 crate::Flip::None,
                 false,
+                false,
                 None,
             )
         } else {
@@ -4826,6 +5027,7 @@ impl GLProcessorST {
                 full_dst,
                 0,
                 crate::Flip::None,
+                false,
                 false,
                 false,
                 &tracing::Span::none(),
@@ -5270,6 +5472,43 @@ impl GLProcessorST {
                 convert_span,
             );
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/348
+        if zero_copy_dma
+            && src_fmt == PixelFormat::Yuyv
+            && !luma_only
+            && Platform::EXTERNAL_OES
+            && self.nv_path_pref != NvPathPref::ForceSampler
+            && !src.is_multiplane()
+        {
+            match self.get_or_create_yuyv_pairs_egl_image(src) {
+                Ok(_) => {
+                    self.draw_src_texture(
+                        src,
+                        src_fmt,
+                        src_roi,
+                        dst_roi,
+                        rotation_offset,
+                        flip,
+                        is_int8,
+                        luma_only,
+                        nv_rect.resample,
+                        convert_span,
+                    )?;
+                    #[cfg(test)]
+                    {
+                        self.last_yuyv_pairs = true;
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::debug!("YUYV pair import unavailable ({e}); external sampler")
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_yuyv_pairs = false;
+        }
         if zero_copy_dma && src_fmt == PixelFormat::Rgb {
             self.draw_rgb_dma_source(
                 src,
@@ -5298,6 +5537,7 @@ impl GLProcessorST {
                     flip,
                     is_int8,
                     luma_only,
+                    nv_rect.resample,
                     convert_span,
                 )?;
             } else if chosen == NvConvertPath::ShaderR8 {
@@ -5390,6 +5630,7 @@ impl GLProcessorST {
                             rotation_offset,
                             flip,
                             is_int8,
+                            nv_rect.resample,
                             None,
                         ) {
                             Ok(()) => {
@@ -5474,6 +5715,7 @@ impl GLProcessorST {
                                 flip,
                                 is_int8,
                                 luma_only,
+                                nv_rect.resample,
                                 convert_span,
                             )?;
                             log::debug!("draw_src_texture takes {:?}", start.elapsed());
@@ -5526,6 +5768,7 @@ impl GLProcessorST {
                 flip,
                 is_int8,
                 luma_only,
+                nv_rect.resample,
                 convert_span,
             )?;
             log::debug!("draw_src_texture takes {:?}", start.elapsed());
@@ -5751,6 +5994,7 @@ impl GLProcessorST {
             &self.packed_rgba8_program_2d
         }
         .program()?;
+        program.load_uniform_1f(c"src_dx", 1.0 / dst_w as f32)?;
         unsafe {
             edgefirst_gl::gl::UseProgram(program.id);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE1);
@@ -6185,6 +6429,19 @@ impl GLProcessorST {
         note("planar_int8", optional(&self.texture_program_planar_int8));
         note("yuyv_2d", self.yuyv_program_2d.is_built());
         note("yuyv_int8_2d", self.yuyv_int8_program_2d.is_built());
+        note("yuyv_pairs_2d", self.yuyv_pairs_program_2d.is_built());
+        note(
+            "yuyv_pairs_int8_2d",
+            self.yuyv_pairs_int8_program_2d.is_built(),
+        );
+        note(
+            "yuyv_pairs_bilinear_2d",
+            self.yuyv_pairs_bilinear_program_2d.is_built(),
+        );
+        note(
+            "yuyv_pairs_bilinear_int8_2d",
+            self.yuyv_pairs_bilinear_int8_program_2d.is_built(),
+        );
         note("packed_rgba8_2d", self.packed_rgba8_program_2d.is_built());
         note(
             "packed_rgba8_int8_2d",
@@ -6970,6 +7227,7 @@ impl GLProcessorST {
         flip: Flip,
         is_int8: bool,
         luma_only: bool,
+        resample: bool,
         convert_span: &tracing::Span,
     ) -> Result<(), Error> {
         let src_w = src.width().ok_or(Error::NotAnImage)?;
@@ -6979,13 +7237,30 @@ impl GLProcessorST {
         // TEXTURE_2D, a Dma-memory source is imported and attached to the
         // source texture. An import error leaves the source to the upload
         // below; YUYV is accepted only when its RG attach succeeds.
-        let zero_copy_attach = if !self.gl_context.transfer_backend.is_dma()
-            && self.gl_context.transfer_backend.is_zero_copy()
-            && src.memory() == TensorMemory::DmaBuf
+        let zero_copy_src =
+            self.gl_context.transfer_backend.is_zero_copy() && src.memory() == TensorMemory::DmaBuf;
+        let yuyv_pairs_attach = zero_copy_src
+            && self.gl_context.transfer_backend.is_dma()
+            && src_fmt == PixelFormat::Yuyv;
+        let zero_copy_attach = if yuyv_pairs_attach {
+            match self.get_or_create_yuyv_pairs_egl_image(src) {
+                Ok(handle) => Some((
+                    BufferImportKey::from_tensor(src, PixelFormat::Yuyv, false),
+                    handle,
+                )),
+                Err(e) => {
+                    self.convert_stats.zero_copy_declines += 1;
+                    log::debug!("YUYV pair import failed ({e:?}); uploading instead");
+                    None
+                }
+            }
+        } else if !self.gl_context.transfer_backend.is_dma()
+            && zero_copy_src
             && matches!(
                 src_fmt,
                 PixelFormat::Rgba | PixelFormat::Grey | PixelFormat::Yuyv
-            ) {
+            )
+        {
             let key = BufferImportKey::from_tensor(src, src_fmt, false);
             match self.get_or_create_egl_image(CacheKind::Src, src, src_fmt) {
                 Ok(handle) => Some((key, handle)),
@@ -7000,7 +7275,15 @@ impl GLProcessorST {
         };
         // The part of the texture the logical image occupies: `WHOLE` when the
         // source is uploaded.
-        let import_map = if zero_copy_attach.is_some() {
+        // YUYV reads as pixel pairs from a pair import or an even-width upload;
+        // any other import binds as RG.
+        let yuyv_pairs = src_fmt == PixelFormat::Yuyv
+            && if zero_copy_attach.is_some() {
+                yuyv_pairs_attach
+            } else {
+                src_w.is_multiple_of(2)
+            };
+        let import_map = if zero_copy_attach.is_some() && !yuyv_pairs_attach {
             self.cached_src_import_map(src, src_fmt)
         } else {
             super::render::ImportMap::WHOLE
@@ -7017,8 +7300,10 @@ impl GLProcessorST {
             PixelFormat::Rgb => edgefirst_gl::gl::RGB,
             PixelFormat::Rgba => edgefirst_gl::gl::RGBA,
             PixelFormat::Grey => edgefirst_gl::gl::RED,
-            // YUYV samples as RG, one texel per pixel: R is the pixel's Y, G
-            // alternates U (even column) and V (odd column).
+            // YUYV samples as RGBA pairs (Y0, U, Y1, V), or as RG, one texel
+            // per pixel: R is the pixel's Y, G alternates U (even column) and V
+            // (odd column).
+            PixelFormat::Yuyv if yuyv_pairs => edgefirst_gl::gl::RGBA,
             PixelFormat::Yuyv => edgefirst_gl::gl::RG,
             _ => {
                 return Err(Error::NotSupported(format!(
@@ -7027,12 +7312,17 @@ impl GLProcessorST {
             }
         };
         // Selects the program; the int8 program adds the XOR-0x80 bias.
+        let bilinear = resample && self.interpolation.supported() == crate::Interpolation::Bilinear;
+        let yuyv_program = match (yuyv_pairs, bilinear, is_int8) {
+            (true, true, true) => &self.yuyv_pairs_bilinear_int8_program_2d,
+            (true, true, false) => &self.yuyv_pairs_bilinear_program_2d,
+            (true, false, true) => &self.yuyv_pairs_int8_program_2d,
+            (true, false, false) => &self.yuyv_pairs_program_2d,
+            (false, _, true) => &self.yuyv_int8_program_2d,
+            (false, _, false) => &self.yuyv_program_2d,
+        };
         let program_id = if src_fmt == PixelFormat::Yuyv {
-            if is_int8 {
-                self.yuyv_int8_program_2d.id()?
-            } else {
-                self.yuyv_program_2d.id()?
-            }
+            yuyv_program.id()?
         } else if is_int8 {
             self.texture_int8_program.id()?
         } else {
@@ -7055,13 +7345,8 @@ impl GLProcessorST {
                 } else {
                     coeffs
                 };
-                let [src_size, y_offset, y_scale, c_vr, c_ug, c_vg, c_ub, src_extent] = *if is_int8
-                {
-                    &self.yuyv_int8_program_2d
-                } else {
-                    &self.yuyv_program_2d
-                }
-                .state()?;
+                let [src_size, y_offset, y_scale, c_vr, c_ug, c_vg, c_ub, src_extent] =
+                    *yuyv_program.state()?;
                 // The shader rebuilds texel coordinates as `floor(tc * src_size)` on
                 // the texture's own texel grid.
                 debug_assert_eq!(
@@ -7074,6 +7359,7 @@ impl GLProcessorST {
                     .map_or((src_w as f32, src_h as f32), |(pw, ph)| {
                         (pw as f32, ph as f32)
                     });
+                let grid_w = if yuyv_pairs { grid_w / 2.0 } else { grid_w };
                 edgefirst_gl::gl::Uniform2f(src_size, grid_w, grid_h);
                 edgefirst_gl::gl::Uniform4f(src_extent, u0, v0, u1, v1);
                 edgefirst_gl::gl::Uniform1f(y_offset, coeffs.y_offset);
@@ -7087,7 +7373,14 @@ impl GLProcessorST {
             }
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
             edgefirst_gl::gl::BindTexture(texture_target, self.camera_normal_texture.id);
-            super::core::set_tex_filter_clamp(texture_target, self.source_filter());
+            // A pair texel is read whole at any point inside it, and a draw
+            // that does not rescale reads one texel per pixel.
+            let filter = if yuyv_pairs || !resample {
+                edgefirst_gl::gl::NEAREST
+            } else {
+                self.source_filter()
+            };
+            super::core::set_tex_filter_clamp(texture_target, filter);
             if src_fmt == PixelFormat::Grey {
                 for swizzle in [
                     edgefirst_gl::gl::TEXTURE_SWIZZLE_R,
@@ -7124,7 +7417,12 @@ impl GLProcessorST {
                 self.convert_stats.src_imports += 1;
                 convert_span.record("src_feed", "import");
             } else {
-                let src_bpp = src_fmt.channels().max(1);
+                // A YUYV pair upload is half the width at 4 bytes per texel.
+                let (src_w, src_bpp) = if yuyv_pairs {
+                    (src_w / 2, 4)
+                } else {
+                    (src_w, src_fmt.channels().max(1))
+                };
                 // Declines a pitch that is not a whole number of pixels.
                 let row_len_px = unpack_row_length(
                     src.effective_row_stride(),
@@ -7236,9 +7534,10 @@ impl GLProcessorST {
 
     #[allow(clippy::too_many_arguments)]
     /// Draw a source bound as an external-OES texture from its EGLImage into
-    /// the bound FBO. `y2y` selects the Y2Y NV programs with the source's
-    /// resolved (encoding, range) for their in-shader matrix
-    /// ([`NvSampling::HardwareYuv`]).
+    /// the bound FBO. `resample` is whether the draw rescales the source; a
+    /// non-YUV source drawn without rescaling is sampled `NEAREST`. `y2y`
+    /// selects the Y2Y NV programs with the source's resolved (encoding,
+    /// range) for their in-shader matrix ([`NvSampling::HardwareYuv`]).
     #[allow(clippy::too_many_arguments)]
     fn draw_camera_texture_eglimage(
         &mut self,
@@ -7250,6 +7549,7 @@ impl GLProcessorST {
         rotation_offset: usize,
         flip: Flip,
         is_int8: bool,
+        resample: bool,
         y2y: Option<(
             edgefirst_tensor::ColorEncoding,
             edgefirst_tensor::ColorRange,
@@ -7311,7 +7611,12 @@ impl GLProcessorST {
             }
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
             edgefirst_gl::gl::BindTexture(texture_target, self.camera_eglimage_texture.id);
-            super::core::set_tex_filter_clamp(texture_target, self.source_filter());
+            let filter = if resample || src_fmt.is_yuv() {
+                self.source_filter()
+            } else {
+                edgefirst_gl::gl::NEAREST
+            };
+            super::core::set_tex_filter_clamp(texture_target, filter);
 
             // Binds the source as an external texture. A Grey source is an R8
             // import, which samples as (l, 0, 0, 1): G and B are pointed at its
@@ -7494,7 +7799,7 @@ impl GLProcessorST {
                     None
                 }
             }
-        } else if bilinear && hw_filter && r8_src.is_some() {
+        } else if hw_filter && r8_src.is_some() {
             self.get_or_create_nv_uv_egl_image(src, src_fmt)
                 .inspect_err(|e| log::debug!("NV chroma view unavailable ({e}); shader-filtered"))
                 .ok()
@@ -7534,6 +7839,7 @@ impl GLProcessorST {
                         rotation_offset,
                         flip,
                         is_int8,
+                        src_rect.resample,
                         Some(colorimetry),
                     )?;
                     self.last_nv_sampling = Some(sampling);
@@ -7545,17 +7851,19 @@ impl GLProcessorST {
                 }
             }
         }
-        let program = sampling.program(is_int8);
-        let r8_filter = if sampling == NvSampling::Hardware && (bilinear || !native_planes) {
+        // A hardware-sampled draw that does not rescale reads both textures at
+        // interpolated coordinates.
+        let program = if sampling == NvSampling::Hardware && !bilinear {
+            NV_HW_NEAREST_PROGRAM + usize::from(is_int8)
+        } else {
+            sampling.program(is_int8)
+        };
+        let r8_filter = if sampling == NvSampling::Hardware && bilinear {
             edgefirst_gl::gl::LINEAR
         } else {
             edgefirst_gl::gl::NEAREST
         };
-        let chroma_filter = if native_planes {
-            r8_filter
-        } else {
-            edgefirst_gl::gl::LINEAR
-        };
+        let chroma_filter = r8_filter;
         let (shift_x, shift_y) = (layout.shift_x, layout.shift_y);
         let chroma_w = src_w.div_ceil(1 << shift_x);
         let chroma_h = src_h.div_ceil(1 << shift_y);
@@ -7752,6 +8060,7 @@ impl GLProcessorST {
                         rotation_offset,
                         flip,
                         is_int8,
+                        src_rect.resample,
                         None,
                     )?;
                     self.last_rgb_source_path = Some(RgbSourcePath::Native);
@@ -8166,6 +8475,39 @@ impl GLProcessorST {
                 }
             })?;
         self.nv_uv_texture.invalidate_egl_binding();
+        let handle = Platform::import_handle(&egl_image_obj);
+        self.nv_uv_egl_cache.insert(id, egl_image_obj, None);
+        Ok(handle)
+    }
+
+    /// The half-width pair import of a `Yuyv` DMA-BUF source, cached in
+    /// `nv_uv_egl_cache`.
+    fn get_or_create_yuyv_pairs_egl_image(
+        &mut self,
+        img: &Tensor<u8>,
+    ) -> Result<PlatformHandle, crate::Error> {
+        if self.yuyv_pairs_import_refused {
+            return Err(crate::Error::NotSupported(
+                "the driver refused a YUYV pair import".into(),
+            ));
+        }
+        Platform::validate_import_identity(img, "YUYV source")?;
+        let offset = img.plane_offset().unwrap_or(0);
+        if rejects_unaligned_import_offset(self.misplaces_unaligned_offsets(), offset) {
+            return Err(crate::Error::NotSupported(format!(
+                "YUYV plane offset {offset} is not {DMA_IMPORT_OFFSET_ALIGN}-byte aligned"
+            )));
+        }
+        let id = BufferImportKey::from_tensor(img, PixelFormat::Yuyv, false);
+        if let Some(cached) = self.nv_uv_egl_cache.lookup(&id) {
+            return Ok(Platform::import_handle(cached));
+        }
+        let egl_image_obj =
+            Platform::import_buffer_yuyv_pairs(&self.gl_context, img).inspect_err(|e| {
+                log::info!("YUYV pair import refused ({e}); using the external sampler");
+                self.yuyv_pairs_import_refused = true;
+            })?;
+        self.camera_normal_texture.invalidate_egl_binding();
         let handle = Platform::import_handle(&egl_image_obj);
         self.nv_uv_egl_cache.insert(id, egl_image_obj, None);
         Ok(handle)
@@ -10471,7 +10813,11 @@ mod tests {
                 y2y: bits & 16 != 0,
             };
             let expected = if !inputs.bilinear {
-                NvSampling::Single
+                if inputs.hw_filter && inputs.imported && inputs.chroma_view {
+                    NvSampling::Hardware
+                } else {
+                    NvSampling::Single
+                }
             } else if !inputs.hw_filter {
                 NvSampling::Shader
             } else if !inputs.imported || inputs.chroma_view {

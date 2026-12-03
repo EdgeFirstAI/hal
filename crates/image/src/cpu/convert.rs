@@ -1159,14 +1159,20 @@ impl CPUProcessor {
         let src_h = src.height().unwrap();
         let src_rs = super::tensor_row_stride(src);
         let dst_rs = super::tensor_row_stride(dst);
-        Ok(yuv::rgb_to_rgba(
+        let mut dst_map = dst.map_for_write()?;
+        yuv::rgb_to_rgba(
             src.map_read()?.as_slice(),
             src_rs as u32,
-            dst.map_for_write()?.as_mut_slice(),
+            dst_map.as_mut_slice(),
             dst_rs as u32,
             src_w as u32,
             src_h as u32,
-        )?)
+        )?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/362
+        if cfg!(target_arch = "aarch64") && !edgefirst_tensor::known_issue::workaround_off(362) {
+            set_tail_alpha(dst_map.as_mut_slice(), dst_rs, src_w, src_h);
+        }
+        Ok(())
     }
 
     pub(super) fn convert_rgb_to_grey(src: &Tensor<u8>, dst: &mut Tensor<u8>) -> Result<()> {
@@ -2129,5 +2135,16 @@ impl CPUProcessor {
     pub(crate) fn rgba_to_yuyv(rgba: [u8; 4], cp: ColorParams) -> [u8; 4] {
         let [r, g, b, _] = rgba;
         YuyvEncodeCoeffs::from_params(cp).encode_single([r as i32, g as i32, b as i32])
+    }
+}
+
+/// Sets the alpha byte of the last `width % 16` pixels of each of the first
+/// `height` rows of a packed 4-channel image to 255.
+fn set_tail_alpha(dst: &mut [u8], row_stride: usize, width: usize, height: usize) {
+    let first = width - width % 16;
+    for row in dst.chunks_mut(row_stride).take(height) {
+        for px in row[first * 4..width * 4].chunks_exact_mut(4) {
+            px[3] = 255;
+        }
     }
 }

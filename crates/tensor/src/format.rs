@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -103,6 +104,21 @@ const FOURCC_VYUY: u32 = u32::from_le_bytes(*b"VYUY");
 const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const FOURCC_NV16: u32 = u32::from_le_bytes(*b"NV16");
 const FOURCC_NV24: u32 = u32::from_le_bytes(*b"NV24");
+
+/// Row-stride alignment, in bytes, of a DMA-BUF image plane.
+///
+/// [`PixelFormat::dma_row_alignment`] gives the alignment of one format,
+/// which for a packed layout is also a multiple of the pixel size.
+pub const DMA_ROW_ALIGNMENT: usize = 64;
+
+/// Least common multiple of two non-zero values, or `None` on overflow.
+fn lcm(a: usize, b: usize) -> Option<usize> {
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    (a / x).checked_mul(b)
+}
 
 impl PixelFormat {
     /// Returns the number of channels for this pixel format.
@@ -321,6 +337,78 @@ impl PixelFormat {
         // Round the byte pitch up to 64 and convert it back to texels.
         let pitch_width = (width * bpe).next_multiple_of(64) / bpe;
         Some((pitch_width, total_h))
+    }
+
+    /// Row-stride alignment, in bytes, of a DMA-BUF image in this format with
+    /// `elem_size`-byte elements.
+    ///
+    /// A packed layout aligns to the least common multiple of
+    /// [`DMA_ROW_ALIGNMENT`] and the pixel size `channels * elem_size`, so
+    /// every row is a whole number of pixels: 192 for `Rgb` at 1, 2, 4 or 8
+    /// bytes per element, 64 for a 1, 2, 4, 8 or 16-byte pixel. Semi-planar
+    /// and planar layouts align to [`DMA_ROW_ALIGNMENT`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if the alignment overflows `usize`.
+    pub fn dma_row_alignment(&self, elem_size: usize) -> Result<usize> {
+        let pixel_bytes = match self.layout() {
+            PixelLayout::Packed => self.channels().checked_mul(elem_size),
+            PixelLayout::SemiPlanar | PixelLayout::Planar => Some(1),
+        };
+        pixel_bytes
+            .and_then(|px| lcm(DMA_ROW_ALIGNMENT, px.max(1)))
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "the DMA row alignment of {self:?} with {elem_size}-byte elements \
+                     overflows usize"
+                ))
+            })
+    }
+
+    /// Row stride, in bytes, of a DMA-BUF image `width` pixels wide in this
+    /// format with `elem_size`-byte elements: the natural row rounded up to a
+    /// multiple of [`dma_row_alignment`](Self::dma_row_alignment).
+    ///
+    /// The natural row is `width * channels * elem_size` for a packed layout,
+    /// `width * elem_size` for a planar layout and `even(width) * elem_size`
+    /// for a semi-planar layout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if the stride overflows `usize`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgefirst_tensor::PixelFormat;
+    ///
+    /// # fn main() -> Result<(), edgefirst_tensor::Error> {
+    /// assert_eq!(PixelFormat::Rgb.dma_row_stride(600, 1)?, 1920);
+    /// assert_eq!(PixelFormat::Rgba.dma_row_stride(600, 1)?, 2432);
+    /// assert_eq!(PixelFormat::Nv12.dma_row_stride(600, 1)?, 640);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn dma_row_stride(&self, width: usize, elem_size: usize) -> Result<usize> {
+        let alignment = self.dma_row_alignment(elem_size)?;
+        let natural = match self.layout() {
+            PixelLayout::Packed => width
+                .checked_mul(self.channels())
+                .and_then(|row| row.checked_mul(elem_size)),
+            PixelLayout::Planar => width.checked_mul(elem_size),
+            PixelLayout::SemiPlanar => width
+                .checked_next_multiple_of(2)
+                .and_then(|even| even.checked_mul(elem_size)),
+        };
+        natural
+            .and_then(|row| row.checked_next_multiple_of(alignment))
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "the DMA row stride of a {width}-pixel {self:?} row with \
+                     {elem_size}-byte elements overflows usize"
+                ))
+            })
     }
 
     /// Returns `true` if this format encodes YUV (luma/chroma) data.
@@ -585,6 +673,123 @@ mod tests {
         assert_eq!(planes[1].offset, 640 * 480);
         assert_eq!(planes[1].stride, 640);
         assert_eq!(planes[1].size, 640 * 480 / 2);
+    }
+
+    #[test]
+    fn dma_row_alignment_is_a_whole_pixel_for_packed_layouts() {
+        for elem in [1, 2, 4] {
+            assert_eq!(PixelFormat::Rgb.dma_row_alignment(elem).unwrap(), 192);
+        }
+        assert_eq!(PixelFormat::Rgb.dma_row_alignment(8).unwrap(), 192);
+        for &fmt in PixelFormat::all() {
+            for elem in [1usize, 2, 4, 8] {
+                let alignment = fmt.dma_row_alignment(elem).unwrap();
+                assert_eq!(alignment % DMA_ROW_ALIGNMENT, 0, "{fmt:?} x{elem}");
+                match fmt.layout() {
+                    PixelLayout::Packed => {
+                        let pixel = fmt.channels() * elem;
+                        assert_eq!(alignment % pixel, 0, "{fmt:?} x{elem}");
+                        if pixel.is_power_of_two() && pixel <= DMA_ROW_ALIGNMENT {
+                            assert_eq!(alignment, DMA_ROW_ALIGNMENT, "{fmt:?} x{elem}");
+                        }
+                    }
+                    PixelLayout::Planar | PixelLayout::SemiPlanar => {
+                        assert_eq!(alignment, DMA_ROW_ALIGNMENT, "{fmt:?} x{elem}");
+                    }
+                }
+            }
+        }
+        assert_eq!(PixelFormat::Rgb.dma_row_alignment(0).unwrap(), 64);
+        assert!(matches!(
+            PixelFormat::Rgb.dma_row_alignment(usize::MAX / 2),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn dma_row_stride_of_rgb_is_a_multiple_of_192() {
+        for (width, stride) in [
+            (1, 192),
+            (64, 192),
+            (65, 384),
+            (224, 768),
+            (416, 1344),
+            (600, 1920),
+            (601, 1920),
+            (640, 1920),
+            (641, 2112),
+        ] {
+            assert_eq!(
+                PixelFormat::Rgb.dma_row_stride(width, 1).unwrap(),
+                stride,
+                "Rgb u8 {width}"
+            );
+        }
+        assert_eq!(PixelFormat::Rgb.dma_row_stride(600, 2).unwrap(), 3648);
+        let f32_stride = PixelFormat::Rgb.dma_row_stride(600, 4).unwrap();
+        assert_eq!(f32_stride, 7296);
+        assert_eq!(f32_stride % 192, 0);
+        assert_eq!(f32_stride % 12, 0);
+        assert_eq!(PixelFormat::Rgb.dma_row_stride(0, 1).unwrap(), 0);
+    }
+
+    #[test]
+    fn dma_row_stride_of_power_of_two_pixels_is_a_multiple_of_64() {
+        assert_eq!(PixelFormat::Rgba.dma_row_stride(600, 1).unwrap(), 2432);
+        assert_eq!(PixelFormat::Bgra.dma_row_stride(600, 1).unwrap(), 2432);
+        assert_eq!(PixelFormat::Rgba.dma_row_stride(600, 2).unwrap(), 4800);
+        assert_eq!(PixelFormat::Rgba.dma_row_stride(600, 4).unwrap(), 9600);
+        assert_eq!(PixelFormat::Grey.dma_row_stride(600, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Grey.dma_row_stride(640, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Yuyv.dma_row_stride(600, 1).unwrap(), 1216);
+        assert_eq!(PixelFormat::Vyuy.dma_row_stride(600, 1).unwrap(), 1216);
+        for width in 1..=1024 {
+            for &fmt in PixelFormat::all() {
+                if fmt == PixelFormat::Rgb {
+                    continue;
+                }
+                let natural = match fmt.layout() {
+                    PixelLayout::Packed => width * fmt.channels(),
+                    PixelLayout::Planar => width,
+                    PixelLayout::SemiPlanar => width.next_multiple_of(2),
+                };
+                assert_eq!(
+                    fmt.dma_row_stride(width, 1).unwrap(),
+                    natural.next_multiple_of(64),
+                    "{fmt:?} {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dma_row_stride_of_planar_and_semi_planar_ignores_the_channel_count() {
+        assert_eq!(PixelFormat::PlanarRgb.dma_row_stride(600, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::PlanarRgb.dma_row_stride(672, 1).unwrap(), 704);
+        assert_eq!(PixelFormat::PlanarRgb.dma_row_stride(600, 4).unwrap(), 2432);
+        assert_eq!(PixelFormat::Nv12.dma_row_stride(600, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Nv12.dma_row_stride(639, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Nv12.dma_row_stride(641, 1).unwrap(), 704);
+        assert_eq!(PixelFormat::Nv16.dma_row_stride(600, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Nv24.dma_row_stride(600, 1).unwrap(), 640);
+        assert_eq!(PixelFormat::Nv12.dma_row_stride(100, 2).unwrap(), 256);
+    }
+
+    #[test]
+    fn dma_row_stride_reports_overflow() {
+        for fmt in [PixelFormat::Rgb, PixelFormat::PlanarRgb, PixelFormat::Nv12] {
+            assert!(
+                matches!(
+                    fmt.dma_row_stride(usize::MAX, 1),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{fmt:?}"
+            );
+        }
+        assert!(matches!(
+            PixelFormat::Rgba.dma_row_stride(usize::MAX / 2, 4),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]

@@ -855,7 +855,7 @@ batch `plane_offset`), the stream is synchronised, and the PBO is unmapped so
 `convert()` can sample it. The nvJPEG row pitch is read back from
 `Tensor::effective_row_stride()` *after* the `Rgb` reconfigure rather than
 assumed — `configure_image` keeps a PBO tight (`width*3`) but rounds a
-CUDA-backed DMA destination up to a 64-byte-aligned pitch, and writing at the
+CUDA-backed DMA destination up to a 192-byte-aligned pitch (a multiple of 64 bytes and of the 3-byte pixel), and writing at the
 wrong pitch would shear the rows `convert()` then samples. Because
 `cuda_map`/unmap on a GL-buffer route to the GL worker thread that owns the PBO,
 each frame pays **two GL-thread round-trips** (map + unmap). The capacity of the

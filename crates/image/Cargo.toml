@@ -98,6 +98,10 @@ required-features = ["known-issues"]
 name = "known_issue_cpu_resize"
 required-features = ["known-issues"]
 
+[[test]]
+name = "known_issue_cpu_yuv"
+required-features = ["known-issues"]
+
 [[bench]]
 name = "image_benchmark"
 harness = false

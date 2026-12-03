@@ -366,6 +366,7 @@ type ProgramSetup<L> = Box<dyn Fn(&GlProgram) -> Result<L, crate::Error>>;
 /// A failed build is logged once and kept: every later `get` returns
 /// [`crate::Error::NotSupported`] without building again.
 pub(super) struct LazyProgram<L = ()> {
+    vertex: &'static str,
     fragment: std::borrow::Cow<'static, str>,
     setup: ProgramSetup<L>,
     linked: std::cell::OnceCell<Result<(GlProgram, L), String>>,
@@ -378,6 +379,7 @@ impl<L> LazyProgram<L> {
         setup: impl Fn(&GlProgram) -> Result<L, crate::Error> + 'static,
     ) -> Self {
         Self {
+            vertex: super::shaders::generate_vertex_shader(),
             fragment: fragment.into(),
             setup: Box::new(setup),
             linked: std::cell::OnceCell::new(),
@@ -395,13 +397,19 @@ impl<L> LazyProgram<L> {
         Ok(self)
     }
 
+    /// The program over `vertex` in place of the shared vertex shader.
+    pub(super) fn with_vertex(mut self, vertex: &'static str) -> Self {
+        self.vertex = vertex;
+        self
+    }
+
     /// Compiles, links and sets up the program, leaving the program bound
     /// before the call bound.
     fn build(&self) -> Result<(GlProgram, L), crate::Error> {
         let mut bound = 0i32;
         // SAFETY: on the GL thread with the processor's context current.
         unsafe { edgefirst_gl::gl::GetIntegerv(edgefirst_gl::gl::CURRENT_PROGRAM, &mut bound) };
-        let built = GlProgram::new(super::shaders::generate_vertex_shader(), &self.fragment)
+        let built = GlProgram::new(self.vertex, &self.fragment)
             .and_then(|program| (self.setup)(&program).map(|state| (program, state)));
         // SAFETY: as above; `bound` was the current program or 0.
         unsafe { edgefirst_gl::gl::UseProgram(bound as u32) };

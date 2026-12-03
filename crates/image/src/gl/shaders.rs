@@ -747,46 +747,55 @@ void main() {
 "
 }
 
-/// Packed RGB -> RGBA8 packing shader (2D texture source, pass 2).
-///
-/// Reads from an intermediate RGBA texture and packs 3 RGB channels into
-/// RGBA8 output pixels. Each output pixel stores 4 consecutive bytes of the
-/// destination RGB buffer, read with 2 texture fetches per fragment: 4
-/// consecutive bytes span at most 2 source pixels.
+/// Vertex shader of the packing pass. For the packed texel at column `x`,
+/// `ta` and `tb` interpolate to source pixels `floor(4x / 3)` and the one
+/// after it under `NEAREST`, and `fract(pv) * 3` to `x mod 3`. `src_dx` is
+/// one source texel in texture coordinates.
+pub(super) fn generate_packed_rgba8_vertex_shader() -> &'static str {
+    "\
+#version 300 es
+layout(location = 0) in vec3 pos;
+layout(location = 1) in vec2 texCoord;
+uniform highp float src_dx;
+out highp vec2 ta;
+out highp vec2 tb;
+out highp float pv;
+void main() {
+    ta = texCoord - vec2(0.5 * src_dx, 0.0);
+    tb = texCoord + vec2(0.5 * src_dx, 0.0);
+    pv = texCoord.x * 0.25 / src_dx;
+    gl_Position = vec4(pos, 1.0);
+}
+"
+}
+
+/// Packed RGB -> RGBA8 packing shader (2D source, pass 2), over
+/// [`generate_packed_rgba8_vertex_shader`]: each output texel holds four
+/// consecutive bytes of the RGB rows.
 pub(super) fn generate_packed_rgba8_shader_2d() -> &'static str {
     "\
 #version 300 es
-precision highp float;
-precision highp int;
-uniform sampler2D tex;
+precision mediump float;
+uniform mediump sampler2D tex;
+in highp vec2 ta;
+in highp vec2 tb;
+in highp float pv;
 out vec4 color;
 void main() {
-    // gl_FragCoord is at pixel center (n+0.5); floor() gives the integer
-    // pixel index.
-    int out_x = int(floor(gl_FragCoord.x));
-    int out_y = int(floor(gl_FragCoord.y));
-    int base = out_x * 4;
-    // 4 consecutive byte indices map to at most 2 source pixels
-    int px0 = base / 3;
-    int px1 = (base + 3) / 3;
-    vec4 s0 = texelFetch(tex, ivec2(px0, out_y), 0);
-    vec4 s1 = (px1 != px0) ? texelFetch(tex, ivec2(px1, out_y), 0) : s0;
-    // Extract channels based on phase (base % 3)
-    int phase = base - px0 * 3;
-    if (phase == 0) {
-        color = vec4(s0.r, s0.g, s0.b, s1.r);
-    } else if (phase == 1) {
-        color = vec4(s0.g, s0.b, s1.r, s1.g);
-    } else {
-        color = vec4(s0.b, s1.r, s1.g, s1.b);
-    }
+    vec4 s0 = texture(tex, ta);
+    vec4 s1 = texture(tex, tb);
+    highp float phase = floor(fract(pv) * 3.0);
+    vec4 p0 = vec4(s0.rgb, s1.r);
+    vec4 p1 = vec4(s0.gb, s1.rg);
+    vec4 p2 = vec4(s0.b, s1.rgb);
+    color = phase < 0.5 ? p0 : (phase < 1.5 ? p1 : p2);
 }
 "
 }
 
 /// Packed RGB -> RGBA8 packing shader with int8 XOR 0x80 bias (2D source, pass 2).
 ///
-/// Same packing logic as [`generate_packed_rgba8_shader_2d`], with the XOR
+/// Same packing logic and vertex shader as [`generate_packed_rgba8_shader_2d`], with the XOR
 /// 0x80 bias applied via quantize+mod: `floor(v * 255 + 0.5) + 128 mod 256 /
 /// 255`.
 pub(super) fn generate_packed_rgba8_int8_shader_2d() -> &'static str {
@@ -794,7 +803,10 @@ pub(super) fn generate_packed_rgba8_int8_shader_2d() -> &'static str {
 #version 300 es
 precision highp float;
 precision highp int;
-uniform sampler2D tex;
+uniform highp sampler2D tex;
+in highp vec2 ta;
+in highp vec2 tb;
+in highp float pv;
 out vec4 color;
 
 #ifdef QUANT_MAPPED
@@ -817,18 +829,10 @@ vec4 int8_bias(vec4 v) {
 #endif
 
 void main() {
-    // gl_FragCoord is at pixel center (n+0.5); floor() gives the integer
-    // pixel index.
-    int out_x = int(floor(gl_FragCoord.x));
-    int out_y = int(floor(gl_FragCoord.y));
-    int base = out_x * 4;
-    // 4 consecutive byte indices map to at most 2 source pixels
-    int px0 = base / 3;
-    int px1 = (base + 3) / 3;
-    vec4 s0 = texelFetch(tex, ivec2(px0, out_y), 0);
-    vec4 s1 = (px1 != px0) ? texelFetch(tex, ivec2(px1, out_y), 0) : s0;
-    // Extract channels based on phase (base % 3), then apply int8 bias
-    int phase = base - px0 * 3;
+    vec4 s0 = texture(tex, ta);
+    vec4 s1 = texture(tex, tb);
+    int phase = int(floor(fract(pv) * 3.0));
+    // The channels by phase, then the int8 bias.
 #ifdef QUANT_MAPPED
     // Quantize per pixel: a packed texel mixes channels by phase.
     vec3 q0 = quantize(s0.rgb);
@@ -1039,6 +1043,10 @@ mod tc_precision {
         vec![
             ("generate_vertex_shader", super::generate_vertex_shader()),
             (
+                "generate_packed_rgba8_vertex_shader",
+                super::generate_packed_rgba8_vertex_shader(),
+            ),
+            (
                 "generate_texture_fragment_shader",
                 super::generate_texture_fragment_shader(),
             ),
@@ -1193,6 +1201,14 @@ mod tc_precision {
                 super::super::shaders_common::YUYV_RGBA_2D_INT8_FRAGMENT,
             ),
             (
+                "YUYV_PAIRS_2D_FRAGMENT",
+                super::super::shaders_common::YUYV_PAIRS_2D_FRAGMENT,
+            ),
+            (
+                "YUYV_PAIRS_2D_INT8_FRAGMENT",
+                super::super::shaders_common::YUYV_PAIRS_2D_INT8_FRAGMENT,
+            ),
+            (
                 "NV_RGBA_FRAGMENT",
                 super::super::shaders_common::NV_RGBA_FRAGMENT,
             ),
@@ -1215,6 +1231,10 @@ mod tc_precision {
             (
                 "NV_RGBA_HW_BILINEAR_INT8_FRAGMENT",
                 super::super::shaders_common::NV_RGBA_HW_BILINEAR_INT8_FRAGMENT,
+            ),
+            (
+                "NV_RGBA_HW_NEAREST_INT8_FRAGMENT",
+                super::super::shaders_common::NV_RGBA_HW_NEAREST_INT8_FRAGMENT,
             ),
             (
                 "NV_RGBA_Y2Y_FRAGMENT",
@@ -1287,6 +1307,14 @@ mod tc_precision {
             (
                 "NV12_CHROMA_R8_FRAGMENT",
                 super::super::shaders_common::NV12_CHROMA_R8_FRAGMENT,
+            ),
+            (
+                "YUYV_PAIRS_BILINEAR_2D_FRAGMENT",
+                super::super::shaders_common::YUYV_PAIRS_BILINEAR_2D_FRAGMENT,
+            ),
+            (
+                "YUYV_PAIRS_BILINEAR_2D_INT8_FRAGMENT",
+                super::super::shaders_common::YUYV_PAIRS_BILINEAR_2D_INT8_FRAGMENT,
             ),
         ]
     }
@@ -1387,6 +1415,43 @@ mod tc_precision {
         let in_decl = tc_identifier_offsets(decl).len();
         let total = tc_identifier_offsets(src).len() - in_decl;
         Some((effective, total > verbatim_fetch_count(src)))
+    }
+
+    /// Every vertex shader computes at `highp`, so the coordinates it passes
+    /// on are not rounded to fp16 before interpolation.
+    #[test]
+    fn vertex_shaders_compute_at_highp() {
+        let vertex_shaders = [
+            ("generate_vertex_shader", super::generate_vertex_shader()),
+            (
+                "generate_packed_rgba8_vertex_shader",
+                super::generate_packed_rgba8_vertex_shader(),
+            ),
+            (
+                "NV_HW_NEAREST_VERTEX_SHADER",
+                super::super::shaders_common::NV_HW_NEAREST_VERTEX_SHADER,
+            ),
+        ];
+        for (name, src) in vertex_shaders {
+            let src = strip_comments(src);
+            assert!(src.contains("gl_Position"), "{name} is not a vertex shader");
+            let default = src
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("precision ")?.strip_suffix(" float;"));
+            assert!(
+                matches!(default, None | Some("highp")),
+                "{name} sets its default float precision to {default:?}"
+            );
+            for line in src.lines().map(str::trim) {
+                let Some(decl) = line.strip_prefix("out ") else {
+                    continue;
+                };
+                assert!(
+                    !decl.starts_with("mediump") && !decl.starts_with("lowp"),
+                    "{name} declares `{line}`"
+                );
+            }
+        }
     }
 
     /// A shader that does arithmetic on `tc` declares it `highp`.

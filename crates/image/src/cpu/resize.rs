@@ -9,17 +9,30 @@ use rayon::iter::IndexedParallelIterator;
 use super::{tensor_row_stride, CPUProcessor};
 
 impl CPUProcessor {
-    /// Core flip/rotate using ndarray, parameterized by dimensions.
+    /// Flip and rotate the tight `src_map` into `dst_map`, whose rows are
+    /// `dst_stride` bytes apart. Bytes past each row's `dst_w * dst_c` are not
+    /// written.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn flip_rotate_ndarray_pf(
         src_map: &[u8],
         dst_map: &mut [u8],
         dst_w: usize,
         dst_h: usize,
         dst_c: usize,
+        dst_stride: usize,
         rotation: Rotation,
         flip: Flip,
     ) -> Result<(), crate::Error> {
-        let mut dst_view = ArrayViewMut3::from_shape((dst_h, dst_w, dst_c), dst_map)?;
+        use ndarray::ShapeBuilder;
+        if dst_stride < dst_w * dst_c {
+            return Err(Error::InvalidShape(format!(
+                "flip/rotate: a {dst_stride}-byte row stride is shorter than a {dst_w}-pixel row of {dst_c} bytes per pixel"
+            )));
+        }
+        let mut dst_view = ArrayViewMut3::from_shape(
+            (dst_h, dst_w, dst_c).strides((dst_stride, dst_c, 1)),
+            dst_map,
+        )?;
         let mut src_view = match rotation {
             Rotation::None | Rotation::Rotate180 => {
                 ArrayView3::from_shape((dst_h, dst_w, dst_c), src_map)?
@@ -253,7 +266,7 @@ impl CPUProcessor {
                     }
                 }
                 (Rotation::Clockwise90, _) | (Rotation::CounterClockwise90, _) => {
-                    let mut tmp = vec![0; dst_rs * dst_h];
+                    let mut tmp = vec![0; dst_w * dst_h * channels];
                     let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
                         dst_h as u32,
                         dst_w as u32,
@@ -276,12 +289,13 @@ impl CPUProcessor {
                         dst_w,
                         dst_h,
                         channels,
+                        dst_rs,
                         rotation,
                         flip,
                     )?;
                 }
                 (Rotation::None, _) | (Rotation::Rotate180, _) => {
-                    let mut tmp = vec![0; dst_rs * dst_h];
+                    let mut tmp = vec![0; dst_w * dst_h * channels];
                     let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
                         dst_w as u32,
                         dst_h as u32,
@@ -304,6 +318,7 @@ impl CPUProcessor {
                         dst_w,
                         dst_h,
                         channels,
+                        dst_rs,
                         rotation,
                         flip,
                     )?;
@@ -316,6 +331,7 @@ impl CPUProcessor {
                 dst_w,
                 dst_h,
                 channels,
+                dst_rs,
                 rotation,
                 flip,
             )?;
@@ -408,10 +424,15 @@ impl CPUProcessor {
             }
         }
 
+        // The rect is now in the frame of the image before rotation.
+        let (frame_w, frame_h) = match rot {
+            Rotation::Clockwise90 | Rotation::CounterClockwise90 => (dst_h, dst_w),
+            Rotation::None | Rotation::Rotate180 => (dst_w, dst_h),
+        };
         match flip {
             Flip::None => {}
-            Flip::Vertical => crop.top = dst_h - crop.top - crop.height,
-            Flip::Horizontal => crop.left = dst_w - crop.left - crop.width,
+            Flip::Vertical => crop.top = frame_h - crop.top - crop.height,
+            Flip::Horizontal => crop.left = frame_w - crop.left - crop.width,
         }
     }
 

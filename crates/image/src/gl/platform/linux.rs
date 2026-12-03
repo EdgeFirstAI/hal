@@ -260,6 +260,11 @@ impl GlPlatform for LinuxEgl {
         new_egl_image_owned(display, egl_ext::LINUX_DMA_BUF, &attrs.to_egl_attribs())
     }
 
+    fn import_buffer_yuyv_pairs(display: &GlContext, img: &Tensor<u8>) -> crate::Result<EglImage> {
+        let attrs = DmaImportAttrs::from_tensor_yuyv_pairs(img)?;
+        new_egl_image_owned(display, egl_ext::LINUX_DMA_BUF, &attrs.to_egl_attribs())
+    }
+
     const NV12_DST: bool = true;
 
     /// A single-plane destination imports `Combined`, a multiplane one
