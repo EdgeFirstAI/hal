@@ -21,6 +21,7 @@ half = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+edgefirst-alloc-fault = { path = "../alloc-fault" }
 edgefirst-bench = { workspace = true }
 rand = { workspace = true }
 safetensors = { workspace = true }

@@ -65,7 +65,7 @@ for t in tracks:
 
 ## Errors
 
-`update` raises if `boxes`, `scores`, and `labels` disagree on `N`, or if `boxes` is not shape `(N, 4)`. Empty detections (`N == 0`) are valid — unmatched tracks age and expire according to `lifespan_ns`.
+`update` raises if `boxes`, `scores`, and `labels` disagree on `N`, or if `boxes` is not shape `(N, 4)`. An allocation that fails raises `MemoryError` from `update` or `get_active_tracks`; a failed `update` leaves the tracker unchanged. Empty detections (`N == 0`) are valid — unmatched tracks age and expire according to `lifespan_ns`.
 
 ## Performance
 

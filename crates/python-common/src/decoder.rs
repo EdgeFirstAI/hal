@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::alloc::{
+    memory_error_or, try_collect, try_extend_from_slice, try_push, try_vec_with_capacity, SeqArg,
+};
 use edgefirst_decoder::schema::DecodeMode;
 use edgefirst_decoder::semantic::SemanticOptions;
 use edgefirst_decoder::{
     configs, configs::Nms, schema::SchemaV2, ConfigOutput, ConfigOutputs, Decoder, DecoderBuilder,
 };
+use edgefirst_py_guard::py_guard;
 use edgefirst_tensor::{DetectBox, ProtoData, ProtoLayout, Segmentation};
 
 /// NMS (Non-Maximum Suppression) mode for filtering overlapping detections.
@@ -37,6 +41,7 @@ const _: () = {
     assert!(PyNms::ClassAgnostic as u32 == Nms::ClassAgnostic.code());
 };
 
+#[py_guard]
 #[pyo3::pymethods]
 impl PyNms {
     fn __hash__(&self) -> isize {
@@ -80,6 +85,7 @@ const _: () = {
     assert!(PyDecodeMode::Fast as u32 == DecodeMode::Fast.code());
 };
 
+#[py_guard]
 #[pyo3::pymethods]
 impl PyDecodeMode {
     fn __hash__(&self) -> isize {
@@ -123,6 +129,7 @@ const _: () = {
     assert!(PyDecoderType::Semantic as u32 == configs::DecoderType::Semantic.code());
 };
 
+#[py_guard]
 #[pyo3::pymethods]
 impl PyDecoderType {
     fn __hash__(&self) -> isize {
@@ -176,6 +183,7 @@ const _: () = {
     assert!(PyDecoderVersion::Yolo26 as u32 == configs::DecoderVersion::Yolo26.code());
 };
 
+#[py_guard]
 #[pyo3::pymethods]
 impl PyDecoderVersion {
     fn __hash__(&self) -> isize {
@@ -253,6 +261,7 @@ const _: () = {
     assert!(PyDimName::NumQueries as u32 == DimName::NumQueries.code());
 };
 
+#[py_guard]
 #[pyo3::pymethods]
 impl PyDimName {
     fn __hash__(&self) -> isize {
@@ -299,8 +308,8 @@ type ShapeDshape = (Vec<usize>, Vec<(configs::DimName, usize)>);
 
 /// Helper: parse shape/dshape parameters and return (shape, dshape).
 fn parse_shape_dshape(
-    shape: Option<Vec<usize>>,
-    dshape: Option<Vec<(PyDimName, usize)>>,
+    shape: Option<SeqArg<usize>>,
+    dshape: Option<SeqArg<(PyDimName, usize)>>,
 ) -> PyResult<ShapeDshape> {
     match (shape, dshape) {
         (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err(
@@ -309,12 +318,9 @@ fn parse_shape_dshape(
         (None, None) => Err(pyo3::exceptions::PyValueError::new_err(
             "Either 'shape' or 'dshape' must be provided",
         )),
-        (Some(s), None) => Ok((s, Vec::new())),
+        (Some(s), None) => Ok((s.0, Vec::new())),
         (None, Some(ds)) => {
-            let dshape = ds
-                .iter()
-                .map(|(name, size)| ((*name).into(), *size))
-                .collect();
+            let dshape = try_collect(ds.iter().map(|(name, size)| ((*name).into(), *size)))?;
             // `shape` is left empty; `DecoderBuilder::add_output()` derives it from
             // `dshape`.
             Ok((Vec::new(), dshape))
@@ -322,14 +328,15 @@ fn parse_shape_dshape(
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyOutput {
     /// Create a detection output (combined boxes + scores in one tensor).
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn detection(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -347,8 +354,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn boxes(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -366,8 +373,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn scores(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -385,8 +392,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn protos(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -404,8 +411,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn segmentation(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -423,8 +430,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn mask_coefficients(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -442,8 +449,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn classes(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -461,8 +468,8 @@ impl PyOutput {
     #[staticmethod]
     #[pyo3(signature = (shape=None, dshape=None, decoder=PyDecoderType::Ultralytics))]
     fn mask(
-        shape: Option<Vec<usize>>,
-        dshape: Option<Vec<(PyDimName, usize)>>,
+        shape: Option<SeqArg<usize>>,
+        dshape: Option<SeqArg<(PyDimName, usize)>>,
         decoder: PyDecoderType,
     ) -> PyResult<Self> {
         let (shape, dshape) = parse_shape_dshape(shape, dshape)?;
@@ -495,10 +502,13 @@ impl PyOutput {
 
     /// Set anchors for this output (detection outputs only). Returns self for chaining.
     #[pyo3(signature = (anchors))]
-    fn with_anchors(self_: Bound<'_, Self>, anchors: Vec<[f32; 2]>) -> PyResult<Bound<'_, Self>> {
+    fn with_anchors(
+        self_: Bound<'_, Self>,
+        anchors: SeqArg<[f32; 2]>,
+    ) -> PyResult<Bound<'_, Self>> {
         match &mut self_.borrow_mut().inner {
             ConfigOutput::Detection(c) => {
-                c.anchors = Some(anchors);
+                c.anchors = Some(anchors.0);
                 Ok(self_)
             }
             _ => Err(pyo3::exceptions::PyValueError::new_err(
@@ -549,18 +559,20 @@ pub type PySegDetTrackedOutput<'py> = (
 );
 
 type PyAssociatedDetections<'py> = (
-    Vec<[f32; 4]>,
-    Vec<f32>,
-    Vec<usize>,
-    Vec<Bound<'py, PyAny>>,
-    Vec<usize>,
+    SeqArg<[f32; 4]>,
+    SeqArg<f32>,
+    SeqArg<usize>,
+    SeqArg<Bound<'py, PyAny>>,
+    SeqArg<usize>,
 );
 
-/// The Python exception for a decoder error: `PermissionError` for a CPU
-/// access refusal, else `RuntimeError`.
-fn decode_err(e: impl Into<edgefirst_decoder::DecoderError>) -> PyErr {
-    let e = e.into();
-    crate::tensor::runtime_or_permission_error(e.cpu_access_denied().is_some(), e.to_string())
+/// The Python exception for a decoder error: `MemoryError` naming the bytes
+/// for an allocation failure, `PermissionError` for a CPU access refusal,
+/// else `RuntimeError`.
+pub(crate) fn decode_err(e: impl Into<edgefirst_decoder::DecoderError>) -> PyErr {
+    memory_error_or(e.into(), |e| {
+        crate::tensor::runtime_or_permission_error(e.cpu_access_denied().is_some(), e.to_string())
+    })
 }
 
 /// Decode to Rust boxes/masks.
@@ -595,16 +607,16 @@ fn decode_native(
         py.detach(move || {
             let tensor_refs: Vec<&edgefirst_tensor::TensorDyn> =
                 raw_inputs.iter().map(|t| t.as_ref()).collect();
-            let mut output_boxes = Vec::with_capacity(max_boxes);
-            let mut output_masks = Vec::with_capacity(max_boxes);
+            let mut output_boxes = try_vec_with_capacity(max_boxes)?;
+            let mut output_masks = try_vec_with_capacity(max_boxes)?;
             run(&tensor_refs, &mut output_boxes, &mut output_masks).map_err(decode_err)?;
             Ok::<_, PyErr>((output_boxes, output_masks))
         })?
     } else {
         let tensor_refs: Vec<&edgefirst_tensor::TensorDyn> =
             model_output.iter().map(|t| t.as_ref()).collect();
-        let mut output_boxes = Vec::with_capacity(max_boxes);
-        let mut output_masks = Vec::with_capacity(max_boxes);
+        let mut output_boxes = try_vec_with_capacity(max_boxes)?;
+        let mut output_masks = try_vec_with_capacity(max_boxes)?;
         run(&tensor_refs, &mut output_boxes, &mut output_masks).map_err(decode_err)?;
         (output_boxes, output_masks)
     };
@@ -625,6 +637,7 @@ fn decode_native(
 #[pyclass(name = "ProtoData", module = "edgefirst.decoder")]
 pub struct PyProtoData(pub(crate) ProtoData);
 
+#[py_guard]
 #[pymethods]
 impl PyProtoData {
     /// Take ownership of the prototype masks tensor.
@@ -714,7 +727,11 @@ fn tensor_capsule<'py>(
     let desc = tensor.descriptor_pinned(Some(&pin));
     // The payload owns an `Arc` of the quantization, whose arrays `quant`
     // borrows.
-    let quant_keepalive = tensor.quantization().cloned().map(std::sync::Arc::new);
+    let quant_keepalive = tensor
+        .quantization()
+        .map_err(crate::tensor::Error::from)?
+        .cloned()
+        .map(std::sync::Arc::new);
     let payload = crate::interop::TensorCapsulePayload {
         desc,
         quant: quant_keepalive
@@ -760,6 +777,7 @@ pub struct PyDecoder {
 unsafe impl Send for PyDecoder {}
 unsafe impl Sync for PyDecoder {}
 
+#[py_guard]
 #[pymethods]
 impl PyDecoder {
     /// Create a new Decoder from a configuration dictionary.
@@ -850,7 +868,7 @@ impl PyDecoder {
     #[staticmethod]
     #[pyo3(signature = (outputs, score_threshold=0.25, iou_threshold=0.45, nms=PyNms::Auto, decoder_version=None, input_dims=None, multi_label=None))]
     pub fn new_from_outputs(
-        outputs: Vec<PyRef<PyOutput>>,
+        outputs: SeqArg<PyRef<PyOutput>>,
         score_threshold: f32,
         iou_threshold: f32,
         nms: Option<PyNms>,
@@ -994,7 +1012,7 @@ impl PyDecoder {
     #[pyo3(signature = (model_output, max_boxes=100))]
     pub fn decode<'py>(
         self_: PyRef<'py, Self>,
-        model_output: Vec<Bound<'py, PyAny>>,
+        model_output: SeqArg<Bound<'py, PyAny>>,
         max_boxes: usize,
     ) -> PyResult<PySegDetOutput<'py>> {
         let _span =
@@ -1002,9 +1020,9 @@ impl PyDecoder {
                 .entered();
         let py = self_.py();
         let (output_boxes, output_masks) =
-            decode_native(&self_.decoder, py, model_output, max_boxes, false)?;
-        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes);
-        let masks = convert_seg_mask(py, &output_masks);
+            decode_native(&self_.decoder, py, model_output.0, max_boxes, false)?;
+        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes)?;
+        let masks = convert_seg_mask(py, &output_masks)?;
         Ok((boxes, scores, classes, masks))
     }
 
@@ -1013,55 +1031,54 @@ impl PyDecoder {
         self_: PyRef<'py, Self>,
         tracker: &Bound<'py, PyAny>,
         timestamp: u64,
-        model_output: Vec<Bound<'py, PyAny>>,
+        model_output: SeqArg<Bound<'py, PyAny>>,
         max_boxes: usize,
     ) -> PyResult<PySegDetTrackedOutput<'py>> {
         let py = self_.py();
         let (output_boxes, output_masks) =
-            decode_native(&self_.decoder, py, model_output, max_boxes, true)?;
+            decode_native(&self_.decoder, py, model_output.0, max_boxes, true)?;
 
         // A tracker with `_associate_detections` (ByteTrack) associates through
         // it; any other tracker goes through its Python `update`.
-        let boxes: Vec<[f32; 4]> = output_boxes
-            .iter()
-            .map(|b| <[f32; 4]>::from(b.bbox))
-            .collect();
-        let scores: Vec<f32> = output_boxes.iter().map(|b| b.score).collect();
-        let classes: Vec<usize> = output_boxes.iter().map(|b| b.label).collect();
+        let boxes: Vec<[f32; 4]> =
+            try_collect(output_boxes.iter().map(|b| <[f32; 4]>::from(b.bbox)))?;
+        let scores: Vec<f32> = try_collect(output_boxes.iter().map(|b| b.score))?;
+        let classes: Vec<usize> = try_collect(output_boxes.iter().map(|b| b.label))?;
         if let Ok(assoc) = tracker.getattr("_associate_detections") {
             let result = assoc.call1((boxes, scores, classes, timestamp))?;
             let (out_boxes, out_scores, out_classes, track_objs, mask_idx): PyAssociatedDetections<
                 'py,
             > = result.extract()?;
-            let mut out_masks = Vec::new();
+            let mut out_masks = try_vec_with_capacity(mask_idx.len())?;
             for i in mask_idx {
-                if i < output_masks.len() {
-                    out_masks.extend(convert_seg_mask(py, std::slice::from_ref(&output_masks[i])));
+                if let Some(mask) = output_masks.get(i) {
+                    out_masks.extend(convert_seg_mask(py, std::slice::from_ref(mask))?);
                 }
             }
             let num = out_scores.len();
-            let boxes_flat: Vec<f32> = out_boxes.into_iter().flatten().collect();
+            let boxes_flat: Vec<f32> = try_collect(out_boxes.into_iter().flatten())?;
             let boxes_arr = Array2::from_shape_vec((num, 4), boxes_flat).map_err(|e| {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("tracked boxes reshape: {e}"))
             })?;
             let tracks_out = PyList::new(py, track_objs)?;
             return Ok((
                 boxes_arr.into_pyarray(py),
-                Array1::from_vec(out_scores).into_pyarray(py),
-                Array1::from_vec(out_classes).into_pyarray(py),
+                Array1::from_vec(out_scores.0).into_pyarray(py),
+                Array1::from_vec(out_classes.0).into_pyarray(py),
                 out_masks,
                 tracks_out.into_any(),
             ));
         }
 
-        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes);
-        let masks = convert_seg_mask(py, &output_masks);
+        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes)?;
+        let masks = convert_seg_mask(py, &output_masks)?;
         let update_tracks =
             tracker.call_method1("update", (&boxes, &scores, &classes, timestamp))?;
 
-        let Ok(active) = tracker.call_method0("get_active_tracks") else {
+        let Ok(get_active_tracks) = tracker.getattr("get_active_tracks") else {
             return Ok((boxes, scores, classes, masks, update_tracks));
         };
+        let active = get_active_tracks.call0()?;
 
         let b: PyReadonlyArray2<f32> = boxes.extract()?;
         let s: PyReadonlyArray1<f32> = scores.extract()?;
@@ -1083,13 +1100,13 @@ impl PyDecoder {
                 continue;
             }
             let loc: [f32; 4] = item.getattr("tracked_location")?.extract()?;
-            out_boxes.extend_from_slice(&loc);
-            out_scores.push(s[i]);
-            out_classes.push(c[i]);
-            if i < masks.len() {
-                out_masks.push(masks[i].clone());
+            try_extend_from_slice(&mut out_boxes, &loc)?;
+            try_push(&mut out_scores, s[i])?;
+            try_push(&mut out_classes, c[i])?;
+            if let Some(mask) = masks.get(i) {
+                try_push(&mut out_masks, mask.clone())?;
             }
-            out_track_objs.push(item);
+            try_push(&mut out_track_objs, item)?;
         }
 
         for item in active.try_iter()? {
@@ -1102,10 +1119,10 @@ impl PyDecoder {
             let loc: [f32; 4] = info.getattr("tracked_location")?.extract()?;
             let (_bbox, score, label): ([f32; 4], f32, usize) =
                 item.getattr("last_box")?.extract()?;
-            out_boxes.extend_from_slice(&loc);
-            out_scores.push(score);
-            out_classes.push(label);
-            out_track_objs.push(info);
+            try_extend_from_slice(&mut out_boxes, &loc)?;
+            try_push(&mut out_scores, score)?;
+            try_push(&mut out_classes, label)?;
+            try_push(&mut out_track_objs, info)?;
         }
 
         let num = out_scores.len();
@@ -1132,7 +1149,7 @@ impl PyDecoder {
     pub fn draw_onto<'py>(
         self_: PyRef<'py, Self>,
         processor: &Bound<'py, PyAny>,
-        model_output: Vec<Bound<'py, PyAny>>,
+        model_output: SeqArg<Bound<'py, PyAny>>,
         dst: &Bound<'py, PyAny>,
         background: Option<&Bound<'py, PyAny>>,
         opacity: f32,
@@ -1200,7 +1217,7 @@ impl PyDecoder {
     #[pyo3(signature = (model_output, dst, confidence=None, *, mode=None, content_region=None))]
     pub fn decode_semantic<'py>(
         self_: PyRef<'py, Self>,
-        model_output: Vec<Bound<'py, PyAny>>,
+        model_output: SeqArg<Bound<'py, PyAny>>,
         dst: &Bound<'py, PyAny>,
         confidence: Option<&Bound<'py, PyAny>>,
         mode: Option<PyDecodeMode>,
@@ -1299,7 +1316,7 @@ impl PyDecoder {
     #[pyo3(signature = (model_output, max_boxes=100))]
     pub fn decode_proto<'py>(
         self_: PyRef<'py, Self>,
-        model_output: Vec<Bound<'py, PyAny>>,
+        model_output: SeqArg<Bound<'py, PyAny>>,
         max_boxes: usize,
     ) -> PyResult<PyProtoDetOutput<'py>> {
         let _span = tracing::trace_span!(
@@ -1327,7 +1344,7 @@ impl PyDecoder {
             py.detach(move || {
                 let tensor_refs: Vec<&edgefirst_tensor::TensorDyn> =
                     raw_inputs.iter().map(|t| t.as_ref()).collect();
-                let mut output_boxes = Vec::with_capacity(max_boxes);
+                let mut output_boxes = try_vec_with_capacity(max_boxes)?;
                 let proto_data = decoder
                     .decode_proto(&tensor_refs, &mut output_boxes)
                     .map_err(decode_err)?;
@@ -1337,7 +1354,7 @@ impl PyDecoder {
             // A PBO-backed model output: decode with the GIL held.
             let tensor_refs: Vec<&edgefirst_tensor::TensorDyn> =
                 model_output.iter().map(|t| t.as_ref()).collect();
-            let mut output_boxes = Vec::with_capacity(max_boxes);
+            let mut output_boxes = try_vec_with_capacity(max_boxes)?;
             let proto_data = self_
                 .decoder
                 .decode_proto(&tensor_refs, &mut output_boxes)
@@ -1346,7 +1363,7 @@ impl PyDecoder {
         };
         // `output_boxes` and `proto_data.mask_coefficients` have the same row
         // count.
-        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes);
+        let (boxes, scores, classes) = convert_detect_box(py, &output_boxes)?;
         Ok((boxes, scores, classes, proto_data.map(PyProtoData)))
     }
 

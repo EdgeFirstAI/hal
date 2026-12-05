@@ -15,6 +15,7 @@
 //! On non-DMA backends NV* takes the R8-upload `ShaderR8` path regardless of
 //! the env var.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};

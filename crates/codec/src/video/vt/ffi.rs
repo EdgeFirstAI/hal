@@ -650,29 +650,38 @@ pub(crate) unsafe fn cf_array(values: &[CFTypeRef]) -> Option<CfOwned> {
     }
 }
 
-/// The text of the `CFString` `s`, or `None` when `s` is null or not a
-/// string.
+/// The text of the `CFString` `s`, or `None` when `s` is null, not a
+/// string, or not convertible to UTF-8.
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed) when
+/// the text cannot be allocated.
 ///
 /// # Safety
 ///
 /// `s` is null or a live Core Foundation object.
-pub(crate) unsafe fn string_of(s: CFTypeRef) -> Option<String> {
+pub(crate) unsafe fn string_of(s: CFTypeRef) -> crate::Result<Option<String>> {
     // SAFETY: `s` is a live CF object (the caller's guarantee).
     if s.is_null() || unsafe { CFGetTypeID(s) != CFStringGetTypeID() } {
-        return None;
+        return Ok(None);
     }
     // SAFETY: `s` is a live `CFString`.
     let size =
         unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) }
-            .checked_add(1)?;
-    let mut text = vec![0u8; usize::try_from(size).ok()?];
+            .checked_add(1);
+    let Some((size, len)) = size.and_then(|size| Some((size, usize::try_from(size).ok()?))) else {
+        return Ok(None);
+    };
+    let mut text = edgefirst_tensor::alloc::try_vec_filled(len, 0u8)?;
     // SAFETY: `text` is `size` writable bytes.
     if unsafe { CFStringGetCString(s, text.as_mut_ptr().cast(), size, kCFStringEncodingUTF8) } == 0
     {
-        return None;
+        return Ok(None);
     }
-    let text = std::ffi::CStr::from_bytes_until_nul(&text).ok()?;
-    text.to_str().ok().map(str::to_owned)
+    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+    text.truncate(end);
+    Ok(String::from_utf8(text).ok())
 }
 
 /// An immutable `CFDictionary` of `entries`, which it retains, or `None` when

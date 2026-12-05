@@ -265,7 +265,7 @@ impl Colorimetry {
 
     /// Build from the four raw V4L2 colorimetry integers of a negotiated
     /// format whose pixel encoding is RGB or HSV when `is_rgb_or_hsv` is
-    /// `true` (see [`PixelFormat::is_rgb_or_hsv`]).
+    /// `true` (see [`crate::PixelFormat::is_rgb_or_hsv`]).
     ///
     /// Explicit values map directly. For `ycbcr_enc`/`quantization`, the V4L2
     /// `DEFAULT` (0) sentinel is resolved as the kernel's

@@ -13,6 +13,8 @@
 //! * **`(blob, fds)`** — IPC and serialization, which defines the wire
 //!   layout.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 #[cfg(edgefirst_tensor_dynamic)]
 compile_error!(
     "edgefirst-tensor-capi is the tensor implementation behind libedgefirst_tensor and \
@@ -41,9 +43,11 @@ pub mod trace;
 ///
 /// Incremented when the C ABI breaks; adding an exported function does not
 /// change it.
+///
+/// @return the version; this call cannot fail.
 #[no_mangle]
 pub extern "C" fn ef_tensor_abi_version() -> u32 {
-    2
+    last_error::shield_value(3, || Ok(3))
 }
 
 // Test-support modules shared with the other modular C-API leaves.
@@ -595,7 +599,7 @@ mod tests {
 
     #[test]
     fn the_abi_probe_reports_the_current_version() {
-        assert_eq!(super::ef_tensor_abi_version(), 2);
+        assert_eq!(super::ef_tensor_abi_version(), 3);
     }
 
     #[test]

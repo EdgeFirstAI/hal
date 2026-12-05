@@ -8,6 +8,8 @@
 //!
 //! This crate has no dependencies.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 /// One plane's location, mirroring `TensorPlane` on the wire.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -182,6 +184,49 @@ pub enum EfErrorClass {
     AllocationFailed = 8,
     /// A quantization payload was rejected.
     QuantizationInvalid = 9,
+}
+
+/// Where an internal buffer keeps its storage, as `ef_buffer_stats` reports
+/// it. A value this header does not name is memory of another kind.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfBufferMemory {
+    /// Process heap.
+    Heap = 0,
+    /// POSIX shared memory.
+    Shm = 1,
+    /// DMA-BUF, or the platform's native zero-copy buffer.
+    Dmabuf = 2,
+    /// A GPU texture or other GPU-resident buffer.
+    GpuTexture = 3,
+    /// Memory a device driver allocated and mapped into the process.
+    DriverMapped = 4,
+    /// Memory of a kind this library version does not name.
+    Other = 255,
+}
+
+/// Usage of one internal buffer of a library object.
+///
+/// `backend` and `name` point at NUL-terminated strings owned by the library
+/// that wrote the entry, valid for as long as it stays loaded. Never free
+/// them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EfBufferStats {
+    /// The component that owns the buffer, or `"unknown"` for a component
+    /// the library version does not name.
+    pub backend: *const core::ffi::c_char,
+    /// The buffer's name within its component, or `"unknown"` for a buffer
+    /// the library version does not name.
+    pub name: *const core::ffi::c_char,
+    /// Where the buffer's storage lives: an `ef_buffer_memory` code.
+    pub memory: u32,
+    /// Bytes currently held; zero after a release.
+    pub bytes: usize,
+    /// Allocations made since the object was created.
+    pub allocations: u64,
+    /// Times the buffer was handed out since the object was created.
+    pub uses: u64,
 }
 
 /// Flattened, `#[repr(C)]` view of an image-request descriptor's fields.
@@ -563,6 +608,19 @@ mod tests {
             release: None,
         }
         .retain;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_buffer_stats_layout_is_the_documented_one() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(EfBufferStats, backend), 0);
+        assert_eq!(offset_of!(EfBufferStats, name), 8);
+        assert_eq!(offset_of!(EfBufferStats, memory), 16);
+        assert_eq!(offset_of!(EfBufferStats, bytes), 24);
+        assert_eq!(offset_of!(EfBufferStats, allocations), 32);
+        assert_eq!(offset_of!(EfBufferStats, uses), 40);
+        assert_eq!(size_of::<EfBufferStats>(), 48);
     }
 
     #[test]

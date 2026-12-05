@@ -5,6 +5,7 @@
 //! families. Tests that need a video engine skip (print `SKIPPED` and pass)
 //! where the platform has none.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::video::{DecoderConfig, EncoderConfig, FrameOptions, VideoEncoder};
 use edgefirst_codec::{
     capabilities, Codec, CodecError, Direction, Engine, ImageDecoder, Transfer, UnsupportedFeature,
@@ -61,7 +62,7 @@ fn is_codec_refusal(e: &CodecError, codec: Codec, engine: Engine) -> bool {
 #[test]
 fn video_capabilities_are_the_platform_engine() {
     let _sessions = sessions::take(1);
-    let caps = capabilities();
+    let caps = capabilities().unwrap();
     let video: Vec<_> = caps.iter().filter(|c| c.codec.is_video()).collect();
     for c in &video {
         assert_eq!(Some(c.engine), video_engine(), "{c:?}");
@@ -102,7 +103,7 @@ fn video_capabilities_are_the_platform_engine() {
 #[test]
 fn still_image_capabilities_end_with_the_cpu_decoder() {
     let _sessions = sessions::take(1);
-    let caps = capabilities();
+    let caps = capabilities().unwrap();
     let jpeg: Vec<_> = caps
         .iter()
         .filter(|c| c.codec == Codec::Jpeg && c.direction == Direction::Decode)

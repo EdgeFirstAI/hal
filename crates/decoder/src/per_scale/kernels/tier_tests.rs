@@ -98,7 +98,7 @@ impl Cell {
 }
 
 fn level(n: usize) -> LevelPlan {
-    let (grid_x, grid_y) = make_anchor_grid(1, n);
+    let (grid_x, grid_y) = make_anchor_grid(1, n).unwrap();
     LevelPlan {
         stride: 8.0,
         h: 1,

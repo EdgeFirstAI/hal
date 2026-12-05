@@ -1,5 +1,6 @@
 //! Persistent host pinning.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{CpuAccess, Error, PixelFormat, Tensor, TensorMemory, TensorTrait};
 
 // Used only by the DMA tests below.

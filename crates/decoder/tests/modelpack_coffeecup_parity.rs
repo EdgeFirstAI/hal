@@ -16,6 +16,7 @@
 //! Fixtures are regenerated with
 //! ``scripts/decoder_generate_modelpack_fixture.py``.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[macro_use]
 mod common;
 

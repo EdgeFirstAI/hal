@@ -4,6 +4,7 @@
 // An `ef_tensor_image_desc` created by libedgefirst-tensor is passed to
 // `ef_image_processor_create_image_desc` in libedgefirst-image.
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef __linux__
@@ -98,12 +99,14 @@ int main(void) {
   ef_tensor_image_desc_free(cd);
 
   // NULL handling on both sides of the boundary.
-  if (ef_image_processor_create_image_desc(NULL, d) != NULL) {
-    fprintf(stderr, "a NULL processor must be refused\n");
+  errno = 0;
+  if (ef_image_processor_create_image_desc(NULL, d) != NULL || errno != EINVAL) {
+    fprintf(stderr, "a NULL processor must be refused with EINVAL\n");
     failures++;
   }
-  if (ef_image_processor_create_image_desc(p, NULL) != NULL) {
-    fprintf(stderr, "a NULL request must be refused\n");
+  errno = 0;
+  if (ef_image_processor_create_image_desc(p, NULL) != NULL || errno != EINVAL) {
+    fprintf(stderr, "a NULL request must be refused with EINVAL\n");
     failures++;
   }
 

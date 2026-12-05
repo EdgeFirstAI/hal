@@ -214,7 +214,7 @@ int main(int argc, char **argv)
     check("set_class_colors", ef_image_processor_set_class_colors(draw, colors, 1) == 0, NULL);
     check("set_box_line_width 4", ef_image_processor_set_box_line_width(draw, 4) == 0, NULL);
     check("set_box_line_width 0 is EINVAL",
-          ef_image_processor_set_box_line_width(draw, 0) == EINVAL, NULL);
+          ef_image_processor_set_box_line_width(draw, 0) == -1 && errno == EINVAL, NULL);
 
     /* The display images. */
     ef_tensor *camera = image(conv, EF_CPU_ACCESS_READ_WRITE);
@@ -244,11 +244,11 @@ int main(int argc, char **argv)
     /* Enforcement: no CPU read of either image, no CPU write of the canvas. */
     struct ef_tensor_view v;
     check("read map of the NONE canvas is EACCES",
-          ef_tensor_map(canvas, EF_CPU_ACCESS_READ, &v) == EACCES, NULL);
+          ef_tensor_map(canvas, EF_CPU_ACCESS_READ, &v) == -1 && errno == EACCES, NULL);
     check("write map of the NONE canvas is EACCES",
-          ef_tensor_map(canvas, EF_CPU_ACCESS_WRITE, &v) == EACCES, NULL);
+          ef_tensor_map(canvas, EF_CPU_ACCESS_WRITE, &v) == -1 && errno == EACCES, NULL);
     check("read map of the WRITE overlay is EACCES",
-          ef_tensor_map(overlay, EF_CPU_ACCESS_READ, &v) == EACCES, NULL);
+          ef_tensor_map(overlay, EF_CPU_ACCESS_READ, &v) == -1 && errno == EACCES, NULL);
     const uint8_t blue[4] = {10, 20, 200, 255};
     check("write map of the WRITE overlay", fill(overlay, blue) == 0, NULL);
 
@@ -256,10 +256,11 @@ int main(int argc, char **argv)
     const ef_detect_box one = {0.25f, 0.25f, 0.75f, 0.75f, 0.9f, 0};
     check("CPU draw onto the NONE canvas is EACCES",
           ef_image_processor_draw_decoded_masks(cpu, canvas, &one, 1, NULL, 0, NULL, 1.0f, NULL,
-                                                EF_COLOR_MODE_CLASS) == EACCES,
+                                                EF_COLOR_MODE_CLASS) == -1 && errno == EACCES,
           NULL);
     check("CPU convert from the WRITE overlay is EACCES",
-          ef_image_processor_convert(cpu, overlay, readback, NULL) == EACCES, NULL);
+          ef_image_processor_convert(cpu, overlay, readback, NULL) == -1 && errno == EACCES,
+          NULL);
     ef_image_processor_free(cpu);
 
     /* GL: camera -> NONE frame, boxes over it into the NONE canvas, read back. */

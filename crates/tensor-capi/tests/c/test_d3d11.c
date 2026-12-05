@@ -32,17 +32,23 @@ int main(void) {
 #ifndef _WIN32
     errno = 0;
     assert(ef_d3d11_device() == NULL && errno == ENOTSUP);
-    assert(ef_d3d11_use_external_device((void *)1) == ENOTSUP);
+    errno = 0;
+    assert(ef_d3d11_use_external_device((void *)1) == -1 && errno == ENOTSUP);
     ef_d3d11_layout l;
-    int layout_rc = ef_tensor_d3d11_layout(NULL, &l);
-    assert(layout_rc == ENOTSUP || layout_rc == EINVAL);
-    assert(ef_tensor_d3d11_texture(NULL) == NULL);
-    assert(ef_tensor_d3d11_shared_handle(NULL) == NULL);
+    errno = 0;
+    assert(ef_tensor_d3d11_layout(NULL, &l) == -1 && errno == ENOTSUP);
+    errno = 0;
+    assert(ef_tensor_d3d11_texture(NULL) == NULL && errno == ENOTSUP);
+    errno = 0;
+    assert(ef_tensor_d3d11_shared_handle(NULL) == NULL && errno == ENOTSUP);
     void *fence = (void *)1;
     uint64_t value = 1;
-    assert(ef_tensor_gpu_completion(NULL, &fence, &value) != 0);
-    assert(ef_tensor_gpu_write_value(NULL) == 0);
-    assert(ef_tensor_set_gpu_write(NULL, 1) != 0);
+    errno = 0;
+    assert(ef_tensor_gpu_completion(NULL, &fence, &value) == -1 && errno == ENOTSUP);
+    errno = 0;
+    assert(ef_tensor_gpu_write_value(NULL) == 0 && errno == ENOTSUP);
+    errno = 0;
+    assert(ef_tensor_set_gpu_write(NULL, 1) == -1 && errno == ENOTSUP);
     assert(ef_tensor_from_d3d11_texture(NULL, EF_DTYPE_U8, dims, 3, "rgba8",
                                         EF_CPU_ACCESS_READ, NULL) == NULL);
     assert(ef_tensor_from_d3d11_shared_handle(NULL, EF_DTYPE_U8, dims, 3, "rgba8",
@@ -129,7 +135,7 @@ int main(void) {
                                         EF_CPU_ACCESS_READ, NULL) == NULL);
 
     int rc = ef_tensor_try_map(t, EF_CPU_ACCESS_READ, &v);
-    assert(rc == 0 || rc == EAGAIN);
+    assert(rc == 0 || (rc == -1 && errno == EAGAIN));
     if (rc == 0) assert(ef_tensor_unmap(t) == 0);
 
     CloseHandle(h);

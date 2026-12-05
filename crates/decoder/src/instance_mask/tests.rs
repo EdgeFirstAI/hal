@@ -398,14 +398,14 @@ fn check_dequant<T: IntCase + AsPrimitive<f32>>(seed: u64) {
     ] {
         for (tier, isa) in tiers() {
             for (i, view) in views.iter().enumerate() {
-                let got = dequant_array(*view, q, isa);
+                let got = dequant_array(*view, q, isa).unwrap();
                 let want = reference(*view, q);
                 assert_eq!(got.strides(), want.strides(), "{tier} {} view {i}", T::NAME);
                 let bits = |x: &Array3<f32>| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&want), "{tier} {} view {i}", T::NAME);
             }
             let flat = a.index_axis(Axis(0), 2);
-            let got = dequant_array(flat.t(), q, isa);
+            let got = dequant_array(flat.t(), q, isa).unwrap();
             let want = reference(flat.t(), q);
             assert_eq!(got.strides(), want.strides());
             assert!(got
@@ -473,7 +473,7 @@ fn threshold_matches_scalar_on_every_tier() {
     for t in [0u8, 1, 127, 128, 255] {
         let want = seg.index_axis(Axis(2), 0).map(|&x| u8::from(x >= t));
         for (tier, isa) in tiers() {
-            let got = threshold_mask(isa, &seg.view(), t);
+            let got = threshold_mask(isa, &seg.view(), t).unwrap();
             assert_eq!(got.is_some(), !isa.is_scalar(), "{tier}");
             if let Some(got) = got {
                 assert_eq!(got, want, "{tier} threshold {t}");

@@ -10,9 +10,11 @@
 
 use std::collections::HashMap;
 
+use edgefirst_tensor::alloc::try_to_vec;
 use edgefirst_tensor::Region;
 
 use super::h264::{NAL_IDR, NAL_PPS, NAL_SPS};
+use crate::CodecError;
 
 /// `nal_unit_type` of a coded slice of a non-IDR picture.
 const NAL_SLICE: u8 = 1;
@@ -34,36 +36,51 @@ const SLICE_SP: u32 = 3;
 
 const TRUNCATED: &str = "H.264 header ends early";
 
-/// The RBSP of a NAL unit: `nal` with every emulation prevention byte
-/// (§7.4.1) removed.
-pub(crate) fn unescape(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nal.len());
-    let mut zeros = 0;
-    for &b in nal {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
+/// Reads the RBSP of a NAL unit payload bit by bit, skipping every
+/// emulation prevention byte (§7.4.1).
 struct BitReader<'a> {
     data: &'a [u8],
-    pos: usize,
+    /// Index in `data` of the next byte to read.
+    next: usize,
+    /// The RBSP byte being read.
+    byte: u8,
+    /// Bits of `byte` already read.
+    used: u32,
+    /// Zero bytes read in a row.
+    zeros: u32,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            next: 0,
+            byte: 0,
+            used: 8,
+            zeros: 0,
+        }
+    }
+
+    /// The next RBSP byte.
+    fn next_byte(&mut self) -> Result<u8, String> {
+        let mut b = *self.data.get(self.next).ok_or(TRUNCATED)?;
+        self.next += 1;
+        if self.zeros >= 2 && b == 3 {
+            self.zeros = 0;
+            b = *self.data.get(self.next).ok_or(TRUNCATED)?;
+            self.next += 1;
+        }
+        self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+        Ok(b)
     }
 
     fn flag(&mut self) -> Result<bool, String> {
-        let byte = self.data.get(self.pos / 8).ok_or(TRUNCATED)?;
-        let bit = byte >> (7 - self.pos % 8) & 1;
-        self.pos += 1;
+        if self.used == 8 {
+            self.byte = self.next_byte()?;
+            self.used = 0;
+        }
+        let bit = self.byte >> (7 - self.used) & 1;
+        self.used += 1;
         Ok(bit == 1)
     }
 
@@ -76,12 +93,18 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
-    fn skip(&mut self, n: u64) -> Result<(), String> {
-        let end = (self.pos as u64).saturating_add(n);
-        if end > self.data.len() as u64 * 8 {
-            return Err(TRUNCATED.into());
+    fn skip(&mut self, mut n: u64) -> Result<(), String> {
+        while n > 0 && self.used < 8 {
+            self.flag()?;
+            n -= 1;
         }
-        self.pos = end as usize;
+        while n >= 8 {
+            self.next_byte()?;
+            n -= 8;
+        }
+        for _ in 0..n {
+            self.flag()?;
+        }
         Ok(())
     }
 
@@ -113,14 +136,15 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// The RBSP of `nal` and its `nal_unit_type` and `nal_ref_idc`.
-fn rbsp(nal: &[u8], expected: &[u8], name: &str) -> Result<(Vec<u8>, u8, u8), String> {
+/// The payload of `nal` after its header byte, and its `nal_unit_type` and
+/// `nal_ref_idc`.
+fn payload<'a>(nal: &'a [u8], expected: &[u8], name: &str) -> Result<(&'a [u8], u8, u8), String> {
     let header = *nal.first().ok_or(TRUNCATED)?;
     let nal_type = header & 0x1f;
     if !expected.contains(&nal_type) {
         return Err(format!("NAL unit type {nal_type} is not {name}"));
     }
-    Ok((unescape(&nal[1..]), nal_type, header >> 5 & 3))
+    Ok((&nal[1..], nal_type, header >> 5 & 3))
 }
 
 /// A sequence parameter set (§7.3.2.1.1).
@@ -170,8 +194,8 @@ pub(crate) struct ColourDescription {
 
 impl Sps {
     pub(crate) fn parse(nal: &[u8]) -> Result<Sps, String> {
-        let (rbsp, _, _) = rbsp(nal, &[NAL_SPS], "an SPS")?;
-        let mut r = BitReader::new(&rbsp);
+        let (payload, _, _) = payload(nal, &[NAL_SPS], "an SPS")?;
+        let mut r = BitReader::new(payload);
         let profile_idc = r.bits(8)? as u8;
         let constraint_set3 = r.bits(8)? & 0x10 != 0;
         let level_idc = r.bits(8)? as u8;
@@ -445,8 +469,8 @@ pub(crate) struct Pps {
 
 impl Pps {
     pub(crate) fn parse(nal: &[u8]) -> Result<Pps, String> {
-        let (rbsp, _, _) = rbsp(nal, &[NAL_PPS], "a PPS")?;
-        let mut r = BitReader::new(&rbsp);
+        let (payload, _, _) = payload(nal, &[NAL_PPS], "a PPS")?;
+        let mut r = BitReader::new(payload);
         let id = r.ue_max(255, "pic_parameter_set_id")?;
         let sps_id = r.ue_max(31, "seq_parameter_set_id")?;
         r.flag()?;
@@ -514,22 +538,37 @@ impl ParameterSets {
     /// Stores `nal` when it is an SPS or PPS, replacing the set with its id.
     /// Returns whether the stored set changed. Other NAL unit types are
     /// ignored and return `false`.
-    pub(crate) fn update(&mut self, nal: &[u8]) -> Result<bool, String> {
-        fn store<T>(map: &mut HashMap<u32, (Vec<u8>, T)>, id: u32, nal: &[u8], set: T) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::InvalidData`] when the set does not parse, and
+    /// [`CodecError::AllocationFailed`] when it cannot be stored.
+    pub(crate) fn update(&mut self, nal: &[u8]) -> crate::Result<bool> {
+        fn store<T>(
+            map: &mut HashMap<u32, (Vec<u8>, T)>,
+            id: u32,
+            nal: &[u8],
+            set: T,
+        ) -> crate::Result<bool> {
             if map.get(&id).is_some_and(|(stored, _)| stored == nal) {
-                return false;
+                return Ok(false);
             }
-            map.insert(id, (nal.to_vec(), set));
-            true
+            let stored = try_to_vec(nal)?;
+            map.try_reserve(1)
+                .map_err(|_| CodecError::AllocationFailed {
+                    bytes: std::mem::size_of::<(u32, (Vec<u8>, T))>(),
+                })?;
+            map.insert(id, (stored, set));
+            Ok(true)
         }
         match nal.first().map(|header| header & 0x1f) {
             Some(NAL_SPS) => {
-                let sps = Sps::parse(nal)?;
-                Ok(store(&mut self.sps, sps.id, nal, sps))
+                let sps = Sps::parse(nal).map_err(CodecError::InvalidData)?;
+                store(&mut self.sps, sps.id, nal, sps)
             }
             Some(NAL_PPS) => {
-                let pps = Pps::parse(nal)?;
-                Ok(store(&mut self.pps, pps.id, nal, pps))
+                let pps = Pps::parse(nal).map_err(CodecError::InvalidData)?;
+                store(&mut self.pps, pps.id, nal, pps)
             }
             _ => Ok(false),
         }
@@ -580,8 +619,9 @@ impl SliceHeader {
     /// Parses the header of a coded slice NAL unit against the parameter
     /// sets it refers to.
     pub(crate) fn parse(nal: &[u8], sets: &ParameterSets) -> Result<SliceHeader, String> {
-        let (rbsp, nal_type, nal_ref_idc) = rbsp(nal, &[NAL_SLICE, NAL_IDR], "a coded slice")?;
-        let mut r = BitReader::new(&rbsp);
+        let (payload, nal_type, nal_ref_idc) =
+            payload(nal, &[NAL_SLICE, NAL_IDR], "a coded slice")?;
+        let mut r = BitReader::new(payload);
         let idr = nal_type == NAL_IDR;
         let first_mb_in_slice = r.ue()?;
         let slice_type = r.ue_max(9, "slice_type")?;
@@ -1289,12 +1329,59 @@ mod tests {
     }
 
     #[test]
-    fn emulation_prevention_bytes_are_removed() {
-        assert_eq!(
-            unescape(&[0x67, 0, 0, 3, 1, 0, 0, 3]),
-            vec![0x67, 0, 0, 1, 0, 0]
-        );
-        assert_eq!(unescape(&[0, 0, 3, 0, 0, 3, 3]), vec![0, 0, 0, 0, 3]);
+    fn emulation_prevention_bytes_are_skipped() {
+        fn read(data: &[u8], bytes: usize) -> Vec<u32> {
+            let mut r = BitReader::new(data);
+            let out = (0..bytes).map(|_| r.bits(8).unwrap()).collect();
+            assert!(r.flag().is_err());
+            out
+        }
+        assert_eq!(read(&[0x67, 0, 0, 3, 1, 0, 0, 3], 6), [0x67, 0, 0, 1, 0, 0]);
+        assert_eq!(read(&[0, 0, 3, 0, 0, 3, 3], 5), [0, 0, 0, 0, 3]);
+        assert_eq!(read(&[0, 0, 3, 0, 3, 0x80], 5), [0, 0, 0, 3, 0x80]);
+
+        let mut r = BitReader::new(&[0, 0, 3, 1, 0xf0]);
+        r.skip(4).unwrap();
+        r.skip(20).unwrap();
+        assert_eq!(r.bits(4).unwrap(), 0xf);
+        assert!(r.skip(5).is_err());
+    }
+
+    /// `nal` with every emulation prevention byte removed.
+    fn unescape(nal: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &b in nal {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn the_bit_reader_reads_what_unescaping_leaves() {
+        let patterns: [&[u8]; 9] = [
+            &[0, 0, 3, 0, 3, 0x80],
+            &[0, 0, 3, 0, 0, 3, 0, 0, 3, 1],
+            &[0, 0, 3, 3, 0, 0, 3],
+            &[0, 0, 0, 3, 0, 0, 3, 0],
+            &[0x65, 0, 0, 3],
+            &[0, 0, 3, 0, 0, 3],
+            &[0, 3, 0, 0, 3, 3, 3],
+            &[0, 0, 3, 0, 0, 0, 3, 0, 3],
+            &[1, 0, 0, 3, 2, 0, 0, 3, 0, 0, 3, 0, 0, 3, 3],
+        ];
+        for nal in patterns {
+            let want = unescape(nal);
+            let mut r = BitReader::new(nal);
+            let got: Vec<u8> = (0..want.len()).map(|_| r.bits(8).unwrap() as u8).collect();
+            assert_eq!(got, want, "{nal:?}");
+            assert!(r.flag().is_err(), "{nal:?} has bytes past the RBSP");
+        }
     }
 
     #[test]

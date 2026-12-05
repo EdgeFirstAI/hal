@@ -719,25 +719,42 @@ impl GLProcessorST {
                 edgefirst_gl::gl::TEXTURE_2D,
                 edgefirst_gl::gl::NEAREST,
             );
-            // Specifies the render-target storage only when the packed dims or
-            // internal format change.
-            let render_dims = (packed_w, packed_h, internal);
-            if self.float_render_tex_dims != render_dims {
+            // Grows the render-target storage to the packed dims, each axis to
+            // the largest so far; a different internal format reallocates at the
+            // packed dims.
+            let (held_w, held_h, held_internal) = self.float_render_tex_dims;
+            if held_internal != internal || packed_w > held_w || packed_h > held_h {
+                let render_dims = if held_internal == internal {
+                    (held_w.max(packed_w), held_h.max(packed_h), internal)
+                } else {
+                    (packed_w, packed_h, internal)
+                };
+                let bytes = super::texture_bytes(render_dims.0, render_dims.1, 1, internal)?;
+                check_gl_error(function!(), line!())?;
                 edgefirst_gl::gl::TexImage2D(
                     edgefirst_gl::gl::TEXTURE_2D,
                     0,
                     internal as i32,
-                    packed_w as i32,
-                    packed_h as i32,
+                    render_dims.0 as i32,
+                    render_dims.1 as i32,
                     0,
                     client_fmt,
                     gl_type,
                     std::ptr::null(),
                 );
-                self.float_render_tex_dims = render_dims;
                 // Drops the cached EGLImage binding of the reallocated texture.
                 self.float_render_texture.invalidate_egl_binding();
+                if let Err(e) = super::super::shaders::check_gl_storage(bytes, function!(), line!())
+                {
+                    self.float_render_texture = super::super::resources::Texture::new();
+                    self.float_render_tex_dims = (0, 0, 0);
+                    self.float_render_counters.record_release();
+                    return Err(e);
+                }
+                self.float_render_tex_dims = render_dims;
+                self.float_render_counters.record_allocation(bytes);
             }
+            self.float_render_counters.record_use();
 
             self.convert_fbo.bind();
             edgefirst_gl::gl::FramebufferTexture2D(
@@ -747,6 +764,7 @@ impl GLProcessorST {
                 render_tex_id,
                 0,
             );
+            self.render_texture.invalidate_egl_binding();
             if let Err(fbo_status) = super::super::core::check_framebuffer_complete() {
                 edgefirst_gl::gl::BindFramebuffer(edgefirst_gl::gl::FRAMEBUFFER, 0);
                 return Err(crate::Error::NotSupported(format!(
@@ -1051,6 +1069,7 @@ impl GLProcessorST {
                         edgefirst_gl::gl::RENDERBUFFER,
                         rbo,
                     );
+                    self.render_texture.invalidate_egl_binding();
                     if let Err(fbo_status) = super::super::core::check_framebuffer_complete() {
                         edgefirst_gl::gl::BindFramebuffer(edgefirst_gl::gl::FRAMEBUFFER, 0);
                         return Err(crate::Error::NotSupported(format!(

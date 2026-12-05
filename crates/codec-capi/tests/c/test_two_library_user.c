@@ -18,15 +18,15 @@ int main(void) {
     struct ef_image_decoder *d = ef_image_decoder_new();
     if (!d) { fprintf(stderr, "FAIL: ef_image_decoder_new returned NULL\n"); return 1; }
 
-    int rc = ef_image_decoder_decode_file_into(d, "testdata/coco_420_odd.jpg", dst);
-    if (rc != 0) {
-        fprintf(stderr, "FAIL: decode_file_into -> %d (%s)\n", rc, strerror(rc));
+    if (ef_image_decoder_decode_file_into(d, "testdata/coco_420_odd.jpg", dst) != 0) {
+        fprintf(stderr, "FAIL: decode_file_into errno %d (%s): %s\n", errno, strerror(errno),
+                ef_codec_last_error_message());
         return 2;
     }
 
     struct ef_tensor_view v = { 0 };
     int mrc = ef_tensor_map(dst, EF_CPU_ACCESS_READ, &v);
-    if (mrc != 0) { fprintf(stderr, "FAIL: ef_tensor_map -> %d\n", mrc); return 3; }
+    if (mrc != 0) { fprintf(stderr, "FAIL: ef_tensor_map -> %d (errno %d)\n", mrc, errno); return 3; }
     if (v.len == 0 || v.ptr == NULL) {
         fprintf(stderr, "FAIL: empty map view\n"); return 4;
     }

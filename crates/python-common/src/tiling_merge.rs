@@ -5,15 +5,16 @@
 //! Registered on `edgefirst.decoder`. A tile placement is read by attribute,
 //! so an `edgefirst.image.TilePlacement` is accepted.
 
+use crate::decoder::decode_err;
 use crate::detect_boxes::{convert_detect_box, numpy_to_detect_boxes, PyDetOutput};
 use edgefirst_decoder::tiling::{
     lift_tile_boxes, merge_tiled_detections, MatchMetric, MergeConfig, MergeMode,
     TiledFrameAccumulator,
 };
 use edgefirst_decoder_abi::TilePlacement;
-use edgefirst_tensor::{BoundingBox, DetectBox};
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use edgefirst_py_guard::py_guard;
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 /// Overlap metric used by the tiled-detection merge.
@@ -39,6 +40,7 @@ const _: () = {
     assert!(PyMatchMetric::Ios as u32 == MatchMetric::Ios.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyMatchMetric {
     fn __hash__(&self) -> isize {
@@ -89,6 +91,7 @@ const _: () = {
     assert!(PyMergeMode::Union as u32 == MergeMode::Union.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyMergeMode {
     fn __hash__(&self) -> isize {
@@ -142,22 +145,6 @@ fn extract_placement(obj: &Bound<'_, PyAny>) -> PyResult<TilePlacement> {
     })
 }
 
-fn flat_to_detect_boxes(bbox: &[f32], scores: &[f32], classes: &[usize]) -> Vec<DetectBox> {
-    scores
-        .iter()
-        .zip(classes)
-        .enumerate()
-        .map(|(i, (score, label))| {
-            let o = i * 4;
-            DetectBox {
-                bbox: BoundingBox::new(bbox[o], bbox[o + 1], bbox[o + 2], bbox[o + 3]),
-                score: *score,
-                label: *label,
-            }
-        })
-        .collect()
-}
-
 /// Configuration for the tiled-detection merge.
 ///
 /// Defaults: ``MatchMetric.Ios`` at ``threshold`` 0.5, class-aware,
@@ -166,6 +153,7 @@ fn flat_to_detect_boxes(bbox: &[f32], scores: &[f32], classes: &[usize]) -> Vec<
 #[derive(Debug, Clone, Copy)]
 pub struct PyMergeConfig(pub(crate) MergeConfig);
 
+#[py_guard]
 #[pymethods]
 impl PyMergeConfig {
     #[new]
@@ -232,6 +220,7 @@ impl PyMergeConfig {
 #[pyclass(name = "TiledFrameAccumulator", module = "edgefirst.decoder")]
 pub struct PyTiledFrameAccumulator(Option<TiledFrameAccumulator>);
 
+#[py_guard]
 #[pymethods]
 impl PyTiledFrameAccumulator {
     #[new]
@@ -241,12 +230,10 @@ impl PyTiledFrameAccumulator {
         tiles_total: usize,
         cfg: &PyMergeConfig,
         est_per_tile: usize,
-    ) -> Self {
-        PyTiledFrameAccumulator(Some(TiledFrameAccumulator::new(
-            frame_dims,
-            tiles_total,
-            cfg.0,
-            est_per_tile,
+    ) -> PyResult<Self> {
+        Ok(PyTiledFrameAccumulator(Some(
+            TiledFrameAccumulator::new(frame_dims, tiles_total, cfg.0, est_per_tile)
+                .map_err(decode_err)?,
         )))
     }
 
@@ -258,36 +245,14 @@ impl PyTiledFrameAccumulator {
         classes: PyReadonlyArray1<usize>,
         placement: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if bbox.shape()[1] != 4 {
-            return Err(PyValueError::new_err("bbox shape must be (N, 4)"));
-        }
-        if bbox.shape()[0] != scores.shape()[0] || bbox.shape()[0] != classes.shape()[0] {
-            return Err(PyValueError::new_err(
-                "bbox, scores, classes must have the same length",
-            ));
-        }
-        // Copy out of the numpy buffers; the lift then runs with the GIL
-        // released.
-        let bbox = match bbox.as_array().as_slice() {
-            Some(s) => s.to_vec(),
-            None => bbox.as_array().iter().copied().collect(),
-        };
-        let scores = match scores.as_array().as_slice() {
-            Some(s) => s.to_vec(),
-            None => scores.as_array().iter().copied().collect(),
-        };
-        let classes = match classes.as_array().as_slice() {
-            Some(s) => s.to_vec(),
-            None => classes.as_array().iter().copied().collect(),
-        };
+        let dets = numpy_to_detect_boxes(&bbox, &scores, &classes)?;
         let placement = extract_placement(placement)?;
         py.detach(move || {
-            let dets = flat_to_detect_boxes(&bbox, &scores, &classes);
             let acc = self
                 .0
                 .as_mut()
                 .ok_or_else(|| PyRuntimeError::new_err("accumulator already finalized"))?;
-            Ok(acc.push_tile(dets, &placement))
+            acc.push_tile(dets, &placement).map_err(decode_err)
         })
     }
 
@@ -312,8 +277,8 @@ impl PyTiledFrameAccumulator {
             .0
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("accumulator already finalized"))?;
-        let merged = py.detach(move || acc.finalize());
-        Ok(convert_detect_box(py, &merged))
+        let merged = py.detach(move || acc.finalize()).map_err(decode_err)?;
+        convert_detect_box(py, &merged)
     }
 
     pub fn finalize_normalized<'py>(&mut self, py: Python<'py>) -> PyResult<PyDetOutput<'py>> {
@@ -321,14 +286,17 @@ impl PyTiledFrameAccumulator {
             .0
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("accumulator already finalized"))?;
-        let merged = py.detach(move || acc.finalize_normalized());
-        Ok(convert_detect_box(py, &merged))
+        let merged = py
+            .detach(move || acc.finalize_normalized())
+            .map_err(decode_err)?;
+        convert_detect_box(py, &merged)
     }
 }
 
 /// Lift tile-local normalized ``[0,1]`` xyxy detections (over the model
 /// input) to full-frame pixel xyxy, mapping through the tile's content
 /// region when it was letterboxed.
+#[py_guard]
 #[pyfunction]
 #[pyo3(name = "lift_tile_boxes")]
 pub fn py_lift_tile_boxes<'py>(
@@ -340,11 +308,12 @@ pub fn py_lift_tile_boxes<'py>(
 ) -> PyResult<PyDetOutput<'py>> {
     let dets = numpy_to_detect_boxes(&bbox, &scores, &classes)?;
     let placement = extract_placement(placement)?;
-    Ok(convert_detect_box(py, &lift_tile_boxes(dets, &placement)))
+    convert_detect_box(py, &lift_tile_boxes(dets, &placement))
 }
 
 /// Greedy merge of lifted full-frame detections: keep-best suppression by
 /// default, or the enclosing union with ``MergeMode.Union``.
+#[py_guard]
 #[pyfunction]
 #[pyo3(name = "merge_tiled_detections")]
 pub fn py_merge_tiled_detections<'py>(
@@ -356,6 +325,8 @@ pub fn py_merge_tiled_detections<'py>(
 ) -> PyResult<PyDetOutput<'py>> {
     let dets = numpy_to_detect_boxes(&bbox, &scores, &classes)?;
     let cfg = cfg.0;
-    let merged = py.detach(move || merge_tiled_detections(dets, &cfg));
-    Ok(convert_detect_box(py, &merged))
+    let merged = py
+        .detach(move || merge_tiled_detections(dets, &cfg))
+        .map_err(decode_err)?;
+    convert_detect_box(py, &merged)
 }

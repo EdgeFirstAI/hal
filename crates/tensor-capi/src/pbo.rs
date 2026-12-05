@@ -18,15 +18,13 @@
 //! handles, via `ef_tensor_view_region`.
 
 use std::ffi::{c_int, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{DType, EfClientState, TensorDyn};
-use edgefirst_tensor_abi::{EfErrorClass, EfPboMapFnNullable, EfPboUnmapFnNullable};
+use edgefirst_tensor_abi::{EfPboMapFnNullable, EfPboUnmapFnNullable};
 
-use crate::handle::{into_handle, read_dims, tensor_of, EfTensor};
+use crate::handle::{into_handle, read_dims, tensor_arg, EfTensor};
 use crate::last_error::{
-    class_of, ensure_hook_installed, reclass_last_error, set_errno, set_last_error,
-    set_last_error_classified,
+    fail, invalid, set_last_error, shield_const_ptr, shield_int, shield_ptr, shield_value,
 };
 
 /// Wrap a client-owned OpenGL Pixel Buffer Object as a tensor.
@@ -52,12 +50,12 @@ use crate::last_error::{
 /// constructed.
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`.
-/// @retval `NULL` for a NULL `state.ctx`/`state.retain`/`state.release`/
-///         `map_fn`/`unmap_fn`, a NULL `dims`, `ndim == 0`, an
-///         unrecognized `dtype`, or a `size` smaller than the shape needs
-///         — `ef_tensor_last_error_message` carries the reason and
-///         `ef_tensor_last_error_class` its class. `errno` is set to
-///         `EINVAL` for these argument-validation refusals.
+/// @retval `NULL` with `errno` set: `EINVAL` for a NULL
+///         `state.ctx`/`state.retain`/`state.release`/`map_fn`/`unmap_fn`,
+///         a NULL `dims`, `ndim == 0`, an unrecognized `dtype`, or a `size`
+///         smaller than the shape needs; `ENOMEM` when an allocation fails;
+///         `EIO` on an internal error. `ef_tensor_last_error_message`
+///         carries the reason and `ef_tensor_last_error_class` its class.
 ///
 /// # Safety
 /// `dims` must point to `ndim` readable `uint64_t`. `state.ctx` must remain
@@ -75,95 +73,75 @@ pub unsafe extern "C" fn ef_tensor_wrap_pbo(
     map_fn: EfPboMapFnNullable,
     unmap_fn: EfPboUnmapFnNullable,
 ) -> *mut EfTensor {
-    unsafe {
-        ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            let Some(shape) = read_dims(dims, ndim, "wrap_pbo") else {
-                set_errno(libc::EINVAL);
-                reclass_last_error(EfErrorClass::InvalidArgument);
-                return std::ptr::null_mut();
-            };
-            let Some(dt) = DType::from_code(dtype) else {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    &format!("wrap_pbo: unknown dtype code {dtype}"),
-                );
-                return std::ptr::null_mut();
-            };
-            if state.ctx.is_null() || state.retain.is_none() || state.release.is_none() {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    "wrap_pbo: client state must carry a non-NULL ctx, retain and release",
-                );
-                return std::ptr::null_mut();
-            }
-            let (Some(map_fn), Some(unmap_fn)) = (map_fn, unmap_fn) else {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    "wrap_pbo: map_fn and unmap_fn must both be non-NULL",
-                );
-                return std::ptr::null_mut();
-            };
-            // SAFETY: this function's own contract, forwarded verbatim.
-            match TensorDyn::from_client_pbo(state, map_fn, unmap_fn, buffer_id, size, &shape, dt) {
-                Ok(t) => into_handle(t),
-                Err(e) => {
-                    set_errno(libc::EINVAL);
-                    set_last_error_classified(class_of(&e), &format!("wrap_pbo: {e}"));
-                    std::ptr::null_mut()
-                }
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        // SAFETY: this function's own contract.
+        let shape = unsafe { read_dims(dims, ndim, "wrap_pbo") }?;
+        let Some(dt) = DType::from_code(dtype) else {
+            return Err(invalid(&format!("wrap_pbo: unknown dtype code {dtype}")));
+        };
+        if state.ctx.is_null() || state.retain.is_none() || state.release.is_none() {
+            return Err(invalid(
+                "wrap_pbo: client state must carry a non-NULL ctx, retain and release",
+            ));
+        }
+        let (Some(map_fn), Some(unmap_fn)) = (map_fn, unmap_fn) else {
+            return Err(invalid(
+                "wrap_pbo: map_fn and unmap_fn must both be non-NULL",
+            ));
+        };
+        // SAFETY: this function's own contract, forwarded verbatim.
+        let built = unsafe {
+            TensorDyn::from_client_pbo(state, map_fn, unmap_fn, buffer_id, size, &shape, dt)
+        };
+        let t = built.map_err(|e| match fail("wrap_pbo", &e) {
+            libc::ENOMEM => libc::ENOMEM,
+            _ => libc::EINVAL,
+        })?;
+        into_handle(t)
+    })
 }
 
 /// The GL buffer name behind a PBO-backed tensor.
 ///
 /// @retval 0 success; `*out_id` holds the buffer name.
-/// @retval EINVAL `t` is NULL/unresolvable, `out_id` is NULL, or `t` is not
-///         PBO-backed. Use `ef_tensor_storage_kind` to test whether a tensor
-///         is PBO-backed.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is NULL, `out_id` is
+///         NULL, or `t` is not PBO-backed; `EIO` on an internal error. Use
+///         `ef_tensor_storage_kind` to test whether a tensor is PBO-backed.
 ///
 /// # Safety
 /// `t` must be NULL or a live handle; `out_id` must be NULL or a writable
 /// `uint32_t`.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_pbo_id(t: *const EfTensor, out_id: *mut u32) -> c_int {
-    unsafe {
-        ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            if out_id.is_null() {
-                set_last_error("pbo_id: null out_id");
-                return libc::EINVAL;
+    shield_int(|| {
+        if out_id.is_null() {
+            return invalid("pbo_id: null out_id");
+        }
+        let inner = match tensor_arg(t, "pbo_id") {
+            Ok(inner) => inner,
+            Err(rc) => return rc,
+        };
+        match inner.pbo_id() {
+            Some(id) => {
+                // SAFETY: `out_id` is non-null and writable by this
+                // function's contract.
+                unsafe { *out_id = id };
+                0
             }
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("pbo_id: could not resolve handle");
-                return libc::EINVAL;
-            };
-            match inner.pbo_id() {
-                Some(id) => {
-                    *out_id = id;
-                    0
-                }
-                None => {
-                    set_last_error("pbo_id: tensor is not PBO-backed");
-                    libc::EINVAL
-                }
+            None => {
+                set_last_error("pbo_id: tensor is not PBO-backed");
+                libc::EINVAL
             }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+        }
+    })
 }
 
 /// Whether a PBO-backed tensor holds, or is establishing, a CPU mapping.
 ///
 /// @retval 1 mapped, or a map/unmap is in flight.
 /// @retval 0 fully unmapped.
-/// @retval -1 `t` is NULL/unresolvable or not PBO-backed.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is NULL or not
+///         PBO-backed, `EIO` on an internal error.
 ///
 /// @warning Three-valued: the error value `-1` is truthy. Test `< 0` before
 /// testing for non-zero.
@@ -172,22 +150,16 @@ pub unsafe extern "C" fn ef_tensor_pbo_id(t: *const EfTensor, out_id: *mut u32) 
 /// `t` must be NULL or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_pbo_is_mapped(t: *const EfTensor) -> c_int {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        let Some(inner) = tensor_of(t) else {
-            set_last_error("pbo_is_mapped: could not resolve handle");
-            return -1;
-        };
+    shield_value(-1, || {
+        let inner = tensor_arg(t, "pbo_is_mapped")?;
         match inner.pbo_is_mapped() {
-            Some(true) => 1,
-            Some(false) => 0,
+            Some(mapped) => Ok(c_int::from(mapped)),
             None => {
                 set_last_error("pbo_is_mapped: tensor is not PBO-backed");
-                -1
+                Err(libc::EINVAL)
             }
         }
-    }))
-    .unwrap_or(-1)
+    })
 }
 
 /// The address of this PBO's callback vtable, as carried in the
@@ -198,30 +170,28 @@ pub unsafe extern "C" fn ef_tensor_pbo_is_mapped(t: *const EfTensor) -> c_int {
 /// embedded in it.
 ///
 /// @retval the vtable address.
-/// @retval `NULL` when `t` is NULL/unresolvable or not PBO-backed.
+/// @retval `NULL` with `errno` set: `EINVAL` when `t` is NULL or not
+///         PBO-backed, `EIO` on an internal error.
 ///
 /// # Safety
 /// `t` must be NULL or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_pbo_vtable(t: *const EfTensor) -> *const c_void {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        let Some(inner) = tensor_of(t) else {
-            set_last_error("pbo_vtable: could not resolve handle");
-            return std::ptr::null();
-        };
-        inner.pbo_vtable_ptr().unwrap_or_else(|| {
+    shield_const_ptr(|| {
+        let inner = tensor_arg(t, "pbo_vtable")?;
+        inner.pbo_vtable_ptr().ok_or_else(|| {
             set_last_error("pbo_vtable: tensor is not PBO-backed");
-            std::ptr::null()
+            libc::EINVAL
         })
-    }))
-    .unwrap_or(std::ptr::null())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
     use edgefirst_tensor::{EfPboMapFn, EfPboUnmapFn, TensorMemory};
+    use edgefirst_tensor_abi::EfErrorClass;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
@@ -347,7 +317,7 @@ mod tests {
                 len: 0,
             };
             assert_eq!(
-                crate::map::ef_tensor_map(t, 1, &mut second),
+                outcome(crate::map::ef_tensor_map(t, 1, &mut second)),
                 libc::EBUSY,
                 "a second map on one PBO handle must be refused, not silently \
                  replace the first"
@@ -562,7 +532,7 @@ mod tests {
         // SAFETY: `t` is a live handle.
         unsafe {
             let mut id = 0u32;
-            assert_eq!(ef_tensor_pbo_id(t, &mut id), libc::EINVAL);
+            assert_eq!(outcome(ef_tensor_pbo_id(t, &mut id)), libc::EINVAL);
             assert_eq!(ef_tensor_pbo_is_mapped(t), -1);
             assert!(ef_tensor_pbo_vtable(t).is_null());
             crate::handle::ef_tensor_free(t);
@@ -575,13 +545,19 @@ mod tests {
         // SAFETY: NULL is a permitted argument on all three.
         unsafe {
             let mut id = 0u32;
-            assert_eq!(ef_tensor_pbo_id(std::ptr::null(), &mut id), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tensor_pbo_id(std::ptr::null(), &mut id)),
+                libc::EINVAL
+            );
             assert_eq!(ef_tensor_pbo_is_mapped(std::ptr::null()), -1);
             assert!(ef_tensor_pbo_vtable(std::ptr::null()).is_null());
 
             let dims: [u64; 1] = [8];
             let t = crate::handle::ef_tensor_new(0, dims.as_ptr(), 1);
-            assert_eq!(ef_tensor_pbo_id(t, std::ptr::null_mut()), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tensor_pbo_id(t, std::ptr::null_mut())),
+                libc::EINVAL
+            );
             crate::handle::ef_tensor_free(t);
         }
     }

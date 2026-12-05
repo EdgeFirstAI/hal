@@ -12,6 +12,7 @@ use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::{ParallelSlice, ParallelSliceMut};
 
 use super::{Isa, Ran, PAR_MIN_SCORES};
+use crate::{alloc, DecoderResult};
 
 /// Anchor rows of one ModelPack split output `(height, width, na·(5 + classes))`, from
 /// `first_row`.
@@ -79,27 +80,32 @@ impl SplitDecode {
     /// An empty decode with room for `outputs`, each `((height, width, channels), anchors)`, or
     /// `None` on the scalar tier and when [`Self::push`] would refuse an output's class count,
     /// checked before anything is reserved.
-    pub(crate) fn new(isa: Isa, outputs: &[((usize, usize, usize), usize)]) -> Option<Self> {
+    pub(crate) fn new(
+        isa: Isa,
+        outputs: &[((usize, usize, usize), usize)],
+    ) -> DecoderResult<Option<Self>> {
         if isa.is_scalar() {
-            return None;
+            return Ok(None);
         }
         let (mut classes, mut rows) = (None, 0usize);
         for &((h, w, c), na) in outputs {
             if na == 0 || !c.is_multiple_of(na) || c / na < 6 {
-                return None;
+                return Ok(None);
             }
             let nc = c / na - 5;
             if *classes.get_or_insert(nc) != nc {
-                return None;
+                return Ok(None);
             }
-            rows = rows.checked_add(h.checked_mul(w)?.checked_mul(na)?)?;
+            rows = rows
+                .checked_add(alloc::mul(alloc::mul(h, w)?, na)?)
+                .ok_or(alloc::OVERFLOW)?;
         }
-        Some(Self {
+        Ok(Some(Self {
             isa,
             classes: None,
-            boxes: Vec::with_capacity(rows.checked_mul(4)?),
-            scores: Vec::with_capacity(rows.checked_mul(classes.unwrap_or(0))?),
-        })
+            boxes: alloc::try_vec_with_capacity(alloc::mul(rows, 4)?)?,
+            scores: alloc::try_vec_with_capacity(alloc::mul(rows, classes.unwrap_or(0))?)?,
+        }))
     }
 
     /// Decodes every anchor row of `output` `(height, width, na·(5 + nc))` (dequantized as
@@ -112,32 +118,36 @@ impl SplitDecode {
         output: ArrayView3<'_, T>,
         anchors: &[[f32; 2]],
         dequant: Option<(f32, Option<f32>)>,
-    ) -> bool {
+    ) -> DecoderResult<bool> {
         let (height, width, channels) = output.dim();
         let na = anchors.len();
         let Some(src) = output.as_slice() else {
-            return false;
+            return Ok(false);
         };
         if na == 0 || !channels.is_multiple_of(na) || channels / na < 6 {
-            return false;
+            return Ok(false);
         }
         let classes = channels / na - 5;
         if *self.classes.get_or_insert(classes) != classes {
-            return false;
+            return Ok(false);
         }
         let rows = height * width * na;
         let row = classes + 5;
         let (Some(nb), Some(ns)) = (rows.checked_mul(4), rows.checked_mul(classes)) else {
-            return false;
+            return Ok(false);
         };
         // A no-op when `new` was given every output.
-        self.boxes.reserve(nb);
-        self.scores.reserve(ns);
+        self.boxes
+            .try_reserve(nb)
+            .map_err(|_| alloc::vec_error::<f32>(self.boxes.len().saturating_add(nb)))?;
+        self.scores
+            .try_reserve(ns)
+            .map_err(|_| alloc::vec_error::<f32>(self.scores.len().saturating_add(ns)))?;
         let (Some(boxes), Some(scores)) = (
             self.boxes.spare_capacity_mut().get_mut(..nb),
             self.scores.spare_capacity_mut().get_mut(..ns),
         ) else {
-            return false;
+            return Ok(false);
         };
         let layout = |first_row| SplitRows {
             width,
@@ -160,14 +170,14 @@ impl SplitDecode {
                 })
         };
         if !ran {
-            return false;
+            return Ok(false);
         }
         // SAFETY: the kernels wrote every one of the `nb` and `ns` reserved elements.
         unsafe {
             self.boxes.set_len(self.boxes.len() + nb);
             self.scores.set_len(self.scores.len() + ns);
         }
-        true
+        Ok(true)
     }
 
     /// The boxes `(N, 4)` and scores `(N, nc)` of every output pushed.
@@ -192,34 +202,35 @@ fn is_planar<S: ndarray::Data>(a: &ndarray::ArrayBase<S, ndarray::Ix3>) -> bool 
 /// The standard-layout `(H, W, C)` array of planar `[C, H, W]` memory `src`, by the NEON
 /// transpose.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn from_planar(src: &[u8], (h, w, c): (usize, usize, usize)) -> Option<Array3<u8>> {
-    let mut out = vec![0u8; src.len()];
+fn from_planar(src: &[u8], (h, w, c): (usize, usize, usize)) -> DecoderResult<Option<Array3<u8>>> {
+    let mut out = alloc::try_vec_filled(src.len(), 0u8)?;
     edgefirst_kernels::convert::nchw_to_nhwc(src, h, w, c, &mut out);
-    Array3::from_shape_vec((h, w, c), out).ok()
+    Ok(Array3::from_shape_vec((h, w, c), out).ok())
 }
 
 /// `a` in standard layout when it is planar; otherwise `a`.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-fn standard_layout(a: Array3<u8>) -> Array3<u8> {
+fn standard_layout(a: Array3<u8>) -> DecoderResult<Array3<u8>> {
     if !is_planar(&a) {
-        return a;
+        return Ok(a);
     }
-    match a
-        .as_slice_memory_order()
-        .and_then(|s| from_planar(s, a.dim()))
-    {
-        Some(o) => o,
-        None => a,
-    }
+    let planar = match a.as_slice_memory_order() {
+        Some(s) => from_planar(s, a.dim())?,
+        None => None,
+    };
+    Ok(planar.unwrap_or(a))
 }
 
 /// The top byte of each integer score of `seg` (sign bit flipped for signed types), in
 /// standard layout when `seg` is planar and otherwise as `map` lays it out (a planar `u8` map
 /// is only transposed); `None` when the caller maps it (scalar tier, other layouts, a `u8` map
 /// that is not planar).
-pub(crate) fn seg_to_u8_array<T: 'static>(isa: Isa, seg: &ArrayView3<'_, T>) -> Option<Array3<u8>> {
+pub(crate) fn seg_to_u8_array<T: 'static>(
+    isa: Isa,
+    seg: &ArrayView3<'_, T>,
+) -> DecoderResult<Option<Array3<u8>>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -227,9 +238,11 @@ pub(crate) fn seg_to_u8_array<T: 'static>(isa: Isa, seg: &ArrayView3<'_, T>) -> 
         use edgefirst_kernels::prim::neon_seg::SegToU8;
         if std::any::TypeId::of::<T>() == std::any::TypeId::of::<u8>() {
             if !is_planar(seg) {
-                return None;
+                return Ok(None);
             }
-            let src = super::cast::<T, u8>(seg.as_slice_memory_order()?)?;
+            let Some(src) = seg.as_slice_memory_order().and_then(super::cast::<T, u8>) else {
+                return Ok(None);
+            };
             return from_planar(src, seg.dim());
         }
         macro_rules! run {
@@ -238,18 +251,19 @@ pub(crate) fn seg_to_u8_array<T: 'static>(isa: Isa, seg: &ArrayView3<'_, T>) -> 
                     return map_array(seg, |s, d| {
                         super::cast::<T, $u>(s)
                             .is_some_and(|s| <$u>::seg_to_u8_neon(s, d))
-                    })
-                    .map(standard_layout);
+                    })?
+                    .map(standard_layout)
+                    .transpose();
                 }
             )*};
         }
         run!(i8, u16, i16, u32, i32);
-        None
+        Ok(None)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = seg;
-        None
+        Ok(None)
     }
 }
 
@@ -260,9 +274,9 @@ pub(crate) fn seg_to_u8_array<T: 'static>(isa: Isa, seg: &ArrayView3<'_, T>) -> 
 pub(crate) fn seg_normalize_array<T: 'static>(
     isa: Isa,
     seg: &ArrayView3<'_, T>,
-) -> Option<(Array3<u8>, Ran)> {
+) -> DecoderResult<Option<(Array3<u8>, Ran)>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -273,9 +287,9 @@ pub(crate) fn seg_normalize_array<T: 'static>(
                 // SAFETY: `Isa::of` saw FEAT_FP16.
                 super::cast::<T, half::f16>(s)
                     .is_some_and(|s| unsafe { seg_normalize_f16_neon_fp16(s, d) })
-            });
+            })?;
             if let Some(out) = out {
-                return Some((standard_layout(out), Ran::NeonFp16));
+                return Ok(Some((standard_layout(out)?, Ran::NeonFp16)));
             }
         }
         macro_rules! run {
@@ -284,47 +298,50 @@ pub(crate) fn seg_normalize_array<T: 'static>(
                     let out = map_array(seg, |s, d| {
                         super::cast::<T, $u>(s)
                             .is_some_and(|s| <$u>::seg_normalize_neon(s, d))
-                    });
-                    return out.map(|o| (standard_layout(o), Ran::Neon));
+                    })?;
+                    return out.map(|o| Ok((standard_layout(o)?, Ran::Neon))).transpose();
                 }
             )*};
         }
         run!(f32, half::f16);
-        None
+        Ok(None)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = seg;
-        None
+        Ok(None)
     }
 }
 
 /// For each pixel of `seg` (`channels` scores per pixel, pixel-major), the index of its first
 /// largest score as `u8`; `None` when the caller computes it (scalar tier).
-pub(crate) fn channel_argmax(isa: Isa, seg: &[u8], channels: usize) -> Option<Vec<u8>> {
+pub(crate) fn channel_argmax(
+    isa: Isa,
+    seg: &[u8],
+    channels: usize,
+) -> DecoderResult<Option<Vec<u8>>> {
     if isa.is_scalar() || channels == 0 {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_arch = "aarch64")]
     {
         let n = seg.len() / channels;
-        let mut out: Vec<u8> = Vec::with_capacity(n);
-        let ran = edgefirst_kernels::prim::neon_seg::channel_argmax_u8_neon(
-            seg,
-            channels,
-            out.spare_capacity_mut().get_mut(..n)?,
-        );
+        let mut out: Vec<u8> = alloc::try_vec_with_capacity(n)?;
+        let Some(dst) = out.spare_capacity_mut().get_mut(..n) else {
+            return Ok(None);
+        };
+        let ran = edgefirst_kernels::prim::neon_seg::channel_argmax_u8_neon(seg, channels, dst);
         if !ran {
-            return None;
+            return Ok(None);
         }
         // SAFETY: the kernel wrote all `n` elements, within the capacity.
         unsafe { out.set_len(n) };
-        Some(out)
+        Ok(Some(out))
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = seg;
-        None
+        Ok(None)
     }
 }
 

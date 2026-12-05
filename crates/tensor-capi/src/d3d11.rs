@@ -9,23 +9,26 @@
 //! The two constructors take `dims` as the tensor's shape, read
 //! `width`/`height` from the texture, and fail with `EINVAL` when the shape
 //! does not match the texture.
-//!
-//! Every export catches panics and installs the panic hook before its
-//! `catch_unwind`: through [`shield_int`] where the C return type is `int`,
-//! and by calling [`ensure_hook_installed`] where it is not.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor_abi::EfD3d11Layout;
 
 use crate::handle::EfTensor;
-use crate::last_error::{ensure_hook_installed, set_errno, set_last_error, shield_int};
+use crate::last_error::{set_last_error, shield_int, shield_ptr, shield_value};
 
 #[cfg(target_os = "windows")]
-use crate::handle::{into_handle, read_dims, tensor_of};
+use crate::handle::{into_handle, read_dims, tensor_arg};
 #[cfg(target_os = "windows")]
-use crate::last_error::{class_of, set_last_error_classified};
+use crate::last_error::{echo, fail, invalid, set_last_error_classified};
+
+/// Record that a D3D11 export was called off Windows, under `what`, and
+/// return `ENOTSUP`.
+#[cfg(not(target_os = "windows"))]
+fn windows_only(what: &str) -> c_int {
+    set_last_error(&format!("{what}: D3D11 is Windows only"));
+    libc::ENOTSUP
+}
 
 /// Platforms: Windows.
 ///
@@ -38,33 +41,25 @@ use crate::last_error::{class_of, set_last_error_classified};
 ///
 /// @retval `NULL` with `errno` set: `EIO` when no device could be created
 ///         (no adapter, or `D3D11CreateDevice` failed --
-///         `ef_tensor_last_error_message` carries the reason), `ENOTSUP`
-///         off Windows.
+///         `ef_tensor_last_error_message` carries the reason) or on an
+///         internal error, `ENOTSUP` off Windows.
 #[no_mangle]
 pub extern "C" fn ef_d3d11_device() -> *mut c_void {
-    ensure_hook_installed();
-    catch_unwind(|| {
+    shield_ptr(|| {
         #[cfg(target_os = "windows")]
         {
             match edgefirst_tensor::d3d11::device() {
-                Ok(d) => d.raw(),
+                Ok(d) => Ok(d.raw()),
                 Err(e) => {
                     set_last_error(&format!("d3d11_device: {e}"));
-                    set_errno(libc::EIO);
-                    std::ptr::null_mut()
+                    Err(libc::EIO)
                 }
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            set_last_error("d3d11_device: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            Err(windows_only("d3d11_device"))
         }
-    })
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        std::ptr::null_mut()
     })
 }
 
@@ -78,9 +73,10 @@ pub extern "C" fn ef_d3d11_device() -> *mut c_void {
 /// `ef_d3d11_device`, `ef_is_gpu_buffer_available`, or any texture
 /// allocation. Once the device exists it cannot be replaced.
 ///
-/// @return 0 on success, `EINVAL` for `NULL` or a pointer that is not a live
-///         `ID3D11Device`, `EBUSY` when the device is already initialized,
-///         `ENOTSUP` off Windows.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for `NULL` or a
+///         pointer that is not a live `ID3D11Device`, `EBUSY` when the
+///         device is already initialized, `ENOTSUP` off Windows, `EIO` on an
+///         internal error.
 ///
 /// # Safety
 /// `device` must be `NULL` or a live `ID3D11Device *`.
@@ -97,8 +93,7 @@ pub unsafe extern "C" fn ef_d3d11_use_external_device(device: *mut c_void) -> c_
                         edgefirst_tensor::Error::InvalidOperation(_) => libc::EBUSY,
                         _ => libc::EINVAL,
                     };
-                    note_error(&e, "d3d11_use_external_device");
-                    set_errno(rc);
+                    fail("d3d11_use_external_device", &e);
                     rc
                 }
             }
@@ -106,29 +101,9 @@ pub unsafe extern "C" fn ef_d3d11_use_external_device(device: *mut c_void) -> c_
         #[cfg(not(target_os = "windows"))]
         {
             let _ = device;
-            set_last_error("d3d11_use_external_device: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            libc::ENOTSUP
+            windows_only("d3d11_use_external_device")
         }
     })
-}
-
-/// Record a backend error with its class, prefixed by the entry point that
-/// produced it, set the `errno` [`crate::map::errno_for`] maps it to, and
-/// return that errno.
-#[cfg(target_os = "windows")]
-fn refuse(e: &edgefirst_tensor::Error, what: &str) -> c_int {
-    note_error(e, what);
-    let rc = crate::map::errno_for(e);
-    set_errno(rc);
-    rc
-}
-
-/// Record a backend error with its class, prefixed by the entry point that
-/// produced it, without setting `errno`.
-#[cfg(target_os = "windows")]
-fn note_error(e: &edgefirst_tensor::Error, what: &str) {
-    set_last_error_classified(class_of(e), &format!("{what}: {e}"));
 }
 
 /// Platforms: Windows.
@@ -138,41 +113,27 @@ fn note_error(e: &edgefirst_tensor::Error, what: &str) {
 /// another device or process use [`ef_tensor_d3d11_shared_handle`].
 ///
 /// @retval `NULL` with `errno` set: `EINVAL` for a `NULL` tensor, `ENOTSUP`
-///         for a tensor that is not a D3D11 texture and off Windows.
+///         for a tensor that is not a D3D11 texture and off Windows, `EIO`
+///         on an internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_d3d11_texture(t: *const EfTensor) -> *mut c_void {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(target_os = "windows")]
         {
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("d3d11_texture: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
-            };
-            match inner.d3d11_texture() {
-                Some(p) => p,
-                None => {
-                    set_last_error("d3d11_texture: not a D3D11 texture tensor");
-                    set_errno(libc::ENOTSUP);
-                    std::ptr::null_mut()
-                }
-            }
+            let inner = tensor_arg(t, "d3d11_texture")?;
+            inner.d3d11_texture().ok_or_else(|| {
+                set_last_error("d3d11_texture: not a D3D11 texture tensor");
+                libc::ENOTSUP
+            })
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = t;
-            set_last_error("d3d11_texture: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            Err(windows_only("d3d11_texture"))
         }
-    }))
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        std::ptr::null_mut()
     })
 }
 
@@ -185,8 +146,9 @@ pub unsafe extern "C" fn ef_tensor_d3d11_texture(t: *const EfTensor) -> *mut c_v
 ///
 /// `out` is written only on success.
 ///
-/// @return 0 on success, `EINVAL` for a `NULL` tensor or `out`, `ENOTSUP`
-///         for a tensor that is not a D3D11 texture and off Windows.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         tensor or `out`, `ENOTSUP` for a tensor that is not a D3D11
+///         texture and off Windows, `EIO` on an internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -200,18 +162,14 @@ pub unsafe extern "C" fn ef_tensor_d3d11_layout(
         #[cfg(target_os = "windows")]
         {
             if out.is_null() {
-                set_last_error("d3d11_layout: null out");
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+                return invalid("d3d11_layout: null out");
             }
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("d3d11_layout: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+            let inner = match tensor_arg(t, "d3d11_layout") {
+                Ok(inner) => inner,
+                Err(rc) => return rc,
             };
             let Some(l) = inner.d3d11_layout() else {
                 set_last_error("d3d11_layout: not a D3D11 texture tensor");
-                set_errno(libc::ENOTSUP);
                 return libc::ENOTSUP;
             };
             // SAFETY: `out` is non-null and writable for one `EfD3d11Layout`.
@@ -229,9 +187,7 @@ pub unsafe extern "C" fn ef_tensor_d3d11_layout(
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (t, out);
-            set_last_error("d3d11_layout: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            libc::ENOTSUP
+            windows_only("d3d11_layout")
         }
     })
 }
@@ -244,42 +200,29 @@ pub unsafe extern "C" fn ef_tensor_d3d11_layout(
 /// affect the tensor.
 ///
 /// @retval `NULL` with `errno` set: `EINVAL` for a `NULL` tensor, `ENOTSUP`
-///         for a tensor that is not a D3D11 texture and off Windows, or
-///         another errno translated from the backend's error.
+///         for a tensor that is not a D3D11 texture and off Windows, `EIO`
+///         on an internal error, or another errno translated from the
+///         backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_d3d11_shared_handle(t: *const EfTensor) -> *mut c_void {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::io::IntoRawHandle;
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("d3d11_shared_handle: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
-            };
-            match inner.d3d11_shared_handle() {
-                Ok(h) => h.into_raw_handle().cast::<c_void>(),
-                Err(e) => {
-                    refuse(&e, "d3d11_shared_handle");
-                    std::ptr::null_mut()
-                }
-            }
+            let inner = tensor_arg(t, "d3d11_shared_handle")?;
+            inner
+                .d3d11_shared_handle()
+                .map(|h| h.into_raw_handle().cast::<c_void>())
+                .map_err(|e| fail("d3d11_shared_handle", &e))
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = t;
-            set_last_error("d3d11_shared_handle: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            Err(windows_only("d3d11_shared_handle"))
         }
-    }))
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        std::ptr::null_mut()
     })
 }
 
@@ -297,9 +240,10 @@ pub unsafe extern "C" fn ef_tensor_d3d11_shared_handle(t: *const EfTensor) -> *m
 /// `ID3D12Device::OpenSharedHandle`, `ID3D11Device5::OpenSharedFence`, or
 /// `cudaImportExternalSemaphore`, and wait for `*value`.
 ///
-/// @return 0 on success, whether or not a write is recorded; `EINVAL` for a
-///         `NULL` tensor, `fence` or `value`; `ENOTSUP` for a tensor that is
-///         not a D3D11 texture and off Windows; or another errno translated
+/// @return 0 on success, whether or not a write is recorded; or -1 with
+///         `errno` set: `EINVAL` for a `NULL` tensor, `fence` or `value`;
+///         `ENOTSUP` for a tensor that is not a D3D11 texture and off
+///         Windows; `EIO` on an internal error; or another errno translated
 ///         from the backend's error.
 ///
 /// # Safety
@@ -313,7 +257,6 @@ pub unsafe extern "C" fn ef_tensor_gpu_completion(
     shield_int(|| {
         if fence.is_null() || value.is_null() {
             set_last_error("gpu_completion: null fence or value");
-            set_errno(libc::EINVAL);
             return libc::EINVAL;
         }
         // SAFETY: `fence` and `value` are non-null and writable.
@@ -324,10 +267,9 @@ pub unsafe extern "C" fn ef_tensor_gpu_completion(
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::io::IntoRawHandle;
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("gpu_completion: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+            let inner = match tensor_arg(t, "gpu_completion") {
+                Ok(inner) => inner,
+                Err(rc) => return rc,
             };
             match inner.gpu_completion() {
                 Ok(None) => 0,
@@ -339,15 +281,13 @@ pub unsafe extern "C" fn ef_tensor_gpu_completion(
                     }
                     0
                 }
-                Err(e) => refuse(&e, "gpu_completion"),
+                Err(e) => fail("gpu_completion", &e),
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = t;
-            set_last_error("gpu_completion: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            libc::ENOTSUP
+            windows_only("gpu_completion")
         }
     })
 }
@@ -360,40 +300,29 @@ pub unsafe extern "C" fn ef_tensor_gpu_completion(
 ///
 /// @return the recorded value, or 0 with `errno` set: `EINVAL` for a `NULL`
 ///         tensor, `ENOTSUP` for a tensor that is not a D3D11 texture and
-///         off Windows. A texture with no recorded write returns 0 and
-///         leaves `errno` unchanged.
+///         off Windows, `EIO` on an internal error. A texture with no
+///         recorded write returns 0 and leaves `errno` unchanged: set
+///         `errno` to 0 before the call to tell the two apart.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_gpu_write_value(t: *const EfTensor) -> u64 {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_value(0, || {
         #[cfg(target_os = "windows")]
         {
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("gpu_write_value: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return 0;
-            };
+            let inner = tensor_arg(t, "gpu_write_value")?;
             if inner.d3d11_texture().is_none() {
                 set_last_error("gpu_write_value: not a D3D11 texture tensor");
-                set_errno(libc::ENOTSUP);
-                return 0;
+                return Err(libc::ENOTSUP);
             }
-            inner.gpu_write_value()
+            Ok(inner.gpu_write_value())
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = t;
-            set_last_error("gpu_write_value: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            0
+            Err(windows_only("gpu_write_value"))
         }
-    }))
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        0
     })
 }
 
@@ -407,9 +336,10 @@ pub unsafe extern "C" fn ef_tensor_gpu_write_value(t: *const EfTensor) -> u64 {
 /// May be called while other threads hold the same handle and read the
 /// tensor; it needs no exclusive access.
 ///
-/// @return 0 on success, `EINVAL` for a `NULL` tensor, `ENOTSUP` for a
-///         tensor that is not a D3D11 texture and off Windows, or another
-///         errno translated from the backend's error.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         tensor, `ENOTSUP` for a tensor that is not a D3D11 texture and
+///         off Windows, `EIO` on an internal error, or another errno
+///         translated from the backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
@@ -418,22 +348,19 @@ pub unsafe extern "C" fn ef_tensor_set_gpu_write(t: *mut EfTensor, value: u64) -
     shield_int(|| {
         #[cfg(target_os = "windows")]
         {
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("set_gpu_write: could not resolve handle");
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+            let inner = match tensor_arg(t, "set_gpu_write") {
+                Ok(inner) => inner,
+                Err(rc) => return rc,
             };
             match inner.set_gpu_write(value) {
                 Ok(()) => 0,
-                Err(e) => refuse(&e, "set_gpu_write"),
+                Err(e) => fail("set_gpu_write", &e),
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (t, value);
-            set_last_error("set_gpu_write: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            libc::ENOTSUP
+            windows_only("set_gpu_write")
         }
     })
 }
@@ -465,9 +392,11 @@ pub unsafe extern "C" fn ef_tensor_set_gpu_write(t: *mut EfTensor, value: u64) -
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`.
 /// @retval `NULL` with `errno` set: `EINVAL` for a `NULL`/unshaped argument,
-///         an unknown format/dtype/access code, or a `dims` the texture does
-///         not have; the errno the backend's own failure maps to when the
-///         import itself fails; `ENOTSUP` off Windows.
+///         an unknown format/dtype/access code, a non-UTF-8 `name`, or a
+///         `dims` the texture does not have; the errno the backend's own
+///         failure maps to when the import itself fails; `ENOMEM` when an
+///         allocation fails; `ENOTSUP` off Windows; `EIO` on an internal
+///         error.
 ///         `ef_tensor_last_error_message` carries the reason.
 ///
 /// # Safety
@@ -484,28 +413,14 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_texture(
     access: u32,
     name: *const c_char,
 ) -> *mut EfTensor {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(target_os = "windows")]
         {
+            let what = "from_d3d11_texture";
             // SAFETY: the caller contracts these pointers.
-            let Some(args) = (unsafe {
-                ImportArgs::read(
-                    dims,
-                    ndim,
-                    format,
-                    dtype,
-                    access,
-                    name,
-                    "from_d3d11_texture",
-                )
-            }) else {
-                return std::ptr::null_mut();
-            };
+            let args = unsafe { ImportArgs::read(dims, ndim, format, dtype, access, name, what) }?;
             if texture.is_null() {
-                set_last_error("from_d3d11_texture: null texture");
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
+                return Err(invalid("from_d3d11_texture: null texture"));
             }
             // `dims` supplies the image width of a semi-planar texture.
             // SAFETY: the caller contracts `texture` is a live
@@ -513,9 +428,7 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_texture(
             let geometry = unsafe {
                 edgefirst_tensor::d3d11_texture_geometry(texture, args.format, Some(&args.shape))
             };
-            let Some((width, height)) = args.check_geometry(geometry, "from_d3d11_texture") else {
-                return std::ptr::null_mut();
-            };
+            let (width, height) = args.check_geometry(geometry, what)?;
             // SAFETY: as above; the constructor takes its own reference.
             let built = unsafe {
                 edgefirst_tensor::TensorDyn::from_d3d11_texture(
@@ -528,19 +441,13 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_texture(
                     args.name.as_deref(),
                 )
             };
-            finish(built, "from_d3d11_texture")
+            into_handle(built.map_err(|e| fail(what, &e))?)
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (texture, dtype, dims, ndim, format, access, name);
-            set_last_error("from_d3d11_texture: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            Err(windows_only("from_d3d11_texture"))
         }
-    }))
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        std::ptr::null_mut()
     })
 }
 
@@ -579,28 +486,14 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_shared_handle(
     fence_value: u64,
     name: *const c_char,
 ) -> *mut EfTensor {
-    ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(target_os = "windows")]
         {
+            let what = "from_d3d11_shared_handle";
             // SAFETY: the caller contracts these pointers.
-            let Some(args) = (unsafe {
-                ImportArgs::read(
-                    dims,
-                    ndim,
-                    format,
-                    dtype,
-                    access,
-                    name,
-                    "from_d3d11_shared_handle",
-                )
-            }) else {
-                return std::ptr::null_mut();
-            };
+            let args = unsafe { ImportArgs::read(dims, ndim, format, dtype, access, name, what) }?;
             if handle.is_null() {
-                set_last_error("from_d3d11_shared_handle: null handle");
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
+                return Err(invalid("from_d3d11_shared_handle: null handle"));
             }
             // `dims` supplies the image width of a semi-planar texture.
             // SAFETY: the caller contracts `handle` is a live NT shared
@@ -612,10 +505,7 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_shared_handle(
                     Some(&args.shape),
                 )
             };
-            let Some((width, height)) = args.check_geometry(geometry, "from_d3d11_shared_handle")
-            else {
-                return std::ptr::null_mut();
-            };
+            let (width, height) = args.check_geometry(geometry, what)?;
             let completion = (!fence.is_null()).then_some((fence, fence_value));
             // SAFETY: as above; the constructor duplicates what it keeps.
             let built = unsafe {
@@ -630,7 +520,7 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_shared_handle(
                     args.name.as_deref(),
                 )
             };
-            finish(built, "from_d3d11_shared_handle")
+            into_handle(built.map_err(|e| fail(what, &e))?)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -645,14 +535,8 @@ pub unsafe extern "C" fn ef_tensor_from_d3d11_shared_handle(
                 fence_value,
                 name,
             );
-            set_last_error("from_d3d11_shared_handle: D3D11 is Windows only");
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            Err(windows_only("from_d3d11_shared_handle"))
         }
-    }))
-    .unwrap_or_else(|_| {
-        set_errno(libc::EINVAL);
-        std::ptr::null_mut()
     })
 }
 
@@ -668,8 +552,11 @@ struct ImportArgs {
 
 #[cfg(target_os = "windows")]
 impl ImportArgs {
-    /// Decode `dims`/`format`/`dtype`/`access`/`name`, setting the last
-    /// error and `errno` and returning `None` on the first bad one.
+    /// Decode `dims`/`format`/`dtype`/`access`/`name`.
+    ///
+    /// # Errors
+    /// `EINVAL` for the first bad one and `ENOMEM` when the shape cannot be
+    /// allocated, with the reason recorded under `what`.
     ///
     /// # Safety
     /// `dims` must be `NULL` or point to `ndim` readable `uint64_t`;
@@ -682,49 +569,35 @@ impl ImportArgs {
         access: u32,
         name: *const c_char,
         what: &str,
-    ) -> Option<Self> {
+    ) -> Result<Self, c_int> {
         // SAFETY: the caller contracts `dims`.
-        let shape = unsafe { read_dims(dims, ndim, what) }.or_else(|| {
-            set_errno(libc::EINVAL);
-            None
-        })?;
+        let shape = unsafe { read_dims(dims, ndim, what) }?;
         if format.is_null() {
-            set_last_error(&format!("{what}: null format"));
-            set_errno(libc::EINVAL);
-            return None;
+            return Err(invalid(&format!("{what}: null format")));
         }
         // SAFETY: the caller contracts `format` is NUL-terminated.
         let format_str = unsafe { std::ffi::CStr::from_ptr(format) }.to_str().ok();
         let Some(fmt) = format_str.and_then(edgefirst_tensor::PixelFormat::from_str_code) else {
-            set_last_error_classified(
-                edgefirst_tensor_abi::EfErrorClass::InvalidArgument,
-                &format!("{what}: unknown pixel format {format_str:?}"),
-            );
-            set_errno(libc::EINVAL);
-            return None;
+            return Err(invalid(&format!(
+                "{what}: unknown pixel format {:?}",
+                format_str.map(echo)
+            )));
         };
         let Some(dt) = edgefirst_tensor::DType::from_code(dtype) else {
-            set_last_error(&format!("{what}: unknown dtype code {dtype}"));
-            set_errno(libc::EINVAL);
-            return None;
+            return Err(invalid(&format!("{what}: unknown dtype code {dtype}")));
         };
         // Decode `access` as a declaration, which accepts
         // `EF_CPU_ACCESS_NONE`.
         let Some(acc) = crate::codes::declared_cpu_access_from_code(access) else {
-            set_last_error(&format!("{what}: unknown access code {access}"));
-            set_errno(libc::EINVAL);
-            return None;
+            return Err(invalid(&format!("{what}: unknown access code {access}")));
         };
         let name = if name.is_null() {
             None
         } else {
             // SAFETY: the caller contracts `name` is NUL-terminated.
-            unsafe { std::ffi::CStr::from_ptr(name) }
-                .to_str()
-                .ok()
-                .map(str::to_owned)
+            Some(unsafe { crate::builder::cstr(name, what) }?)
         };
-        Some(ImportArgs {
+        Ok(ImportArgs {
             shape,
             format: fmt,
             dtype: dt,
@@ -735,18 +608,16 @@ impl ImportArgs {
 
     /// Check the caller's `dims` against the geometry read off the texture.
     /// Either the allocation shape or the addressing shape is accepted.
+    ///
+    /// # Errors
+    /// The errno the geometry failure maps to, or `EINVAL` for a `dims` that
+    /// matches neither shape, with the reason recorded under `what`.
     fn check_geometry(
         &self,
         geometry: edgefirst_tensor::Result<(usize, usize)>,
         what: &str,
-    ) -> Option<(usize, usize)> {
-        let (width, height) = match geometry {
-            Ok(g) => g,
-            Err(e) => {
-                refuse(&e, what);
-                return None;
-            }
-        };
+    ) -> Result<(usize, usize), c_int> {
+        let (width, height) = geometry.map_err(|e| fail(what, &e))?;
         let allocation = self.format.allocation_shape(width, height);
         let addressing = self.format.addressing_shape(width, height);
         let matches = [&allocation, &addressing]
@@ -762,25 +633,9 @@ impl ImportArgs {
                     self.shape, allocation, addressing, width, height, self.format
                 ),
             );
-            set_errno(libc::EINVAL);
-            return None;
+            return Err(libc::EINVAL);
         }
-        Some((width, height))
-    }
-}
-
-/// Wrap a constructed tensor in a handle, or record the failure.
-#[cfg(target_os = "windows")]
-fn finish(
-    built: edgefirst_tensor::Result<edgefirst_tensor::TensorDyn>,
-    what: &str,
-) -> *mut EfTensor {
-    match built {
-        Ok(t) => into_handle(t),
-        Err(e) => {
-            refuse(&e, what);
-            std::ptr::null_mut()
-        }
+        Ok((width, height))
     }
 }
 
@@ -790,6 +645,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     use crate::codes::EfStorageKind;
     use crate::codes::{EfCpuAccess, EfDtype};
+    use crate::last_error::outcome;
     use edgefirst_tensor_abi::EfTensorView;
 
     /// Wire codes, spelled by name.
@@ -872,7 +728,9 @@ mod tests {
     fn gpu_completion_rejects_null_out_parameters() {
         let mut value = 0u64;
         assert_eq!(
-            unsafe { ef_tensor_gpu_completion(std::ptr::null(), std::ptr::null_mut(), &mut value) },
+            outcome(unsafe {
+                ef_tensor_gpu_completion(std::ptr::null(), std::ptr::null_mut(), &mut value)
+            }),
             libc::EINVAL
         );
     }
@@ -891,7 +749,7 @@ mod tests {
 
         let mut layout = EfD3d11Layout::default();
         assert_eq!(
-            unsafe { ef_tensor_d3d11_layout(t, &mut layout) },
+            outcome(unsafe { ef_tensor_d3d11_layout(t, &mut layout) }),
             libc::ENOTSUP
         );
 
@@ -899,7 +757,10 @@ mod tests {
         assert!(unsafe { ef_tensor_d3d11_shared_handle(t) }.is_null());
         assert_eq!(current_errno(), libc::ENOTSUP);
 
-        assert_eq!(unsafe { ef_tensor_set_gpu_write(t, 1) }, libc::ENOTSUP);
+        assert_eq!(
+            outcome(unsafe { ef_tensor_set_gpu_write(t, 1) }),
+            libc::ENOTSUP
+        );
 
         clear_errno();
         assert_eq!(unsafe { ef_tensor_gpu_write_value(t) }, 0);
@@ -991,6 +852,23 @@ mod tests {
                 rgba.as_ptr(),
                 READ,
                 std::ptr::null(),
+            )
+        }
+        .is_null());
+        assert_eq!(current_errno(), bad_argument_errno());
+
+        // A name that is not UTF-8.
+        let bad_name = std::ffi::CString::new(vec![0xFFu8, 0xFE]).unwrap();
+        clear_errno();
+        assert!(unsafe {
+            ef_tensor_from_d3d11_texture(
+                not_reached(),
+                U8,
+                dims.as_ptr(),
+                3,
+                rgba.as_ptr(),
+                READ,
+                bad_name.as_ptr(),
             )
         }
         .is_null());
@@ -1211,9 +1089,12 @@ mod tests {
         .is_null());
         assert_eq!(current_errno(), libc::EINVAL);
 
-        // `try_map` returns 0 or `EAGAIN`.
-        let rc = unsafe { crate::map::ef_tensor_try_map(t, READ, &mut view) };
-        assert!(rc == 0 || rc == libc::EAGAIN, "try_map returned {rc}");
+        // `try_map` returns 0, or -1 with `errno` `EAGAIN`.
+        let rc = outcome(unsafe { crate::map::ef_tensor_try_map(t, READ, &mut view) });
+        assert!(
+            rc == 0 || rc == libc::EAGAIN,
+            "try_map failed with errno {rc}"
+        );
         if rc == 0 {
             assert_eq!(unsafe { crate::map::ef_tensor_unmap(t) }, 0);
         }

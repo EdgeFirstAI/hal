@@ -18,6 +18,7 @@
 //! ./tensor_benchmark --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[cfg(unix)]
 use edgefirst_tensor::is_gpu_buffer_available;
 use edgefirst_tensor::{Tensor, TensorMapTrait as _, TensorMemory, TensorTrait as _};

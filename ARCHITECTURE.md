@@ -195,7 +195,7 @@ consumer that pins `1.x` is safe against every release that carries the `1`.
 Extending a struct is explicitly a *minor* — it is not forbidden — provided
 it is done safely in the sense defined below.
 
-### Mixing versions across the five libraries
+### Mixing versions across the six libraries
 
 Because the libraries ship and upgrade independently, a deployment can end up
 with a `libedgefirst_tensor.so` and a `libedgefirst_image.so` built from
@@ -224,7 +224,7 @@ at call time because the mismatched pair never links. Note that the SONAME
 deliberately does *not* separate a 1.2 library from a 1.3 one — post-1.0 that
 pair is compatible, so there is nothing to reject.
 
-Pre-1.0 there is no such enforcement. Every library's SONAME is `libedgefirst_X.so.0`, so the loader binds any 0.x to any other 0.x — including the 0.N/0.N+1 pair the pre-1.0 rule above calls incompatible — and the `ef_*_abi_version()` probes below are consulted by nothing. **Across a pre-1.0 minor the rule is therefore an obligation on whoever deploys, not a runtime promise the libraries make**: ship and deploy the five libraries as one set from one release, and pin the minor. That is what "pin the archive version you built against" in `packaging/c/README.md` is asking for, and it is the whole of the mitigation until the probes are wired.
+Pre-1.0 there is no such enforcement. Every library's SONAME is `libedgefirst_X.so.0`, so the loader binds any 0.x to any other 0.x — including the 0.N/0.N+1 pair the pre-1.0 rule above calls incompatible — and the `ef_*_abi_version()` probes below are consulted by nothing. **Across a pre-1.0 minor the rule is therefore an obligation on whoever deploys, not a runtime promise the libraries make**: ship and deploy the six libraries as one set from one release, and pin the minor. That is what "pin the archive version you built against" in `packaging/c/README.md` is asking for, and it is the whole of the mitigation until the probes are wired.
 
 **Why the SONAME carries the major only.** Each `build.rs` emits
 `-Wl,-soname,libedgefirst_X.so.{major}`, matching the glibc/OpenSSL/zlib
@@ -233,14 +233,14 @@ so embedding a minor or patch would force a downstream relink on every
 release. That is why the loader can only ever police the major boundary —
 which is the right boundary post-1.0 and the wrong one before it, as above.
 
-**The `ef_*_abi_version()` probes are how that gap is meant to be closed.** Every C library exports one (`ef_tensor_abi_version`, `ef_image_abi_version`, `ef_codec_abi_version`, `ef_decoder_abi_version`, `ef_tracker_abi_version`). It returns a monotonic ABI generation for that library, hand-maintained and independent of the package version, and it **must be bumped whenever that library's C interface changes in a way that is not backward compatible**: a layout change, a removed or re-signatured symbol, or a change to what an existing argument, value or return means (an enum value reassigned, a return code reinterpreted, a field whose units change). The meaning case is the one most easily missed and the one that most needs the signal: if a call keeps its name, its signature and its struct layouts but reads its inputs differently, the consumer gets no link error, no size mismatch and no loader diagnostic. The probe is the only thing left that can tell them.
+**The `ef_*_abi_version()` probes are how that gap is meant to be closed.** Every C library exports one (`ef_tensor_abi_version`, `ef_image_abi_version`, `ef_codec_abi_version`, `ef_decoder_abi_version`, `ef_tracker_abi_version`, `ef_kernels_abi_version`). It returns a monotonic ABI generation for that library, hand-maintained and independent of the package version, and it **must be bumped whenever that library's C interface changes in a way that is not backward compatible**: a layout change, a removed or re-signatured symbol, or a change to what an existing argument, value or return means (an enum value reassigned, a return code reinterpreted, a field whose units change). The meaning case is the one most easily missed and the one that most needs the signal: if a call keeps its name, its signature and its struct layouts but reads its inputs differently, the consumer gets no link error, no size mismatch and no loader diagnostic. The probe is the only thing left that can tell them.
 
 **A changed default is not a probe bump.** Defaults (thresholds, caps, what an automatic mode resolves to, which merge a default config selects) are library behaviour, not interface: every value a caller passes still means what it did, and a caller that depends on a particular value sets it explicitly through the same call. A default change is recorded in the CHANGELOG under Changed and follows the version table above, which pre-1.0 means a minor.
 
 **A bug fix is not a probe bump either**, even though a caller can observe it. Bringing behaviour into line with the documented contract is what a patch release is for, and it stays inside the patch row of the table above. That includes a C default that disagrees with the library default it is documented to take. Advancing the generation for either would be actively harmful: a consumer doing an exact-equality probe check would start rejecting releases it should accept, which is the opposite of what the probe is for.
 
 > **Not yet enforced.** Nothing in this tree compares a probe to anything.
-> All five are defined, declared in their headers, and called only by the
+> All six are defined, declared in their headers, and called only by the
 > per-crate `test_double_include.c` link smoke tests. The "detect and report"
 > half of the mixed-version rule above is therefore **unimplemented**: today
 > a minor-skewed pair links cleanly and misbehaves silently. See the comment
@@ -705,6 +705,8 @@ and JSON/YAML configuration strings.
 The C API translates all errors into POSIX `errno` codes; see each leaf's
 header (`edgefirst/tensor.h`, `codec.h`, `image.h`, `decoder.h`, `tracker.h`, `kernels.h`).
 
+**Allocation failure and panics.** Every allocation sized by data is fallible. The error types of `edgefirst-tensor`, `edgefirst-codec`, `edgefirst-image`, `edgefirst-decoder`, `edgefirst-tracker` and `edgefirst-kernels` have an `AllocationFailed { bytes }` variant carrying the size requested (`usize::MAX` for a size that overflows); the `edgefirst-egl` and `edgefirst-gl` bindings, whose errors are the driver's error codes, have none, and the tensor crate's [allocation failure](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/ARCHITECTURE.md#allocation-failure) section describes the helpers and the lint that enforce it. Every C entry point runs under a guard: a failure returns `-1` or `NULL` with `errno` set (`ENOMEM` for an allocation, with the size from `ef_*_last_error_bytes()`), a caught panic returns the same with `EIO` and the last error `"internal error"`, and a success leaves `errno` as the caller set it. The first guarded call in each library installs a panic hook that logs the payload through `log` and chains to the previous hook only when `EF_PANIC_VERBOSE=1`. In Python an allocation failure raises `MemoryError` and a panic `RuntimeError("internal error")`. The dependency calls that can still end the process are listed per crate, under "Calls that can still end the process" in each `ARCHITECTURE.md`; `make lint-abort-sites` checks those lists against the `// ABORT:` comments in the code.
+
 ### 10. Authoritative in the library, or a re-derivable cache — never both
 
 A `TensorDyn` under the `dynamic` backend is a lens over a handle inside
@@ -948,6 +950,7 @@ hal/
 │   ├── decoder-capi/       # libedgefirst_decoder
 │   ├── tracker-capi/       # libedgefirst_tracker
 │   ├── kernels-capi/       # libedgefirst_kernels
+│   ├── py-guard/           # edgefirst-py-guard (#[py_guard] proc-macro: PyO3 entry points under a panic guard)
 │   ├── python-common/      # shared PyO3 binding code (rlib)
 │   ├── python-tensor/      # -> edgefirst.tensor   wheel
 │   ├── python-codec/       # -> edgefirst.codec    wheel
@@ -958,6 +961,7 @@ hal/
 │   ├── egl/                # edgefirst-egl (trimmed khronos-egl fork, dynamic load only)
 │   ├── gl/                 # edgefirst-gl (trimmed gls fork)
 │   ├── bench/              # edgefirst-bench (workspace dev-dep)
+│   ├── alloc-fault/        # edgefirst-alloc-fault (test-only global allocator that refuses large requests while armed)
 │   └── gpu-probe/          # internal CLI for GPU capability probing
 ├── tests/                  # Project-level Python tests (C tests live under crates/*-capi/tests/)
 ├── testdata/               # Git LFS-tracked fixtures (images, model outputs)

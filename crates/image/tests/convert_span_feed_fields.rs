@@ -8,6 +8,7 @@
 //! before the first span. The refused-destination and float halves skip on a
 //! host that cannot reach them.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(feature = "opengl", any(target_os = "linux", target_os = "windows")))]
 
 use edgefirst_image::{GLProcessorThreaded, ImageProcessorTrait};

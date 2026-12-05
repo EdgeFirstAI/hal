@@ -19,6 +19,7 @@
 //! Linux, and `EDGEFIRST_CODEC_MF_ENCODER=<name>|hardware|software` the
 //! Media Foundation transform on Windows.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 

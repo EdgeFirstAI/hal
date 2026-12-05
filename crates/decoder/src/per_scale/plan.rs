@@ -239,7 +239,9 @@ impl PerScalePlan {
         let proto_nhwc_shape = match (&proto_shape, proto_layout) {
             (Some(s), Some(Layout::Nchw)) if s.len() == 4 => {
                 // [N, C, H, W] → [N, H, W, C]
-                Some(vec![s[0], s[2], s[3], s[1]].into_boxed_slice())
+                #[allow(clippy::disallowed_macros, reason = "four dimensions")]
+                let nhwc = vec![s[0], s[2], s[3], s[1]];
+                Some(nhwc.into_boxed_slice())
             }
             _ => proto_shape.clone(),
         };
@@ -422,7 +424,7 @@ fn build_levels(
         }
     }
 
-    let mut levels = Vec::with_capacity(by_stride.len());
+    let mut levels = crate::alloc::try_vec_with_capacity(by_stride.len())?;
     let mut anchor_offset = 0;
     for (stride, (b, s, m)) in by_stride {
         let b = b.ok_or_else(|| {
@@ -469,7 +471,7 @@ fn build_levels(
             BoxEncoding::Direct => 1, // LTRB: 4 channels, no bins
             BoxEncoding::Anchor => unreachable!("filtered above"),
         };
-        let (gx, gy) = make_anchor_grid(h, w);
+        let (gx, gy) = make_anchor_grid(h, w)?;
         levels.push(LevelPlan {
             stride: stride as f32,
             h,

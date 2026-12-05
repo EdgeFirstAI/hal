@@ -17,6 +17,7 @@
 //! ./batch_convert_benchmark --json batch.json
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};

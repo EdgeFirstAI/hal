@@ -36,7 +36,8 @@ use crate::jpeg::markers::JpegHeaders;
 use crate::options::ImageInfo;
 use crate::pixel::ImagePixel;
 use device::{ApiVariant, ProbedDevice};
-use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory, TensorTrait};
+use edgefirst_tensor::scratch::BufferCounters;
+use edgefirst_tensor::{BufferMemory, BufferStats, PixelFormat, Tensor, TensorMemory, TensorTrait};
 use edgefirst_v4l2::m2m::M2m;
 use edgefirst_v4l2::queue::{BufType, Dequeued, Mapping, Memory, Plane, Queue};
 use edgefirst_v4l2::{events, uapi};
@@ -109,6 +110,28 @@ impl V4l2Probe {
     pub(crate) fn wrote_in_place(&self) -> bool {
         matches!(self, V4l2Probe::Ready(ctx)
             if matches!(&ctx.stream, Some(s) if matches!(s.cap.target, CaptureTarget::DstDma)))
+    }
+
+    /// Appends the usage of the OUTPUT buffer and the CAPTURE scratch,
+    /// attributed to `backend`, to `out` once a decoder is open.
+    pub(crate) fn buffer_stats(&self, backend: &'static str, out: &mut Vec<BufferStats>) {
+        if let V4l2Probe::Ready(ctx) = self {
+            out.push(ctx.output_counters.stats(backend));
+            out.push(ctx.scratch_counters.stats(backend));
+        }
+    }
+
+    /// The most entries [`Self::buffer_stats`] appends.
+    pub(crate) const MAX_BUFFERS: usize = 2;
+
+    /// Stops the stream, freeing its OUTPUT buffer, and frees the CAPTURE
+    /// scratch. Counts are kept.
+    pub(crate) fn release_buffers(&mut self) {
+        if let V4l2Probe::Ready(ctx) = self {
+            ctx.drop_stream();
+            ctx.scratch = None;
+            ctx.scratch_counters.record_release();
+        }
     }
 
     fn ensure_probed(&mut self) -> Option<&mut V4l2Context> {
@@ -247,11 +270,18 @@ pub(crate) struct V4l2Context {
     /// decodes into when zero-copy is not possible. Grows on a new high-water
     /// mark and survives stream resets.
     scratch: Option<Tensor<u8>>,
+    /// Usage of [`Self::scratch`].
+    scratch_counters: BufferCounters,
+    /// Usage of the OUTPUT buffer the stream maps.
+    output_counters: BufferCounters,
     /// Set when DMA scratch allocation failed; non-zero-copy images then fall
     /// back to the CPU decoder for the rest of the session.
     scratch_failed: bool,
     /// Consecutive hardware-failure count.
     failures: u32,
+    /// Makes a stream build fail once its OUTPUT buffer is mapped.
+    #[cfg(test)]
+    fail_after_output_map: bool,
 }
 
 /// A live V4L2 streaming session: both queues set up and `STREAMON`.
@@ -302,8 +332,12 @@ impl V4l2Context {
             m2m,
             stream: None,
             scratch: None,
+            scratch_counters: BufferCounters::new("v4l2_capture_scratch", BufferMemory::DmaBuf),
+            output_counters: BufferCounters::new("v4l2_output_buffer", BufferMemory::DriverMapped),
             scratch_failed: false,
             failures: 0,
+            #[cfg(test)]
+            fail_after_output_map: false,
         })
     }
 
@@ -414,6 +448,7 @@ impl V4l2Context {
             .stream
             .as_mut()
             .ok_or_else(|| DecodeErr::Reset("no stream".into()))?;
+        self.output_counters.record_use();
         // SAFETY: OUTPUT buffer 0 is not queued, so the driver does not access
         // it, and `self` is borrowed mutably.
         Ok(stage_jpeg(unsafe { stream.out_map.as_mut_slice() }, data))
@@ -447,6 +482,8 @@ impl V4l2Context {
             }
             return;
         }
+        // ABORT: edgefirst-v4l2 `events::drain` collects up to `MAX_EVENTS`
+        // events, and aborts when that allocation fails.
         let _ = events::drain(&self.device.dev, MAX_EVENTS);
     }
 
@@ -506,10 +543,14 @@ impl V4l2Context {
             .set_format(&mut ofmt)
             .map_err(|e| DecodeErr::Reset(format!("S_FMT OUTPUT: {e}")))?;
 
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         self.m2m
             .output_mut()
             .request(Memory::Mmap, 1)
             .map_err(|e| DecodeErr::Reset(format!("REQBUFS OUTPUT: {e}")))?;
+        // ABORT: edgefirst-v4l2 `Queue::map` collects a mapping per plane, and
+        // aborts when that allocation fails.
         let out_map = self
             .m2m
             .output()
@@ -519,6 +560,10 @@ impl V4l2Context {
             .next()
             .ok_or_else(|| DecodeErr::Reset("mmap OUTPUT: no plane".into()))?;
         let olen = out_map.len();
+        #[cfg(test)]
+        if self.fail_after_output_map {
+            return Err(DecodeErr::Reset("stream build failed".into()));
+        }
 
         self.m2m
             .output()
@@ -551,6 +596,8 @@ impl V4l2Context {
             out_map,
             cap,
         });
+        self.output_counters.record_allocation(olen);
+        self.output_counters.record_use();
         Ok(())
     }
 
@@ -834,6 +881,8 @@ impl V4l2Context {
 
     /// Request the single DMABUF CAPTURE buffer and start the CAPTURE queue.
     fn start_capture(&mut self, target: &str) -> Result<(), DecodeErr> {
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         self.m2m
             .capture_mut()
             .request(Memory::DmaBuf, 1)
@@ -891,6 +940,7 @@ impl V4l2Context {
         let rows = want.div_ceil(SCRATCH_ROW_BYTES);
         // Free the outgrown scratch before allocating its replacement.
         self.scratch = None;
+        self.scratch_counters.record_release();
         match Tensor::<u8>::image(
             SCRATCH_ROW_BYTES,
             rows,
@@ -904,6 +954,7 @@ impl V4l2Context {
                     "v4l2: capture scratch dmabuf allocated ({} bytes)",
                     t.capacity_bytes()
                 );
+                self.scratch_counters.record_allocation(t.capacity_bytes());
                 self.scratch = Some(t);
                 true
             }
@@ -957,6 +1008,7 @@ impl V4l2Context {
 
         // The copy-out writes `dst` on the CPU.
         require_scratch_copy_out(dst)?;
+        self.scratch_counters.record_use();
 
         // Scratch: the hardware decodes into the codec-owned DMA buffer,
         // imported by capacity, then the planes are copied out.
@@ -1002,6 +1054,9 @@ impl V4l2Context {
         // STREAMOFF capture, then output.
         let _ = self.m2m.stream_off();
         // Drop the OUTPUT mapping (munmap) before REQBUFS 0 frees its buffer.
+        if stream.is_some() {
+            self.output_counters.record_release();
+        }
         drop(stream);
         let _ = self.m2m.capture_mut().free();
         let _ = self.m2m.output_mut().free();
@@ -1328,6 +1383,75 @@ fn dequeue_within(queue: &Queue, timeout: Duration) -> edgefirst_v4l2::Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edgefirst_tensor::TensorMapTrait;
+
+    /// A failed stream build counts no OUTPUT buffer; a built one counts its
+    /// driver-mapped buffer until the stream is dropped.
+    #[test]
+    fn output_buffer_is_counted_only_while_a_stream_holds_it() {
+        let mut probe = V4l2Probe::default();
+        let Some(ctx) = probe
+            .ensure_probed()
+            .filter(|c| c.device.api == ApiVariant::MultiPlanar)
+        else {
+            eprintln!("SKIPPED: no multi-planar V4L2 JPEG decoder");
+            return;
+        };
+        let (w, h) = (640, 480);
+        let src = edgefirst_tensor::TensorDyn::image(
+            w,
+            h,
+            PixelFormat::Nv12,
+            edgefirst_tensor::DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        src.as_u8()
+            .unwrap()
+            .map_mut()
+            .unwrap()
+            .as_mut_slice()
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = i as u8);
+        let mut encoder = crate::ImageEncoder::new(crate::Codec::Jpeg).unwrap();
+        encoder.set_engine(crate::Engine::Cpu);
+        let data = encoder.encode(&src).unwrap();
+        let mut dst = Tensor::<u8>::image(
+            w,
+            h,
+            PixelFormat::Nv12,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::Write,
+        )
+        .unwrap();
+        let stride = dst.effective_row_stride().unwrap();
+
+        ctx.fail_after_output_map = true;
+        let failed = ctx.decode::<u8>(&data, &mut dst, PixelFormat::Nv12, w, h, stride);
+        assert!(matches!(failed, Err(DecodeErr::Reset(_))));
+        let stats = ctx.output_counters.stats("v4l2");
+        assert_eq!((stats.bytes, stats.allocations), (0, 0));
+        assert_eq!(stats.memory, BufferMemory::DriverMapped);
+
+        ctx.fail_after_output_map = false;
+        match ctx.decode::<u8>(&data, &mut dst, PixelFormat::Nv12, w, h, stride) {
+            Ok(_) => {}
+            Err(DecodeErr::Unsupported(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(DecodeErr::Reset(why)) => panic!("hardware decode failed: {why}"),
+            Err(DecodeErr::Fatal(e)) => panic!("hardware decode failed: {e}"),
+        }
+        let stats = ctx.output_counters.stats("v4l2");
+        assert!(stats.bytes >= data.len());
+        assert_eq!(stats.allocations, 1);
+
+        ctx.drop_stream();
+        assert_eq!(ctx.output_counters.stats("v4l2").bytes, 0);
+    }
 
     #[test]
     fn zero_copy_needs_dma_nv12_or_grey_and_mcu_aligned_dims() {

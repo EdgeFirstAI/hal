@@ -10,7 +10,12 @@ use std::ffi::{c_char, c_int, CStr, CString};
 
 use edgefirst_codec::{Capability, Codec, Direction, Engine, Transfer};
 
-use crate::error::{guard, invalid, set_last};
+use edgefirst_tensor::alloc::try_vec_with_capacity;
+
+use crate::error::{
+    echo, fail, fail_tensor, guard, guard_const_ptr, guard_new, guard_value, guard_void, invalid,
+    try_cstring,
+};
 
 /// A compressed image or video format.
 #[repr(u32)]
@@ -154,48 +159,64 @@ pub(crate) fn codec_arg(code: u32) -> Result<Codec, c_int> {
     codec_from(code).ok_or_else(|| invalid(&format!("{code} is not an ef_codec")))
 }
 
-/// The usual name of an `ef_codec` value (`"H.264"`, `"JPEG"`), or `NULL`
-/// for a value outside the enum. The string is static.
+/// The usual name of an `ef_codec` value (`"H.264"`, `"JPEG"`). The string
+/// is static.
+///
+/// @return the name; `NULL` with `errno` `EINVAL` for a value outside the
+///         enum.
 #[no_mangle]
 pub extern "C" fn ef_codec_name(codec: u32) -> *const c_char {
-    let name: &CStr = match codec_from(codec) {
-        Some(Codec::Jpeg) => c"JPEG",
-        Some(Codec::Png) => c"PNG",
-        Some(Codec::H264) => c"H.264",
-        Some(Codec::Hevc) => c"HEVC",
-        Some(Codec::Mjpeg) => c"MJPEG",
-        Some(Codec::Vp8) => c"VP8",
-        Some(Codec::Vp9) => c"VP9",
-        Some(Codec::Av1) => c"AV1",
-        _ => return std::ptr::null(),
-    };
-    name.as_ptr()
+    guard_const_ptr(|| {
+        let name: &CStr = match codec_arg(codec)? {
+            Codec::Jpeg => c"JPEG",
+            Codec::Png => c"PNG",
+            Codec::H264 => c"H.264",
+            Codec::Hevc => c"HEVC",
+            Codec::Mjpeg => c"MJPEG",
+            Codec::Vp8 => c"VP8",
+            Codec::Vp9 => c"VP9",
+            Codec::Av1 => c"AV1",
+            _ => return Err(invalid(&format!("{codec} is not an ef_codec"))),
+        };
+        Ok(name.as_ptr())
+    })
 }
 
 /// The name of an `ef_codec_engine` value, as `EDGEFIRST_CODEC_ENGINE` and
-/// [`ef_codec_engine_from_name`] take it (`"v4l2"`, `"media-foundation"`),
-/// or `NULL` for a value outside the enum. The string is static.
+/// [`ef_codec_engine_from_name`] take it (`"v4l2"`, `"media-foundation"`).
+/// The string is static.
+///
+/// @return the name; `NULL` with `errno` `EINVAL` for a value outside the
+///         enum.
 #[no_mangle]
 pub extern "C" fn ef_codec_engine_name(engine: u32) -> *const c_char {
-    let name: &CStr = match engine_from(engine) {
-        Some(Engine::Auto) => c"auto",
-        Some(Engine::V4l2) => c"v4l2",
-        Some(Engine::MediaFoundation) => c"media-foundation",
-        Some(Engine::VideoToolbox) => c"videotoolbox",
-        Some(Engine::NvJpeg) => c"nvjpeg",
-        Some(Engine::Cpu) => c"cpu",
-        _ => return std::ptr::null(),
-    };
-    name.as_ptr()
+    guard_const_ptr(|| {
+        let name: &CStr = match engine_arg(engine)? {
+            Engine::Auto => c"auto",
+            Engine::V4l2 => c"v4l2",
+            Engine::MediaFoundation => c"media-foundation",
+            Engine::VideoToolbox => c"videotoolbox",
+            Engine::NvJpeg => c"nvjpeg",
+            Engine::Cpu => c"cpu",
+            _ => return Err(invalid(&format!("{engine} is not an ef_codec_engine"))),
+        };
+        Ok(name.as_ptr())
+    })
 }
+
+/// The longest engine name, with surrounding white space, that
+/// [`ef_codec_engine_from_name`] parses.
+const ENGINE_NAME_MAX: usize = 32;
 
 /// Parses an engine name, ignoring case (`"mf"` and `"vt"` are accepted for
 /// Media Foundation and VideoToolbox), into `*out`.
 ///
-/// @return 0, or `EINVAL` for an unknown name.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument or an
+///         unknown name. `*out` is unchanged on failure.
 ///
 /// # Safety
-/// `name` must be a NUL-terminated string and `out` writable.
+/// `name` must be `NULL` or a NUL-terminated string, and `out` `NULL` or
+/// writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_codec_engine_from_name(name: *const c_char, out: *mut u32) -> c_int {
     guard(|| {
@@ -205,15 +226,15 @@ pub unsafe extern "C" fn ef_codec_engine_from_name(name: *const c_char, out: *mu
         let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
             return invalid("the engine name is not UTF-8");
         };
+        if name.len() > ENGINE_NAME_MAX {
+            return invalid(&format!("{:?} is not an engine name", echo(name)));
+        }
         match name.parse::<Engine>() {
             Ok(engine) => {
                 unsafe { *out = engine_code(engine) };
                 0
             }
-            Err(e) => {
-                set_last(&e.to_string());
-                libc::EINVAL
-            }
+            Err(e) => fail(&e),
         }
     })
 }
@@ -259,42 +280,41 @@ pub struct EfCodecCapabilities {
 }
 
 impl EfCodecCapabilities {
-    fn from(found: Vec<Capability>) -> Self {
-        let strings: Vec<Strings> = found
-            .iter()
-            .map(|c| {
-                let formats: Vec<CString> = c
-                    .formats
-                    .iter()
-                    .map(|f| CString::new(f.as_str()).unwrap_or_default())
-                    .collect();
-                let format_ptrs = formats.iter().map(|f| f.as_ptr()).collect();
-                Strings {
-                    device: CString::new(c.device.replace('\0', "?")).unwrap_or_default(),
-                    _formats: formats,
-                    format_ptrs,
-                }
-            })
-            .collect();
+    /// The C list of `found`, allocated fallibly; `ENOMEM` recorded when an
+    /// allocation fails.
+    fn from(found: &[Capability]) -> Result<Self, c_int> {
+        let mut strings = try_vec_with_capacity(found.len()).map_err(|e| fail_tensor(&e))?;
+        for c in found {
+            let mut formats =
+                try_vec_with_capacity(c.formats.len()).map_err(|e| fail_tensor(&e))?;
+            for f in &c.formats {
+                formats.push(try_cstring("a pixel format name", f.as_str())?);
+            }
+            let mut format_ptrs =
+                try_vec_with_capacity(formats.len()).map_err(|e| fail_tensor(&e))?;
+            format_ptrs.extend(formats.iter().map(|f: &CString| f.as_ptr()));
+            strings.push(Strings {
+                device: try_cstring("a device name", &c.device)?,
+                _formats: formats,
+                format_ptrs,
+            });
+        }
         // Pointers to the strings' heap buffers.
-        let items = found
-            .iter()
-            .zip(&strings)
-            .map(|(c, s)| EfCodecCapability {
-                engine: engine_code(c.engine),
-                codec: codec_code(c.codec),
-                direction: direction_code(c.direction),
-                transfer: transfer_code(c.transfer),
-                hardware: c.hardware,
-                device: s.device.as_ptr(),
-                formats: s.format_ptrs.as_ptr(),
-                format_count: s.format_ptrs.len(),
-            })
-            .collect();
-        Self {
+        let mut items = try_vec_with_capacity(found.len()).map_err(|e| fail_tensor(&e))?;
+        items.extend(found.iter().zip(&strings).map(|(c, s)| EfCodecCapability {
+            engine: engine_code(c.engine),
+            codec: codec_code(c.codec),
+            direction: direction_code(c.direction),
+            transfer: transfer_code(c.transfer),
+            hardware: c.hardware,
+            device: s.device.as_ptr(),
+            formats: s.format_ptrs.as_ptr(),
+            format_count: s.format_ptrs.len(),
+        }));
+        Ok(Self {
             items,
             _strings: strings,
-        }
+        })
     }
 }
 
@@ -303,23 +323,39 @@ impl EfCodecCapabilities {
 /// Probing opens no stream; it opens device nodes and enumerates (on
 /// Windows, activates) transforms.
 ///
-/// @return the list, freed with [`ef_codec_capabilities_free`]; `NULL` only
-///         if allocation fails.
+/// @return the list, freed with [`ef_codec_capabilities_free`]; `NULL` with
+///         `errno` set: `ENOMEM` when an allocation fails, otherwise the
+///         `errno` of the engine that cannot list its devices (`EIO` for a
+///         device that fails).
 #[no_mangle]
 pub extern "C" fn ef_codec_capabilities_new() -> *mut EfCodecCapabilities {
-    crate::error::guard_new(|| Ok(EfCodecCapabilities::from(edgefirst_codec::capabilities())))
+    guard_new(|| {
+        let found = edgefirst_codec::capabilities().map_err(|e| fail(&e))?;
+        EfCodecCapabilities::from(&found)
+    })
 }
 
-/// Entries in the list; 0 for `NULL`.
+/// Entries in the list.
+///
+/// @return the count; 0 with `errno` `EINVAL` for a `NULL` list. An empty
+///         list also returns 0: set `errno` to 0 before the call to tell the
+///         two apart.
 ///
 /// # Safety
 /// `list` must be `NULL` or a live list.
 #[no_mangle]
 pub unsafe extern "C" fn ef_codec_capabilities_count(list: *const EfCodecCapabilities) -> usize {
-    unsafe { list.as_ref() }.map_or(0, |l| l.items.len())
+    guard_value(0, || {
+        unsafe { list.as_ref() }
+            .map(|l| l.items.len())
+            .ok_or_else(|| invalid("the capability list is NULL"))
+    })
 }
 
-/// Entry `index`, valid until the list is freed, or `NULL` past the end.
+/// Entry `index`, valid until the list is freed.
+///
+/// @return the entry; `NULL` with `errno` `EINVAL` for a `NULL` list or an
+///         `index` past the end.
 ///
 /// # Safety
 /// `list` must be `NULL` or a live list.
@@ -328,9 +364,19 @@ pub unsafe extern "C" fn ef_codec_capabilities_get(
     list: *const EfCodecCapabilities,
     index: usize,
 ) -> *const EfCodecCapability {
-    unsafe { list.as_ref() }
-        .and_then(|l| l.items.get(index))
-        .map_or(std::ptr::null(), |c| c as *const _)
+    guard_const_ptr(|| {
+        let list =
+            unsafe { list.as_ref() }.ok_or_else(|| invalid("the capability list is NULL"))?;
+        list.items
+            .get(index)
+            .map(|c| c as *const EfCodecCapability)
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "index {index} is past the end of the {} entries",
+                    list.items.len()
+                ))
+            })
+    })
 }
 
 /// Frees a list. Freeing `NULL` is a no-op.
@@ -339,14 +385,17 @@ pub unsafe extern "C" fn ef_codec_capabilities_get(
 /// `list` must be `NULL` or have come from [`ef_codec_capabilities_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_codec_capabilities_free(list: *mut EfCodecCapabilities) {
-    if !list.is_null() {
-        drop(unsafe { Box::from_raw(list) });
-    }
+    guard_void(|| {
+        if !list.is_null() {
+            drop(unsafe { Box::from_raw(list) });
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{last_message, outcome};
     use edgefirst_tensor::PixelFormat;
 
     #[test]
@@ -356,7 +405,12 @@ mod tests {
             assert!(!ef_codec_name(code).is_null());
         }
         assert!(codec_from(8).is_none());
+        errno::set_errno(errno::Errno(0));
         assert!(ef_codec_name(8).is_null());
+        assert_eq!(errno::errno().0, libc::EINVAL);
+        errno::set_errno(errno::Errno(0));
+        assert!(ef_codec_engine_name(6).is_null());
+        assert_eq!(errno::errno().0, libc::EINVAL);
         for code in 0..6 {
             let engine = engine_from(code).unwrap();
             assert_eq!(engine_code(engine), code);
@@ -372,9 +426,17 @@ mod tests {
         assert!(engine_from(6).is_none());
         let mut parsed = 0;
         assert_eq!(
-            unsafe { ef_codec_engine_from_name(c"warp".as_ptr(), &mut parsed) },
+            outcome(unsafe { ef_codec_engine_from_name(c"warp".as_ptr(), &mut parsed) }),
             libc::EINVAL
         );
+        assert!(last_message().contains("warp"), "{}", last_message());
+        let long = std::ffi::CString::new("v".repeat(100_000)).unwrap();
+        assert_eq!(
+            outcome(unsafe { ef_codec_engine_from_name(long.as_ptr(), &mut parsed) }),
+            libc::EINVAL
+        );
+        assert!(last_message().len() < 200);
+        assert_eq!(parsed, 0);
     }
 
     /// The probe lists the CPU JPEG encoder, and its strings read back.
@@ -383,7 +445,9 @@ mod tests {
         let list = ef_codec_capabilities_new();
         assert!(!list.is_null());
         unsafe {
+            errno::set_errno(errno::Errno(0));
             assert!(ef_codec_capabilities_get(list, ef_codec_capabilities_count(list)).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
             let cpu = (0..ef_codec_capabilities_count(list))
                 .map(|i| &*ef_codec_capabilities_get(list, i))
                 .find(|c| {
@@ -401,6 +465,19 @@ mod tests {
                 .collect();
             assert!(formats.contains(&PixelFormat::Nv12.as_str()), "{formats:?}");
             ef_codec_capabilities_free(list);
+        }
+    }
+
+    #[test]
+    fn a_null_list_is_einval() {
+        unsafe {
+            errno::set_errno(errno::Errno(0));
+            assert_eq!(ef_codec_capabilities_count(std::ptr::null()), 0);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            errno::set_errno(errno::Errno(0));
+            assert!(ef_codec_capabilities_get(std::ptr::null(), 0).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            ef_codec_capabilities_free(std::ptr::null_mut());
         }
     }
 }

@@ -87,17 +87,64 @@ impl HeapPolicy {
     }
 }
 
+/// The error for a heap's refusal of `size` bytes: [`Error::AllocationFailed`]
+/// for `ENOMEM`, else `e`.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn heap_error(e: std::io::Error, size: usize) -> Error {
+    if e.raw_os_error() == Some(libc::ENOMEM) {
+        Error::AllocationFailed { bytes: size }
+    } else {
+        Error::IoError(e)
+    }
+}
+
 /// Allocate `size` bytes of DMA-BUF: from the uncached CMA heap first when
 /// `policy.uncached` and the system has one, then from the CMA heap when there
 /// is one, and from the system heap when there is none or the CMA pool cannot
 /// fit the buffer. With `policy.contiguous`, from the CMA heaps only. When both
-/// heaps fail, the CMA heap's error is the one reported.
+/// heaps fail, the CMA heap's error is the one reported. A heap's `ENOMEM` is
+/// reported as [`Error::AllocationFailed`].
 #[cfg(all(target_os = "linux", not(miri)))]
 fn heap_allocate(
     size: usize,
     policy: HeapPolicy,
 ) -> Result<(std::os::fd::OwnedFd, crate::Contiguity)> {
+    #[cfg(test)]
+    if test_hooks::REFUSE_HEAPS.get() {
+        return Err(Error::AllocationFailed { bytes: size });
+    }
     heap_allocate_from(size, policy, UNCACHED_CMA_HEAP_PATH)
+}
+
+#[cfg(test)]
+pub(crate) use test_hooks::RefuseHeaps;
+
+#[cfg(test)]
+mod test_hooks {
+    #![cfg_attr(miri, allow(dead_code))]
+
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static REFUSE_HEAPS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// While a value is alive, every DMA heap allocation on the creating
+    /// thread fails with [`crate::Error::AllocationFailed`].
+    pub(crate) struct RefuseHeaps(());
+
+    impl RefuseHeaps {
+        pub(crate) fn new() -> Self {
+            REFUSE_HEAPS.set(true);
+            Self(())
+        }
+    }
+
+    impl Drop for RefuseHeaps {
+        fn drop(&mut self) {
+            REFUSE_HEAPS.set(false);
+        }
+    }
 }
 
 /// [`heap_allocate`] with the uncached heap at `uncached_path`.
@@ -144,6 +191,10 @@ fn heap_allocate_from(
     };
     if contiguous {
         let e = cma_error.expect("the CMA heap opened, so its allocation failed");
+        if e.raw_os_error() == Some(libc::ENOMEM) {
+            log::debug!("{CMA_HEAP_PATH} cannot allocate {size} contiguous bytes: {e}");
+            return Err(Error::AllocationFailed { bytes: size });
+        }
         return Err(std::io::Error::new(
             e.kind(),
             format!(
@@ -156,7 +207,7 @@ fn heap_allocate_from(
     let system = dma_heap::Heap::new(dma_heap::HeapKind::System);
     match (system, cma_error) {
         (Ok(system), None) => {
-            let fd = system.allocate(size)?;
+            let fd = system.allocate(size).map_err(|e| heap_error(e, size))?;
             log::debug!("allocated {size} bytes from the system heap");
             Ok((fd, Contiguity::NonContiguous))
         }
@@ -168,10 +219,10 @@ fn heap_allocate_from(
                 );
                 Ok((fd, Contiguity::NonContiguous))
             }
-            Err(_) => Err(cma_error.into()),
+            Err(_) => Err(heap_error(cma_error, size)),
         },
         (Err(e), None) => Err(e.into()),
-        (Err(_), Some(cma_error)) => Err(cma_error.into()),
+        (Err(_), Some(cma_error)) => Err(heap_error(cma_error, size)),
     }
 }
 
@@ -186,7 +237,8 @@ where
         use log::debug;
         use nix::sys::stat::fstat;
 
-        let logical_size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let logical_size = crate::alloc::shape_bytes::<T>(shape)?;
+        let shape = crate::alloc::try_to_vec(shape)?;
         let name = match name {
             Some(name) => name.to_owned(),
             None => {
@@ -209,7 +261,7 @@ where
         Ok(DmaTensor::<T> {
             name: name.to_owned(),
             fd: dma_fd,
-            shape: shape.to_vec(),
+            shape,
             _marker: std::marker::PhantomData,
             _drm_attachment: drm_attachment,
             identity: identity_from_stat(&stat),
@@ -234,7 +286,7 @@ where
             return Err(Error::InvalidSize(0));
         }
 
-        let logical_size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let logical_size = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if logical_size == 0 {
             return Err(Error::InvalidSize(0));
         }
@@ -254,7 +306,7 @@ where
         Ok(DmaTensor {
             name: name.unwrap_or("").to_owned(),
             fd,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: std::marker::PhantomData,
             #[cfg(target_os = "linux")]
             _drm_attachment: drm_attachment,
@@ -288,7 +340,7 @@ where
             return Err(Error::InvalidSize(0));
         }
 
-        let new_size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let new_size = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if new_size != self.size() {
             return Err(Error::ShapeMismatch(format!(
                 "Cannot reshape incompatible shape: {:?} to {:?}",
@@ -296,7 +348,7 @@ where
             )));
         }
 
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -319,14 +371,14 @@ where
         if shape.is_empty() {
             return Err(Error::InvalidSize(0));
         }
-        let needed = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let needed = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if needed > self.buf_size {
             return Err(Error::InsufficientCapacity {
                 needed,
                 capacity: self.buf_size,
             });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -345,7 +397,6 @@ where
     /// - [`Error::InsufficientCapacity`] if the window exceeds the buffer.
     #[cfg(target_os = "linux")]
     fn view(&self, offset_bytes: usize, shape: &[usize]) -> Result<Self> {
-        let elem = std::mem::size_of::<T>();
         if !offset_bytes.is_multiple_of(std::mem::align_of::<T>()) {
             return Err(Error::InvalidOperation(format!(
                 "DmaTensor::view: offset {offset_bytes} not aligned to align_of::<T>()={}",
@@ -356,7 +407,7 @@ where
             .mmap_offset
             .checked_add(offset_bytes)
             .ok_or(Error::InvalidSize(offset_bytes))?;
-        let logical = shape.iter().product::<usize>() * elem;
+        let logical = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let needed = abs_offset
             .checked_add(logical)
             .ok_or(Error::InvalidSize(logical))?;
@@ -369,7 +420,7 @@ where
         // `try_clone` preserves fd, identity and `buf_size`; set the logical
         // shape and absolute offset for this window.
         let mut v = self.try_clone()?;
-        v.shape = shape.to_vec();
+        v.shape = crate::alloc::try_to_vec(shape)?;
         v.mmap_offset = abs_offset;
         Ok(v)
     }
@@ -414,7 +465,8 @@ where
     ///
     /// Errors:
     /// - `InvalidArgument` if `byte_size < shape.product() * sizeof(T)`
-    /// - `IoError` if the DMA-heap allocation fails
+    /// - `AllocationFailed` if the DMA heaps are out of memory
+    /// - `IoError` if the DMA-heap allocation fails otherwise
     #[cfg(all(target_os = "linux", not(edgefirst_tensor_dynamic), not(miri)))]
     pub(crate) fn new_with_byte_size(
         shape: &[usize],
@@ -460,6 +512,7 @@ where
             }
         };
 
+        let shape = crate::alloc::try_to_vec(shape)?;
         let (dma_fd, contiguity) = heap_allocate(byte_size, policy)?;
         let stat = fstat(&dma_fd)?;
         debug!("DMA padded memory stat: {stat:?}");
@@ -474,7 +527,7 @@ where
         Ok(DmaTensor::<T> {
             name,
             fd: dma_fd,
-            shape: shape.to_vec(),
+            shape,
             _marker: std::marker::PhantomData,
             _drm_attachment: drm_attachment,
             identity: identity_from_stat(&stat),
@@ -766,6 +819,29 @@ mod tests {
 
         let unsized_fd = DmaTensor::<u32>::from_fd(dummy_fd(), &[1024], None).unwrap();
         assert_eq!(unsized_fd.capacity_bytes(), 4096);
+    }
+
+    #[test]
+    fn shapes_whose_byte_size_overflows_are_refused() {
+        let wraps_to_16 = [usize::MAX / 2 + 9, 2];
+        assert!(matches!(
+            DmaTensor::<u8>::from_fd(dummy_fd(), &wraps_to_16, None),
+            Err(Error::InvalidShape(_))
+        ));
+        let mut t = DmaTensor::<u8>::from_fd(memfd(16, |_| 0), &[16], None).unwrap();
+        assert!(matches!(
+            t.reshape(&wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            t.set_logical_shape(&wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            t.view(0, &wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert_eq!(t.shape(), &[16]);
     }
 
     #[test]
@@ -1127,7 +1203,7 @@ mod tests {
     }
 
     /// A contiguous request never falls back to the system heap: past the
-    /// CMA pool it fails, and the error names the CMA heap.
+    /// CMA pool it fails with an allocation failure of the requested size.
     #[test]
     #[cfg(not(miri))]
     fn a_contiguous_buffer_larger_than_the_cma_pool_fails() {
@@ -1143,12 +1219,94 @@ mod tests {
             return;
         };
         let size = cma_total + (4 << 20);
-        let err = DmaTensor::<u8>::new_with_byte_size(&[size], size, None, CONTIGUOUS)
-            .expect_err("a contiguous buffer past the CMA pool must not be allocated");
-        assert!(
-            err.to_string().contains(CMA_HEAP_PATH),
-            "error does not name the CMA heap: {err}"
+        match DmaTensor::<u8>::new_with_byte_size(&[size], size, None, CONTIGUOUS) {
+            Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, size),
+            Err(e) => panic!("expected AllocationFailed, got {e:?}"),
+            Ok(_) => panic!("a contiguous buffer past the CMA pool must not be allocated"),
+        }
+    }
+
+    /// Holds CMA allocations of `chunk` bytes until the heap refuses one with
+    /// `ENOMEM`, or `None` after reporting a skip when `limit` buffers did not
+    /// exhaust it.
+    fn exhaust_cma(name: &str, chunk: usize, limit: usize) -> Option<Vec<OwnedFd>> {
+        let cma = dma_heap::Heap::new(dma_heap::HeapKind::Cma).expect("CMA heap");
+        let mut held = Vec::new();
+        while held.len() < limit {
+            match cma.allocate(chunk) {
+                Ok(fd) => held.push(fd),
+                Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => return Some(held),
+                Err(e) => panic!("CMA allocation of {chunk} bytes: {e}"),
+            }
+        }
+        crate::test_support::report_skip(&format!(
+            "{name} - {limit} CMA buffers of {chunk} bytes did not exhaust the heap"
+        ));
+        None
+    }
+
+    /// A heap's `ENOMEM` is an allocation failure of the requested size; any
+    /// other error stays an I/O error.
+    #[test]
+    #[cfg(not(miri))]
+    fn heap_errors_map_enomem_to_allocation_failure() {
+        assert!(matches!(
+            heap_error(std::io::Error::from_raw_os_error(libc::ENOMEM), 4096),
+            Error::AllocationFailed { bytes: 4096 }
+        ));
+        assert!(matches!(
+            heap_error(std::io::Error::from_raw_os_error(libc::EACCES), 4096),
+            Error::IoError(e) if e.raw_os_error() == Some(libc::EACCES)
+        ));
+    }
+
+    /// With the CMA heap exhausted, automatic memory selection still returns
+    /// a tensor, and a contiguous DMA-BUF image fails with an allocation
+    /// failure.
+    ///
+    /// Run alone by `scripts/test-dma-exhaustion.sh`.
+    #[test]
+    #[cfg(not(miri))]
+    #[ignore = "exhausts the CMA heap for every process on the system"]
+    fn an_exhausted_cma_heap_falls_through_and_refuses_contiguous_images() {
+        use crate::{DType, ImageDesc, PixelFormat, Tensor, TensorMemory};
+        const NAME: &str = "an_exhausted_cma_heap_falls_through_and_refuses_contiguous_images";
+        const CHUNK: usize = 1 << 20;
+        if !crate::test_support::dma_or_skip(NAME) {
+            return;
+        }
+        if !cma_heap_present() {
+            crate::test_support::report_skip(&format!("{NAME} - no CMA heap"));
+            return;
+        }
+        let Some(cma_total) = small_cma_pool(NAME) else {
+            return;
+        };
+        let Some(held) = exhaust_cma(NAME, CHUNK, cma_total / CHUNK + 1) else {
+            return;
+        };
+
+        let auto = Tensor::<u8>::new(&[CHUNK], None, None);
+        let contiguous = Tensor::<u8>::image_desc(
+            &ImageDesc::new(512, 512, PixelFormat::Rgba, DType::U8)
+                .with_memory(Some(TensorMemory::DmaBuf))
+                .with_contiguous(true),
         );
+        drop(held);
+
+        let auto = auto.expect("automatic selection with the CMA heap exhausted");
+        assert_eq!(auto.size(), CHUNK);
+        if dma_heap::Heap::new(dma_heap::HeapKind::System).is_ok() {
+            assert_eq!(auto.memory(), TensorMemory::DmaBuf);
+            assert_eq!(auto.contiguity(), crate::Contiguity::NonContiguous);
+        } else {
+            assert_eq!(auto.memory(), TensorMemory::Mem);
+        }
+        match contiguous {
+            Err(Error::AllocationFailed { bytes }) => assert!(bytes >= CHUNK, "{bytes} bytes"),
+            Err(e) => panic!("expected AllocationFailed, got {e:?}"),
+            Ok(_) => panic!("a contiguous image was allocated from an exhausted CMA heap"),
+        }
     }
 
     /// A contiguous request is served by the CMA heap, or fails naming it.

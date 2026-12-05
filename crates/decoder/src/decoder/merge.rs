@@ -35,7 +35,7 @@ use crate::schema::{self, padding_axes, squeeze_padding_dims, LogicalOutput, Sch
 
 use super::tensor_bridge::{padded_strides, strided_view};
 use crate::neon_dispatch::Isa;
-use crate::{dequantize_cpu_on, DecoderError, DecoderResult, Quantization};
+use crate::{alloc, dequantize_cpu_on, DecoderError, DecoderResult, Quantization};
 use edgefirst_tensor::{DType, TensorDyn, TensorMapTrait, TensorTrait};
 use num_traits::AsPrimitive;
 
@@ -103,12 +103,13 @@ impl DecodeProgram {
         if !needs_merge {
             return Ok(None);
         }
-        let merges = schema
-            .outputs
-            .iter()
-            .filter(|l| l.type_.is_some())
-            .map(plan_logical)
-            .collect::<DecoderResult<Vec<_>>>()?;
+        let merges = alloc::try_collect_results(
+            schema
+                .outputs
+                .iter()
+                .filter(|l| l.type_.is_some())
+                .map(plan_logical),
+        )?;
         Ok(Some(Self { merges }))
     }
 
@@ -120,11 +121,12 @@ impl DecodeProgram {
     /// takes the first un-consumed tensor, so `inputs` must be in the
     /// declared schema-child order.
     pub fn execute(&self, inputs: &[&TensorDyn]) -> DecoderResult<Vec<ArrayD<f32>>> {
-        let mut used: Vec<usize> = Vec::new();
-        self.merges
-            .iter()
-            .map(|m| execute_merge(m, inputs, &mut used))
-            .collect()
+        let mut used = alloc::try_vec_with_capacity(inputs.len())?;
+        alloc::try_collect_results(
+            self.merges
+                .iter()
+                .map(|m| execute_merge(m, inputs, &mut used)),
+        )
     }
 }
 
@@ -157,11 +159,7 @@ fn plan_logical(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
 }
 
 fn plan_channel_concat(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
-    let children = logical
-        .outputs
-        .iter()
-        .map(physical_binding)
-        .collect::<DecoderResult<Vec<_>>>()?;
+    let children = alloc::try_collect_results(logical.outputs.iter().map(physical_binding))?;
     let channel_axis = channel_axis_in_logical(logical)?;
     // Positions of the padding axes, descending, for the executor to drop.
     let pad = padding_axes(&logical.dshape);
@@ -275,7 +273,7 @@ fn find_unused_tensor_by_shape<'a>(
             continue;
         }
         if t.shape() == shape {
-            used.push(i);
+            alloc::try_push(used, i)?;
             return Ok(*t);
         }
     }
@@ -305,25 +303,26 @@ fn find_and_dequantize(
     }
 
     // Element-count match with axis permutation
-    let expected_count: usize = expected_shape.iter().product();
+    let expected_count = alloc::shape_len(expected_shape)?;
     for (i, t) in inputs.iter().enumerate() {
         if used.contains(&i) {
             continue;
         }
-        let count: usize = t.shape().iter().product();
-        if count != expected_count {
+        if alloc::shape_len(t.shape()).ok() != Some(expected_count) {
             continue;
         }
         // Pad tensor shape with trailing 1s to match expected ndim
-        let mut padded_shape = t.shape().to_vec();
+        let mut padded_shape = alloc::try_to_vec(t.shape())?;
         while padded_shape.len() < expected_shape.len() {
-            padded_shape.push(1);
+            alloc::try_push(&mut padded_shape, 1)?;
         }
-        if let Some(perm) = find_axis_permutation(&padded_shape, expected_shape) {
-            used.push(i);
+        if let Some(perm) = find_axis_permutation(&padded_shape, expected_shape)? {
+            alloc::try_push(used, i)?;
             let arr = tensor_to_f32(t, quant)?;
             // Reshape to padded ndim (adds trailing unit dims, no data move)
             let mut arr = if arr.ndim() < expected_shape.len() {
+                // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+                // axes, and aborts when that allocation fails.
                 arr.into_shape_with_order(IxDyn(&padded_shape))
                     .map_err(DecoderError::NDArrayShape)?
             } else {
@@ -331,8 +330,12 @@ fn find_and_dequantize(
             };
             // Transposes the axes to the expected shape and copies into
             // standard layout.
+            // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+            // axes, and aborts when that allocation fails.
             arr = arr.permuted_axes(IxDyn(&perm));
-            arr = arr.as_standard_layout().to_owned();
+            if !arr.is_standard_layout() {
+                arr = alloc::standard_layout_copy(arr.view())?;
+            }
             debug_assert_eq!(arr.shape(), expected_shape);
             return Ok(arr);
         }
@@ -350,13 +353,13 @@ fn find_and_dequantize(
 /// Returns `None` if no permutation exists (different multiset of
 /// dimension sizes or different lengths). Repeated dimension sizes are
 /// matched in order.
-fn find_axis_permutation(from: &[usize], to: &[usize]) -> Option<Vec<usize>> {
+fn find_axis_permutation(from: &[usize], to: &[usize]) -> DecoderResult<Option<Vec<usize>>> {
     if from.len() != to.len() {
-        return None;
+        return Ok(None);
     }
     let n = from.len();
-    let mut perm = vec![0usize; n];
-    let mut bound = vec![false; n];
+    let mut perm = alloc::try_vec_filled(n, 0usize)?;
+    let mut bound = alloc::try_vec_filled(n, false)?;
     for (i, &target_dim) in to.iter().enumerate() {
         let mut found = false;
         for (j, &source_dim) in from.iter().enumerate() {
@@ -368,16 +371,16 @@ fn find_axis_permutation(from: &[usize], to: &[usize]) -> Option<Vec<usize>> {
             }
         }
         if !found {
-            return None;
+            return Ok(None);
         }
     }
-    Some(perm)
+    Ok(Some(perm))
 }
 
 /// Dequantize (if integer) or cast (if float) a TensorDyn to an owned
 /// `ArrayD<f32>` matching the tensor's shape. f16 is widened to f32.
 fn tensor_to_f32(t: &TensorDyn, quant: Option<Quantization>) -> DecoderResult<ArrayD<f32>> {
-    let shape = t.shape().to_vec();
+    let shape = alloc::try_to_vec(t.shape())?;
     let strides = padded_strides(t)?;
     let map_fail = |e: edgefirst_tensor::Error| {
         DecoderError::from_map(e, |e| DecoderError::Internal(format!("tensor map: {e}")))
@@ -389,29 +392,31 @@ fn tensor_to_f32(t: &TensorDyn, quant: Option<Quantization>) -> DecoderResult<Ar
             let m = tensor.map_read().map_err(map_fail)?;
             if strides.is_some() {
                 let view = strided_view(&shape, strides.as_deref(), m.as_slice())?;
-                return Ok(view.mapv(half::f16::to_f32));
+                return alloc::mapv(&view, half::f16::to_f32);
             }
             // f16 → f32 widening via the `half` crate.
             use half::slice::HalfFloatSliceExt;
-            let total: usize = shape.iter().product();
+            let total = alloc::shape_len(&shape)?;
             let src = m.as_slice().get(..total).ok_or_else(|| {
                 DecoderError::InvalidShape(format!("f16 tensor maps fewer than {total} elements"))
             })?;
-            let mut out = vec![0.0_f32; total];
+            let mut out = alloc::try_vec_filled(total, 0.0_f32)?;
             src.convert_to_f32_slice(&mut out);
+            // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+            // axes, and aborts when that allocation fails.
             Ok(Array::from_shape_vec(IxDyn(&shape), out)?)
         }
         DType::F32 => {
             let tensor = t.as_typed::<f32>().ok_or_else(typed_fail)?;
             let m = tensor.map_read().map_err(map_fail)?;
             let view = strided_view(&shape, strides.as_deref(), m.as_slice())?;
-            Ok(view.to_owned())
+            alloc::to_owned(&view)
         }
         DType::F64 => {
             let tensor = t.as_typed::<f64>().ok_or_else(typed_fail)?;
             let m = tensor.map_read().map_err(map_fail)?;
             let view = strided_view(&shape, strides.as_deref(), m.as_slice())?;
-            Ok(view.mapv(|v| v as f32))
+            alloc::mapv(&view, |v| v as f32)
         }
         DType::U8 | DType::I8 | DType::U16 | DType::I16 | DType::U32 | DType::I32 => {
             dequantize_integer_tensor(t, quant, &shape, strides.as_deref())
@@ -429,8 +434,8 @@ fn dequantize_integer_tensor(
     strides: Option<&[usize]>,
 ) -> DecoderResult<ArrayD<f32>> {
     let quant = quant.unwrap_or(Quantization::new(1.0, 0));
-    let total: usize = shape.iter().product();
-    let mut out = vec![0.0_f32; total];
+    let total = alloc::shape_len(shape)?;
+    let mut out = alloc::try_vec_filled(total, 0.0_f32)?;
     let isa = Isa::current()?;
     macro_rules! dq {
         ($ty:ty) => {{
@@ -470,6 +475,8 @@ fn dequantize_integer_tensor(
             )))
         }
     }
+    // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+    // axes, and aborts when that allocation fails.
     let arr = Array::from_shape_vec(IxDyn(shape), out)?;
     Ok(arr)
 }
@@ -500,7 +507,7 @@ fn dequantize_strided<T: AsPrimitive<f32>>(
         return Ok(());
     }
     let short = || DecoderError::InvalidShape(format!("tensor maps fewer elements than {shape:?}"));
-    let mut index = vec![0usize; split];
+    let mut index = alloc::try_vec_filled(split, 0usize)?;
     for chunk in out.chunks_exact_mut(inner) {
         let start = index
             .iter()
@@ -534,7 +541,7 @@ fn execute_channel_concat(
     padding_axes: &[usize],
     used: &mut Vec<usize>,
 ) -> DecoderResult<ArrayD<f32>> {
-    let mut parts = Vec::with_capacity(children.len());
+    let mut parts = alloc::try_vec_with_capacity(children.len())?;
     for child in children {
         parts.push(find_and_dequantize(
             inputs,
@@ -543,9 +550,8 @@ fn execute_channel_concat(
             used,
         )?);
     }
-    let views: Vec<_> = parts.iter().map(|a| a.view()).collect();
-    let mut merged =
-        ndarray::concatenate(Axis(channel_axis), &views).map_err(DecoderError::NDArrayShape)?;
+    let views = alloc::try_collect(parts.iter().map(|a| a.view()))?;
+    let mut merged = alloc::concatenate(Axis(channel_axis), &views)?;
     // Drop padding axes, in descending order.
     for &ax in padding_axes {
         if ax < merged.ndim() && merged.shape()[ax] == 1 {
@@ -1302,7 +1308,7 @@ mod tests {
 
     #[test]
     fn find_axis_permutation_identity() {
-        let perm = find_axis_permutation(&[1, 3, 4], &[1, 3, 4]);
+        let perm = find_axis_permutation(&[1, 3, 4], &[1, 3, 4]).unwrap();
         assert_eq!(perm, Some(vec![0, 1, 2]));
     }
 
@@ -1310,17 +1316,17 @@ mod tests {
     fn find_axis_permutation_nchw_to_nhwc() {
         // NCHW [1, 3, 2, 2] → NHWC [1, 2, 2, 3]
         // Perm should map: out[0]=in[0], out[1]=in[2], out[2]=in[3], out[3]=in[1]
-        let perm = find_axis_permutation(&[1, 3, 2, 2], &[1, 2, 2, 3]);
+        let perm = find_axis_permutation(&[1, 3, 2, 2], &[1, 2, 2, 3]).unwrap();
         assert_eq!(perm, Some(vec![0, 2, 3, 1]));
     }
 
     #[test]
     fn find_axis_permutation_no_match() {
-        assert_eq!(find_axis_permutation(&[1, 3, 4], &[1, 4, 5]), None);
+        assert_eq!(find_axis_permutation(&[1, 3, 4], &[1, 4, 5]).unwrap(), None);
     }
 
     #[test]
     fn find_axis_permutation_different_lengths() {
-        assert_eq!(find_axis_permutation(&[1, 3], &[1, 3, 1]), None);
+        assert_eq!(find_axis_permutation(&[1, 3], &[1, 3, 1]).unwrap(), None);
     }
 }

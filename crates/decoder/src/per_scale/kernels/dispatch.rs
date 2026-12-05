@@ -1469,7 +1469,7 @@ mod tests {
         use crate::per_scale::kernels::level_box::{
             decode_box_level_dfl_i8_to_f16, decode_box_level_dfl_i8_to_f32,
         };
-        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(1, 1);
+        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(1, 1).unwrap();
         let level = LevelPlan {
             stride: 8.0,
             h: 1,
@@ -1572,7 +1572,7 @@ mod tests {
         let f = CpuFeatures::default();
         let d =
             BoxLevelDispatch::select(BoxEncoding::Dfl, DType::U8, DecodeDtype::F32, &f).unwrap();
-        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(1, 1);
+        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(1, 1).unwrap();
         let level = LevelPlan {
             stride: 8.0,
             h: 1,
@@ -1670,7 +1670,7 @@ mod tests {
         for side in 0..4 {
             logits[side * 16 + 5] = 100.0;
         }
-        let (gx, gy) = make_anchor_grid(1, 1);
+        let (gx, gy) = make_anchor_grid(1, 1).unwrap();
         let level = LevelPlan {
             stride: 8.0,
             h: 1,

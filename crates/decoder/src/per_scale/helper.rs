@@ -102,7 +102,10 @@ mod tests {
 
         // A tensor with the shape of the schema's first box child.
         let t = Tensor::<i8>::new(&[1, 80, 80, 64], Some(TensorMemory::Mem), None).unwrap();
-        assert!(t.quantization().is_none(), "fresh tensor has no quant");
+        assert!(
+            t.quantization().unwrap().is_none(),
+            "fresh tensor has no quant"
+        );
         let mut td: TensorDyn = t.into();
         let mut tensors: Vec<&mut TensorDyn> = vec![&mut td];
 
@@ -144,7 +147,7 @@ mod tests {
         for td in &owned {
             if let Some(t) = td.as_typed::<i8>() {
                 assert!(
-                    t.quantization().is_some(),
+                    t.quantization().unwrap().is_some(),
                     "tensor missing quant after apply"
                 );
             }

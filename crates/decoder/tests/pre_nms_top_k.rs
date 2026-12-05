@@ -9,6 +9,7 @@
 //! and every candidate that reaches NMS is returned (with `max_det` raised
 //! out of the way). Argmax yields 400 candidates, multi-label 800.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{
     configs::{DecoderType, DimName, Nms},
     ConfigOutput, ConfigOutputs, Decoder, DecoderBuilder, DEFAULT_PRE_NMS_TOP_K,

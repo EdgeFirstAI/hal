@@ -4,6 +4,7 @@
 //! fails on any that is not in the allowlist. `#[cfg(test)] mod` blocks are
 //! skipped.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::path::{Path, PathBuf};
 
 /// Reports a test skip by writing `SKIPPED: {reason}` directly to stderr.

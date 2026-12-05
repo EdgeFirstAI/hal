@@ -9,6 +9,7 @@
 //! The expected pictures are FNV-1a hashes of the visible NV12 bytes of
 //! each frame as FFmpeg decodes the fixture, in presentation order.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::collections::{BTreeSet, VecDeque};
 
 use edgefirst_codec::video::{

@@ -80,6 +80,7 @@ jobs:
       - run: make lint-capi-modular
       - run: make lint-tensor-dynamic
       - run: make lint-python-abi3-py38
+      - run: make lint-python-common
       - name: Package and smoke the C archive
         run: |
           make package PACKAGE_PROFILE=profiling
@@ -100,7 +101,7 @@ jobs:
             (cd "crates/python-$pkg" && "$GITHUB_WORKSPACE/venv/bin/maturin" build \
               --out "$GITHUB_WORKSPACE/target/wheels" \
               --profile profiling \
-              --features abi3-py311 \
+              --features abi3-py311,test-hooks \
               --auditwheel skip)
           done
           venv/bin/pip install --no-deps --force-reinstall target/wheels/*.whl
@@ -392,7 +393,7 @@ jobs:
   package-windows-capi:
     name: Package C Archive (Windows)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -426,6 +427,21 @@ jobs:
             Pop-Location
             if ($code -ne 0) { exit $code }
           }
+      - name: Test the tensor C-API leaf
+        shell: pwsh
+        env:
+          EF_REQUIRE_FRESH_ARTIFACTS: '1'
+        run: |
+          $root = $PWD
+          Push-Location crates/tensor-capi
+          cargo build --target-dir "$root/target"
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            cargo test --target-dir "$root/target"
+            $code = $LASTEXITCODE
+          }
+          Pop-Location
+          exit $code
       - name: Package and smoke
         shell: bash
         run: |

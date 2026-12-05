@@ -4,6 +4,7 @@
 //! PNG reports `PngNotEnabled`, through both `peek_info` and
 //! `decode_from_reader`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::peek_info;
 
 fn png_bytes() -> Vec<u8> {

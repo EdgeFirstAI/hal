@@ -15,6 +15,7 @@
 //! ./image_benchmark --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{find_testdata_path, format_name, get_test_data, run_bench, BenchConfig};

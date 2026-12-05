@@ -5,6 +5,7 @@
 //! is. A head of shape `[1, 4 + classes + protos, anchors]` is run through
 //! the decoder's own NMS.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{DecoderBuilder, DetectBox, Segmentation};
 use edgefirst_tensor::{Tensor, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait};
 

@@ -9,6 +9,7 @@
 //! Skips (prints `SKIPPED`) without a decoder or GL, and without a DMA-BUF
 //! heap unless `HAL_TEST_REQUIRE_DMA=1`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "opengl", feature = "codec"))]
 
 use std::collections::BTreeSet;

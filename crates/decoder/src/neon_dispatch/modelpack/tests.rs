@@ -83,7 +83,7 @@ fn every_neon_tier_runs_the_modelpack_kernels() {
             ($t:ty, $kernel:expr) => {
                 let a = Array3::<$t>::default((3, 5, 7));
                 assert_eq!(
-                    seg_to_u8_array(isa, &a.view()).is_some(),
+                    seg_to_u8_array(isa, &a.view()).unwrap().is_some(),
                     neon_some && $kernel,
                     "seg {} on {name}",
                     stringify!($t)
@@ -98,13 +98,13 @@ fn every_neon_tier_runs_the_modelpack_kernels() {
         to_u8!(u8, false);
         let planar = Array3::<u8>::default((7, 3, 5)).permuted_axes([1, 2, 0]);
         assert_eq!(
-            seg_to_u8_array(isa, &planar.view()).is_some(),
+            seg_to_u8_array(isa, &planar.view()).unwrap().is_some(),
             neon_some,
             "seg planar u8 on {name}"
         );
 
         let f = Array3::<f32>::default((3, 5, 7));
-        let ran = seg_normalize_array(isa, &f.view()).map(|(_, r)| r);
+        let ran = seg_normalize_array(isa, &f.view()).unwrap().map(|(_, r)| r);
         assert_eq!(
             ran,
             neon_some.then_some(Ran::Neon),
@@ -112,17 +112,17 @@ fn every_neon_tier_runs_the_modelpack_kernels() {
         );
         let h = Array3::<f16>::default((3, 5, 7));
         let want = (!isa.is_scalar()).then_some(if isa.fp16() { Ran::NeonFp16 } else { Ran::Neon });
-        let ran = seg_normalize_array(isa, &h.view()).map(|(_, r)| r);
+        let ran = seg_normalize_array(isa, &h.view()).unwrap().map(|(_, r)| r);
         assert_eq!(ran, want, "normalize f16 on {name}");
         let d = Array3::<f64>::default((3, 5, 7));
         assert!(
-            seg_normalize_array(isa, &d.view()).is_none(),
+            seg_normalize_array(isa, &d.view()).unwrap().is_none(),
             "f64 on {name}"
         );
 
         let seg = vec![1u8; 5 * 9];
         assert_eq!(
-            channel_argmax(isa, &seg, 5).is_some(),
+            channel_argmax(isa, &seg, 5).unwrap().is_some(),
             neon_some,
             "argmax on {name}"
         );
@@ -176,17 +176,17 @@ fn split_float_matches_the_scalar_tier() {
             };
         let views: Vec<_> = f.iter().map(|a| a.view()).collect();
         check("f32", &|isa| {
-            postprocess_modelpack_split_float(isa, &views, &cfg)
+            postprocess_modelpack_split_float(isa, &views, &cfg).unwrap()
         });
         let h: Vec<Array3<f16>> = f.iter().map(|a| a.mapv(f16::from_f32)).collect();
         let views: Vec<_> = h.iter().map(|a| a.view()).collect();
         check("f16", &|isa| {
-            postprocess_modelpack_split_float(isa, &views, &cfg)
+            postprocess_modelpack_split_float(isa, &views, &cfg).unwrap()
         });
         let d: Vec<Array3<f64>> = f.iter().map(|a| a.mapv(f64::from)).collect();
         let views: Vec<_> = d.iter().map(|a| a.view()).collect();
         check("f64", &|isa| {
-            postprocess_modelpack_split_float(isa, &views, &cfg)
+            postprocess_modelpack_split_float(isa, &views, &cfg).unwrap()
         });
         let t: Vec<Array3<f32>> = f
             .iter()
@@ -198,7 +198,7 @@ fn split_float_matches_the_scalar_tier() {
             .collect();
         let views: Vec<_> = t.iter().map(|a| a.view()).collect();
         check("f32 fortran", &|isa| {
-            postprocess_modelpack_split_float(isa, &views, &cfg)
+            postprocess_modelpack_split_float(isa, &views, &cfg).unwrap()
         });
     }
 }
@@ -222,21 +222,26 @@ fn fused_split_dequantize_matches_dequantize_then_float() {
             let dequantized: Vec<Array3<f32>> = layers
                 .iter()
                 .map(|a| match q {
-                    Some(q) => dequantize_ndarray_on::<T, _, f32>(Isa::SCALAR, a.view(), q),
+                    Some(q) => {
+                        dequantize_ndarray_on::<T, _, f32>(Isa::SCALAR, a.view(), q).unwrap()
+                    }
                     None => a.map(|&x| -> f32 { x.as_() }),
                 })
                 .collect();
             let views: Vec<_> = dequantized.iter().map(|a| a.view()).collect();
-            let (wb, ws) = postprocess_modelpack_split_float(Isa::SCALAR, &views, &cfg);
+            let (wb, ws) = postprocess_modelpack_split_float(Isa::SCALAR, &views, &cfg).unwrap();
             let dq = q.map(|q| {
                 let (zp, scale) = (q.zero_point as f32, q.scale);
                 (scale, (zp != 0.0).then(|| -zp * scale))
             });
             for (name, isa) in tiers().into_iter().filter(|(_, i)| !i.is_scalar()) {
                 let sizes: Vec<_> = layers.iter().map(|a| (a.dim(), ANCHORS.len())).collect();
-                let mut split = SplitDecode::new(isa, &sizes).unwrap();
+                let mut split = SplitDecode::new(isa, &sizes).unwrap().unwrap();
                 for a in layers {
-                    assert!(split.push(a.view(), &ANCHORS, dq), "{what} on {name}");
+                    assert!(
+                        split.push(a.view(), &ANCHORS, dq).unwrap(),
+                        "{what} on {name}"
+                    );
                 }
                 let (b, s) = split.finish().unwrap();
                 assert_eq!(bits(&b), bits(&wb), "{what} boxes {q:?} on {name}");
@@ -397,7 +402,7 @@ fn seg_to_u8_matches_the_scalar_formulas() {
                     for (name, isa) in tiers() {
                         let what = format!("{} {layout} on {name}", stringify!($t));
                         let copy = stringify!($t) == "u8";
-                        match seg_to_u8_array(isa, &a.view()) {
+                        match seg_to_u8_array(isa, &a.view()).unwrap() {
                             Some(got) => {
                                 assert_eq!(got, want, "{what}");
                                 assert_layout(&got, &want, layout, &what);
@@ -468,14 +473,14 @@ fn seg_normalize_matches_the_scalar_code() {
                 let want16 = normalize_scalar(&h16.view());
                 for (name, isa) in tiers() {
                     let what = format!("{h}x{w}x{c} kind {kind} {layout} on {name}");
-                    match seg_normalize_array(isa, &a.view()) {
+                    match seg_normalize_array(isa, &a.view()).unwrap() {
                         Some((got, _)) => {
                             assert_eq!(got, want, "f32 {what}");
                             assert_layout(&got, &want, layout, &what);
                         }
                         None => assert!(isa.is_scalar() || layout == "reversed", "f32 {what}"),
                     }
-                    match seg_normalize_array(isa, &h16.view()) {
+                    match seg_normalize_array(isa, &h16.view()).unwrap() {
                         Some((got, _)) => {
                             assert_eq!(got, want16, "f16 {what}");
                             assert_layout(&got, &want16, layout, &what);
@@ -714,7 +719,7 @@ fn split_decode_new_checks_class_counts_first() {
     for (name, isa) in tiers() {
         let ok = [((9, 15, 18), 3), ((17, 30, 18), 3)];
         assert_eq!(
-            SplitDecode::new(isa, &ok).is_some(),
+            SplitDecode::new(isa, &ok).unwrap().is_some(),
             !isa.is_scalar(),
             "{name}"
         );
@@ -727,11 +732,19 @@ fn split_decode_new_checks_class_counts_first() {
         ];
         for outputs in bad {
             assert!(
-                SplitDecode::new(isa, outputs).is_none(),
+                SplitDecode::new(isa, outputs).unwrap().is_none(),
                 "{name} {outputs:?}"
             );
         }
         let huge = [((usize::MAX, 2, 18), 3)];
-        assert!(SplitDecode::new(isa, &huge).is_none(), "{name}");
+        let huge = SplitDecode::new(isa, &huge);
+        if isa.is_scalar() {
+            assert!(matches!(huge, Ok(None)), "{name}");
+        } else {
+            assert!(
+                matches!(huge, Err(crate::DecoderError::AllocationFailed { .. })),
+                "{name}"
+            );
+        }
     }
 }

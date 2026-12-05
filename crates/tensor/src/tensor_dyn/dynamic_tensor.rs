@@ -61,11 +61,12 @@ impl<T: Element> Tensor<T> {
     where
         T: Copy,
     {
-        let expected: usize = shape.iter().product();
-        if values.len() != expected {
+        let expected = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        if expected != Some(values.len()) {
             return Err(Error::InvalidShape(format!(
-                "from_slice: values.len()={} but shape product={expected} (shape={shape:?})",
-                values.len()
+                "from_slice: values.len()={} but shape product={} (shape={shape:?})",
+                values.len(),
+                expected.map_or_else(|| "overflows usize".to_owned(), |n| n.to_string()),
             )));
         }
         let t = Self::new(shape, Some(TensorMemory::Mem), None)?;
@@ -149,11 +150,15 @@ impl<T: Element> Tensor<T> {
                 // returned as the caller-owned result.
                 Ok(Self::from_inner(unsafe { TensorDyn::from_raw(h.as_ptr()) }))
             }
-            None => Err(Error::InvalidArgument(format!(
-                "ef_tensor_from_planes failed: {} -- see this method's doc comment for the \
-                 known non-consuming-rejection case",
-                crate::tensor_dyn::ffi_last_error()
-            ))),
+            None => {
+                let errno = crate::tensor_dyn::ffi_errno();
+                Err(crate::tensor_dyn::errno_error(errno, |_, msg| {
+                    Error::InvalidArgument(format!(
+                        "ef_tensor_from_planes failed: {msg} -- see this method's doc comment \
+                         for the known non-consuming-rejection case"
+                    ))
+                }))
+            }
         }
     }
 
@@ -557,8 +562,12 @@ impl<T: Element> Tensor<T> {
 // Quantization accessors, available for integer element types only
 // (`IntegerType`). Each forwards to `TensorDyn`.
 impl<T: Element + IntegerType> Tensor<T> {
-    /// Quantization metadata for this tensor.
-    pub fn quantization(&self) -> Option<&Quantization> {
+    /// Quantization metadata for this tensor: `Ok(None)` when it carries none.
+    ///
+    /// # Errors
+    ///
+    /// The quantization could not be read; see [`TensorDyn::quantization`].
+    pub fn quantization(&self) -> Result<Option<&Quantization>> {
         self.inner.quantization()
     }
 
@@ -717,7 +726,7 @@ impl<T: Element> TensorTrait<T> for Tensor<T> {
         let byte_len = pin.len();
         Ok(crate::view::HostView::new(
             pin,
-            self.inner.shape().to_vec(),
+            crate::alloc::try_to_vec(self.inner.shape())?,
             Some(byte_len),
             access,
         ))
@@ -733,7 +742,7 @@ impl<T: Element> TensorTrait<T> for Tensor<T> {
         let byte_len = pin.len();
         Ok(crate::view::HostView::new(
             pin,
-            self.inner.shape().to_vec(),
+            crate::alloc::try_to_vec(self.inner.shape())?,
             Some(byte_len),
             access,
         ))

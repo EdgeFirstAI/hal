@@ -4,6 +4,7 @@
 //! check-abi: every symbol `edgefirst-tensor-ffi` declares is an export of
 //! the built libedgefirst_tensor, and every `ef_` export is declared.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 /// Whether this build artifact is at least as new as the crate's sources.
 ///
 /// A stale artifact prints a `SKIPPED` warning and returns `false`, or

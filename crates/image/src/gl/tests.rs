@@ -178,6 +178,159 @@ mod gl_tests {
         compare_images(&image, &expected, 0.95, function!());
     }
 
+    /// A ModelPack mask, a YOLO mask, then a ModelPack mask again draw on one
+    /// processor, each target change getting a new segmentation texture.
+    #[test]
+    fn segmentation_masks_of_both_kinds_alternate_on_one_processor() {
+        use edgefirst_tensor::Segmentation;
+
+        let Some(mut renderer) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let modelpack = || {
+            let mut mask = Array3::<u8>::zeros((160, 160, 2));
+            mask.indexed_iter_mut()
+                .for_each(|((y, x, c), v)| *v = ((y + x + c) % 2) as u8 * 200);
+            Segmentation {
+                segmentation: Tensor::from_arrayview3(mask.view()).unwrap().into(),
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 1.0,
+                ymax: 1.0,
+            }
+        };
+        let yolo = {
+            let mask = Array3::<u8>::from_elem((76, 55, 1), 255);
+            Segmentation {
+                segmentation: Tensor::from_arrayview3(mask.view()).unwrap().into(),
+                xmin: 0.25,
+                ymin: 0.25,
+                xmax: 0.75,
+                ymax: 0.75,
+            }
+        };
+        let detect = DetectBox {
+            bbox: [0.25, 0.25, 0.75, 0.75].into(),
+            score: 0.9,
+            label: 0,
+        };
+        let mut dst = TensorDyn::image(
+            320,
+            240,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let allocations = |r: &GLProcessorThreaded| {
+            r.buffer_stats()
+                .unwrap()
+                .iter()
+                .find(|s| s.name == "segmentation_texture")
+                .unwrap()
+                .allocations
+        };
+        renderer
+            .draw_decoded_masks(&mut dst, &[], &[modelpack()], Default::default())
+            .expect("first ModelPack mask");
+        renderer
+            .draw_decoded_masks(&mut dst, &[detect], &[yolo], Default::default())
+            .expect("YOLO mask after a ModelPack mask");
+        renderer
+            .draw_decoded_masks(&mut dst, &[], &[modelpack()], Default::default())
+            .expect("ModelPack mask after a YOLO mask");
+        assert_eq!(allocations(&renderer), 3);
+        renderer
+            .draw_decoded_masks(&mut dst, &[], &[modelpack()], Default::default())
+            .expect("repeated ModelPack mask");
+        assert_eq!(allocations(&renderer), 3);
+    }
+
+    /// A box drawn into a renderbuffer-imported DMA destination leaves the
+    /// next draw into a texture-imported one drawing into that destination.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_renderbuffer_draw_does_not_redirect_the_next_draw() {
+        const NAME: &str = "a_renderbuffer_draw_does_not_redirect_the_next_draw";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let mut renderer = GLProcessorThreaded::new(None).unwrap();
+        let dma = || {
+            crate::test_support::gpu_buffer_allocated(
+                TensorDyn::image(
+                    256,
+                    256,
+                    PixelFormat::Rgba,
+                    DType::U8,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                ),
+                NAME,
+            )
+        };
+        let (Some(mut dst_a), Some(mut dst_b)) = (dma(), dma()) else {
+            return;
+        };
+        let detect = DetectBox {
+            bbox: [0.25, 0.25, 0.75, 0.75].into(),
+            score: 0.9,
+            label: 0,
+        };
+        let draw = |renderer: &mut GLProcessorThreaded, dst: &mut TensorDyn, rb: bool| {
+            renderer.with_st(|gl| gl.use_renderbuffer = rb);
+            renderer
+                .draw_decoded_masks(dst, &[detect], &[], Default::default())
+                .unwrap();
+        };
+        draw(&mut renderer, &mut dst_b, true);
+        draw(&mut renderer, &mut dst_a, false);
+        draw(&mut renderer, &mut dst_b, true);
+        dst_a.as_u8().unwrap().map().unwrap().as_mut_slice().fill(0);
+        draw(&mut renderer, &mut dst_a, false);
+        let map = dst_a.as_u8().unwrap().map().unwrap();
+        assert!(map.as_slice().iter().any(|&b| b != 0), "nothing drawn");
+    }
+
+    #[test]
+    fn every_allocated_internal_format_has_its_texel_size() {
+        use crate::opengl_headless::resources::texture_bytes;
+        use edgefirst_gl::gl;
+        for (format, texel) in [
+            (gl::R8, 1),
+            (gl::R8I, 1),
+            (gl::RED, 1),
+            (gl::RG8, 2),
+            (gl::RG, 2),
+            (gl::RGB8, 3),
+            (gl::RGB, 3),
+            (gl::RGBA8, 4),
+            (gl::RGBA, 4),
+            (gl::R32F, 4),
+            (gl::R32I, 4),
+            (0x80E1, 4),
+            (gl::RGBA16F, 8),
+            (gl::RGBA32F, 16),
+        ] {
+            assert_eq!(
+                texture_bytes(3, 5, 2, format).unwrap(),
+                30 * texel,
+                "{format:#x}"
+            );
+        }
+        assert!(matches!(
+            texture_bytes(3, 5, 2, gl::DEPTH_COMPONENT16),
+            Err(crate::Error::Internal(_))
+        ));
+        assert!(matches!(
+            texture_bytes(usize::MAX, 2, 1, gl::RGBA),
+            Err(crate::Error::AllocationFailed { bytes: usize::MAX })
+        ));
+    }
+
     /// `a` and `b` agree to within the GPU's blend rounding.
     fn px_close(a: [u8; 4], b: [u8; 4]) -> bool {
         a.iter().zip(b).all(|(&x, y)| x.abs_diff(y) <= 2)
@@ -5215,7 +5368,10 @@ mod gl_tests {
             DType::I8 => {
                 let t = proto_i8.protos.as_typed::<i8>().expect("dtype checked");
                 let shape = t.shape().to_vec();
-                let q = t.quantization().expect("i8 protos must carry quant");
+                let q = t
+                    .quantization()
+                    .unwrap()
+                    .expect("i8 protos must carry quant");
                 let scale = q.scale()[0];
                 let zp = q.zero_point().map(|z| z[0]).unwrap_or(0) as f32;
                 let m = t.map().unwrap();
@@ -5256,6 +5412,7 @@ mod gl_tests {
                     .expect("dtype checked");
                 let q = t
                     .quantization()
+                    .unwrap()
                     .expect("i8 mask coefficients must carry quant");
                 let scale = q.scale()[0];
                 let zp = q.zero_point().map(|z| z[0]).unwrap_or(0) as f32;
@@ -7555,6 +7712,308 @@ mod gl_tests {
         eprintln!("convert_f16_nchw_pbo_roundtrip: max_err={max_err} tol={tol}");
     }
 
+    /// A float render into a renderbuffer import leaves the next convert into
+    /// a texture-imported destination rendering into that destination.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_float_render_to_a_renderbuffer_does_not_redirect_the_next_convert() {
+        use crate::{ComputeBackend, ImageProcessor, ImageProcessorConfig};
+        const NAME: &str = "a_float_render_to_a_renderbuffer_does_not_redirect_the_next_convert";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let Ok(mut proc) = ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) else {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL backend unavailable"));
+            return;
+        };
+        if !proc.supported_render_dtypes().f16 {
+            crate::test_support::report_skip(&format!("{NAME} - F16 render not supported"));
+            return;
+        }
+        let (w, h) = (256usize, 256usize);
+        let solid = |rgba: [u8; 4]| {
+            let t = TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            for px in t
+                .as_u8()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .chunks_exact_mut(4)
+            {
+                px.copy_from_slice(&rgba);
+            }
+            t
+        };
+        let (red, green) = (solid([255, 0, 0, 255]), solid([0, 255, 0, 255]));
+        let dma = |format, dtype| {
+            crate::test_support::gpu_buffer_allocated(
+                proc.create_image(
+                    w,
+                    h,
+                    format,
+                    dtype,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                ),
+                NAME,
+            )
+        };
+        let (Some(mut dst_a), Some(mut dst_b)) = (
+            dma(PixelFormat::Rgba, DType::U8),
+            dma(PixelFormat::PlanarRgb, DType::F16),
+        ) else {
+            return;
+        };
+        let convert = |proc: &mut ImageProcessor,
+                       src: &TensorDyn,
+                       dst: &mut TensorDyn,
+                       renderbuffer: bool|
+         -> bool {
+            proc.opengl
+                .as_ref()
+                .unwrap()
+                .with_st(|gl| gl.use_renderbuffer = renderbuffer);
+            let fallbacks = proc.convert_fallback_count();
+            proc.convert(src, dst, None).unwrap();
+            proc.convert_fallback_count() == fallbacks
+        };
+        let on_gl = convert(&mut proc, &red, &mut dst_b, true)
+            && convert(&mut proc, &red, &mut dst_a, false)
+            && convert(&mut proc, &red, &mut dst_b, true)
+            && convert(&mut proc, &green, &mut dst_a, false);
+        if !on_gl {
+            crate::test_support::report_skip(&format!("{NAME} - a convert left the GL path"));
+            return;
+        }
+        let map = dst_a.as_u8().unwrap().map().unwrap();
+        let row = dst_a.effective_row_stride().unwrap();
+        for (y, x) in [(0, 0), (h / 2, w / 2), (h - 1, w - 1)] {
+            let i = y * row + x * 4;
+            assert_eq!(
+                &map.as_slice()[i..i + 4],
+                &[0, 255, 0, 255],
+                "pixel ({x}, {y})"
+            );
+        }
+    }
+
+    /// A float convert into a PBO destination leaves the next convert into a
+    /// texture-imported DMA destination drawing into that destination.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_float_render_to_a_pbo_does_not_redirect_the_next_convert() {
+        use crate::{ComputeBackend, ImageProcessor, ImageProcessorConfig};
+        const NAME: &str = "a_float_render_to_a_pbo_does_not_redirect_the_next_convert";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let Ok(mut proc) = ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) else {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL backend unavailable"));
+            return;
+        };
+        if !proc.supported_render_dtypes().f32 {
+            crate::test_support::report_skip(&format!("{NAME} - F32 render not supported"));
+            return;
+        }
+        let (w, h) = (256usize, 256usize);
+        let solid = |rgba: [u8; 4]| {
+            let t = TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            for px in t
+                .as_u8()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .chunks_exact_mut(4)
+            {
+                px.copy_from_slice(&rgba);
+            }
+            t
+        };
+        let (red, green) = (solid([255, 0, 0, 255]), solid([0, 255, 0, 255]));
+        let Ok(mut dst_f) = proc.opengl.as_ref().unwrap().create_pbo_image_dtype(
+            w,
+            h,
+            PixelFormat::Rgb,
+            DType::F32,
+        ) else {
+            crate::test_support::report_skip(&format!("{NAME} - F32 PBO image unavailable"));
+            return;
+        };
+        let Some(mut dst_a) = crate::test_support::gpu_buffer_allocated(
+            proc.create_image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            ),
+            NAME,
+        ) else {
+            return;
+        };
+        let convert = |proc: &mut ImageProcessor, src: &TensorDyn, dst: &mut TensorDyn| -> bool {
+            let fallbacks = proc.convert_fallback_count();
+            proc.convert(src, dst, None).unwrap();
+            proc.convert_fallback_count() == fallbacks
+        };
+        let on_gl = convert(&mut proc, &red, &mut dst_f)
+            && convert(&mut proc, &red, &mut dst_a)
+            && convert(&mut proc, &red, &mut dst_f)
+            && convert(&mut proc, &green, &mut dst_a);
+        if !on_gl {
+            crate::test_support::report_skip(&format!("{NAME} - a convert left the GL path"));
+            return;
+        }
+        let map = dst_a.as_u8().unwrap().map().unwrap();
+        let row = dst_a.effective_row_stride().unwrap();
+        for (y, x) in [(0, 0), (h / 2, w / 2), (h - 1, w - 1)] {
+            let i = y * row + x * 4;
+            assert_eq!(
+                &map.as_slice()[i..i + 4],
+                &[0, 255, 0, 255],
+                "pixel ({x}, {y})"
+            );
+        }
+    }
+
+    /// Converts red into a DMA destination `b` of `format_b` imported as a
+    /// renderbuffer, then into a DMA destination `a` of `format_a` imported
+    /// as a texture, then red into `b` and green into `a` again, and checks
+    /// `a` holds green.
+    fn a_renderbuffer_convert_does_not_redirect_the_next_convert(
+        name: &str,
+        format_a: PixelFormat,
+        format_b: PixelFormat,
+    ) {
+        use crate::{ComputeBackend, ImageProcessor, ImageProcessorConfig};
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{name} - OpenGL not available"));
+            return;
+        }
+        let Ok(mut proc) = ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) else {
+            crate::test_support::report_skip(&format!("{name} - OpenGL backend unavailable"));
+            return;
+        };
+        let (w, h) = (256usize, 256usize);
+        let solid = |rgba: [u8; 4]| {
+            let t = TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            for px in t
+                .as_u8()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .chunks_exact_mut(4)
+            {
+                px.copy_from_slice(&rgba);
+            }
+            t
+        };
+        let (red, green) = (solid([255, 0, 0, 255]), solid([0, 255, 0, 255]));
+        let dma = |format| {
+            crate::test_support::gpu_buffer_allocated(
+                proc.create_image(
+                    w,
+                    h,
+                    format,
+                    DType::U8,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                ),
+                name,
+            )
+        };
+        let (Some(mut dst_a), Some(mut dst_b)) = (dma(format_a), dma(format_b)) else {
+            return;
+        };
+        let convert = |proc: &mut ImageProcessor,
+                       src: &TensorDyn,
+                       dst: &mut TensorDyn,
+                       renderbuffer: bool|
+         -> bool {
+            proc.opengl
+                .as_ref()
+                .unwrap()
+                .with_st(|gl| gl.use_renderbuffer = renderbuffer);
+            let fallbacks = proc.convert_fallback_count();
+            proc.convert(src, dst, None).unwrap();
+            proc.convert_fallback_count() == fallbacks
+        };
+        let on_gl = convert(&mut proc, &red, &mut dst_b, true)
+            && convert(&mut proc, &red, &mut dst_a, false)
+            && convert(&mut proc, &red, &mut dst_b, true)
+            && convert(&mut proc, &green, &mut dst_a, false);
+        if !on_gl {
+            crate::test_support::report_skip(&format!("{name} - a convert left the GL path"));
+            return;
+        }
+        let px = format_a.channels();
+        let map = dst_a.as_u8().unwrap().map().unwrap();
+        let row = dst_a.effective_row_stride().unwrap();
+        for (y, x) in [(0, 0), (h / 2, w / 2), (h - 1, w - 1)] {
+            let i = y * row + x * px;
+            assert_eq!(&map.as_slice()[i..i + 3], &[0, 255, 0], "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_renderbuffer_convert_does_not_redirect_the_next_rgba_convert() {
+        a_renderbuffer_convert_does_not_redirect_the_next_convert(
+            "a_renderbuffer_convert_does_not_redirect_the_next_rgba_convert",
+            PixelFormat::Rgba,
+            PixelFormat::Rgba,
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_packed_rgb_renderbuffer_convert_does_not_redirect_the_next_convert() {
+        a_renderbuffer_convert_does_not_redirect_the_next_convert(
+            "a_packed_rgb_renderbuffer_convert_does_not_redirect_the_next_convert",
+            PixelFormat::Rgba,
+            PixelFormat::Rgb,
+        );
+    }
+
     /// RGBA8 to an F16 NCHW DMA-BUF on the GL float path: `dst[c,y,x] == src[y,x,c] / 255`.
     #[test]
     fn convert_f16_nchw_dma_roundtrip() {
@@ -7675,6 +8134,83 @@ mod gl_tests {
         }
         let _ = f16::from_f32(0.0);
         eprintln!("convert_f16_nchw_dma_roundtrip: max_err={max_err} tol={tol}");
+    }
+
+    /// RGBA8 to a 640x481 F16 NCHW DMA-BUF, whose `3 * 481` rows are not a
+    /// multiple of 4, converts to `dst[c,y,x] == src[y,x,c] / 255` on the GL
+    /// float path or through the CPU fallback.
+    #[test]
+    fn convert_f16_nchw_dma_odd_row_count() {
+        use crate::{ComputeBackend, ImageProcessor, ImageProcessorConfig};
+
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut proc = match ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::test_support::report_skip(&format!(
+                    "{} - OpenGL backend unavailable: {e}",
+                    function!()
+                ));
+                return;
+            }
+        };
+        let (w, h) = (640usize, 481usize);
+        let src = proc
+            .create_image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+        {
+            let mut map = src.as_u8().unwrap().map().unwrap();
+            for (i, px) in map.as_mut_slice().chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                px.copy_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255]);
+            }
+        }
+        let Some(mut dst) = crate::test_support::gpu_buffer_allocated(
+            proc.create_image(
+                w,
+                h,
+                PixelFormat::PlanarRgb,
+                DType::F16,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            ),
+            "F16 PlanarRgb DMA destination",
+        ) else {
+            return;
+        };
+        proc.convert(&src, &mut dst, None).unwrap();
+
+        let map = dst.as_f16().unwrap().map().unwrap();
+        let tol = 2.0f32.powi(-8);
+        for c in 0..3 {
+            for y in 0..h {
+                for x in 0..w {
+                    let expect = match c {
+                        0 => (x * 255 / w) as f32 / 255.0,
+                        1 => (y * 255 / h) as f32 / 255.0,
+                        _ => 128.0 / 255.0,
+                    };
+                    let got = map[(c * h + y) * w + x].to_f32();
+                    assert!(
+                        (got - expect).abs() < tol,
+                        "f16 dma dst[{c},{y},{x}]={got} expected {expect}"
+                    );
+                }
+            }
+        }
     }
 
     /// An F32 Rgb PBO letterbox holds the pad colour outside the content rectangle, content inside.
@@ -8828,7 +9364,6 @@ mod gl_tests {
             / a.len() as f64
     }
 
-    #[cfg(target_os = "linux")]
     fn nv_test_processor() -> Option<GLProcessorThreaded> {
         if !is_opengl_available() {
             return None;
@@ -9089,11 +9624,17 @@ mod gl_tests {
                         .unwrap();
                     let options = options.source(crop);
                     let mut got = image();
-                    let allocations = gl.yuyv_stage_allocations;
+                    let stage_allocations = |gl: &crate::opengl_headless::processor::GLProcessorST| {
+                        gl.buffer_stats()
+                            .into_iter()
+                            .find(|s| s.name == "yuyv_stage")
+                            .map(|s| s.allocations)
+                    };
+                    let allocations = stage_allocations(gl);
                     gl.convert(&src, &mut got, Some(options)).unwrap();
                     if crop == small {
                         assert_eq!(
-                            gl.yuyv_stage_allocations, allocations,
+                            stage_allocations(gl), allocations,
                             "{name}: a smaller region reuses the staging image"
                         );
                     }
@@ -9127,6 +9668,785 @@ mod gl_tests {
                 }
             }
         });
+    }
+
+    /// `img`'s bytes without row padding.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn tight_image_bytes(img: &TensorDyn) -> Vec<u8> {
+        let mut out = vec![0u8; img.shape().iter().product::<usize>() * img.dtype().size()];
+        img.copy_to_flat(&mut out).unwrap();
+        out
+    }
+
+    /// Each buffer's name and allocation count.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_allocations(worker: &GLProcessorThreaded) -> Vec<(&'static str, u64)> {
+        worker
+            .buffer_stats()
+            .unwrap()
+            .iter()
+            .map(|s| (s.name, s.allocations))
+            .collect()
+    }
+
+    /// The held bytes and use count of the buffer `name`.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_buffer(worker: &GLProcessorThreaded, name: &str) -> (usize, u64) {
+        let stats = worker.buffer_stats().unwrap();
+        let s = stats
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no buffer named {name}"));
+        (s.bytes, s.uses)
+    }
+
+    /// A 1920x1080 capture in `format` and `memory`, or `None` when it cannot
+    /// be allocated.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_camera_1080p(format: PixelFormat, memory: TensorMemory) -> Option<TensorDyn> {
+        let file = match format {
+            PixelFormat::Nv12 => "camera1080p.nv12",
+            PixelFormat::Rgba => "camera1080p.rgba",
+            PixelFormat::Yuyv => "camera1080p.yuyv",
+            other => panic!("no 1080p capture in {other}"),
+        };
+        crate::test_support::gpu_buffer_allocated(
+            load_raw_image(
+                1920,
+                1080,
+                format,
+                Some(memory),
+                &edgefirst_bench::testdata::read(file),
+            ),
+            &format!("{format:?} source in {memory:?}"),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    type CropBox = (usize, usize, usize, usize);
+
+    /// Converts a full frame at `size`, a full frame at the source size, then
+    /// every crop of `STEADY_STATE_CROPS` at `size`, from `src` into `fmt`
+    /// destinations in `memory`, twice. Checks that the second run allocates
+    /// nothing and that every buffer in `used` holds bytes. Then releases the
+    /// buffers, checks that none holds bytes, and that `release_crop`
+    /// converts to the same bytes as it did before the release.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn assert_gl_crops_reuse_buffers(
+        worker: &mut GLProcessorThreaded,
+        src: &TensorDyn,
+        (fmt, memory): (PixelFormat, TensorMemory),
+        size: (usize, usize),
+        used: &[&str],
+        release_crop: CropBox,
+    ) {
+        let image = |(w, h): (usize, usize)| {
+            TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let source_size = (src.width().unwrap(), src.height().unwrap());
+        let (mut dst, mut whole) = (image(size), image(source_size));
+        let run = |worker: &mut GLProcessorThreaded, dst: &mut TensorDyn, crop: Option<CropBox>| {
+            let options = crate::ConvertOptions::new()
+                .source(crop.map(|(x, y, w, h)| crate::Region::new(x, y, w, h)));
+            worker
+                .convert(src, dst, Some(options))
+                .unwrap_or_else(|e| panic!("crop {crop:?}: {e}"));
+            tight_image_bytes(dst)
+        };
+        let mut pass = |worker: &mut GLProcessorThreaded| {
+            run(worker, &mut dst, None);
+            run(worker, &mut whole, None);
+            let mut outputs = Vec::new();
+            for c in crate::test_support::STEADY_STATE_CROPS {
+                outputs.push((c, run(worker, &mut dst, Some(c))));
+            }
+            outputs
+        };
+
+        pass(worker);
+        let warm = gl_allocations(worker);
+        let before = pass(worker);
+        assert_eq!(gl_allocations(worker), warm, "a second pass allocated");
+        for name in used {
+            assert!(gl_buffer(worker, name).0 > 0, "{name} was not used");
+        }
+
+        worker.release_buffers().unwrap();
+        for s in worker.buffer_stats().unwrap() {
+            assert_eq!(s.bytes, 0, "{} holds bytes after a release", s.name);
+        }
+        let again = run(worker, &mut dst, Some(release_crop));
+        let (_, want) = before
+            .iter()
+            .find(|(c, _)| *c == release_crop)
+            .expect("the release crop is one of the steady-state crops");
+        assert!(*want == again, "output changed after release_buffers");
+    }
+
+    /// A 1080p YUYV DMA-BUF upscaled into 960x540 RGBA regions allocates no
+    /// buffer after a warm-up, and converts the same after `release_buffers`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn gl_yuyv_upscale_crops_reuse_buffers_after_warm_up() {
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let Some(src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
+            return;
+        };
+        let staged = worker.with_st(|gl| {
+            let mut probe = TensorDyn::image(
+                960,
+                540,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            let options =
+                crate::ConvertOptions::new().source(Some(crate::Region::new(5, 5, 800, 600)));
+            gl.convert(&src, &mut probe, Some(options)).unwrap();
+            gl.last_yuyv_staged
+        });
+        if !staged {
+            crate::test_support::report_skip(&format!(
+                "{} - the driver refuses the YUYV pair import",
+                function!()
+            ));
+            return;
+        }
+        assert_gl_crops_reuse_buffers(
+            &mut worker,
+            &src,
+            (PixelFormat::Rgba, TensorMemory::Mem),
+            (960, 540),
+            &["yuyv_stage"],
+            (5, 5, 800, 600),
+        );
+    }
+
+    /// RGBA into a 640x640 packed `Rgb` DMA-BUF allocates no buffer after a
+    /// warm-up, and converts the same after `release_buffers`.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_packed_rgb_crops_reuse_buffers_after_warm_up() {
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !is_gpu_image_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        assert_gl_crops_reuse_buffers(
+            &mut worker,
+            &src,
+            (PixelFormat::Rgb, TensorMemory::DmaBuf),
+            (640, 640),
+            &["packed_rgb_intermediate"],
+            crate::test_support::STEADY_STATE_CROPS[11],
+        );
+    }
+
+    /// A source and the format, dtype and memory of the destination it is
+    /// converted into.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    type GrownCase<'a> = (&'a TensorDyn, PixelFormat, DType, TensorMemory);
+
+    /// For each case, a convert into 640x480 after a 1920x1080 convert, which
+    /// leaves `buffer` larger than the request, writes the same bytes as the
+    /// same convert on a fresh processor. Cases that GL declines or that do
+    /// not use `buffer` are skipped. Returns how many cases ran.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn assert_grown_buffer_matches_exact(buffer: &str, cases: Vec<GrownCase<'_>>) -> usize {
+        let (Some(mut grown), Some(mut exact)) = (nv_test_processor(), nv_test_processor()) else {
+            crate::test_support::report_skip(&format!("{buffer} - OpenGL not available"));
+            return 0;
+        };
+        let options = crate::ConvertOptions::new()
+            .source(Some(crate::Region::new(101, 53, 1280, 720)))
+            .letterbox([114, 114, 114, 255]);
+        let mut covered = 0;
+        for (src, fmt, dtype, memory) in cases {
+            let case = format!(
+                "{buffer}: {:?} into {fmt:?} {dtype:?} {memory:?}",
+                src.format()
+            );
+            let image = |gl: &GLProcessorThreaded, w, h| {
+                if memory == TensorMemory::Pbo {
+                    return gl
+                        .create_pbo_image_dtype(w, h, fmt, dtype)
+                        .inspect_err(|e| {
+                            crate::test_support::report_skip(&format!("{case}: no PBO image ({e})"))
+                        })
+                        .ok();
+                }
+                crate::test_support::gpu_buffer_allocated(
+                    TensorDyn::image(
+                        w,
+                        h,
+                        fmt,
+                        dtype,
+                        Some(memory),
+                        edgefirst_tensor::CpuAccess::ReadWrite,
+                    ),
+                    &case,
+                )
+            };
+            let (Some(mut big), Some(mut small), Some(mut reference)) = (
+                image(&grown, 1920, 1080),
+                image(&grown, 640, 480),
+                image(&exact, 640, 480),
+            ) else {
+                continue;
+            };
+            if let Err(e) = grown.convert(src, &mut big, None) {
+                crate::test_support::report_skip(&format!("{case}: GL declines it ({e})"));
+                continue;
+            }
+            let (_, uses) = gl_buffer(&grown, buffer);
+            grown.convert(src, &mut small, Some(options)).unwrap();
+            exact.convert(src, &mut reference, Some(options)).unwrap();
+            if gl_buffer(&grown, buffer).1 == uses {
+                crate::test_support::report_skip(&format!("{case}: converts without it"));
+                continue;
+            }
+            assert!(
+                gl_buffer(&grown, buffer).0 > gl_buffer(&exact, buffer).0,
+                "{case}: the grown buffer is not larger"
+            );
+            assert!(
+                tight_image_bytes(&small) == tight_image_bytes(&reference),
+                "{case}: the larger buffer changes the output"
+            );
+            covered += 1;
+        }
+        covered
+    }
+
+    /// Every pass that reads the intermediate texture writes the same bytes
+    /// when the texture is larger than the request as when it is exactly the
+    /// requested size.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_intermediate_larger_than_the_request_matches_an_exact_one() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let host = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let gpu = is_gpu_image_buffer_available();
+        let nv12 = gpu
+            .then(|| gl_camera_1080p(PixelFormat::Nv12, TensorMemory::DmaBuf))
+            .flatten();
+        let mut cases = vec![
+            (&host, PixelFormat::PlanarRgb, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::PlanarRgb, DType::I8, TensorMemory::Mem),
+            (&host, PixelFormat::PlanarRgba, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::Grey, DType::U8, TensorMemory::Mem),
+        ];
+        if gpu {
+            cases.extend([
+                (&host, PixelFormat::Rgb, DType::U8, TensorMemory::DmaBuf),
+                (&host, PixelFormat::Rgb, DType::I8, TensorMemory::DmaBuf),
+                (&host, PixelFormat::Nv12, DType::U8, TensorMemory::DmaBuf),
+            ]);
+        }
+        if let Some(nv12) = nv12.as_ref() {
+            cases.extend([
+                (nv12, PixelFormat::Rgba, DType::F32, TensorMemory::DmaBuf),
+                (nv12, PixelFormat::Rgb, DType::F16, TensorMemory::DmaBuf),
+                (
+                    nv12,
+                    PixelFormat::PlanarRgb,
+                    DType::F32,
+                    TensorMemory::DmaBuf,
+                ),
+                (
+                    nv12,
+                    PixelFormat::PlanarRgb,
+                    DType::F16,
+                    TensorMemory::DmaBuf,
+                ),
+            ]);
+        }
+        let covered = assert_grown_buffer_matches_exact("packed_rgb_intermediate", cases);
+        assert!(covered > 0, "no case read the intermediate texture");
+    }
+
+    /// The render target of Mem destinations writes the same bytes when it is
+    /// larger than the destination as when it is exactly the destination's
+    /// size.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_render_target_larger_than_the_request_matches_an_exact_one() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let host = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let cases = vec![
+            (&host, PixelFormat::Rgba, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::Rgb, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::Bgra, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::Grey, DType::U8, TensorMemory::Mem),
+            (&host, PixelFormat::PlanarRgb, DType::U8, TensorMemory::Mem),
+        ];
+        let covered = assert_grown_buffer_matches_exact("render_texture", cases);
+        assert!(covered > 0, "no case rendered into the render target");
+    }
+
+    /// The render target of float PBO destinations writes the same bytes when
+    /// it is larger than the packed surface as when it is exactly its size.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_float_render_target_larger_than_the_request_matches_an_exact_one() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let host = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let cases = vec![
+            (&host, PixelFormat::Rgba, DType::F32, TensorMemory::Pbo),
+            (&host, PixelFormat::Rgb, DType::F16, TensorMemory::Pbo),
+            (&host, PixelFormat::PlanarRgb, DType::F16, TensorMemory::Pbo),
+            (&host, PixelFormat::PlanarRgb, DType::F32, TensorMemory::Pbo),
+        ];
+        if assert_grown_buffer_matches_exact("float_render_texture", cases) == 0 {
+            crate::test_support::report_skip(&format!(
+                "{} - no float PBO destination renders on this GPU",
+                function!()
+            ));
+        }
+    }
+
+    /// Repeated converts of an uploaded NV12 source reuse the NV source
+    /// textures, so only the first convert allocates them, or, where the
+    /// processor recreates them before every upload, allocate them once per
+    /// convert.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_nv12_uploads_reuse_the_source_textures() {
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let Some(src) = gl_camera_1080p(PixelFormat::Nv12, TensorMemory::Mem) else {
+            return;
+        };
+        let mut dst = TensorDyn::image(
+            640,
+            480,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let (_, uses) = gl_buffer(&worker, "nv_luma_texture");
+        if worker.convert(&src, &mut dst, None).is_err()
+            || gl_buffer(&worker, "nv_luma_texture").1 == uses
+        {
+            crate::test_support::report_skip(&format!(
+                "{} - GL does not upload NV12 from memory here",
+                function!()
+            ));
+            return;
+        }
+        let warm = gl_allocations(&worker);
+        let converts = 3;
+        for _ in 0..converts {
+            worker.convert(&src, &mut dst, None).unwrap();
+        }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+        let recreated = worker.with_st(|g| g.recreates_uploaded_nv_textures());
+        assert_eq!(recreated, worker.recreates_uploaded_nv_textures());
+        let want: Vec<_> = warm
+            .iter()
+            .map(|&(name, n)| match name {
+                "nv_luma_texture" | "nv_chroma_texture" if recreated => (name, n + converts),
+                _ => (name, n),
+            })
+            .collect();
+        assert_eq!(gl_allocations(&worker), want, "recreated: {recreated}");
+    }
+
+    /// A render target whose format changes is reallocated at the requested
+    /// size: after each switch it holds exactly the destination's bytes.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_render_target_format_switch_holds_the_request_size() {
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let check = |worker: &mut GLProcessorThreaded, buffer: &str, dst: Option<TensorDyn>| {
+            let Some(mut dst) = dst else {
+                return false;
+            };
+            let (_, uses) = gl_buffer(worker, buffer);
+            if worker.convert(&src, &mut dst, None).is_err() || gl_buffer(worker, buffer).1 == uses
+            {
+                return false;
+            }
+            let want = dst.shape().iter().product::<usize>() * dst.dtype().size();
+            assert_eq!(
+                gl_buffer(worker, buffer).0,
+                want,
+                "{buffer}: {:?} {:?} {}x{}",
+                dst.format(),
+                dst.dtype(),
+                dst.width().unwrap(),
+                dst.height().unwrap()
+            );
+            true
+        };
+        let mem = |w, h, fmt| {
+            TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .ok()
+        };
+        for (w, h, fmt) in [
+            (1280, 720, PixelFormat::Rgba),
+            (640, 480, PixelFormat::Rgb),
+            (320, 240, PixelFormat::Rgba),
+            (640, 480, PixelFormat::Rgb),
+        ] {
+            assert!(
+                check(&mut worker, "render_texture", mem(w, h, fmt)),
+                "{fmt:?} {w}x{h} did not render into the render target"
+            );
+        }
+
+        let mut float_ran = 0;
+        for (w, h, fmt, dtype) in [
+            (1280, 720, PixelFormat::Rgb, DType::F16),
+            (640, 480, PixelFormat::PlanarRgb, DType::F32),
+            (320, 240, PixelFormat::Rgb, DType::F16),
+        ] {
+            let pbo = worker.create_pbo_image_dtype(w, h, fmt, dtype).ok();
+            float_ran += usize::from(check(&mut worker, "float_render_texture", pbo));
+        }
+        if float_ran < 3 {
+            crate::test_support::report_skip(&format!(
+                "{} - {float_ran} of 3 float PBO destinations rendered",
+                function!()
+            ));
+        }
+    }
+
+    /// A convert whose render target cannot be allocated returns
+    /// `AllocationFailed` and holds no render target; the next convert on the
+    /// same processor writes what a fresh processor writes and matches the
+    /// CPU.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_failed_render_target_allocation_leaves_the_processor_usable() {
+        use crate::CPUProcessor;
+        let (Some(mut worker), Some(mut fresh)) = (nv_test_processor(), nv_test_processor()) else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let image = || {
+            TensorDyn::image(
+                640,
+                480,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let options = crate::ConvertOptions::new().letterbox([114, 114, 114, 255]);
+        let mut dst = image();
+        let failed = worker.with_st(|gl| {
+            gl.fail_next_render_allocation = true;
+            let failed = gl.convert(&src, &mut dst, Some(options));
+            assert!(
+                !gl.fail_next_render_allocation,
+                "the render target was not allocated"
+            );
+            failed
+        });
+        assert!(
+            matches!(failed, Err(crate::Error::AllocationFailed { bytes }) if bytes == 640 * 480 * 4),
+            "{failed:?}"
+        );
+        assert_eq!(gl_buffer(&worker, "render_texture").0, 0);
+
+        worker.convert(&src, &mut dst, Some(options)).unwrap();
+        let mut reference = image();
+        fresh.convert(&src, &mut reference, Some(options)).unwrap();
+        assert!(
+            tight_image_bytes(&dst) == tight_image_bytes(&reference),
+            "the convert after the failure differs from a fresh processor"
+        );
+        let mut cpu = image();
+        CPUProcessor::new()
+            .convert(&src, &mut cpu, Some(options))
+            .unwrap();
+        compare_images(&dst, &cpu, 0.95, function!());
+    }
+
+    /// A YUYV upscale whose staging image cannot be allocated converts in one
+    /// pass, within 5 levels of the CPU, and the next upscale stages again.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn gl_yuyv_upscale_without_a_stage_converts_in_one_pass() {
+        use crate::CPUProcessor;
+        let Some(worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let Some(src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
+            return;
+        };
+        let region = crate::Region::new(101, 53, 320, 180);
+        let (dw, dh) = (480, 270);
+        let rgba = |w, h| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let mut whole = rgba(1920, 1080);
+        CPUProcessor::new().convert(&src, &mut whole, None).unwrap();
+        let whole = tight_image_bytes(&whole);
+        let mut cut = Vec::with_capacity(region.width * region.height * 4);
+        for y in region.y..region.y + region.height {
+            cut.extend_from_slice(&whole[(y * 1920 + region.x) * 4..][..region.width * 4]);
+        }
+        let cut = load_raw_image(
+            region.width,
+            region.height,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            &cut,
+        )
+        .unwrap();
+        let mut want = rgba(dw, dh);
+        CPUProcessor::new().convert(&cut, &mut want, None).unwrap();
+        let want = tight_image_bytes(&want);
+
+        let options = crate::ConvertOptions::new().source(Some(region));
+        let staged = worker.with_st(|gl| {
+            let mut probe = rgba(dw, dh);
+            gl.convert(&src, &mut probe, Some(options)).unwrap();
+            gl.release_buffers();
+            gl.last_yuyv_staged && !gl.yuyv_pairs_import_refused
+        });
+        if !staged {
+            crate::test_support::report_skip(&format!(
+                "{} - the YUYV upscale is not staged on this platform",
+                function!()
+            ));
+            return;
+        }
+        let fallback = worker.with_st(|gl| {
+            gl.fail_next_stage_allocation = true;
+            let mut got = rgba(dw, dh);
+            gl.convert(&src, &mut got, Some(options))
+                .expect("an upscale without a stage converts");
+            assert!(
+                !gl.fail_next_stage_allocation,
+                "the stage was not allocated"
+            );
+            assert!(!gl.last_yuyv_staged, "the upscale was staged");
+            tight_image_bytes(&got)
+        });
+        assert_eq!(gl_buffer(&worker, "yuyv_stage").0, 0);
+        let max = fallback
+            .chunks_exact(4)
+            .zip(want.chunks_exact(4))
+            .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max <= 5,
+            "the one-pass upscale is {max} levels from the CPU"
+        );
+
+        let staged = worker.with_st(|gl| {
+            let mut got = rgba(dw, dh);
+            gl.convert(&src, &mut got, Some(options)).unwrap();
+            gl.last_yuyv_staged
+        });
+        assert!(staged, "the next upscale is not staged");
+    }
+
+    /// A convert whose intermediate texture cannot be allocated returns
+    /// `AllocationFailed` and holds no texture; the next convert on the same
+    /// processor writes what a fresh processor writes and matches the CPU.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_failed_intermediate_allocation_leaves_the_processor_usable() {
+        use crate::CPUProcessor;
+        let (Some(mut worker), Some(mut fresh)) = (nv_test_processor(), nv_test_processor()) else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !is_gpu_image_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let image = |memory| {
+            TensorDyn::image(
+                640,
+                640,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let options = crate::ConvertOptions::new().letterbox([114, 114, 114, 255]);
+        let mut dst = image(TensorMemory::DmaBuf);
+        let failed = worker.with_st(|gl| {
+            gl.fail_next_intermediate_allocation = true;
+            gl.convert(&src, &mut dst, Some(options))
+        });
+        assert!(
+            matches!(failed, Err(crate::Error::AllocationFailed { bytes }) if bytes == 640 * 640 * 4),
+            "{failed:?}"
+        );
+        assert_eq!(gl_buffer(&worker, "packed_rgb_intermediate").0, 0);
+
+        worker.convert(&src, &mut dst, Some(options)).unwrap();
+        let mut reference = image(TensorMemory::DmaBuf);
+        fresh.convert(&src, &mut reference, Some(options)).unwrap();
+        assert!(
+            tight_image_bytes(&dst) == tight_image_bytes(&reference),
+            "the convert after the failure differs from a fresh processor"
+        );
+        let mut cpu = image(TensorMemory::Mem);
+        CPUProcessor::new()
+            .convert(&src, &mut cpu, Some(options))
+            .unwrap();
+        compare_images(&dst, &cpu, 0.95, function!());
+    }
+
+    /// With OpenGL forced, a failed intermediate allocation is returned to
+    /// the caller rather than falling back, and the next convert succeeds.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn forced_gl_returns_a_failed_intermediate_allocation() {
+        use crate::{ComputeBackend, ImageProcessor, ImageProcessorConfig};
+        if !is_opengl_available() || !is_gpu_image_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - OpenGL or zero-copy buffers not available",
+                function!()
+            ));
+            return;
+        }
+        let Ok(mut proc) = ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::OpenGl,
+            ..Default::default()
+        }) else {
+            crate::test_support::report_skip(&format!(
+                "{} - OpenGL backend unavailable",
+                function!()
+            ));
+            return;
+        };
+        if proc.opengl.is_none() {
+            crate::test_support::report_skip(&format!("{} - no GL backend", function!()));
+            return;
+        }
+        proc.forced_backend = Some(crate::ForcedBackend::OpenGl);
+        let Some(src) = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem) else {
+            crate::test_support::report_skip(&format!("{} - no source", function!()));
+            return;
+        };
+        let mut dst = TensorDyn::image(
+            640,
+            640,
+            PixelFormat::Rgb,
+            DType::U8,
+            Some(TensorMemory::DmaBuf),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let options = crate::ConvertOptions::new().letterbox([114, 114, 114, 255]);
+        let cpu_uses = |proc: &crate::ImageProcessor| -> Vec<(&'static str, u64)> {
+            proc.buffer_stats()
+                .unwrap()
+                .iter()
+                .filter(|s| s.backend == "cpu")
+                .map(|s| (s.name, s.uses))
+                .collect()
+        };
+        let before = cpu_uses(&proc);
+        proc.opengl
+            .as_ref()
+            .unwrap()
+            .with_st(|gl| gl.fail_next_intermediate_allocation = true);
+        let failed = crate::ImageProcessorTrait::convert(&mut proc, &src, &mut dst, Some(options));
+        assert!(
+            matches!(failed, Err(crate::Error::AllocationFailed { .. })),
+            "{failed:?}"
+        );
+        assert_eq!(cpu_uses(&proc), before, "the CPU backend ran");
+        crate::ImageProcessorTrait::convert(&mut proc, &src, &mut dst, Some(options)).unwrap();
+    }
+
+    /// `buffer_stats` names each buffer once, as the `opengl` backend, and a
+    /// new processor holds no bytes.
+    #[test]
+    fn gl_buffer_stats_names_every_buffer_once() {
+        let Some(worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let stats = worker.buffer_stats().unwrap();
+        let mut names: Vec<_> = stats.iter().map(|s| s.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), stats.len());
+        for name in [
+            "yuyv_stage",
+            "packed_rgb_intermediate",
+            "readback_scratch",
+            "render_texture",
+            "float_render_texture",
+            "segmentation_texture",
+            "source_texture",
+        ] {
+            assert!(names.contains(&name), "{name} is missing");
+        }
+        assert!(stats.iter().all(|s| s.backend == "opengl" && s.bytes == 0));
     }
 
     /// An unscaled NV12 DMA-BUF import takes `Hardware` sampling and writes

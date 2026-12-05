@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `Tensor::image(.., TensorMemory::DmaBuf, ..)` on Windows: the public
 //! surface wired onto the D3D11 texture storage.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "windows", not(edgefirst_tensor_dynamic)))]
 
 use edgefirst_tensor::blob::TransportMode;

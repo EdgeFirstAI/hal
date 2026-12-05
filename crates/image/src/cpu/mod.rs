@@ -4,6 +4,9 @@
 use crate::{
     Error, Flip, FunctionTimer, ImageProcessorTrait, Rect, ResolvedCrop, Result, Rotation,
 };
+use edgefirst_tensor::scratch::{
+    BufferCounters, BufferMemory, BufferStats, ScratchImage, ScratchVec,
+};
 use edgefirst_tensor::{
     DType, PixelFormat, Tensor, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
 };
@@ -65,80 +68,164 @@ impl ColorParams {
 #[derive(Debug)]
 pub struct CPUProcessor {
     resizer: fast_image_resize::Resizer,
+    resizer_counters: BufferCounters,
+    resizer_envelope: resize::ResizeEnvelope,
     options: fast_image_resize::ResizeOptions,
     colors: [[u8; 4]; 20],
     /// Bounding-box outline thickness in pixels; never 0.
     box_line_width: usize,
-    /// Reusable scratch tensor for the U8→float widen path. Holds a U8 image
-    /// in the destination's pixel format and dimensions; reallocated when the
-    /// format or dimensions change.
-    widen_scratch: Option<TensorDyn>,
-    /// Reusable scratch for de-striding a padded source before resize: the
-    /// source is copied here row-by-row into a tightly-packed buffer.
-    resize_destride_scratch: Vec<u8>,
-    /// Reusable scratch for a padded resize destination: the resize writes
-    /// this tight buffer, which is then copied into the destination
-    /// row-by-row at its stride.
-    resize_dst_destride_scratch: Vec<u8>,
-    /// Reusable scratch for the strip-fused NV→planar path
-    /// (`convert_nv_to_planar_fused`): one row strip of packed RGB
-    /// (`STRIP_ROWS * width * 3` bytes). Grown on demand; never shrunk.
-    nv_strip_scratch: Vec<u8>,
-    /// Reusable scratch for the fused NV→planar path's region case: a tight
-    /// (stride == width) copy of the current strip's luma rows, starting at
-    /// column 0. Unused when `region.left == 0`. Grown on demand; never
-    /// shrunk.
-    nv_strip_y_pack: Vec<u8>,
+    /// U8 image in the destination's format and size for the U8→float widen
+    /// path.
+    widen_scratch: ScratchImage,
+    /// Tight copy of a padded resize source.
+    resize_destride_scratch: ScratchVec<u8>,
+    /// Tight resize output for a padded destination, copied into the
+    /// destination at its stride.
+    resize_dst_destride_scratch: ScratchVec<u8>,
+    /// Resize output of a rotated or flipped resize, before the rotate or flip.
+    flip_rotate_scratch: ScratchVec<u8>,
+    /// One row strip of packed RGB for the fused NV→planar path
+    /// (`convert_nv_to_planar_fused`).
+    nv_strip_scratch: ScratchVec<u8>,
+    /// Tight copy of the current strip's luma rows for the fused NV→planar
+    /// path's region case.
+    nv_strip_y_pack: ScratchVec<u8>,
     /// Same as [`Self::nv_strip_y_pack`], for the chroma (UV) rows.
-    nv_strip_uv_pack: Vec<u8>,
+    nv_strip_uv_pack: ScratchVec<u8>,
+    /// One f32 row for the normalized F16 output path.
+    normalize_row_scratch: ScratchVec<f32>,
     /// Test-only counter of `convert` calls that took the fused NV→planar
     /// strip path (`convert_nv_to_planar_fused`). Read via
     /// [`Self::fused_hits`].
     #[cfg(test)]
     fused_hits: u64,
     /// Test-only record of the dimensions of the pre-resize intermediate the
-    /// most recent `convert_u8` call allocated, or `None` when that call did
-    /// not need one. Reset at the top of every `convert_u8`.
+    /// most recent `convert_u8` call used, or `None` when that call did not
+    /// need one. Reset at the top of every `convert_u8`.
     #[cfg(test)]
     last_tmp_dims: Option<(usize, usize)>,
-    /// Reusable intermediate buffers for the multi-step convert pipeline
-    /// (pre-resize format-convert and the resized-RGB scratch), reused across
-    /// frames when the dimensions and format match. Reused contents are not
-    /// zeroed.
-    convert_tmp: Option<Tensor<u8>>,
-    convert_tmp2: Option<Tensor<u8>>,
-    /// Reusable crop-sized copy in the source's own pixel format, holding the
+    /// Pre-resize format-convert intermediate of the multi-step convert
+    /// pipeline. Contents are not zeroed between uses.
+    convert_tmp: ScratchImage,
+    /// Resized intermediate of the multi-step convert pipeline. Contents are
+    /// not zeroed between uses.
+    convert_tmp2: ScratchImage,
+    /// Crop-sized copy in the source's own pixel format, holding the
     /// halo-grown crop rectangle extracted by [`Self::extract_nv_region`].
-    /// Allocated only for a cropped convert that takes that path.
-    convert_src_sub: Option<Tensor<u8>>,
-    /// Reusable tight RGBA copy of a BGRA source, holding the source with its
-    /// red and blue channels swapped.
-    bgra_src_scratch: Option<Tensor<u8>>,
+    convert_src_sub: ScratchImage,
+    /// Tight RGBA copy of a BGRA source, holding the source with its red and
+    /// blue channels swapped.
+    bgra_src_scratch: ScratchImage,
+    /// RGB intermediate of a packed YUV source converted to a planar
+    /// destination.
+    packed_yuv_rgb: ScratchImage,
+    /// RGBA copy of a BGRA source converted by [`Self::convert_format_pf`].
+    bgra_rgba: ScratchImage,
 }
 
-// A clone starts with empty scratch buffers.
-impl Clone for CPUProcessor {
-    fn clone(&self) -> Self {
+/// Name of the resizer's internal buffers in [`CPUProcessor::buffer_stats`].
+const RESIZER: &str = "resizer";
+
+impl CPUProcessor {
+    /// A processor resampling with `options`, holding no buffers.
+    fn with_options(options: fast_image_resize::ResizeOptions) -> Self {
+        let resizer_counters = BufferCounters::new(RESIZER, BufferMemory::Heap);
         Self {
-            resizer: self.resizer.clone(),
-            options: self.options,
-            colors: self.colors,
-            box_line_width: self.box_line_width,
-            widen_scratch: None,
-            resize_destride_scratch: Vec::new(),
-            resize_dst_destride_scratch: Vec::new(),
-            nv_strip_scratch: Vec::new(),
-            nv_strip_y_pack: Vec::new(),
-            nv_strip_uv_pack: Vec::new(),
+            resizer: fast_image_resize::Resizer::new(),
+            resizer_counters,
+            resizer_envelope: resize::ResizeEnvelope::default(),
+            options,
+            colors: crate::DEFAULT_COLORS_U8,
+            box_line_width: crate::DEFAULT_BOX_LINE_WIDTH as usize,
+            widen_scratch: ScratchImage::new("widen_scratch"),
+            resize_destride_scratch: ScratchVec::new("resize_destride_scratch"),
+            resize_dst_destride_scratch: ScratchVec::new("resize_dst_destride_scratch"),
+            flip_rotate_scratch: ScratchVec::new("flip_rotate"),
+            nv_strip_scratch: ScratchVec::new("nv_strip_scratch"),
+            nv_strip_y_pack: ScratchVec::new("nv_strip_y_pack"),
+            nv_strip_uv_pack: ScratchVec::new("nv_strip_uv_pack"),
+            normalize_row_scratch: ScratchVec::new("normalize_row_scratch"),
             #[cfg(test)]
             fused_hits: 0,
             #[cfg(test)]
             last_tmp_dims: None,
-            convert_tmp: None,
-            convert_tmp2: None,
-            convert_src_sub: None,
-            bgra_src_scratch: None,
+            convert_tmp: ScratchImage::new("convert_tmp"),
+            convert_tmp2: ScratchImage::new("convert_tmp2"),
+            convert_src_sub: ScratchImage::new("convert_src_sub"),
+            bgra_src_scratch: ScratchImage::new("bgra_src_scratch"),
+            packed_yuv_rgb: ScratchImage::new("packed_yuv_rgb"),
+            bgra_rgba: ScratchImage::new("bgra_rgba"),
         }
+    }
+
+    /// Usage of every buffer this processor holds, attributed to backend
+    /// `"cpu"`: one entry per buffer, the resampler's internal buffers as
+    /// `"resizer"` with the bytes of its retained intermediate buffers.
+    ///
+    /// A buffer grows to the largest width and the largest height a convert
+    /// path has requested of it, and is reused for any request within both.
+    /// To pre-allocate, the caller warms each convert path up with converts
+    /// of the largest frame, of a crop offset one pixel from the frame origin
+    /// and one pixel short of the frame on each axis, and of a strict
+    /// sub-region crop of near-full size; later converts of smaller crops
+    /// then allocate nothing.
+    pub fn buffer_stats(&self) -> Vec<BufferStats> {
+        const BACKEND: &str = "cpu";
+        #[allow(
+            clippy::disallowed_macros,
+            reason = "one entry per buffer field, a fixed count"
+        )]
+        let stats = vec![
+            self.resizer_counters.stats(BACKEND),
+            self.widen_scratch.stats(BACKEND),
+            self.resize_destride_scratch.stats(BACKEND),
+            self.resize_dst_destride_scratch.stats(BACKEND),
+            self.flip_rotate_scratch.stats(BACKEND),
+            self.nv_strip_scratch.stats(BACKEND),
+            self.nv_strip_y_pack.stats(BACKEND),
+            self.nv_strip_uv_pack.stats(BACKEND),
+            self.normalize_row_scratch.stats(BACKEND),
+            self.convert_tmp.stats(BACKEND),
+            self.convert_tmp2.stats(BACKEND),
+            self.convert_src_sub.stats(BACKEND),
+            self.bgra_src_scratch.stats(BACKEND),
+            self.packed_yuv_rgb.stats(BACKEND),
+            self.bgra_rgba.stats(BACKEND),
+        ];
+        stats
+    }
+
+    /// Frees every buffer this processor holds and recreates the resampler.
+    /// Allocation and use counts are kept. The next convert allocates the
+    /// buffers it needs again; see [`Self::buffer_stats`] for warming up.
+    pub fn release_buffers(&mut self) {
+        self.resizer = fast_image_resize::Resizer::new();
+        self.resizer_envelope.reset();
+        self.resizer_counters.record_release();
+        self.widen_scratch.release();
+        self.resize_destride_scratch.release();
+        self.resize_dst_destride_scratch.release();
+        self.flip_rotate_scratch.release();
+        self.nv_strip_scratch.release();
+        self.nv_strip_y_pack.release();
+        self.nv_strip_uv_pack.release();
+        self.normalize_row_scratch.release();
+        self.convert_tmp.release();
+        self.convert_tmp2.release();
+        self.convert_src_sub.release();
+        self.bgra_src_scratch.release();
+        self.packed_yuv_rgb.release();
+        self.bgra_rgba.release();
+    }
+}
+
+// A clone starts with no buffers.
+impl Clone for CPUProcessor {
+    fn clone(&self) -> Self {
+        let mut clone = Self::with_options(self.options);
+        clone.colors = self.colors;
+        clone.box_line_width = self.box_line_width;
+        clone
     }
 }
 
@@ -193,6 +280,32 @@ fn chroma_alignment_ok(fmt: PixelFormat, r: Rect) -> bool {
         PixelFormat::Nv24 => true,
         _ => false,
     }
+}
+
+/// The product of `factors`, an element count to allocate.
+///
+/// # Errors
+///
+/// [`Error::AllocationFailed`] with `usize::MAX` bytes when the product
+/// overflows `usize`.
+fn alloc_len(factors: &[usize]) -> Result<usize> {
+    factors
+        .iter()
+        .try_fold(1usize, |acc, &f| acc.checked_mul(f))
+        .ok_or(Error::AllocationFailed { bytes: usize::MAX })
+}
+
+/// A `Vec` of `value` repeated the product of `dims` times.
+///
+/// # Errors
+///
+/// [`Error::AllocationFailed`] when the allocation fails or its size
+/// overflows `usize`.
+fn filled<T: Clone>(dims: &[usize], value: T) -> Result<Vec<T>> {
+    Ok(edgefirst_tensor::alloc::try_vec_filled(
+        alloc_len(dims)?,
+        value,
+    )?)
 }
 
 /// Compute row stride for a packed-format Tensor<u8> image given its format.
@@ -419,32 +532,11 @@ impl CPUProcessor {
 
     /// Creates a new CPUConverter resampling with `mode`.
     fn with_interpolation(mode: crate::Interpolation) -> Self {
-        let resizer = fast_image_resize::Resizer::new();
         let options = fast_image_resize::ResizeOptions::new()
             .resize_alg(Self::resize_alg(mode))
             .use_alpha(false);
-
         log::debug!("CPUConverter created");
-        Self {
-            resizer,
-            options,
-            colors: crate::DEFAULT_COLORS_U8,
-            box_line_width: crate::DEFAULT_BOX_LINE_WIDTH as usize,
-            widen_scratch: None,
-            resize_destride_scratch: Vec::new(),
-            resize_dst_destride_scratch: Vec::new(),
-            nv_strip_scratch: Vec::new(),
-            nv_strip_y_pack: Vec::new(),
-            nv_strip_uv_pack: Vec::new(),
-            #[cfg(test)]
-            fused_hits: 0,
-            #[cfg(test)]
-            last_tmp_dims: None,
-            convert_tmp: None,
-            convert_tmp2: None,
-            convert_src_sub: None,
-            bgra_src_scratch: None,
-        }
+        Self::with_options(options)
     }
 
     /// Sets how resizing converts resample (see [`crate::Interpolation`]):
@@ -552,6 +644,7 @@ impl CPUProcessor {
 
     /// Format conversion dispatch for Tensor<u8> with PixelFormat metadata.
     pub(crate) fn convert_format_pf(
+        &mut self,
         src: &Tensor<u8>,
         dst: &mut Tensor<u8>,
         src_fmt: PixelFormat,
@@ -573,16 +666,16 @@ impl CPUProcessor {
             (Yuyv, Rgba) => Self::convert_yuyv_to_rgba(src, dst, cp),
             (Yuyv, Grey) => Self::convert_yuyv_to_grey(src, dst, cp),
             (Yuyv, Yuyv) => Self::copy_image(src, dst),
-            (Yuyv, PlanarRgb) => Self::convert_yuyv_to_8bps(src, dst, cp),
-            (Yuyv, PlanarRgba) => Self::convert_yuyv_to_prgba(src, dst, cp),
+            (Yuyv, PlanarRgb) => self.convert_yuyv_to_8bps(src, dst, cp),
+            (Yuyv, PlanarRgba) => self.convert_yuyv_to_prgba(src, dst, cp),
             (Yuyv, Nv16) => Self::convert_yuyv_to_nv16(src, dst),
             (Yuyv, Nv12) => Self::convert_yuyv_to_nv12(src, dst),
             (Vyuy, Rgb) => Self::convert_vyuy_to_rgb(src, dst, cp),
             (Vyuy, Rgba) => Self::convert_vyuy_to_rgba(src, dst, cp),
             (Vyuy, Grey) => Self::convert_vyuy_to_grey(src, dst, cp),
             (Vyuy, Vyuy) => Self::copy_image(src, dst),
-            (Vyuy, PlanarRgb) => Self::convert_vyuy_to_8bps(src, dst, cp),
-            (Vyuy, PlanarRgba) => Self::convert_vyuy_to_prgba(src, dst, cp),
+            (Vyuy, PlanarRgb) => self.convert_vyuy_to_8bps(src, dst, cp),
+            (Vyuy, PlanarRgba) => self.convert_vyuy_to_prgba(src, dst, cp),
             (Vyuy, Nv16) => Self::convert_vyuy_to_nv16(src, dst),
             (Vyuy, Nv12) => Self::convert_vyuy_to_nv12(src, dst),
             (Rgba, Rgb) => Self::convert_rgba_to_rgb(src, dst),
@@ -623,15 +716,14 @@ impl CPUProcessor {
             // BGRA destination: convert to RGBA layout, then swap R and B
             (Bgra, Bgra) => Self::copy_image(src, dst),
             (Bgra, d) if Self::support_conversion_pf(Bgra, d) => {
-                let mut rgba = Tensor::<u8>::image(
+                let mut rgba = Self::scratch_image(
+                    &mut self.bgra_rgba,
                     src.width().ok_or(Error::NotAnImage)?,
                     src.height().ok_or(Error::NotAnImage)?,
                     Rgba,
-                    Some(TensorMemory::Mem),
-                    edgefirst_tensor::CpuAccess::ReadWrite,
                 )?;
                 Self::swizzle_bgra_to_rgba(src, &mut rgba)?;
-                Self::convert_format_pf(&rgba, dst, Rgba, d, cp)
+                self.convert_format_pf(&rgba, dst, Rgba, d, cp)
             }
             (Nv12, Bgra) => {
                 Self::convert_nv12_to_rgba(src, dst, cp)?;
@@ -1004,33 +1096,28 @@ impl CPUProcessor {
         let dst_fmt = dst.format().ok_or(Error::NotAnImage)?;
         let dw = dst.width().ok_or(Error::NotAnImage)?;
         let dh = dst.height().ok_or(Error::NotAnImage)?;
-        let mut tmp = self.take_scratch(dw, dh, dst_fmt)?;
+        let mut tmp = self.widen_view(dw, dh, dst_fmt)?;
         let (src_params, dst_params) = color_params(src, dst);
-        let result = (|| {
-            let tmp_u8 = tmp.as_typed_mut::<u8>().unwrap();
-            self.convert_u8(
-                src_u8, tmp_u8, src_fmt, dst_fmt, rotation, flip, crop, src_params, dst_params,
-            )?;
-            normalize::write_mapped(tmp.as_typed::<u8>().unwrap(), dst, map)?;
-            if let (Some(pad), Some(rect)) = (pad_output, crop.dst_rect) {
-                let values = map.pad_values([0; 4], Some(pad));
-                normalize::fill_outside(dst, rect, values)?;
-            }
-            Ok(())
-        })();
-        self.widen_scratch = Some(tmp);
-        result
+        let tmp_u8 = tmp.as_typed_mut::<u8>().unwrap();
+        self.convert_u8(
+            src_u8, tmp_u8, src_fmt, dst_fmt, rotation, flip, crop, src_params, dst_params,
+        )?;
+        normalize::write_mapped(
+            tmp.as_typed::<u8>().unwrap(),
+            dst,
+            map,
+            &mut self.normalize_row_scratch,
+        )?;
+        if let (Some(pad), Some(rect)) = (pad_output, crop.dst_rect) {
+            let values = map.pad_values([0; 4], Some(pad));
+            normalize::fill_outside(dst, rect, values)?;
+        }
+        Ok(())
     }
 
-    /// The cached u8 scratch when it matches, else a new one.
-    fn take_scratch(&mut self, w: usize, h: usize, fmt: PixelFormat) -> Result<TensorDyn> {
-        let matches = self.widen_scratch.as_ref().is_some_and(|t| {
-            t.width() == Some(w) && t.height() == Some(h) && t.format() == Some(fmt)
-        });
-        if matches {
-            return Ok(self.widen_scratch.take().unwrap());
-        }
-        Ok(TensorDyn::image(
+    /// A `w` x `h` U8 image in `fmt` over the widen scratch.
+    fn widen_view(&mut self, w: usize, h: usize, fmt: PixelFormat) -> Result<TensorDyn> {
+        Ok(self.widen_scratch.view(
             w,
             h,
             fmt,
@@ -1077,9 +1164,7 @@ impl CPUProcessor {
                 let src_u8 = src.as_typed::<u8>().unwrap();
                 let dw = dst.width().ok_or(Error::NotAnImage)?;
                 let dh = dst.height().ok_or(Error::NotAnImage)?;
-                // Takes the scratch out of `self` for the convert and restores it
-                // afterwards.
-                let mut tmp = self.take_scratch(dw, dh, dst_fmt)?;
+                let mut tmp = self.widen_view(dw, dh, dst_fmt)?;
                 {
                     let tmp_u8 = tmp.as_typed_mut::<u8>().unwrap();
                     self.convert_u8(
@@ -1088,7 +1173,7 @@ impl CPUProcessor {
                     )?;
                 }
                 // Widens the u8 scratch into the float destination row by row at
-                // the destination's own pitch, then restores the scratch.
+                // the destination's own pitch.
                 {
                     let tmp_u8 = tmp.as_typed::<u8>().unwrap();
                     let (rows, row_len) = logical_surface(tmp_u8)?;
@@ -1150,34 +1235,30 @@ impl CPUProcessor {
                         _ => unreachable!(),
                     }
                 }
-                self.widen_scratch = Some(tmp);
                 Ok(())
             }
             (s, d) => Err(Error::NotSupported(format!("dtype {s} -> {d}",))),
         }
     }
 
-    /// Reuse `cached` if it already has dimensions `(w, h)` and pixel format
-    /// `fmt`, otherwise allocate a fresh `Mem` image. The returned buffer's
-    /// contents are not zeroed on reuse.
-    fn reuse_or_alloc_image(
-        cached: Option<Tensor<u8>>,
+    /// A `w` x `h` U8 image in `fmt` over `scratch`, in host memory.
+    fn scratch_image(
+        scratch: &mut ScratchImage,
         w: usize,
         h: usize,
         fmt: PixelFormat,
     ) -> Result<Tensor<u8>> {
-        if let Some(t) = cached {
-            if t.width() == Some(w) && t.height() == Some(h) && t.format() == Some(fmt) {
-                return Ok(t);
-            }
-        }
-        Ok(Tensor::<u8>::image(
+        let image = scratch.view(
             w,
             h,
             fmt,
+            DType::U8,
             Some(TensorMemory::Mem),
             edgefirst_tensor::CpuAccess::ReadWrite,
-        )?)
+        )?;
+        image
+            .into_u8()
+            .map_err(|_| Error::Internal("a U8 scratch image has another dtype".into()))
     }
 
     /// The source sub-rectangle to convert into the pre-resize intermediate for
@@ -1309,19 +1390,12 @@ impl CPUProcessor {
             });
 
         if src_fmt == Bgra && dst_fmt != Bgra && Self::support_conversion_pf(Bgra, dst_fmt) {
-            let mut rgba = Self::reuse_or_alloc_image(
-                self.bgra_src_scratch.take(),
-                src_w,
-                src_h,
-                PixelFormat::Rgba,
-            )?;
-            let result = Self::swizzle_bgra_to_rgba(src, &mut rgba).and_then(|()| {
-                self.convert_u8(
-                    &rgba, dst, Rgba, dst_fmt, rotation, flip, crop, src_params, dst_params,
-                )
-            });
-            self.bgra_src_scratch = Some(rgba);
-            return result;
+            let mut rgba =
+                Self::scratch_image(&mut self.bgra_src_scratch, src_w, src_h, PixelFormat::Rgba)?;
+            Self::swizzle_bgra_to_rgba(src, &mut rgba)?;
+            return self.convert_u8(
+                &rgba, dst, Rgba, dst_fmt, rotation, flip, crop, src_params, dst_params,
+            );
         }
 
         // Determine intermediate format for the resize step
@@ -1475,7 +1549,7 @@ impl CPUProcessor {
             && !recodes_yuv
             && Self::support_conversion_pf(src_fmt, dst_fmt)
         {
-            return Self::convert_format_pf(src, dst, src_fmt, dst_fmt, direct_params);
+            return self.convert_format_pf(src, dst, src_fmt, dst_fmt, direct_params);
         }
 
         if dst_fmt == Yuyv && !dst_w.is_multiple_of(2) {
@@ -1485,11 +1559,6 @@ impl CPUProcessor {
             )));
         }
 
-        // Takes the cached intermediates out of `self`; they are restored before
-        // returning on the success path. Reused buffers are not re-zeroed.
-        let mut cached_tmp = self.convert_tmp.take();
-        let mut cached_tmp2 = self.convert_tmp2.take();
-
         // For a cropped convert the pre-resize intermediate is sized to the crop
         // grown by the resize filter's halo (see `pre_resize_region`).
         let pre_region = if intermediate != src_fmt {
@@ -1498,7 +1567,7 @@ impl CPUProcessor {
             None
         };
 
-        // create tmp buffer (reusing the cached one when its geometry matches)
+        // The pre-resize intermediate; its contents are not zeroed.
         let tmp_holder: Option<Tensor<u8>> = if intermediate != src_fmt {
             let _s = tracing::trace_span!(
                 "image.convert.cpu.format_convert",
@@ -1508,19 +1577,15 @@ impl CPUProcessor {
             )
             .entered();
             let (tmp_w, tmp_h) = pre_region.map_or((src_w, src_h), |g| (g.width, g.height));
-            let mut t = Self::reuse_or_alloc_image(cached_tmp.take(), tmp_w, tmp_h, intermediate)?;
+            let mut t = Self::scratch_image(&mut self.convert_tmp, tmp_w, tmp_h, intermediate)?;
             #[cfg(test)]
             {
                 self.last_tmp_dims = Some((tmp_w, tmp_h));
             }
             match pre_region {
                 Some(g) => {
-                    let mut sub = Self::reuse_or_alloc_image(
-                        self.convert_src_sub.take(),
-                        g.width,
-                        g.height,
-                        src_fmt,
-                    )?;
+                    let mut sub =
+                        Self::scratch_image(&mut self.convert_src_sub, g.width, g.height, src_fmt)?;
                     {
                         let _s = tracing::trace_span!(
                             "image.convert.cpu.extract_region",
@@ -1530,10 +1595,9 @@ impl CPUProcessor {
                         .entered();
                         Self::extract_nv_region(src, &mut sub, src_fmt, g)?;
                     }
-                    Self::convert_format_pf(&sub, &mut t, src_fmt, intermediate, src_params)?;
-                    self.convert_src_sub = Some(sub);
+                    self.convert_format_pf(&sub, &mut t, src_fmt, intermediate, src_params)?;
                 }
-                None => Self::convert_format_pf(src, &mut t, src_fmt, intermediate, src_params)?,
+                None => self.convert_format_pf(src, &mut t, src_fmt, intermediate, src_params)?,
             }
             Some(t)
         } else {
@@ -1570,9 +1634,9 @@ impl CPUProcessor {
                 pass = "direct",
             )
             .entered();
-            Self::convert_format_pf(tmp, dst, tmp_fmt, dst_fmt, dst_params)?;
+            self.convert_format_pf(tmp, dst, tmp_fmt, dst_fmt, dst_params)?;
         } else {
-            let mut tmp2 = Self::reuse_or_alloc_image(cached_tmp2.take(), dst_w, dst_h, tmp_fmt)?;
+            let mut tmp2 = Self::scratch_image(&mut self.convert_tmp2, dst_w, dst_h, tmp_fmt)?;
             if crop.dst_rect.is_some_and(|c| {
                 c != Rect {
                     left: 0,
@@ -1582,7 +1646,7 @@ impl CPUProcessor {
                 }
             }) && crop.dst_color.is_none()
             {
-                Self::convert_format_pf(dst, &mut tmp2, dst_fmt, tmp_fmt, dst_params)?;
+                self.convert_format_pf(dst, &mut tmp2, dst_fmt, tmp_fmt, dst_params)?;
             }
             {
                 let _s = tracing::trace_span!("image.convert.cpu.resize_flip_rotate").entered();
@@ -1604,16 +1668,9 @@ impl CPUProcessor {
                     pass = "post_resize",
                 )
                 .entered();
-                Self::convert_format_pf(&tmp2, dst, tmp_fmt, dst_fmt, dst_params)?;
+                self.convert_format_pf(&tmp2, dst, tmp_fmt, dst_fmt, dst_params)?;
             }
-            cached_tmp2 = Some(tmp2);
         }
-        // Restores the intermediates to the cache.
-        if let Some(t) = tmp_holder {
-            cached_tmp = Some(t);
-        }
-        self.convert_tmp = cached_tmp;
-        self.convert_tmp2 = cached_tmp2;
 
         if let (Some(dst_rect), Some(dst_color)) = (crop.dst_rect, crop.dst_color) {
             let full_rect = Rect {
@@ -1773,7 +1830,7 @@ impl CPUProcessor {
             DType::F32 => {
                 let t = proto_data.mask_coefficients.as_typed::<f32>().expect("F32");
                 let m = t.map_read()?;
-                m.as_slice().to_vec()
+                edgefirst_tensor::alloc::try_to_vec(m.as_slice())?
             }
             DType::F16 => {
                 let t = proto_data
@@ -1781,12 +1838,12 @@ impl CPUProcessor {
                     .as_typed::<half::f16>()
                     .expect("F16");
                 let m = t.map_read()?;
-                m.as_slice().iter().map(|v| v.to_f32()).collect()
+                edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|v| v.to_f32()))?
             }
             DType::I8 => {
                 let t = proto_data.mask_coefficients.as_typed::<i8>().expect("I8");
                 let m = t.map_read()?;
-                if let Some(q) = t.quantization() {
+                if let Some(q) = t.quantization()? {
                     use edgefirst_tensor::QuantMode;
                     let (scale, zp) = match q.mode() {
                         QuantMode::PerTensor { scale, zero_point } => (scale, zero_point as f32),
@@ -1797,18 +1854,17 @@ impl CPUProcessor {
                             )));
                         }
                     };
-                    m.as_slice()
-                        .iter()
-                        .map(|&v| (v as f32 - zp) * scale)
-                        .collect()
+                    edgefirst_tensor::alloc::try_collect(
+                        m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                    )?
                 } else {
-                    m.as_slice().iter().map(|&v| v as f32).collect()
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|&v| v as f32))?
                 }
             }
             DType::I16 => {
                 let t = proto_data.mask_coefficients.as_typed::<i16>().expect("I16");
                 let m = t.map_read()?;
-                if let Some(q) = t.quantization() {
+                if let Some(q) = t.quantization()? {
                     use edgefirst_tensor::QuantMode;
                     let (scale, zp) = match q.mode() {
                         QuantMode::PerTensor { scale, zero_point } => (scale, zero_point as f32),
@@ -1819,12 +1875,11 @@ impl CPUProcessor {
                             )));
                         }
                     };
-                    m.as_slice()
-                        .iter()
-                        .map(|&v| (v as f32 - zp) * scale)
-                        .collect()
+                    edgefirst_tensor::alloc::try_collect(
+                        m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                    )?
                 } else {
-                    m.as_slice().iter().map(|&v| v as f32).collect()
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|&v| v as f32))?
                 }
             }
             other => {
@@ -1891,7 +1946,7 @@ impl CPUProcessor {
                 use edgefirst_tensor::QuantMode;
                 let t = proto_data.protos.as_typed::<i8>().expect("I8");
                 let m = t.map_read()?;
-                let quant = t.quantization().ok_or_else(|| {
+                let quant = t.quantization()?.ok_or_else(|| {
                     Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 let (scale, zp) = match quant.mode() {

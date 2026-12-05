@@ -3,32 +3,49 @@
 
 //! Turning model output tensors into detections and masks.
 
-use std::ffi::{c_char, c_int, CStr, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{c_char, c_int, CStr};
 
 use edgefirst_decoder::{
     configs, dequantize_cpu_chunked, ConfigOutput, ConfigOutputs, DecoderBuilder, ProtoLayout,
     Quantization, Segmentation,
 };
 pub use edgefirst_decoder_abi::{EfDetectBox, EfSegmentation};
+use edgefirst_tensor::alloc::{try_collect, try_push, try_to_vec, try_vec_filled};
 use edgefirst_tensor::{BorrowedTensor, DetectBox, TensorDyn};
 use edgefirst_tensor_ffi::EfTensor;
+
+use crate::last_error::{
+    fail, fail_alloc, fail_or, fail_tensor, fail_with, invalid, shield_const_ptr, shield_ptr,
+    shield_status, shield_value, shield_void,
+};
+
+/// Maps a failed allocation helper to the `errno` it reports, recording its
+/// detail under `what`.
+pub(crate) fn tf(what: &'static str) -> impl Fn(edgefirst_tensor::Error) -> c_int {
+    move |e| fail_tensor(what, &e)
+}
 
 /// An owned list of detections.
 pub struct EfDetectBoxList {
     boxes: Vec<EfDetectBox>,
 }
 
-/// Create an empty detection list. `NULL` on allocation failure.
+/// Create an empty detection list.
+///
+/// @return the list, or `NULL` with `errno` set.
 #[no_mangle]
 pub extern "C" fn ef_detect_box_list_new() -> *mut EfDetectBoxList {
-    catch_unwind(|| Box::into_raw(Box::new(EfDetectBoxList { boxes: Vec::new() })))
-        .unwrap_or(std::ptr::null_mut())
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfDetectBoxList {
+            boxes: Vec::new(),
+        })))
+    })
 }
 
 /// Append a detection.
 ///
-/// @return 0 on success, `EINVAL` for a null list or box.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL` list
+///         or box; `ENOMEM` when the list cannot grow.
 ///
 /// # Safety
 /// `l` and `b` must be `NULL` or valid.
@@ -38,14 +55,13 @@ pub unsafe extern "C" fn ef_detect_box_list_push(
     b: *const EfDetectBox,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if l.is_null() || b.is_null() {
-                return libc::EINVAL;
-            }
-            (*l).boxes.push(*b);
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
+        shield_status(|| {
+            const WHAT: &str = "ef_detect_box_list_push";
+            let (Some(l), Some(b)) = (l.as_mut(), b.as_ref()) else {
+                return Err(invalid(&format!("{WHAT}: null list or box")));
+            };
+            try_push(&mut l.boxes, *b).map_err(tf(WHAT))
+        })
     }
 }
 
@@ -81,10 +97,12 @@ pub struct EfSegmentationList {
 }
 
 /// Create decoder parameters with the library's defaults.
+///
+/// @return the parameters, or `NULL` with `errno` set.
 #[no_mangle]
 pub extern "C" fn ef_decoder_params_new() -> *mut EfDecoderParams {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfDecoderParams {
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfDecoderParams {
             config_json: None,
             config_yaml: None,
             config_file: None,
@@ -97,9 +115,8 @@ pub extern "C" fn ef_decoder_params_new() -> *mut EfDecoderParams {
             max_det: 300,
             input_dims: None,
             multi_label: None,
-        }))
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free decoder parameters. Freeing `NULL` is a no-op.
@@ -109,30 +126,32 @@ pub extern "C" fn ef_decoder_params_new() -> *mut EfDecoderParams {
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_params_free(p: *mut EfDecoderParams) {
     unsafe {
-        if p.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(p))));
+        shield_void(|| {
+            if !p.is_null() {
+                drop(Box::from_raw(p));
+            }
+        })
     }
 }
 
 /// Run a setter, rejecting a null handle.
-unsafe fn with_params<F>(p: *mut EfDecoderParams, body: F) -> c_int
+unsafe fn with_params<F>(what: &'static str, p: *mut EfDecoderParams, body: F) -> c_int
 where
-    F: FnOnce(&mut EfDecoderParams) -> c_int,
+    F: FnOnce(&mut EfDecoderParams) -> Result<(), c_int>,
 {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            body(&mut *p)
-        }))
-        .unwrap_or(libc::EINVAL)
+        shield_status(|| {
+            let Some(p) = p.as_mut() else {
+                return Err(invalid(&format!("{what}: null parameters")));
+            };
+            body(p)
+        })
     }
 }
 
 /// Minimum confidence for a detection to be kept.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
@@ -142,14 +161,16 @@ pub unsafe extern "C" fn ef_decoder_params_set_score_threshold(
     v: f32,
 ) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_score_threshold", p, |p| {
             p.score_threshold = v;
-            0
+            Ok(())
         })
     }
 }
 
 /// IoU above which NMS suppresses the lower-scoring box.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
@@ -159,9 +180,9 @@ pub unsafe extern "C" fn ef_decoder_params_set_iou_threshold(
     v: f32,
 ) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_iou_threshold", p, |p| {
             p.iou_threshold = v;
-            0
+            Ok(())
         })
     }
 }
@@ -172,6 +193,8 @@ pub unsafe extern "C" fn ef_decoder_params_set_iou_threshold(
 /// `ef_decoder_params_set_multi_label` or the model config's
 /// `nms_multi_label`.
 ///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
+///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
 #[no_mangle]
@@ -180,28 +203,33 @@ pub unsafe extern "C" fn ef_decoder_params_set_pre_nms_top_k(
     v: usize,
 ) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_pre_nms_top_k", p, |p| {
             p.pre_nms_top_k = Some(v);
-            0
+            Ok(())
         })
     }
 }
 
 /// Maximum detections returned per frame, on every decode path. Default 300.
 ///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
+///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_params_set_max_det(p: *mut EfDecoderParams, v: usize) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_max_det", p, |p| {
             p.max_det = v;
-            0
+            Ok(())
         })
     }
 }
 
 /// Set the model's input dimensions, when the config does not carry them.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or a
+///         zero dimension.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
@@ -212,31 +240,36 @@ pub unsafe extern "C" fn ef_decoder_params_set_input_dims(
     height: usize,
 ) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_input_dims", p, |p| {
             if width == 0 || height == 0 {
-                return libc::EINVAL;
+                return Err(invalid(
+                    "ef_decoder_params_set_input_dims: a dimension is zero",
+                ));
             }
             p.input_dims = Some((width, height));
-            0
+            Ok(())
         })
     }
 }
 
 /// NMS mode, an `EF_NMS_*` code: `EF_NMS_OFF`, `EF_NMS_AUTO` (the model
 /// config's mode, else class-aware), `EF_NMS_CLASS_AWARE` or
-/// `EF_NMS_CLASS_AGNOSTIC`. Any other value is `EINVAL`.
+/// `EF_NMS_CLASS_AGNOSTIC`.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+///         any other value.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_params_set_nms(p: *mut EfDecoderParams, nms: u32) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_nms", p, |p| {
             let Some(nms) = configs::Nms::from_option_code(nms) else {
-                return libc::EINVAL;
+                return Err(invalid("ef_decoder_params_set_nms: unknown NMS mode"));
             };
             p.nms = nms;
-            0
+            Ok(())
         })
     }
 }
@@ -245,8 +278,10 @@ pub unsafe extern "C" fn ef_decoder_params_set_nms(p: *mut EfDecoderParams, nms:
 /// 0 one per anchor. Overrides the model config's `nms_multi_label`; unset,
 /// the config decides, else off. The candidates go through the NMS mode
 /// unchanged: class-aware keeps every class of an anchor, class-agnostic
-/// suppresses across them. Tracked decode always uses one label per box. Any
-/// other value is `EINVAL`.
+/// suppresses across them. Tracked decode always uses one label per box.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+///         any other value.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live parameter set.
@@ -256,34 +291,59 @@ pub unsafe extern "C" fn ef_decoder_params_set_multi_label(
     enabled: i32,
 ) -> c_int {
     unsafe {
-        with_params(p, |p| {
+        with_params("ef_decoder_params_set_multi_label", p, |p| {
             p.multi_label = Some(match enabled {
                 0 => false,
                 1 => true,
-                _ => return libc::EINVAL,
+                _ => {
+                    return Err(invalid(
+                        "ef_decoder_params_set_multi_label: value is not 0 or 1",
+                    ))
+                }
             });
-            0
+            Ok(())
         })
     }
 }
 
+/// Copy `src` into a new `String`, allocating fallibly.
+pub(crate) fn copy_str(src: &str, what: &str) -> Result<String, c_int> {
+    let mut out = String::new();
+    if out.try_reserve_exact(src.len()).is_err() {
+        return Err(fail_alloc(what, src.len()));
+    }
+    out.push_str(src);
+    Ok(out)
+}
+
 /// Read a C string of `len` bytes, or NUL-terminated when `len` is 0.
-pub(crate) unsafe fn read_str(p: *const c_char, len: usize) -> Option<String> {
+///
+/// `EINVAL` for a `NULL` or non-UTF-8 string, `ENOMEM` when it cannot be
+/// copied.
+pub(crate) unsafe fn read_str(p: *const c_char, len: usize, what: &str) -> Result<String, c_int> {
     unsafe {
         if p.is_null() {
-            return None;
+            return Err(invalid(&format!("{what}: null string")));
         }
-        if len == 0 {
-            CStr::from_ptr(p).to_str().ok().map(str::to_string)
+        let text = if len == 0 {
+            CStr::from_ptr(p).to_str().ok()
         } else {
             #[allow(clippy::unnecessary_cast)]
             let bytes = std::slice::from_raw_parts(p as *const u8, len);
-            std::str::from_utf8(bytes).ok().map(str::to_string)
+            std::str::from_utf8(bytes).ok()
+        };
+        match text {
+            Some(t) => copy_str(t, what),
+            None => Err(invalid(&format!("{what}: string is not UTF-8"))),
         }
     }
 }
 
 /// Configure from a JSON string. `len` may be 0 for NUL-terminated.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         handle or string, or a non-UTF-8 string; `ENOMEM` when the string
+///         cannot be copied.
 ///
 /// # Safety
 /// `json` must be readable for `len` bytes, or NUL-terminated.
@@ -293,18 +353,20 @@ pub unsafe extern "C" fn ef_decoder_params_set_config_json(
     json: *const c_char,
     len: usize,
 ) -> c_int {
+    const WHAT: &str = "ef_decoder_params_set_config_json";
     unsafe {
-        with_params(p, |p| match read_str(json, len) {
-            Some(s) => {
-                p.config_json = Some(s);
-                0
-            }
-            None => libc::EINVAL,
+        with_params(WHAT, p, |p| {
+            p.config_json = Some(read_str(json, len, WHAT)?);
+            Ok(())
         })
     }
 }
 
 /// Configure from a YAML string. `len` may be 0 for NUL-terminated.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         handle or string, or a non-UTF-8 string; `ENOMEM` when the string
+///         cannot be copied.
 ///
 /// # Safety
 /// `yaml` must be readable for `len` bytes, or NUL-terminated.
@@ -314,18 +376,20 @@ pub unsafe extern "C" fn ef_decoder_params_set_config_yaml(
     yaml: *const c_char,
     len: usize,
 ) -> c_int {
+    const WHAT: &str = "ef_decoder_params_set_config_yaml";
     unsafe {
-        with_params(p, |p| match read_str(yaml, len) {
-            Some(s) => {
-                p.config_yaml = Some(s);
-                0
-            }
-            None => libc::EINVAL,
+        with_params(WHAT, p, |p| {
+            p.config_yaml = Some(read_str(yaml, len, WHAT)?);
+            Ok(())
         })
     }
 }
 
 /// Configure from a file, JSON or YAML detected by extension and content.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         handle or path, or a non-UTF-8 path; `ENOMEM` when the path cannot
+///         be copied. The file is read by `ef_decoder_new`.
 ///
 /// # Safety
 /// `path` must be a NUL-terminated string.
@@ -334,40 +398,81 @@ pub unsafe extern "C" fn ef_decoder_params_set_config_file(
     p: *mut EfDecoderParams,
     path: *const c_char,
 ) -> c_int {
+    const WHAT: &str = "ef_decoder_params_set_config_file";
     unsafe {
-        with_params(p, |p| match read_str(path, 0) {
-            Some(s) => {
-                p.config_file = Some(s);
-                0
-            }
-            None => libc::EINVAL,
+        with_params(WHAT, p, |p| {
+            p.config_file = Some(read_str(path, 0, WHAT)?);
+            Ok(())
         })
     }
 }
 
-/// Build a decoder. `NULL` on failure.
+/// The `errno` of a failed file read.
+pub(crate) fn io_errno(e: &std::io::Error) -> c_int {
+    if e.kind() == std::io::ErrorKind::OutOfMemory {
+        return libc::ENOMEM;
+    }
+    e.raw_os_error().unwrap_or(match e.kind() {
+        std::io::ErrorKind::NotFound => libc::ENOENT,
+        std::io::ErrorKind::IsADirectory => libc::EISDIR,
+        std::io::ErrorKind::FileTooLarge => libc::EFBIG,
+        std::io::ErrorKind::InvalidData => libc::EILSEQ,
+        _ => libc::EIO,
+    })
+}
+
+/// The size of the file at `path`, `usize::MAX` when it cannot be read.
+pub(crate) fn file_len(path: &std::path::Path) -> usize {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// Record a failed read of the file at `path` and return its `errno`; an
+/// out-of-memory read records the file's size.
+pub(crate) fn fail_read(what: &str, path: &std::path::Path, e: &std::io::Error) -> c_int {
+    let msg = format!(
+        "{what}: cannot read {}: {e}",
+        crate::last_error::echo(&path.to_string_lossy())
+    );
+    match io_errno(e) {
+        libc::ENOMEM => crate::last_error::fail_sized(libc::ENOMEM, &msg, file_len(path)),
+        code => fail_with(code, &msg),
+    }
+}
+
+/// Build a decoder.
 ///
-/// Exactly one configuration source must be set: JSON, YAML, or a file.
-/// Supplying none or more than one is an error.
+/// Exactly one configuration source must be set: JSON, YAML, a file, or
+/// outputs added with `ef_decoder_params_add_output`. Supplying none or more
+/// than one is an error.
 ///
 /// The parameters are not consumed and may be reused.
+///
+/// @return the decoder, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle, no configuration source or more than one, or a
+///         configuration the decoder rejects; the `errno` of a failed read of
+///         a configuration file; `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `p` must be a live parameter set.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_new(p: *const EfDecoderParams) -> *mut EfDecoder {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return std::ptr::null_mut();
-            }
-            let p = &*p;
+        shield_ptr(|| {
+            const WHAT: &str = "ef_decoder_new";
+            let Some(p) = p.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null parameters")));
+            };
             let sources = p.config_json.is_some() as u8
                 + p.config_yaml.is_some() as u8
                 + p.config_file.is_some() as u8
                 + (!p.outputs.is_empty()) as u8;
             if sources != 1 {
-                return std::ptr::null_mut();
+                return Err(invalid(&format!(
+                    "{WHAT}: exactly one configuration source is required"
+                )));
             }
             let mut b = DecoderBuilder::new()
                 .with_score_threshold(p.score_threshold)
@@ -387,18 +492,20 @@ pub unsafe extern "C" fn ef_decoder_new(p: *const EfDecoderParams) -> *mut EfDec
                 b = b.with_decoder_version(v);
             }
             if let Some(j) = &p.config_json {
-                b = b.with_config_json_str(j.clone());
+                b = b.with_config_json_str(copy_str(j, WHAT)?);
             } else if let Some(y) = &p.config_yaml {
-                b = b.with_config_yaml_str(y.clone());
+                b = b.with_config_yaml_str(copy_str(y, WHAT)?);
             } else if !p.outputs.is_empty() {
-                let mut config = ConfigOutputs::new(p.outputs.clone());
+                // ABORT: each `ConfigOutput` clone copies its shape, dshape and
+                // anchors infallibly; sized by the caller's configured outputs.
+                let outputs = try_collect(p.outputs.iter().cloned()).map_err(tf(WHAT))?;
+                let mut config = ConfigOutputs::new(outputs);
                 config.nms = p.nms;
                 config.decoder_version = p.decoder_version;
                 b = b.with_config(config);
             } else if let Some(f) = &p.config_file {
-                let Ok(content) = std::fs::read_to_string(f) else {
-                    return std::ptr::null_mut();
-                };
+                let content = std::fs::read_to_string(f)
+                    .map_err(|e| fail_read(WHAT, std::path::Path::new(f), &e))?;
                 if f.ends_with(".json") || content.trim_start().starts_with('{') {
                     b = b.with_config_json_str(content);
                 } else {
@@ -406,11 +513,10 @@ pub unsafe extern "C" fn ef_decoder_new(p: *const EfDecoderParams) -> *mut EfDec
                 }
             }
             match b.build() {
-                Ok(inner) => Box::into_raw(Box::new(EfDecoder { inner })),
-                Err(_) => std::ptr::null_mut(),
+                Ok(inner) => Ok(Box::into_raw(Box::new(EfDecoder { inner }))),
+                Err(e) => Err(fail_or(WHAT, &e, libc::EINVAL)),
             }
-        }))
-        .unwrap_or(std::ptr::null_mut())
+        })
     }
 }
 
@@ -421,16 +527,19 @@ pub unsafe extern "C" fn ef_decoder_new(p: *const EfDecoderParams) -> *mut EfDec
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_free(d: *mut EfDecoder) {
     unsafe {
-        if d.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(d))));
+        shield_void(|| {
+            if !d.is_null() {
+                drop(Box::from_raw(d));
+            }
+        })
     }
 }
 
 /// The model's input dimensions, when known.
 ///
-/// @return 0 on success, `ENODATA` when the configuration did not declare them.
+/// @return 0 on success, or -1 with `errno` set: `ENODATA` when the
+///         configuration did not declare them; `EINVAL` for a `NULL`
+///         argument.
 ///
 /// # Safety
 /// `width` and `height` must be writable.
@@ -441,41 +550,49 @@ pub unsafe extern "C" fn ef_decoder_input_dims(
     height: *mut usize,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_decoder_input_dims";
             if d.is_null() || width.is_null() || height.is_null() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
             match (*d).inner.input_dims() {
                 Some((w, h)) => {
                     *width = w;
                     *height = h;
-                    0
+                    Ok(())
                 }
-                None => libc::ENODATA,
+                None => Err(fail_with(
+                    libc::ENODATA,
+                    &format!("{WHAT}: the configuration declares no input dimensions"),
+                )),
             }
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
 /// Whether the model emits normalized box coordinates.
 ///
-/// @return 1 yes, 0 no, -1 when the configuration does not say.
+/// @return 1 yes, 0 no, or -1 with `errno` set: `ENODATA` when the
+///         configuration does not say; `EINVAL` for a `NULL` `d`.
 ///
 /// # Safety
 /// `d` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_normalized_boxes(d: *const EfDecoder) -> c_int {
     unsafe {
-        if d.is_null() {
-            return -1;
-        }
-        catch_unwind(AssertUnwindSafe(|| match (*d).inner.normalized_boxes() {
-            Some(true) => 1,
-            Some(false) => 0,
-            None => -1,
-        }))
-        .unwrap_or(-1)
+        shield_value(-1, || {
+            const WHAT: &str = "ef_decoder_normalized_boxes";
+            let Some(d) = d.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null decoder")));
+            };
+            match d.inner.normalized_boxes() {
+                Some(v) => Ok(c_int::from(v)),
+                None => Err(fail_with(
+                    libc::ENODATA,
+                    &format!("{WHAT}: the configuration does not say"),
+                )),
+            }
+        })
     }
 }
 
@@ -483,62 +600,107 @@ pub unsafe extern "C" fn ef_decoder_normalized_boxes(d: *const EfDecoder) -> c_i
 /// threshold instead of one per anchor. Tracked decode always uses one label
 /// per box.
 ///
-/// @return 1 yes, 0 no, -1 when `d` is `NULL`.
+/// @return 1 yes, 0 no, or -1 with `errno` `EINVAL` when `d` is `NULL`.
 ///
 /// # Safety
 /// `d` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_multi_label(d: *const EfDecoder) -> c_int {
     unsafe {
-        if d.is_null() {
-            return -1;
+        shield_value(-1, || {
+            let Some(d) = d.as_ref() else {
+                return Err(invalid("ef_decoder_multi_label: null decoder"));
+            };
+            Ok(c_int::from(d.inner.multi_label()))
+        })
+    }
+}
+
+/// Copy `s` into a NUL-terminated string the caller frees with
+/// [`ef_decoder_string_free`]; a NUL in `s` becomes U+FFFD.
+pub(crate) fn alloc_c_string(s: &str, what: &str) -> Result<*mut c_char, c_int> {
+    const REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
+    let nuls = s.bytes().filter(|&b| b == 0).count();
+    let need = nuls
+        .checked_mul(REPLACEMENT.len() - 1)
+        .and_then(|extra| s.len().checked_add(extra))
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| fail_alloc(what, usize::MAX))?;
+    let mut v: Vec<u8> = Vec::new();
+    if v.try_reserve_exact(need).is_err() {
+        return Err(fail_alloc(what, need));
+    }
+    for (i, part) in s.split('\0').enumerate() {
+        if i > 0 {
+            v.extend(REPLACEMENT.iter().copied());
         }
-        catch_unwind(AssertUnwindSafe(|| c_int::from((*d).inner.multi_label()))).unwrap_or(-1)
+        v.extend(part.bytes());
+    }
+    match std::ffi::CString::new(v) {
+        Ok(c) => Ok(c.into_raw()),
+        Err(_) => Err(fail_with(libc::EIO, &format!("{what}: invalid string"))),
     }
 }
 
 /// The model type as a NUL-terminated string the caller must free with
 /// [`ef_decoder_string_free`].
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         `d`; `ENOMEM` when it cannot be allocated.
+///
 /// # Safety
 /// `d` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_model_type(d: *const EfDecoder) -> *mut c_char {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if d.is_null() {
-                return std::ptr::null_mut();
-            }
-            let s = format!("{:?}", (*d).inner.model_type());
-            match CString::new(s) {
-                Ok(c) => c.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
+        shield_ptr(|| {
+            const WHAT: &str = "ef_decoder_model_type";
+            let Some(d) = d.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null decoder")));
+            };
+            alloc_c_string(&format!("{:?}", d.inner.model_type()), WHAT)
+        })
     }
 }
 
 /// Free a string this library returned. Freeing `NULL` is a no-op.
+///
+/// Every `char *` this library returns is freed with this function, never
+/// with `free(3)`.
 ///
 /// # Safety
 /// `s` must be `NULL` or have come from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_string_free(s: *mut c_char) {
     unsafe {
-        if s.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(CString::from_raw(s))));
+        shield_void(|| {
+            if !s.is_null() {
+                drop(std::ffi::CString::from_raw(s));
+            }
+        })
     }
+}
+
+/// Borrow `refs` of the caller's output tensors, allocating fallibly.
+pub(crate) fn refs_of<'a>(
+    borrowed: &'a [BorrowedTensor<'_>],
+    what: &'static str,
+) -> Result<Vec<&'a TensorDyn>, c_int> {
+    try_collect(borrowed.iter().map(|t| &**t)).map_err(tf(what))
+}
+
+/// Convert decoded boxes to their C layout, allocating fallibly.
+fn c_boxes(boxes: &[DetectBox], what: &'static str) -> Result<Vec<EfDetectBox>, c_int> {
+    try_collect(boxes.iter().map(to_c_box)).map_err(tf(what))
 }
 
 /// Decode model outputs into detections and, for segmentation models, masks.
 ///
 /// `out_masks` may be `NULL` when masks are not wanted.
 ///
-/// @return 0 on success, `EINVAL` for a `NULL` argument or zero `count`,
-///         `EACCES` when an output is not declared CPU-readable, otherwise
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         argument or zero `count`; `EACCES` when an output is not declared
+///         CPU-readable; `ENOMEM` when an allocation fails; otherwise
 ///         `EBADMSG`. Both out-parameters are written only on success.
 ///
 /// # Safety
@@ -552,24 +714,23 @@ pub unsafe extern "C" fn ef_decoder_decode(
     out_masks: *mut *mut EfSegmentationList,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_decoder_decode";
             if d.is_null() || outputs.is_null() || out_boxes.is_null() || count == 0 {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument or zero count")));
             }
-            let Ok(borrowed) = borrow_outputs(outputs, count) else {
-                return libc::EINVAL;
-            };
-            let refs: Vec<&TensorDyn> = borrowed.iter().map(|t| &**t).collect();
+            let borrowed = borrow_outputs(outputs, count)?;
+            let refs = refs_of(&borrowed, WHAT)?;
 
             let mut boxes: Vec<DetectBox> = Vec::new();
             let mut masks: Vec<Segmentation> = Vec::new();
-            if let Err(e) = (*d).inner.decode(&refs, &mut boxes, &mut masks) {
-                return decode_errno(&e);
-            }
+            (*d).inner
+                .decode(&refs, &mut boxes, &mut masks)
+                .map_err(|e| fail(WHAT, &e))?;
 
-            let list = Box::into_raw(Box::new(EfDetectBoxList {
-                boxes: boxes.iter().map(to_c_box).collect(),
-            }));
+            let list = Box::new(EfDetectBoxList {
+                boxes: c_boxes(&boxes, WHAT)?,
+            });
             if !out_masks.is_null() {
                 *out_masks = Box::into_raw(Box::new(EfSegmentationList {
                     masks,
@@ -577,10 +738,9 @@ pub unsafe extern "C" fn ef_decoder_decode(
                     pins: Vec::new(),
                 }));
             }
-            *out_boxes = list;
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
+            *out_boxes = Box::into_raw(list);
+            Ok(())
+        })
     }
 }
 
@@ -600,27 +760,27 @@ pub(crate) fn box_list_from(boxes: Vec<EfDetectBox>) -> *mut EfDetectBoxList {
     Box::into_raw(Box::new(EfDetectBoxList { boxes }))
 }
 
-/// Number of detections. Zero for a `NULL` list.
+/// Number of detections.
+///
+/// @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+///         `errno` to 0 before the call to tell an empty list from a failure.
 ///
 /// # Safety
 /// `l` must be `NULL` or valid.
 #[no_mangle]
 pub unsafe extern "C" fn ef_detect_box_list_len(l: *const EfDetectBoxList) -> usize {
     unsafe {
-        if l.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            let boxes = &(*l).boxes;
-            boxes.len()
-        }))
-        .unwrap_or(0)
+        shield_value(0, || match l.as_ref() {
+            Some(l) => Ok(l.boxes.len()),
+            None => Err(invalid("ef_detect_box_list_len: null list")),
+        })
     }
 }
 
 /// Copy detection `index` into `out`.
 ///
-/// @return 0 on success, `EINVAL` for a null argument or out-of-range index.
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+///         out-of-range index.
 ///
 /// # Safety
 /// `out` must be writable.
@@ -631,42 +791,41 @@ pub unsafe extern "C" fn ef_detect_box_list_get(
     out: *mut EfDetectBox,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_detect_box_list_get";
             if l.is_null() || out.is_null() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
-            let boxes = &(*l).boxes;
-            match boxes.get(index) {
+            let items = &(*l).boxes;
+            match items.get(index) {
                 Some(b) => {
                     *out = *b;
-                    0
+                    Ok(())
                 }
-                None => libc::EINVAL,
+                None => Err(invalid(&format!("{WHAT}: index {index} is out of range"))),
             }
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
-/// Borrow the detections as a C array, for `ef_bytetrack_update`.
+/// Borrow the detections as a C array, for `ef_bytetrack_update`. An empty
+/// list returns a non-`NULL` pointer that must not be dereferenced.
+///
+/// @return the first element, or `NULL` with `errno` set: `EINVAL` for a
+///         `NULL` list, `EIO` on an internal error. Pair with
+///         [`ef_detect_box_list_len`].
 ///
 /// # Safety
 /// `l` must be `NULL` or valid.
 #[no_mangle]
 pub unsafe extern "C" fn ef_detect_box_list_data(l: *const EfDetectBoxList) -> *const EfDetectBox {
     unsafe {
-        if l.is_null() {
-            return std::ptr::null();
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            let boxes = &(*l).boxes;
-            if boxes.is_empty() {
-                std::ptr::null()
-            } else {
-                boxes.as_ptr()
-            }
-        }))
-        .unwrap_or(std::ptr::null())
+        shield_const_ptr(|| {
+            let Some(l) = l.as_ref() else {
+                return Err(invalid("ef_detect_box_list_data: null list"));
+            };
+            Ok(l.boxes.as_ptr())
+        })
     }
 }
 
@@ -679,28 +838,28 @@ pub unsafe extern "C" fn ef_detect_box_list_data(l: *const EfDetectBoxList) -> *
 #[no_mangle]
 pub unsafe extern "C" fn ef_detect_box_list_free(l: *mut EfDetectBoxList) {
     unsafe {
-        if l.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(l))));
+        shield_void(|| {
+            if !l.is_null() {
+                drop(Box::from_raw(l));
+            }
+        })
     }
 }
 
-/// Number of masks. Zero for a `NULL` list.
+/// Number of masks.
+///
+/// @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+///         `errno` to 0 before the call to tell an empty list from a failure.
 ///
 /// # Safety
 /// `l` must be `NULL` or valid.
 #[no_mangle]
 pub unsafe extern "C" fn ef_segmentation_list_len(l: *const EfSegmentationList) -> usize {
     unsafe {
-        if l.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            let masks = &(*l).masks;
-            masks.len()
-        }))
-        .unwrap_or(0)
+        shield_value(0, || match l.as_ref() {
+            Some(l) => Ok(l.masks.len()),
+            None => Err(invalid("ef_segmentation_list_len: null list")),
+        })
     }
 }
 
@@ -709,7 +868,8 @@ pub unsafe extern "C" fn ef_segmentation_list_len(l: *const EfSegmentationList) 
 /// The region is snapped to the proto grid and encloses the companion
 /// detection's box.
 ///
-/// @return 0 on success, `EINVAL` for a null argument or bad index.
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+///         bad index.
 ///
 /// # Safety
 /// All out-parameters must be writable.
@@ -723,33 +883,36 @@ pub unsafe extern "C" fn ef_segmentation_list_get_bbox(
     ymax: *mut f32,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_segmentation_list_get_bbox";
             if l.is_null() || xmin.is_null() || ymin.is_null() || xmax.is_null() || ymax.is_null() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
-            let masks = &(*l).masks;
-            match masks.get(index) {
+            let items = &(*l).masks;
+            match items.get(index) {
                 Some(s) => {
                     *xmin = s.xmin;
                     *ymin = s.ymin;
                     *xmax = s.xmax;
                     *ymax = s.ymax;
-                    0
+                    Ok(())
                 }
-                None => libc::EINVAL,
+                None => Err(invalid(&format!("{WHAT}: index {index} is out of range"))),
             }
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
 /// Borrow the masks as a C array.
 ///
 /// The views are materialised on the first call and cached; every returned
-/// pointer stays valid for the list's life.
+/// pointer stays valid for the list's life. An empty list returns a
+/// non-`NULL` pointer that must not be dereferenced.
 ///
-/// @return the first element, or `NULL` for a null or empty list. Pair with
-///         [`ef_segmentation_list_len`].
+/// @return the first element, or `NULL` with `errno` set: `EINVAL` for a
+///         `NULL` list; `EACCES` when a mask is not declared CPU-readable;
+///         `ENOMEM` when the views cannot be allocated; `EIO` on an internal
+///         error. Pair with [`ef_segmentation_list_len`].
 ///
 /// # Safety
 /// `l` must be `NULL` or valid, and must outlive any use of the result.
@@ -758,18 +921,21 @@ pub unsafe extern "C" fn ef_segmentation_list_data(
     l: *mut EfSegmentationList,
 ) -> *const EfSegmentation {
     unsafe {
-        if l.is_null() {
-            return std::ptr::null();
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            let list = &mut *l;
+        shield_const_ptr(|| {
+            const WHAT: &str = "ef_segmentation_list_data";
+            let Some(list) = l.as_mut() else {
+                return Err(invalid(&format!("{WHAT}: null list")));
+            };
             if list.views.is_none() {
-                let mut views = Vec::with_capacity(list.masks.len());
+                let mut views = edgefirst_tensor::alloc::try_vec_with_capacity(list.masks.len())
+                    .map_err(tf(WHAT))?;
+                let mut pins = edgefirst_tensor::alloc::try_vec_with_capacity(list.masks.len())
+                    .map_err(tf(WHAT))?;
                 for m in &list.masks {
-                    // Pin the mask for the list's life.
-                    let Ok(pin) = m.segmentation.pin_host(edgefirst_tensor::CpuAccess::Read) else {
-                        return std::ptr::null();
-                    };
+                    let pin = m
+                        .segmentation
+                        .pin_host(edgefirst_tensor::CpuAccess::Read)
+                        .map_err(|e| fail_tensor(WHAT, &e))?;
                     let shape = m.segmentation.shape();
                     let (h, w) = if shape.len() >= 2 {
                         (shape[0], shape[1])
@@ -785,25 +951,25 @@ pub unsafe extern "C" fn ef_segmentation_list_data(
                         width: w as u32,
                         height: h as u32,
                     });
-                    list.pins.push(pin);
+                    pins.push(pin);
                 }
+                list.pins = pins;
                 list.views = Some(views);
             }
-            match &list.views {
-                Some(v) if !v.is_empty() => v.as_ptr(),
-                _ => std::ptr::null(),
-            }
-        }))
-        .unwrap_or(std::ptr::null())
+            Ok(list.views.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()))
+        })
     }
 }
 
-/// Append a programmatic output spec. Returns the new index, or `-1`.
+/// Append a programmatic output spec.
 ///
 /// `type_`: an `EF_OUTPUT_TYPE_*` code.
 /// `decoder`: an `EF_DECODER_TYPE_*` code.
 /// `dims`, when not NULL, holds `ndim` `EF_DIM_NAME_*` codes.
-/// An unknown `type_`, `decoder` or `dims` code returns `-1`.
+///
+/// @return the new output's index, or -1 with `errno` set: `EINVAL` for a
+///         `NULL` handle or `shape`, a zero `ndim`, or an unknown `type_`,
+///         `decoder` or `dims` code; `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `shape` must point to `ndim` sizes; `dims` may be NULL.
@@ -817,31 +983,34 @@ pub unsafe extern "C" fn ef_decoder_params_add_output(
     ndim: usize,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_value(-1, || {
+            const WHAT: &str = "ef_decoder_params_add_output";
             if p.is_null() || shape.is_null() || ndim == 0 {
-                return -1;
+                return Err(invalid(&format!(
+                    "{WHAT}: null parameters or shape, or zero ndim"
+                )));
             }
             let Some(decoder_type) = configs::DecoderType::from_code(decoder) else {
-                return -1;
-            };
-            let shape_slice = std::slice::from_raw_parts(shape, ndim);
-            let shape_vec = shape_slice.to_vec();
-            let dshape: Vec<(configs::DimName, usize)> = if dims.is_null() {
-                Vec::new()
-            } else {
-                let named: Option<Vec<_>> = std::slice::from_raw_parts(dims, ndim)
-                    .iter()
-                    .zip(shape_slice.iter())
-                    .map(|(d, s)| configs::DimName::from_code(*d).map(|d| (d, *s)))
-                    .collect();
-                let Some(named) = named else {
-                    return -1;
-                };
-                named
+                return Err(invalid(&format!("{WHAT}: unknown decoder type {decoder}")));
             };
             let Some(output_type) = configs::OutputType::from_code(type_) else {
-                return -1;
+                return Err(invalid(&format!("{WHAT}: unknown output type {type_}")));
             };
+            let shape_slice = std::slice::from_raw_parts(shape, ndim);
+            let shape_vec = try_to_vec(shape_slice).map_err(tf(WHAT))?;
+            let mut dshape: Vec<(configs::DimName, usize)> = Vec::new();
+            if !dims.is_null() {
+                dshape = edgefirst_tensor::alloc::try_vec_with_capacity(ndim).map_err(tf(WHAT))?;
+                for (code, size) in std::slice::from_raw_parts(dims, ndim)
+                    .iter()
+                    .zip(shape_slice.iter())
+                {
+                    let Some(name) = configs::DimName::from_code(*code) else {
+                        return Err(invalid(&format!("{WHAT}: unknown dimension name {code}")));
+                    };
+                    dshape.push((name, *size));
+                }
+            }
             let output = match output_type {
                 configs::OutputType::Detection => ConfigOutput::Detection(configs::Detection {
                     decoder: decoder_type,
@@ -896,14 +1065,17 @@ pub unsafe extern "C" fn ef_decoder_params_add_output(
                     ..Default::default()
                 }),
             };
-            (*p).outputs.push(output);
-            ((*p).outputs.len() - 1) as c_int
-        }))
-        .unwrap_or(-1)
+            let outputs = &mut (*p).outputs;
+            try_push(outputs, output).map_err(tf(WHAT))?;
+            Ok((outputs.len() - 1) as c_int)
+        })
     }
 }
 
 /// Set quantization on output `index`.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+///         an `index` that names no output.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live handle from this library.
@@ -914,11 +1086,12 @@ pub unsafe extern "C" fn ef_decoder_params_output_set_quantization(
     scale: f32,
     zero_point: c_int,
 ) -> c_int {
+    const WHAT: &str = "ef_decoder_params_output_set_quantization";
     unsafe {
-        with_params(p, |params| {
+        with_params(WHAT, p, |params| {
             let idx = index as usize;
             if idx >= params.outputs.len() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: no output {index}")));
             }
             let quant = Some(configs::QuantTuple(scale, zero_point));
             match &mut params.outputs[idx] {
@@ -931,12 +1104,17 @@ pub unsafe extern "C" fn ef_decoder_params_output_set_quantization(
                 ConfigOutput::Mask(c) => c.quantization = quant,
                 ConfigOutput::Classes(c) => c.quantization = quant,
             }
-            0
+            Ok(())
         })
     }
 }
 
 /// Set anchors on a detection output. `anchors` is `num_anchors` pairs.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         handle or `anchors`, an `index` that names no output, or an output
+///         that is not a detection; `ENOMEM` when the anchors cannot be
+///         copied.
 ///
 /// # Safety
 /// `p` must be live; `anchors` must point to `num_anchors` pairs.
@@ -948,27 +1126,36 @@ pub unsafe extern "C" fn ef_decoder_params_output_set_anchors(
     num_anchors: usize,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_decoder_params_output_set_anchors";
             if p.is_null() || anchors.is_null() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
             let params = &mut *p;
             let idx = index as usize;
             if idx >= params.outputs.len() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: no output {index}")));
             }
-            let vec = std::slice::from_raw_parts(anchors, num_anchors).to_vec();
+            let vec =
+                try_to_vec(std::slice::from_raw_parts(anchors, num_anchors)).map_err(tf(WHAT))?;
             match &mut params.outputs[idx] {
                 ConfigOutput::Detection(c) => c.anchors = Some(vec),
-                _ => return libc::EINVAL,
+                _ => {
+                    return Err(invalid(&format!(
+                        "{WHAT}: output {index} is not a detection"
+                    )))
+                }
             }
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
+            Ok(())
+        })
     }
 }
 
 /// Mark a detection/boxes output as normalized (`1`) or pixel (`0`).
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle, an
+///         `index` that names no output, or an output that is neither a
+///         detection nor boxes.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live handle from this library.
@@ -978,25 +1165,32 @@ pub unsafe extern "C" fn ef_decoder_params_output_set_normalized(
     index: c_int,
     normalized: c_int,
 ) -> c_int {
+    const WHAT: &str = "ef_decoder_params_output_set_normalized";
     unsafe {
-        with_params(p, |params| {
+        with_params(WHAT, p, |params| {
             let idx = index as usize;
             if idx >= params.outputs.len() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: no output {index}")));
             }
             let norm = Some(normalized != 0);
             match &mut params.outputs[idx] {
                 ConfigOutput::Detection(c) => c.normalized = norm,
                 ConfigOutput::Boxes(c) => c.normalized = norm,
-                _ => return libc::EINVAL,
+                _ => {
+                    return Err(invalid(&format!(
+                        "{WHAT}: output {index} is neither a detection nor boxes"
+                    )))
+                }
             }
-            0
+            Ok(())
         })
     }
 }
 
-/// Decoder version, an `EF_DECODER_VERSION_*` code. Any other value is
-/// `EINVAL`.
+/// Decoder version, an `EF_DECODER_VERSION_*` code.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+///         any other value.
 ///
 /// # Safety
 /// `p` must be `NULL` or a live handle from this library.
@@ -1006,12 +1200,14 @@ pub unsafe extern "C" fn ef_decoder_params_set_decoder_version(
     version: u32,
 ) -> c_int {
     unsafe {
-        with_params(p, |params| {
+        with_params("ef_decoder_params_set_decoder_version", p, |params| {
             let Some(version) = configs::DecoderVersion::from_code(version) else {
-                return libc::EINVAL;
+                return Err(invalid(
+                    "ef_decoder_params_set_decoder_version: unknown decoder version",
+                ));
             };
             params.decoder_version = Some(version);
-            0
+            Ok(())
         })
     }
 }
@@ -1025,6 +1221,14 @@ pub struct EfProtoData {
 
 /// Decode detections and, for segmentation models, proto tensors.
 ///
+/// @return the proto data, or `NULL`. `NULL` with `errno` set on failure:
+///         `EINVAL` for a `NULL` argument or zero `count`; `EACCES` when an
+///         output is not declared CPU-readable; `ENOMEM` when an allocation
+///         fails; otherwise `EBADMSG`. `NULL` without an error when the
+///         model has no prototypes, in which case `*out_boxes` is still
+///         written: set `errno` to 0 before the call to tell the two apart.
+///         `*out_boxes` is written only on success.
+///
 /// # Safety
 /// `outputs` must point to `count` live handles.
 #[no_mangle]
@@ -1035,32 +1239,31 @@ pub unsafe extern "C" fn ef_decoder_decode_proto(
     out_boxes: *mut *mut EfDetectBoxList,
 ) -> *mut EfProtoData {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_ptr(|| {
+            const WHAT: &str = "ef_decoder_decode_proto";
             if d.is_null() || outputs.is_null() || out_boxes.is_null() || count == 0 {
-                return std::ptr::null_mut();
+                return Err(invalid(&format!("{WHAT}: null argument or zero count")));
             }
-            let Ok(borrowed) = borrow_outputs(outputs, count) else {
-                return std::ptr::null_mut();
-            };
-            let refs: Vec<&TensorDyn> = borrowed.iter().map(|t| &**t).collect();
+            let borrowed = borrow_outputs(outputs, count)?;
+            let refs = refs_of(&borrowed, WHAT)?;
             let mut boxes: Vec<DetectBox> = Vec::new();
-            let proto = match (*d).inner.decode_proto(&refs, &mut boxes) {
-                Ok(p) => p,
-                Err(_) => return std::ptr::null_mut(),
-            };
-            *out_boxes = Box::into_raw(Box::new(EfDetectBoxList {
-                boxes: boxes.iter().map(to_c_box).collect(),
-            }));
-            match proto {
-                Some(p) => Box::into_raw(Box::new(EfProtoData {
+            let proto = (*d)
+                .inner
+                .decode_proto(&refs, &mut boxes)
+                .map_err(|e| fail(WHAT, &e))?;
+            let list = Box::new(EfDetectBoxList {
+                boxes: c_boxes(&boxes, WHAT)?,
+            });
+            let proto = proto.map(|p| {
+                Box::new(EfProtoData {
                     protos: Some(p.protos),
                     mask_coefficients: Some(p.mask_coefficients),
                     layout: p.layout,
-                })),
-                None => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
+                })
+            });
+            *out_boxes = Box::into_raw(list);
+            Ok(proto.map_or(std::ptr::null_mut(), Box::into_raw))
+        })
     }
 }
 
@@ -1071,48 +1274,65 @@ pub unsafe extern "C" fn ef_decoder_decode_proto(
 #[no_mangle]
 pub unsafe extern "C" fn ef_proto_data_free(proto: *mut EfProtoData) {
     unsafe {
-        if proto.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(proto))));
+        shield_void(|| {
+            if !proto.is_null() {
+                drop(Box::from_raw(proto));
+            }
+        })
     }
 }
 
-/// Proto layout: 0 NHWC, 1 NCHW. `-1` for NULL.
+/// Proto layout: 0 NHWC, 1 NCHW.
+///
+/// @return the layout, or -1 with `errno` `EINVAL` for a `NULL` handle.
 ///
 /// # Safety
 /// `proto` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_proto_data_layout(proto: *const EfProtoData) -> i32 {
     unsafe {
-        if proto.is_null() {
-            return -1;
-        }
-        match (*proto).layout {
-            ProtoLayout::Nhwc => 0,
-            ProtoLayout::Nchw => 1,
-        }
+        shield_value(-1, || {
+            let Some(proto) = proto.as_ref() else {
+                return Err(invalid("ef_proto_data_layout: null proto data"));
+            };
+            Ok(match proto.layout {
+                ProtoLayout::Nhwc => 0,
+                ProtoLayout::Nchw => 1,
+            })
+        })
     }
 }
 
-/// Take ownership of the proto tensor. NULL if already taken.
+/// Take ownership of the proto tensor.
+///
+/// @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle; `ENOENT` when it was already taken.
 ///
 /// # Safety
 /// `proto` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_proto_data_take_protos(proto: *mut EfProtoData) -> *mut EfTensor {
     unsafe {
-        if proto.is_null() {
-            return std::ptr::null_mut();
-        }
-        match (*proto).protos.take() {
-            Some(t) => t.into_raw(),
-            None => std::ptr::null_mut(),
-        }
+        shield_ptr(|| {
+            const WHAT: &str = "ef_proto_data_take_protos";
+            let Some(proto) = proto.as_mut() else {
+                return Err(invalid(&format!("{WHAT}: null proto data")));
+            };
+            match proto.protos.take() {
+                Some(t) => Ok(t.into_raw()),
+                None => Err(fail_with(
+                    libc::ENOENT,
+                    &format!("{WHAT}: the tensor was already taken"),
+                )),
+            }
+        })
     }
 }
 
-/// Take ownership of the mask-coefficient tensor. NULL if already taken.
+/// Take ownership of the mask-coefficient tensor.
+///
+/// @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle; `ENOENT` when it was already taken.
 ///
 /// # Safety
 /// `proto` must be `NULL` or a live handle from this library.
@@ -1121,17 +1341,24 @@ pub unsafe extern "C" fn ef_proto_data_take_mask_coefficients(
     proto: *mut EfProtoData,
 ) -> *mut EfTensor {
     unsafe {
-        if proto.is_null() {
-            return std::ptr::null_mut();
-        }
-        match (*proto).mask_coefficients.take() {
-            Some(t) => t.into_raw(),
-            None => std::ptr::null_mut(),
-        }
+        shield_ptr(|| {
+            const WHAT: &str = "ef_proto_data_take_mask_coefficients";
+            let Some(proto) = proto.as_mut() else {
+                return Err(invalid(&format!("{WHAT}: null proto data")));
+            };
+            match proto.mask_coefficients.take() {
+                Some(t) => Ok(t.into_raw()),
+                None => Err(fail_with(
+                    libc::ENOENT,
+                    &format!("{WHAT}: the tensor was already taken"),
+                )),
+            }
+        })
     }
 }
 
-/// Borrow `count` caller-owned output handles; `EINVAL` if any is `NULL`.
+/// Borrow `count` caller-owned output handles; `EINVAL` if any is `NULL`,
+/// `ENOMEM` when the borrow list cannot be allocated.
 ///
 /// # Safety
 /// `outputs` must point to `count` handles, each `NULL` or live for `'a`.
@@ -1142,21 +1369,24 @@ pub(crate) unsafe fn borrow_outputs<'a>(
     // SAFETY: `outputs` points to `count` handles.
     let handles = unsafe { std::slice::from_raw_parts(outputs, count) };
     if handles.iter().any(|h| h.is_null()) {
-        return Err(libc::EINVAL);
+        return Err(invalid("an output tensor handle is NULL"));
     }
-    Ok(handles
-        .iter()
-        // SAFETY: each handle is non-NULL and live.
-        .map(|&h| unsafe { TensorDyn::borrow_raw(h as *mut EfTensor) })
-        .collect())
+    try_collect(
+        handles
+            .iter()
+            // SAFETY: each handle is non-NULL and live.
+            .map(|&h| unsafe { TensorDyn::borrow_raw(h as *mut EfTensor) }),
+    )
+    .map_err(tf("borrow output tensors"))
 }
 
 /// Dequantize an integer tensor into a pre-allocated f32 tensor.
 ///
-/// @return 0 on success, `EINVAL` for a `NULL` argument, a non-f32 `output`,
-///         an unsupported `input` dtype or mismatched element counts,
-///         `EACCES` when `input` is not declared CPU-readable or `output`
-///         not CPU-writable, otherwise `EIO`.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         argument, a non-f32 `output`, an unsupported `input` dtype or
+///         mismatched element counts; `EACCES` when `input` is not declared
+///         CPU-readable or `output` not CPU-writable; `ENOMEM` when an
+///         allocation fails; otherwise `EIO`.
 ///
 /// # Safety
 /// `input` and `output` must be live handles.
@@ -1168,50 +1398,60 @@ pub unsafe extern "C" fn ef_dequantize(
     output: *mut EfTensor,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
             if input.is_null() || output.is_null() {
-                return libc::EINVAL;
+                return Err(invalid("ef_dequantize: null tensor"));
             }
             let quant = Quantization::new(scale, zero_point);
             TensorDyn::with_raw(input as *mut EfTensor, |inp| {
                 TensorDyn::with_raw(output, |out| dequantize_dyn(inp, quant, out))
             })
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
 /// `EACCES` for a tensor whose declared CPU access does not cover the pin,
-/// else `EIO`.
+/// `ENOMEM` for an allocation failure, else `EIO`.
 pub(crate) fn pin_errno(e: &edgefirst_tensor::Error) -> c_int {
     if e.cpu_access_denied().is_some() {
         return libc::EACCES;
     }
+    if matches!(e, edgefirst_tensor::Error::AllocationFailed { .. }) {
+        return libc::ENOMEM;
+    }
     libc::EIO
 }
 
-/// `EACCES` for a decode a tensor's declared CPU access refused, else
-/// `EBADMSG`.
+/// `EACCES` for a decode a tensor's declared CPU access refused, `ENOMEM`
+/// for an allocation failure, else `EBADMSG`.
 pub(crate) fn decode_errno(e: &edgefirst_decoder::DecoderError) -> c_int {
+    use edgefirst_decoder::DecoderError;
     if e.cpu_access_denied().is_some() {
         return libc::EACCES;
     }
-    libc::EBADMSG
+    match e {
+        DecoderError::AllocationFailed { .. }
+        | DecoderError::Tensor(edgefirst_tensor::Error::AllocationFailed { .. }) => libc::ENOMEM,
+        _ => libc::EBADMSG,
+    }
 }
 
-fn dequantize_dyn(input: &TensorDyn, quant: Quantization, output: &mut TensorDyn) -> c_int {
+fn dequantize_dyn(
+    input: &TensorDyn,
+    quant: Quantization,
+    output: &mut TensorDyn,
+) -> Result<(), c_int> {
     use edgefirst_tensor::{CpuAccess, DType};
+    const WHAT: &str = "ef_dequantize";
     if output.dtype() != DType::F32 {
-        return libc::EINVAL;
+        return Err(invalid(&format!("{WHAT}: the output is not f32")));
     }
-    let in_pin = match input.pin_host(CpuAccess::Read) {
-        Ok(p) => p,
-        Err(e) => return pin_errno(&e),
-    };
-    let out_pin = match output.pin_host(CpuAccess::Write) {
-        Ok(p) => p,
-        Err(e) => return pin_errno(&e),
-    };
+    let in_pin = input
+        .pin_host(CpuAccess::Read)
+        .map_err(|e| fail_tensor(WHAT, &e))?;
+    let out_pin = output
+        .pin_host(CpuAccess::Write)
+        .map_err(|e| fail_tensor(WHAT, &e))?;
     let in_bytes = unsafe { in_pin.as_slice() };
     let n = output.shape().iter().product::<usize>();
     let out = unsafe { std::slice::from_raw_parts_mut(out_pin.as_mut_ptr() as *mut f32, n) };
@@ -1220,10 +1460,12 @@ fn dequantize_dyn(input: &TensorDyn, quant: Quantization, output: &mut TensorDyn
         DType::I8 => in_bytes.len(),
         DType::U16 | DType::I16 => in_bytes.len() / 2,
         DType::U32 | DType::I32 => in_bytes.len() / 4,
-        _ => return libc::EINVAL,
+        _ => return Err(invalid(&format!("{WHAT}: unsupported input dtype"))),
     };
     if in_n != n {
-        return libc::EINVAL;
+        return Err(invalid(&format!(
+            "{WHAT}: the input has {in_n} elements and the output {n}"
+        )));
     }
     match input.dtype() {
         DType::U8 => dequantize_cpu_chunked(in_bytes, quant, out),
@@ -1247,12 +1489,17 @@ fn dequantize_dyn(input: &TensorDyn, quant: Quantization, output: &mut TensorDyn
             let s = unsafe { std::slice::from_raw_parts(in_bytes.as_ptr() as *const i32, n) };
             dequantize_cpu_chunked(s, quant, out);
         }
-        _ => return libc::EINVAL,
+        _ => return Err(invalid(&format!("{WHAT}: unsupported input dtype"))),
     }
-    0
+    Ok(())
 }
 
 /// Convert segmentation `index` to a new `[H, W]` u8 tensor.
+///
+/// @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         list or an out-of-range `index`; `EBADMSG` for a malformed mask;
+///         `EACCES` when the mask is not declared CPU-readable; `ENOMEM` when
+///         an allocation fails; otherwise `EIO`.
 ///
 /// # Safety
 /// `list` must be a live handle from this library.
@@ -1262,56 +1509,66 @@ pub unsafe extern "C" fn ef_segmentation_to_mask(
     index: usize,
 ) -> *mut EfTensor {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            let masks = &(*list).masks;
-            if index >= masks.len() {
-                return std::ptr::null_mut();
-            }
-            let seg = &masks[index];
-            let pin = match seg.segmentation.pin_host(edgefirst_tensor::CpuAccess::Read) {
-                Ok(p) => p,
-                Err(_) => return std::ptr::null_mut(),
+        shield_ptr(|| {
+            const WHAT: &str = "ef_segmentation_to_mask";
+            let Some(list) = list.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null list")));
             };
+            let Some(seg) = list.masks.get(index) else {
+                return Err(invalid(&format!("{WHAT}: index {index} is out of range")));
+            };
+            let pin = seg
+                .segmentation
+                .pin_host(edgefirst_tensor::CpuAccess::Read)
+                .map_err(|e| fail_tensor(WHAT, &e))?;
             let shape = seg.segmentation.shape();
             if shape.len() < 2 {
-                return std::ptr::null_mut();
+                return Err(fail_with(
+                    libc::EBADMSG,
+                    &format!("{WHAT}: mask is not 2-D"),
+                ));
             }
             let h = shape[0];
             let w = shape[1];
             let c = if shape.len() >= 3 { shape[2] } else { 1 };
             if c == 0 {
-                return std::ptr::null_mut();
+                return Err(fail_with(
+                    libc::EBADMSG,
+                    &format!("{WHAT}: mask has no channels"),
+                ));
             }
-            let bytes = pin.as_slice();
-            let mask = match mask_from_bytes(bytes, h, w, c) {
-                Some(m) => m,
-                None => return std::ptr::null_mut(),
-            };
-            let out = match TensorDyn::new(
+            let mask = mask_from_bytes(pin.as_slice(), h, w, c)?;
+            let out = TensorDyn::new(
                 &[h, w],
                 edgefirst_tensor::DType::U8,
                 Some(edgefirst_tensor::TensorMemory::Mem),
                 None,
-            ) {
-                Ok(t) => t,
-                Err(_) => return std::ptr::null_mut(),
-            };
-            if let Ok(out_pin) = out.pin_host(edgefirst_tensor::CpuAccess::Write) {
-                let dst = std::slice::from_raw_parts_mut(out_pin.as_mut_ptr(), mask.len());
-                dst.copy_from_slice(&mask);
-            }
-            out.into_raw()
-        }))
-        .unwrap_or(std::ptr::null_mut())
+            )
+            .map_err(|e| fail_tensor(WHAT, &e))?;
+            let out_pin = out
+                .pin_host(edgefirst_tensor::CpuAccess::Write)
+                .map_err(|e| fail_tensor(WHAT, &e))?;
+            let dst = std::slice::from_raw_parts_mut(out_pin.as_mut_ptr(), mask.len());
+            dst.copy_from_slice(&mask);
+            drop(out_pin);
+            Ok(out.into_raw())
+        })
     }
 }
 
-fn mask_from_bytes(bytes: &[u8], h: usize, w: usize, c: usize) -> Option<Vec<u8>> {
-    let need = h.checked_mul(w)?.checked_mul(c)?;
+fn mask_from_bytes(bytes: &[u8], h: usize, w: usize, c: usize) -> Result<Vec<u8>, c_int> {
+    const WHAT: &str = "ef_segmentation_to_mask";
+    let need = h
+        .checked_mul(w)
+        .and_then(|n| n.checked_mul(c))
+        .ok_or_else(|| fail_with(libc::EBADMSG, &format!("{WHAT}: mask size overflows")))?;
     if bytes.len() < need {
-        return None;
+        return Err(fail_with(
+            libc::EBADMSG,
+            &format!("{WHAT}: mask data is shorter than its shape"),
+        ));
     }
-    let mut out = vec![0u8; h * w];
+    let mut out = try_vec_filled(h * w, 0u8).map_err(tf(WHAT))?;
     if c == 1 {
         for (slot, &b) in out.iter_mut().zip(bytes.iter()) {
             *slot = u8::from(b >= 128);
@@ -1331,7 +1588,7 @@ fn mask_from_bytes(bytes: &[u8], h: usize, w: usize, c: usize) -> Option<Vec<u8>
             *slot = best as u8;
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Decoder-local ByteTrack over `DetectBox`.
@@ -1357,14 +1614,16 @@ pub struct EfDecoderTrackList {
     tracks: Vec<EfDecoderTrack>,
 }
 
+/// Create a decoder-local tracker.
+///
+/// @return the tracker, or `NULL` with `errno` set.
 #[no_mangle]
 pub extern "C" fn ef_decoder_tracker_new() -> *mut EfDecoderTracker {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfDecoderTracker {
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfDecoderTracker {
             inner: edgefirst_tracker::ByteTrack::default(),
-        }))
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a decoder-local tracker. NULL is a no-op.
@@ -1374,28 +1633,35 @@ pub extern "C" fn ef_decoder_tracker_new() -> *mut EfDecoderTracker {
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_tracker_free(t: *mut EfDecoderTracker) {
     unsafe {
-        if t.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(t))));
+        shield_void(|| {
+            if !t.is_null() {
+                drop(Box::from_raw(t));
+            }
+        })
     }
 }
 
-/// Number of tracks. Zero for NULL.
+/// Number of tracks.
+///
+/// @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+///         `errno` to 0 before the call to tell an empty list from a failure.
 ///
 /// # Safety
 /// `l` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_track_list_len(l: *const EfDecoderTrackList) -> usize {
     unsafe {
-        if l.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| (*l).tracks.len())).unwrap_or(0)
+        shield_value(0, || match l.as_ref() {
+            Some(l) => Ok(l.tracks.len()),
+            None => Err(invalid("ef_decoder_track_list_len: null list")),
+        })
     }
 }
 
-/// Copy track `index` into `out`. Returns 0 on success.
+/// Copy track `index` into `out`.
+///
+/// @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+///         out-of-range index.
 ///
 /// # Safety
 /// `l` and `out` must be live or NULL as documented.
@@ -1406,20 +1672,20 @@ pub unsafe extern "C" fn ef_decoder_track_list_get(
     out: *mut EfDecoderTrack,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_decoder_track_list_get";
             if l.is_null() || out.is_null() {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
-            let tracks = &(*l).tracks;
-            match tracks.get(index) {
+            let items = &(*l).tracks;
+            match items.get(index) {
                 Some(t) => {
                     *out = *t;
-                    0
+                    Ok(())
                 }
-                None => libc::EINVAL,
+                None => Err(invalid(&format!("{WHAT}: index {index} is out of range"))),
             }
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
@@ -1430,16 +1696,28 @@ pub unsafe extern "C" fn ef_decoder_track_list_get(
 #[no_mangle]
 pub unsafe extern "C" fn ef_decoder_track_list_free(l: *mut EfDecoderTrackList) {
     unsafe {
-        if l.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(l))));
+        shield_void(|| {
+            if !l.is_null() {
+                drop(Box::from_raw(l));
+            }
+        })
     }
 }
 
 /// Decode and update a decoder-owned tracker.
 ///
-/// @return the codes [`ef_decoder_decode`] returns.
+/// `out_masks` and `out_tracks` may be `NULL` when not wanted.
+///
+/// @return 0 on success, or -1 with `errno` set, as [`ef_decoder_decode`]
+///         does: `EINVAL` for a `NULL` argument or zero `count`; `EACCES`
+///         when an output is not declared CPU-readable; `ENOMEM` when an
+///         allocation fails; otherwise `EBADMSG`. The out-parameters are
+///         written only on success.
+///
+/// The tracker may have consumed the frame when the call fails: an error
+/// raised after the tracker update, including `ENOMEM` while the results are
+/// copied out, leaves the tracker advanced by this frame. Resubmitting that
+/// frame to the same tracker advances it a second time.
 ///
 /// # Safety
 /// `outputs` must point to `count` live handles.
@@ -1455,32 +1733,41 @@ pub unsafe extern "C" fn ef_decoder_decode_tracked(
     out_tracks: *mut *mut EfDecoderTrackList,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            const WHAT: &str = "ef_decoder_decode_tracked";
             if d.is_null()
                 || tracker.is_null()
                 || outputs.is_null()
                 || out_boxes.is_null()
                 || count == 0
             {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null argument or zero count")));
             }
-            let Ok(borrowed) = borrow_outputs(outputs, count) else {
-                return libc::EINVAL;
-            };
-            let refs: Vec<&TensorDyn> = borrowed.iter().map(|t| &**t).collect();
+            let borrowed = borrow_outputs(outputs, count)?;
+            let refs = refs_of(&borrowed, WHAT)?;
             let mut boxes: Vec<DetectBox> = Vec::new();
             let mut masks: Vec<Segmentation> = Vec::new();
             let mut tracks: Vec<edgefirst_tracker::TrackInfo> = Vec::new();
-            if let Err(e) = (*d).inner.decode_tracked(
-                &mut (*tracker).inner,
-                timestamp,
-                &refs,
-                &mut boxes,
-                &mut masks,
-                &mut tracks,
-            ) {
-                return decode_errno(&e);
-            }
+            (*d).inner
+                .decode_tracked(
+                    &mut (*tracker).inner,
+                    timestamp,
+                    &refs,
+                    &mut boxes,
+                    &mut masks,
+                    &mut tracks,
+                )
+                .map_err(|e| fail(WHAT, &e))?;
+            let box_list = Box::new(EfDetectBoxList {
+                boxes: c_boxes(&boxes, WHAT)?,
+            });
+            let track_list = if out_tracks.is_null() {
+                None
+            } else {
+                Some(Box::new(EfDecoderTrackList {
+                    tracks: try_collect(tracks.iter().map(to_c_track)).map_err(tf(WHAT))?,
+                }))
+            };
             if !out_masks.is_null() {
                 *out_masks = Box::into_raw(Box::new(EfSegmentationList {
                     masks,
@@ -1488,17 +1775,12 @@ pub unsafe extern "C" fn ef_decoder_decode_tracked(
                     pins: Vec::new(),
                 }));
             }
-            if !out_tracks.is_null() {
-                *out_tracks = Box::into_raw(Box::new(EfDecoderTrackList {
-                    tracks: tracks.iter().map(to_c_track).collect(),
-                }));
+            if let Some(t) = track_list {
+                *out_tracks = Box::into_raw(t);
             }
-            *out_boxes = Box::into_raw(Box::new(EfDetectBoxList {
-                boxes: boxes.iter().map(to_c_box).collect(),
-            }));
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
+            *out_boxes = Box::into_raw(box_list);
+            Ok(())
+        })
     }
 }
 
@@ -1523,16 +1805,18 @@ fn to_c_track(t: &edgefirst_tracker::TrackInfo) -> EfDecoderTrack {
 #[no_mangle]
 pub unsafe extern "C" fn ef_segmentation_list_free(l: *mut EfSegmentationList) {
     unsafe {
-        if l.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(l))));
+        shield_void(|| {
+            if !l.is_null() {
+                drop(Box::from_raw(l));
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
 
     #[test]
     fn params_can_be_created_and_freed() {
@@ -1548,13 +1832,28 @@ mod tests {
     fn every_scalar_setter_rejects_a_null_handle() {
         unsafe {
             let n = std::ptr::null_mut();
-            assert_eq!(ef_decoder_params_set_score_threshold(n, 0.5), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_iou_threshold(n, 0.5), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_pre_nms_top_k(n, 10), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_max_det(n, 10), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_input_dims(n, 640, 640), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_nms(n, 1), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_multi_label(n, 1), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_decoder_params_set_score_threshold(n, 0.5)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_iou_threshold(n, 0.5)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_pre_nms_top_k(n, 10)),
+                libc::EINVAL
+            );
+            assert_eq!(outcome(ef_decoder_params_set_max_det(n, 10)), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_decoder_params_set_input_dims(n, 640, 640)),
+                libc::EINVAL
+            );
+            assert_eq!(outcome(ef_decoder_params_set_nms(n, 1)), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_decoder_params_set_multi_label(n, 1)),
+                libc::EINVAL
+            );
         }
     }
 
@@ -1564,7 +1863,7 @@ mod tests {
             let p = ef_decoder_params_new();
             assert_eq!(ef_decoder_params_set_nms(p, 0), 0);
             assert_eq!(ef_decoder_params_set_nms(p, 3), 0);
-            assert_eq!(ef_decoder_params_set_nms(p, 99), libc::EINVAL);
+            assert_eq!(outcome(ef_decoder_params_set_nms(p, 99)), libc::EINVAL);
             ef_decoder_params_free(p);
         }
     }
@@ -1575,10 +1874,16 @@ mod tests {
             let p = ef_decoder_params_new();
             assert_eq!(ef_decoder_params_set_multi_label(p, 1), 0);
             assert_eq!(ef_decoder_params_set_multi_label(p, 0), 0);
-            assert_eq!(ef_decoder_params_set_multi_label(p, 2), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_multi_label(p, -1), libc::EINVAL);
             assert_eq!(
-                ef_decoder_params_set_multi_label(std::ptr::null_mut(), 1),
+                outcome(ef_decoder_params_set_multi_label(p, 2)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_multi_label(p, -1)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_multi_label(std::ptr::null_mut(), 1)),
                 libc::EINVAL
             );
             ef_decoder_params_free(p);
@@ -1716,8 +2021,14 @@ mod tests {
     fn zero_input_dims_are_refused() {
         unsafe {
             let p = ef_decoder_params_new();
-            assert_eq!(ef_decoder_params_set_input_dims(p, 0, 640), libc::EINVAL);
-            assert_eq!(ef_decoder_params_set_input_dims(p, 640, 0), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_decoder_params_set_input_dims(p, 0, 640)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_input_dims(p, 640, 0)),
+                libc::EINVAL
+            );
             assert_eq!(ef_decoder_params_set_input_dims(p, 640, 640), 0);
             ef_decoder_params_free(p);
         }
@@ -1753,15 +2064,19 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_mask_list_borrows_null_rather_than_a_dangling_pointer() {
+    fn an_empty_mask_list_borrows_a_non_null_pointer() {
         unsafe {
             let mut l = EfSegmentationList {
                 masks: Vec::new(),
                 views: None,
                 pins: Vec::new(),
             };
-            assert!(ef_segmentation_list_data(&mut l).is_null());
+            set_errno(libc::EEXIST);
+            assert!(!ef_segmentation_list_data(&mut l).is_null());
+            assert_eq!(errno::errno().0, libc::EEXIST);
+            set_errno(0);
             assert!(ef_segmentation_list_data(std::ptr::null_mut()).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
         }
     }
 
@@ -1773,7 +2088,14 @@ mod tests {
             assert_eq!(ef_segmentation_list_len(std::ptr::null()), 0);
             let mut f = 0f32;
             assert_eq!(
-                ef_segmentation_list_get_bbox(std::ptr::null(), 0, &mut f, &mut f, &mut f, &mut f),
+                outcome(ef_segmentation_list_get_bbox(
+                    std::ptr::null(),
+                    0,
+                    &mut f,
+                    &mut f,
+                    &mut f,
+                    &mut f
+                )),
                 libc::EINVAL
             );
             ef_detect_box_list_free(std::ptr::null_mut());
@@ -1809,9 +2131,12 @@ mod tests {
         unsafe {
             let l = ef_detect_box_list_new();
             let mut got = EfDetectBox::default();
-            assert_eq!(ef_detect_box_list_get(l, 0, &mut got), libc::EINVAL);
             assert_eq!(
-                ef_detect_box_list_get(l, usize::MAX, &mut got),
+                outcome(ef_detect_box_list_get(l, 0, &mut got)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_detect_box_list_get(l, usize::MAX, &mut got)),
                 libc::EINVAL
             );
             ef_detect_box_list_free(l);
@@ -1824,18 +2149,21 @@ mod tests {
             let b = EfDetectBox::default();
             let mut out = EfDetectBox::default();
             assert_eq!(
-                ef_detect_box_list_push(std::ptr::null_mut(), &b),
+                outcome(ef_detect_box_list_push(std::ptr::null_mut(), &b)),
                 libc::EINVAL
             );
             assert_eq!(ef_detect_box_list_len(std::ptr::null()), 0);
             assert_eq!(
-                ef_detect_box_list_get(std::ptr::null(), 0, &mut out),
+                outcome(ef_detect_box_list_get(std::ptr::null(), 0, &mut out)),
                 libc::EINVAL
             );
             let l = ef_detect_box_list_new();
-            assert_eq!(ef_detect_box_list_push(l, std::ptr::null()), libc::EINVAL);
             assert_eq!(
-                ef_detect_box_list_get(l, 0, std::ptr::null_mut()),
+                outcome(ef_detect_box_list_push(l, std::ptr::null())),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_detect_box_list_get(l, 0, std::ptr::null_mut())),
                 libc::EINVAL
             );
             ef_detect_box_list_free(l);
@@ -1869,10 +2197,10 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_borrows_null_rather_than_a_dangling_pointer() {
+    fn an_empty_list_borrows_a_non_null_pointer() {
         unsafe {
             let l = ef_detect_box_list_new();
-            assert!(ef_detect_box_list_data(l).is_null());
+            assert!(!ef_detect_box_list_data(l).is_null());
             assert!(ef_detect_box_list_data(std::ptr::null()).is_null());
             ef_detect_box_list_free(l);
         }
@@ -1883,13 +2211,13 @@ mod tests {
         unsafe {
             let mut boxes: *mut EfDetectBoxList = std::ptr::null_mut();
             assert_eq!(
-                ef_decoder_decode(
+                outcome(ef_decoder_decode(
                     std::ptr::null(),
                     std::ptr::null(),
                     0,
                     &mut boxes,
                     std::ptr::null_mut()
-                ),
+                )),
                 libc::EINVAL
             );
         }
@@ -1957,7 +2285,13 @@ mod tests {
             let outputs = [t as *const EfTensor];
             let mut boxes: *mut EfDetectBoxList = std::ptr::null_mut();
             assert_eq!(
-                ef_decoder_decode(d, outputs.as_ptr(), 1, &mut boxes, std::ptr::null_mut()),
+                outcome(ef_decoder_decode(
+                    d,
+                    outputs.as_ptr(),
+                    1,
+                    &mut boxes,
+                    std::ptr::null_mut()
+                )),
                 libc::EACCES
             );
             assert!(boxes.is_null());
@@ -1972,6 +2306,629 @@ mod tests {
             ef_decoder_string_free(std::ptr::null_mut());
             let s = std::ffi::CString::new("model").unwrap().into_raw();
             ef_decoder_string_free(s);
+        }
+    }
+
+    use crate::last_error::{last_message, set_errno};
+
+    fn detection_decoder() -> *mut EfDecoder {
+        let cfg = serde_json::json!({
+            "outputs": [{
+                "decoder": "ultralytics",
+                "type": "detection",
+                "shape": [1, 84, 64],
+                "dshape": [["batch", 1], ["num_features", 84], ["num_boxes", 64]]
+            }]
+        });
+        let j = std::ffi::CString::new(cfg.to_string()).unwrap();
+        unsafe {
+            let p = ef_decoder_params_new();
+            assert_eq!(ef_decoder_params_set_config_json(p, j.as_ptr(), 0), 0);
+            let d = ef_decoder_new(p);
+            ef_decoder_params_free(p);
+            assert!(!d.is_null());
+            d
+        }
+    }
+
+    #[test]
+    fn a_failing_call_reports_through_errno_and_the_last_error() {
+        unsafe {
+            assert_eq!(
+                ef_detect_box_list_push(std::ptr::null_mut(), std::ptr::null()),
+                -1
+            );
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert!(last_message().starts_with("ef_detect_box_list_push"));
+            assert_eq!(crate::last_error::ef_decoder_last_error_bytes(), 0);
+
+            assert!(ef_decoder_new(std::ptr::null()).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            let p = ef_decoder_params_new();
+            assert!(ef_decoder_new(p).is_null(), "no configuration source");
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            let missing = std::ffi::CString::new("/nonexistent/model.json").unwrap();
+            assert_eq!(ef_decoder_params_set_config_file(p, missing.as_ptr()), 0);
+            assert!(ef_decoder_new(p).is_null());
+            assert_eq!(errno::errno().0, libc::ENOENT);
+            ef_decoder_params_free(p);
+        }
+    }
+
+    #[test]
+    fn a_count_or_length_of_zero_is_told_from_a_failure_by_errno() {
+        unsafe {
+            let l = ef_detect_box_list_new();
+            set_errno(0);
+            assert_eq!(ef_detect_box_list_len(l), 0);
+            assert!(!ef_detect_box_list_data(l).is_null());
+            assert_eq!(errno::errno().0, 0, "an empty list is not a failure");
+            assert_eq!(ef_detect_box_list_len(std::ptr::null()), 0);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            set_errno(0);
+            assert!(ef_detect_box_list_data(std::ptr::null()).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            ef_detect_box_list_free(l);
+        }
+    }
+
+    #[test]
+    fn a_success_leaves_errno_alone() {
+        unsafe {
+            set_errno(libc::EEXIST);
+            let l = ef_detect_box_list_new();
+            assert!(!l.is_null());
+            assert_eq!(ef_detect_box_list_push(l, &EfDetectBox::default()), 0);
+            assert_eq!(ef_detect_box_list_len(l), 1);
+            assert_eq!(errno::errno().0, libc::EEXIST);
+            ef_detect_box_list_free(l);
+        }
+    }
+
+    #[test]
+    fn a_decode_without_prototypes_returns_null_without_an_error() {
+        use edgefirst_tensor::{DType, TensorMemory};
+        unsafe {
+            let d = detection_decoder();
+            let t = TensorDyn::new(&[1, 84, 64], DType::F32, Some(TensorMemory::Mem), None)
+                .unwrap()
+                .into_raw();
+            let outputs = [t as *const EfTensor];
+            let mut boxes: *mut EfDetectBoxList = std::ptr::null_mut();
+            set_errno(0);
+            let proto = ef_decoder_decode_proto(d, outputs.as_ptr(), 1, &mut boxes);
+            assert!(proto.is_null());
+            assert_eq!(errno::errno().0, 0);
+            assert!(!boxes.is_null());
+            ef_detect_box_list_free(boxes);
+
+            assert!(ef_decoder_decode_proto(d, outputs.as_ptr(), 0, &mut boxes).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            drop(TensorDyn::from_raw(t));
+            ef_decoder_free(d);
+        }
+    }
+
+    #[test]
+    fn the_tracked_decode_reports_bad_arguments_and_updates_the_tracker() {
+        use edgefirst_tracker::Tracker;
+        unsafe {
+            let d = detection_decoder();
+            let tracker = ef_decoder_tracker_new();
+            assert!(!tracker.is_null());
+            // One box at column 0: centre (0.5, 0.5), size 0.2, class 0 at 0.9.
+            let mut values = vec![0f32; 84 * 64];
+            for (feature, v) in [(0, 0.5), (1, 0.5), (2, 0.2), (3, 0.2), (4, 0.9)] {
+                values[feature * 64] = v;
+            }
+            let t = TensorDyn::from(
+                edgefirst_tensor::Tensor::<f32>::from_slice(&values, &[1, 84, 64]).unwrap(),
+            )
+            .into_raw();
+            let outputs = [t as *const EfTensor];
+            let mut boxes: *mut EfDetectBoxList = std::ptr::null_mut();
+            let mut tracks: *mut EfDecoderTrackList = std::ptr::null_mut();
+            assert_eq!(
+                outcome(ef_decoder_decode_tracked(
+                    d,
+                    std::ptr::null_mut(),
+                    0,
+                    outputs.as_ptr(),
+                    1,
+                    &mut boxes,
+                    std::ptr::null_mut(),
+                    &mut tracks,
+                )),
+                libc::EINVAL
+            );
+            assert!(boxes.is_null() && tracks.is_null());
+            assert_eq!(
+                ef_decoder_decode_tracked(
+                    d,
+                    tracker,
+                    1,
+                    outputs.as_ptr(),
+                    1,
+                    &mut boxes,
+                    std::ptr::null_mut(),
+                    &mut tracks,
+                ),
+                0
+            );
+            assert!(!boxes.is_null() && !tracks.is_null());
+            assert_eq!(ef_detect_box_list_len(boxes), 1);
+            assert_eq!(ef_decoder_track_list_len(tracks), 1);
+            let active = (*tracker).inner.get_active_tracks().unwrap();
+            assert_eq!(active.len(), 1, "the tracker holds the frame's track");
+            assert_eq!(active[0].info.last_updated, 1);
+            ef_detect_box_list_free(boxes);
+            ef_decoder_track_list_free(tracks);
+            ef_decoder_tracker_free(tracker);
+            drop(TensorDyn::from_raw(t));
+            ef_decoder_free(d);
+        }
+    }
+
+    #[test]
+    fn allocation_failures_map_to_enomem_and_other_errors_keep_their_codes() {
+        let e = edgefirst_decoder::DecoderError::AllocationFailed { bytes: 123 };
+        assert_eq!(decode_errno(&e), libc::ENOMEM);
+        let e =
+            edgefirst_decoder::DecoderError::Tensor(edgefirst_tensor::Error::AllocationFailed {
+                bytes: 5,
+            });
+        assert_eq!(decode_errno(&e), libc::ENOMEM);
+        assert_eq!(
+            pin_errno(&edgefirst_tensor::Error::AllocationFailed { bytes: 5 }),
+            libc::ENOMEM
+        );
+        assert_eq!(
+            decode_errno(&edgefirst_decoder::DecoderError::InvalidConfig("x".into())),
+            libc::EBADMSG
+        );
+    }
+
+    #[test]
+    fn null_proto_handles_are_refused() {
+        unsafe {
+            assert!(ef_proto_data_take_protos(std::ptr::null_mut()).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert_eq!(ef_proto_data_layout(std::ptr::null()), -1);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+        }
+    }
+
+    #[test]
+    fn a_normalized_boxes_query_that_the_config_does_not_answer_is_enodata() {
+        unsafe {
+            assert_eq!(ef_decoder_normalized_boxes(std::ptr::null()), -1);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            let d = detection_decoder();
+            set_errno(0);
+            assert_eq!(ef_decoder_normalized_boxes(d), -1);
+            assert_eq!(errno::errno().0, libc::ENODATA);
+            ef_decoder_free(d);
+        }
+    }
+
+    #[test]
+    fn io_errors_map_to_their_errno_and_out_of_memory_to_enomem() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(io_errno(&Error::from(ErrorKind::OutOfMemory)), libc::ENOMEM);
+        assert_eq!(io_errno(&Error::from(ErrorKind::NotFound)), libc::ENOENT);
+        assert_eq!(io_errno(&Error::from(ErrorKind::InvalidData)), libc::EILSEQ);
+        assert_eq!(io_errno(&Error::from(ErrorKind::Other)), libc::EIO);
+    }
+
+    #[test]
+    fn a_read_that_runs_out_of_memory_records_the_file_size() {
+        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        let len = std::fs::metadata(path).unwrap().len() as usize;
+        let e = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        assert_eq!(fail_read("read", path, &e), libc::ENOMEM);
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            len
+        );
+        let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(fail_read("read", path, &e), libc::ENOENT);
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            0
+        );
+    }
+
+    /// A `[h, w, c]` u8 mask tensor holding `values`, with the CPU access
+    /// `access`.
+    fn mask_tensor(
+        shape: &[usize],
+        values: &[u8],
+        access: edgefirst_tensor::CpuAccess,
+    ) -> TensorDyn {
+        let mut t =
+            TensorDyn::from(edgefirst_tensor::Tensor::<u8>::from_slice(values, shape).unwrap());
+        t.restrict_cpu_access(access);
+        t
+    }
+
+    fn segmentation(t: TensorDyn) -> Segmentation {
+        Segmentation {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 1.0,
+            ymax: 1.0,
+            segmentation: t,
+        }
+    }
+
+    fn mask_list(masks: Vec<Segmentation>) -> EfSegmentationList {
+        EfSegmentationList {
+            masks,
+            views: None,
+            pins: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn segmentation_to_mask_follows_its_contract() {
+        use edgefirst_tensor::CpuAccess;
+        unsafe {
+            let values = [0u8, 200, 127, 128];
+            let list = mask_list(vec![
+                segmentation(mask_tensor(&[2, 2, 1], &values, CpuAccess::ReadWrite)),
+                segmentation(mask_tensor(&[4], &values, CpuAccess::ReadWrite)),
+                segmentation(mask_tensor(&[2, 2, 0], &[], CpuAccess::ReadWrite)),
+                segmentation(mask_tensor(&[2, 2, 1], &values, CpuAccess::Write)),
+            ]);
+            let t = ef_segmentation_to_mask(&list, 0);
+            assert!(!t.is_null());
+            let mask = TensorDyn::from_raw(t);
+            assert_eq!(mask.shape(), &[2, 2]);
+            let pin = mask.pin_host(CpuAccess::Read).unwrap();
+            assert_eq!(pin.as_slice(), &[0, 1, 0, 1]);
+            drop(pin);
+            drop(mask);
+
+            for (l, index, code) in [
+                (std::ptr::null(), 0, libc::EINVAL),
+                (&raw const list, 4, libc::EINVAL),
+                (&raw const list, 1, libc::EBADMSG),
+                (&raw const list, 2, libc::EBADMSG),
+                (&raw const list, 3, libc::EACCES),
+            ] {
+                set_errno(0);
+                assert!(ef_segmentation_to_mask(l, index).is_null());
+                assert_eq!(errno::errno().0, code, "index {index}");
+            }
+
+            let big = vec![200u8; 256 * 256];
+            let list = mask_list(vec![segmentation(mask_tensor(
+                &[256, 256, 1],
+                &big,
+                CpuAccess::ReadWrite,
+            ))]);
+            let refused = {
+                let _armed = crate::test_alloc::fail_from(64 * 1024);
+                set_errno(0);
+                ef_segmentation_to_mask(&list, 0)
+            };
+            assert!(refused.is_null());
+            assert_eq!(errno::errno().0, libc::ENOMEM);
+            assert_eq!(crate::last_error::ef_decoder_last_error_bytes(), 256 * 256);
+        }
+    }
+
+    #[test]
+    fn segmentation_list_data_refuses_an_unreadable_mask_and_a_refused_view() {
+        use edgefirst_tensor::CpuAccess;
+        unsafe {
+            let mut l = mask_list(vec![segmentation(mask_tensor(
+                &[1, 1, 1],
+                &[1],
+                CpuAccess::Write,
+            ))]);
+            set_errno(0);
+            assert!(ef_segmentation_list_data(&mut l).is_null());
+            assert_eq!(errno::errno().0, libc::EACCES);
+
+            let n = 2048;
+            let masks = (0..n)
+                .map(|_| segmentation(mask_tensor(&[1, 1, 1], &[1], CpuAccess::ReadWrite)))
+                .collect();
+            let mut l = mask_list(masks);
+            let refused = {
+                let _armed = crate::test_alloc::fail_from(64 * 1024);
+                set_errno(0);
+                ef_segmentation_list_data(&mut l)
+            };
+            assert!(refused.is_null());
+            assert_eq!(errno::errno().0, libc::ENOMEM);
+            assert_eq!(
+                crate::last_error::ef_decoder_last_error_bytes(),
+                n * std::mem::size_of::<EfSegmentation>()
+            );
+            let views = ef_segmentation_list_data(&mut l);
+            assert!(!views.is_null(), "a refused call can be made again");
+            assert_eq!((*views.add(n - 1)).width, 1);
+        }
+    }
+
+    #[test]
+    fn dequantize_follows_its_contract() {
+        use edgefirst_tensor::{CpuAccess, DType, Tensor, TensorMemory};
+        unsafe {
+            let input = TensorDyn::from(Tensor::<u8>::from_slice(&[0, 10, 20, 30], &[4]).unwrap())
+                .into_raw();
+            let output = TensorDyn::new(&[4], DType::F32, Some(TensorMemory::Mem), None)
+                .unwrap()
+                .into_raw();
+            assert_eq!(ef_dequantize(input, 0.5, 10, output), 0);
+            let out = TensorDyn::from_raw(output);
+            let pin = out.pin_host(CpuAccess::Read).unwrap();
+            let f = std::slice::from_raw_parts(pin.as_slice().as_ptr() as *const f32, 4);
+            assert_eq!(f, &[-5.0, 0.0, 5.0, 10.0]);
+            drop(pin);
+            let output = out.into_raw();
+
+            let f32_in = TensorDyn::new(&[4], DType::F32, Some(TensorMemory::Mem), None)
+                .unwrap()
+                .into_raw();
+            let u8_out = TensorDyn::new(&[4], DType::U8, Some(TensorMemory::Mem), None)
+                .unwrap()
+                .into_raw();
+            let short_out = TensorDyn::new(&[3], DType::F32, Some(TensorMemory::Mem), None)
+                .unwrap()
+                .into_raw();
+            let mut locked_in =
+                TensorDyn::from(Tensor::<u8>::from_slice(&[0, 1, 2, 3], &[4]).unwrap());
+            locked_in.restrict_cpu_access(CpuAccess::Write);
+            let locked_in = locked_in.into_raw();
+            let mut locked_out =
+                TensorDyn::new(&[4], DType::F32, Some(TensorMemory::Mem), None).unwrap();
+            locked_out.restrict_cpu_access(CpuAccess::Read);
+            let locked_out = locked_out.into_raw();
+            for (i, o, code) in [
+                (std::ptr::null(), output, libc::EINVAL),
+                (input as *const EfTensor, std::ptr::null_mut(), libc::EINVAL),
+                (input, u8_out, libc::EINVAL),
+                (f32_in, output, libc::EINVAL),
+                (input, short_out, libc::EINVAL),
+                (locked_in, output, libc::EACCES),
+                (input, locked_out, libc::EACCES),
+            ] {
+                assert_eq!(outcome(ef_dequantize(i, 1.0, 0, o)), code);
+            }
+            for t in [
+                input, output, f32_in, u8_out, short_out, locked_in, locked_out,
+            ] {
+                drop(TensorDyn::from_raw(t));
+            }
+        }
+    }
+
+    #[test]
+    fn model_type_and_input_dims_follow_their_contracts() {
+        unsafe {
+            let d = detection_decoder();
+            let name = ef_decoder_model_type(d);
+            assert!(!name.is_null());
+            assert!(!CStr::from_ptr(name).to_bytes().is_empty());
+            ef_decoder_string_free(name);
+            set_errno(0);
+            assert!(ef_decoder_model_type(std::ptr::null()).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+
+            let (mut w, mut h) = (7usize, 9usize);
+            assert_eq!(
+                outcome(ef_decoder_input_dims(d, &mut w, &mut h)),
+                libc::ENODATA
+            );
+            assert_eq!(
+                (w, h),
+                (7, 9),
+                "the out-parameters are unwritten on failure"
+            );
+            assert_eq!(
+                outcome(ef_decoder_input_dims(std::ptr::null(), &mut w, &mut h)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_input_dims(d, std::ptr::null_mut(), &mut h)),
+                libc::EINVAL
+            );
+            assert_eq!((w, h), (7, 9));
+            ef_decoder_free(d);
+
+            let cfg = serde_json::json!({
+                "outputs": [{
+                    "decoder": "ultralytics",
+                    "type": "detection",
+                    "shape": [1, 84, 64],
+                    "dshape": [["batch", 1], ["num_features", 84], ["num_boxes", 64]]
+                }]
+            });
+            let j = std::ffi::CString::new(cfg.to_string()).unwrap();
+            let p = ef_decoder_params_new();
+            assert_eq!(ef_decoder_params_set_config_json(p, j.as_ptr(), 0), 0);
+            assert_eq!(ef_decoder_params_set_input_dims(p, 640, 480), 0);
+            let d = ef_decoder_new(p);
+            ef_decoder_params_free(p);
+            assert!(!d.is_null());
+            assert_eq!(ef_decoder_input_dims(d, &mut w, &mut h), 0);
+            assert_eq!((w, h), (640, 480));
+            ef_decoder_free(d);
+        }
+    }
+
+    #[test]
+    fn a_track_list_follows_its_contract() {
+        unsafe {
+            let track = EfDecoderTrack {
+                uuid: [7; 16],
+                xmin: 0.1,
+                ymin: 0.2,
+                xmax: 0.3,
+                ymax: 0.4,
+                count: 2,
+                created: 5,
+                last_updated: 6,
+            };
+            let l = EfDecoderTrackList {
+                tracks: vec![track],
+            };
+            set_errno(libc::EEXIST);
+            assert_eq!(ef_decoder_track_list_len(&l), 1);
+            assert_eq!(errno::errno().0, libc::EEXIST);
+            set_errno(0);
+            assert_eq!(ef_decoder_track_list_len(std::ptr::null()), 0);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+
+            let mut out: EfDecoderTrack = std::mem::zeroed();
+            assert_eq!(ef_decoder_track_list_get(&l, 0, &mut out), 0);
+            assert_eq!(out.uuid, [7; 16]);
+            assert_eq!((out.count, out.created, out.last_updated), (2, 5, 6));
+            let mut untouched: EfDecoderTrack = std::mem::zeroed();
+            for (list, index, o) in [
+                (std::ptr::null(), 0, &raw mut untouched),
+                (&raw const l, 1, &raw mut untouched),
+                (&raw const l, 0, std::ptr::null_mut()),
+            ] {
+                assert_eq!(
+                    outcome(ef_decoder_track_list_get(list, index, o)),
+                    libc::EINVAL
+                );
+            }
+            assert_eq!(
+                untouched.uuid, [0; 16],
+                "the out-parameter is unwritten on failure"
+            );
+        }
+    }
+
+    #[test]
+    fn the_output_setters_follow_their_contracts() {
+        unsafe {
+            let p = ef_decoder_params_new();
+            let shape = [1usize, 84, 64];
+            let dims = [0u32, 4, 5];
+            assert_eq!(
+                ef_decoder_params_add_output(p, 0, 0, shape.as_ptr(), dims.as_ptr(), 3),
+                0
+            );
+            assert_eq!(
+                ef_decoder_params_add_output(p, 3, 0, shape.as_ptr(), std::ptr::null(), 3),
+                1
+            );
+            let bad_dims = [0u32, 4, 99];
+            for (pp, ty, dec, sh, dm, n) in [
+                (
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    shape.as_ptr(),
+                    std::ptr::null(),
+                    3,
+                ),
+                (p, 0, 0, std::ptr::null(), std::ptr::null(), 3),
+                (p, 0, 0, shape.as_ptr(), std::ptr::null(), 0),
+                (p, 99, 0, shape.as_ptr(), std::ptr::null(), 3),
+                (p, 0, 99, shape.as_ptr(), std::ptr::null(), 3),
+                (p, 0, 0, shape.as_ptr(), bad_dims.as_ptr(), 3),
+            ] {
+                set_errno(0);
+                assert_eq!(ef_decoder_params_add_output(pp, ty, dec, sh, dm, n), -1);
+                assert_eq!(errno::errno().0, libc::EINVAL);
+            }
+            assert_eq!((*p).outputs.len(), 2, "a refused output is not added");
+
+            assert_eq!(ef_decoder_params_output_set_quantization(p, 0, 0.5, 3), 0);
+            for (pp, i) in [(std::ptr::null_mut(), 0), (p, 2), (p, -1)] {
+                assert_eq!(
+                    outcome(ef_decoder_params_output_set_quantization(pp, i, 0.5, 3)),
+                    libc::EINVAL
+                );
+            }
+
+            assert_eq!(ef_decoder_params_output_set_normalized(p, 0, 1), 0);
+            for (pp, i) in [(std::ptr::null_mut(), 0), (p, 1), (p, 2)] {
+                assert_eq!(
+                    outcome(ef_decoder_params_output_set_normalized(pp, i, 1)),
+                    libc::EINVAL
+                );
+            }
+
+            let anchors = [[1.0f32, 2.0]; 3];
+            assert_eq!(
+                ef_decoder_params_output_set_anchors(p, 0, anchors.as_ptr(), 3),
+                0
+            );
+            for (pp, i, a) in [
+                (std::ptr::null_mut(), 0, anchors.as_ptr()),
+                (p, 0, std::ptr::null()),
+                (p, 2, anchors.as_ptr()),
+                (p, 1, anchors.as_ptr()),
+            ] {
+                assert_eq!(
+                    outcome(ef_decoder_params_output_set_anchors(pp, i, a, 3)),
+                    libc::EINVAL
+                );
+            }
+            let many = vec![[0f32; 2]; 8192];
+            let refused = {
+                let _armed = crate::test_alloc::fail_from(64 * 1024);
+                ef_decoder_params_output_set_anchors(p, 0, many.as_ptr(), many.len())
+            };
+            assert_eq!(outcome(refused), libc::ENOMEM);
+            assert_eq!(crate::last_error::ef_decoder_last_error_bytes(), 8192 * 8);
+            match &(&(*p).outputs)[0] {
+                ConfigOutput::Detection(c) => {
+                    assert_eq!(c.anchors.as_ref().map(Vec::len), Some(3), "kept on failure")
+                }
+                _ => panic!("output 0 is a detection"),
+            }
+
+            assert_eq!(ef_decoder_params_set_decoder_version(p, 1), 0);
+            assert_eq!(
+                outcome(ef_decoder_params_set_decoder_version(p, 99)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_decoder_params_set_decoder_version(
+                    std::ptr::null_mut(),
+                    1
+                )),
+                libc::EINVAL
+            );
+            ef_decoder_params_free(p);
+        }
+    }
+
+    #[test]
+    fn a_proto_tensor_can_be_taken_once() {
+        use edgefirst_tensor::{DType, TensorMemory};
+        unsafe {
+            let tensor =
+                || TensorDyn::new(&[2], DType::F32, Some(TensorMemory::Mem), None).unwrap();
+            let mut proto = EfProtoData {
+                protos: Some(tensor()),
+                mask_coefficients: Some(tensor()),
+                layout: ProtoLayout::Nhwc,
+            };
+            let take: [unsafe extern "C" fn(*mut EfProtoData) -> *mut EfTensor; 2] = [
+                ef_proto_data_take_protos,
+                ef_proto_data_take_mask_coefficients,
+            ];
+            for f in take {
+                let t = f(&mut proto);
+                assert!(!t.is_null());
+                drop(TensorDyn::from_raw(t));
+                set_errno(0);
+                assert!(f(&mut proto).is_null());
+                assert_eq!(errno::errno().0, libc::ENOENT);
+                set_errno(0);
+                assert!(f(std::ptr::null_mut()).is_null());
+                assert_eq!(errno::errno().0, libc::EINVAL);
+            }
         }
     }
 }

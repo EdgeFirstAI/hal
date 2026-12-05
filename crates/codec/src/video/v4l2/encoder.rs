@@ -18,6 +18,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_to_vec, try_vec_with_capacity};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Tensor, TensorDyn, TensorMemory};
 use edgefirst_v4l2::controls::{self, ControlInfo, ControlType, ControlValue};
 use edgefirst_v4l2::device::Fraction;
@@ -75,6 +76,7 @@ enum Layout {
 }
 
 /// The V4L2 formats that can carry `format`, in order of preference.
+#[allow(clippy::disallowed_macros, reason = "at most two formats")]
 fn input_candidates(format: PixelFormat) -> Vec<(u32, Layout)> {
     match format {
         PixelFormat::Nv12 => vec![
@@ -118,6 +120,7 @@ struct SourcePlane {
 /// `base` is the offset of the source image in its luma buffer and
 /// `chroma_base` that of the chroma plane in its buffer; `strides` are the
 /// luma and chroma row strides; `crop` is the picture's origin in pixels.
+#[allow(clippy::disallowed_macros, reason = "at most two planes")]
 fn source_planes(
     layout: Layout,
     format: PixelFormat,
@@ -160,6 +163,7 @@ struct OutputFormat {
 impl OutputFormat {
     /// Byte offset and size of each V4L2 plane in one buffer that holds a
     /// whole picture in this format, and the buffer's size.
+    #[allow(clippy::disallowed_macros, reason = "at most two planes")]
     fn buffer_planes(&self, layout: Layout) -> (Vec<(usize, usize)>, usize) {
         let [luma_stride, chroma_stride] = self.strides;
         let size = |i: usize| self.sizes.get(i).copied().unwrap_or(0);
@@ -182,6 +186,7 @@ impl OutputFormat {
 
     /// Where each picture plane starts in a buffer laid out as
     /// [`buffer_planes`](Self::buffer_planes) describes, and its row pitch.
+    #[allow(clippy::disallowed_macros, reason = "at most two planes")]
     fn picture_planes(&self, layout: Layout) -> Vec<copy::Plane> {
         let (planes, _) = self.buffer_planes(layout);
         let luma = copy::Plane {
@@ -221,6 +226,7 @@ struct ImportPlane {
 /// strides `strides`, in buffers of `lengths` bytes. `chroma_buffer` is the
 /// buffer of the chroma plane; `same_buffer` says whether it is the luma's
 /// DMA-BUF. Returns why the device cannot read the source in place instead.
+#[allow(clippy::disallowed_macros, reason = "at most two planes")]
 fn import_planes(
     layout: Layout,
     multiplanar: bool,
@@ -361,7 +367,7 @@ impl V4l2Encoder {
         let mut found_encoder = false;
         let mut last_err = None;
         let mut busy = None;
-        for path in candidates(ENV_ENCODER) {
+        for path in candidates(ENV_ENCODER)? {
             let device = match M2mDevice::try_open(&path) {
                 Ok(Some(device)) => device,
                 Ok(None) => continue,
@@ -438,6 +444,8 @@ impl V4l2Encoder {
         let dev = &self.device.dev;
 
         // The controls are set before the CAPTURE format.
+        // ABORT: edgefirst-v4l2 `controls::query_all` collects the driver's
+        // controls and their menus, and aborts when that allocation fails.
         self.controls = controls::query_all(dev).map_err(device_error)?;
         if self.is_h264() {
             self.apply_controls()?;
@@ -724,6 +732,8 @@ impl V4l2Encoder {
         let mut m2m = M2m::new(dev, self.device.multiplanar()).map_err(device_error)?;
         let mut capture_maps = Vec::new();
         let started = (|| {
+            // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+            // the driver grants, and aborts when that allocation fails.
             let output_count = m2m
                 .output_mut()
                 .request(Memory::DmaBuf, output_want)
@@ -739,6 +749,8 @@ impl V4l2Encoder {
                 )));
             }
             for index in 0..capture_count {
+                // ABORT: edgefirst-v4l2 `Queue::map` collects a mapping per plane, and
+                // aborts when that allocation fails.
                 let mut maps = m2m.capture().map(index).map_err(device_error)?;
                 if maps.is_empty() {
                     return Err(CodecError::NoDevice(format!(
@@ -775,6 +787,7 @@ impl V4l2Encoder {
     }
 
     /// `bytesperline` and `sizeimage` of each plane of a format.
+    #[allow(clippy::disallowed_macros, reason = "one plane")]
     fn plane_formats(&self, fmt: &mut uapi::v4l2_format) -> (Vec<usize>, Vec<usize>) {
         // SAFETY: the buffer type selects the union member.
         unsafe {
@@ -1187,19 +1200,22 @@ impl V4l2Encoder {
                         done.index
                     );
                 }
-                Vec::new()
+                Ok(Vec::new())
             } else {
                 // SAFETY: the buffer is dequeued, so the device is not writing it,
                 // and `start..end` is inside the mapping.
-                unsafe { std::slice::from_raw_parts(map.as_ptr().add(start), end - start) }.to_vec()
+                try_to_vec(unsafe {
+                    std::slice::from_raw_parts(map.as_ptr().add(start), end - start)
+                })
             };
             stream
                 .m2m
                 .capture()
                 .enqueue(done.index, &[Plane::mmap()], None)
                 .map_err(device_error)?;
+            let bytes = bytes?;
             if !bytes.is_empty() {
-                self.accept(bytes, done.flags.is_keyframe(), done.timestamp);
+                self.accept(bytes, done.flags.is_keyframe(), done.timestamp)?;
             }
             if last {
                 return Ok(true);
@@ -1209,7 +1225,7 @@ impl V4l2Encoder {
 
     /// Queues an access unit, or holds a header-only buffer for the next
     /// one.
-    fn accept(&mut self, bytes: Vec<u8>, keyframe_flag: bool, timestamp: Duration) {
+    fn accept(&mut self, bytes: Vec<u8>, keyframe_flag: bool, timestamp: Duration) -> Result<()> {
         if !self.is_h264() {
             let pts = self.take_pts(timestamp.as_micros() as u64);
             self.pending.push_back(EncodedFrame {
@@ -1217,24 +1233,24 @@ impl V4l2Encoder {
                 data: bytes,
                 pts,
             });
-            return;
+            return Ok(());
         }
         let au = AccessUnit::parse(&bytes);
         if au.ends_previous() {
             match self.pending.back_mut() {
-                Some(previous) => previous.data.extend_from_slice(&bytes),
+                Some(previous) => try_extend_from_slice(&mut previous.data, &bytes)?,
                 None => log::debug!(
                     "{}: dropped {} bytes ending an access unit already returned",
                     self.path,
                     bytes.len()
                 ),
             }
-            return;
+            return Ok(());
         }
         if !au.has_picture {
             // Parameter sets, SEI and delimiters precede a picture.
-            self.headers.extend_from_slice(&bytes);
-            return;
+            try_extend_from_slice(&mut self.headers, &bytes)?;
+            return Ok(());
         }
         let pts = self.take_pts(timestamp.as_micros() as u64);
         let mut data = std::mem::take(&mut self.headers);
@@ -1242,11 +1258,11 @@ impl V4l2Encoder {
             data = bytes;
             au
         } else {
-            data.extend_from_slice(&bytes);
+            try_extend_from_slice(&mut data, &bytes)?;
             AccessUnit::parse(&data)
         };
         if au.parameter_sets {
-            self.parameter_sets = h264::parameter_sets(&data);
+            self.parameter_sets = h264::parameter_sets(&data)?;
         } else if au.idr
             && self.config.repeat_headers
             && !self.parameter_sets.is_empty()
@@ -1254,8 +1270,10 @@ impl V4l2Encoder {
         {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/331
             // Prepend the parameter sets to an IDR that came without them.
-            let mut with_headers = self.parameter_sets.clone();
-            with_headers.extend_from_slice(&data);
+            let mut with_headers =
+                try_vec_with_capacity(self.parameter_sets.len().saturating_add(data.len()))?;
+            try_extend_from_slice(&mut with_headers, &self.parameter_sets)?;
+            try_extend_from_slice(&mut with_headers, &data)?;
             data = with_headers;
         }
         self.pending.push_back(EncodedFrame {
@@ -1263,6 +1281,7 @@ impl V4l2Encoder {
             data,
             pts,
         });
+        Ok(())
     }
 
     /// The PTS of the source tagged `seq`, dropping older tags whose access
@@ -1464,6 +1483,7 @@ struct CodingControl {
 /// The profile and level to set for `cfg`: the ones it asks for, or the ones
 /// [`EncoderConfig::target_profile`] and [`EncoderConfig::target_level`]
 /// choose.
+#[allow(clippy::disallowed_macros, reason = "at most two controls")]
 fn coding_controls(cfg: &EncoderConfig) -> Vec<CodingControl> {
     let profile = cfg.target_profile();
     let mut list = vec![CodingControl {

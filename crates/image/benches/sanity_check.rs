@@ -20,6 +20,7 @@
 //!
 //! Unix-only; on Windows the binary prints a message and exits.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[cfg(unix)]
 mod common;
 

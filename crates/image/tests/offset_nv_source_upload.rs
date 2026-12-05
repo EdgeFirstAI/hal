@@ -6,6 +6,7 @@
 //!
 //! A `GLProcessorThreaded` is driven directly.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(
     any(
         target_os = "linux",

@@ -134,7 +134,7 @@ Every codec runs on an `Engine`. `Engine.Auto` takes the first engine that can d
 
 ## Errors
 
-Codec failures raise `CodecError`, a `RuntimeError`, through one subclass per kind: `NoDeviceError`, `UnsupportedError`, `PoolExhaustedError`, `CodecTimeoutError`, `InvalidConfigError`, `InvalidInputError` and `InvalidDataError`. A CPU access a tensor's declaration does not cover raises `PermissionError`, as it does across every `edgefirst.*` package.
+Codec failures raise `CodecError`, a `RuntimeError`, through one subclass per kind: `NoDeviceError`, `UnsupportedError`, `PoolExhaustedError`, `CodecTimeoutError`, `InvalidConfigError`, `InvalidInputError` and `InvalidDataError`. A CPU access a tensor's declaration does not cover raises `PermissionError`, as it does across every `edgefirst.*` package. An allocation that fails raises `MemoryError`.
 
 ## What this package provides
 
@@ -152,6 +152,7 @@ Codec failures raise `CodecError`, a `RuntimeError`, through one subclass per ki
 | `VideoDecoder` / `Frame` / `StreamInfo` | H.264 and MJPEG decoding on hardware into tensor frames |
 | `access_units()` | Split an H.264 Annex B byte stream into access units |
 | `capabilities()` / `Capability` / `Engine` / `Codec` / `Transfer` | What this machine's codec engines do |
+| `buffer_stats()` / `release_buffers()`, `BufferStats` | The scratch buffers the calling thread's image decoder keeps between decodes, and their release |
 | `CodecError` and its subclasses | Typed codec failures |
 
 ### Hardware acceleration

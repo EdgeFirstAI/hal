@@ -15,6 +15,7 @@
 //!
 //! [`Decoder`]: edgefirst_decoder::Decoder
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use std::path::PathBuf;

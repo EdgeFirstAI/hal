@@ -8,6 +8,7 @@
 //! by rounding (`TfliteKernels`), fused activation and requantization variant; the others by
 //! (input, output) dtype pair and quant variant.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_arch = "aarch64")]
 
 use edgefirst_kernels::{

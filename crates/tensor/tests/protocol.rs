@@ -1,6 +1,7 @@
 //! The cross-package protocol contract: the size, alignment and field meaning
 //! of `TensorDesc`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{
     format_from_code, tensor_dtype as dtype, tensor_format, tensor_kind, Colorimetry, CpuAccess,
     PixelFormat, Tensor, TensorDesc, TensorDyn, TensorMemory, ABI_VERSION,
@@ -28,7 +29,7 @@ fn descriptor_describes_the_tensor() {
     assert!(d.is_host());
     assert_eq!(d.ndim, 3);
     assert_eq!(d.shape(), &[32u64, 64, 3]);
-    assert_eq!(d.len(), 32 * 64 * 3);
+    assert_eq!(d.len().unwrap(), 32 * 64 * 3);
     assert!(!d.is_empty());
 }
 
@@ -37,7 +38,7 @@ fn a_descriptor_with_a_zero_extent_is_empty() {
     let t = Tensor::<u8>::new(&[4, 4], Some(TensorMemory::Mem), None).expect("alloc");
     let mut d = TensorDyn::from(t).descriptor();
     d.shape[0] = 0;
-    assert_eq!(d.len(), 0);
+    assert_eq!(d.len().unwrap(), 0);
     assert!(
         d.is_empty(),
         "a zero-length dimension addresses no elements"
@@ -125,10 +126,11 @@ fn pinned_descriptor_reaches_the_bytes() {
     let dyn_t = TensorDyn::from(t);
     let d = dyn_t.descriptor_pinned(Some(&pin));
     assert!(!d.ptr.is_null());
-    assert_eq!(d.len(), 16 * 16);
+    assert_eq!(d.len().unwrap(), 16 * 16);
 
     // Reads it back through the address and length only.
-    let seen = unsafe { std::slice::from_raw_parts(d.ptr.0 as *const u8, d.len() as usize) };
+    let seen =
+        unsafe { std::slice::from_raw_parts(d.ptr.0 as *const u8, d.len().unwrap() as usize) };
     assert!(
         seen.iter().all(|b| *b == 0x3C),
         "consumer sees the producer's bytes"

@@ -14,6 +14,7 @@
 //! Expected: zero `brk` or `mmap` lines between "HOT LOOP START" and
 //! "HOT LOOP END".
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{ImageDecoder, ImageLoad};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory};
 

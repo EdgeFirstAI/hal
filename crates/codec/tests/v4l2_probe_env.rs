@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `EDGEFIRST_DISABLE_V4L2` turns the V4L2 JPEG probe off.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "v4l2"))]
 
 #[path = "common/sessions.rs"]

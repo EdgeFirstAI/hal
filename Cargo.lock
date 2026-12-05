@@ -477,6 +477,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "edgefirst-alloc-fault"
+version = "0.41.0"
+
+[[package]]
 name = "edgefirst-bench"
 version = "0.41.0"
 dependencies = [
@@ -491,6 +495,7 @@ version = "0.41.0"
 name = "edgefirst-codec"
 version = "0.41.0"
 dependencies = [
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-tensor",
  "edgefirst-v4l2",
@@ -515,6 +520,7 @@ name = "edgefirst-decoder"
 version = "0.41.0"
 dependencies = [
  "argminmax",
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-decoder-abi",
  "edgefirst-kernels",
@@ -591,6 +597,7 @@ dependencies = [
  "ctor",
  "dma-heap",
  "drm-fourcc",
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-codec",
  "edgefirst-decoder",
@@ -631,6 +638,7 @@ dependencies = [
 name = "edgefirst-kernels"
 version = "0.41.0"
 dependencies = [
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "half",
  "rand 0.10.4",
@@ -639,10 +647,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "edgefirst-py-guard"
+version = "0.41.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "edgefirst-python-codec"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "edgefirst-tensor",
  "numpy",
@@ -654,12 +672,14 @@ dependencies = [
 name = "edgefirst-python-common"
 version = "0.41.0"
 dependencies = [
+ "edgefirst-alloc-fault",
  "edgefirst-build-support",
  "edgefirst-codec",
  "edgefirst-decoder",
  "edgefirst-decoder-abi",
  "edgefirst-image",
  "edgefirst-kernels",
+ "edgefirst-py-guard",
  "edgefirst-tensor",
  "edgefirst-tracker",
  "env_logger",
@@ -684,6 +704,7 @@ name = "edgefirst-python-decoder"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "edgefirst-tensor",
  "numpy",
@@ -696,6 +717,7 @@ name = "edgefirst-python-image"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "edgefirst-tensor",
  "numpy",
@@ -708,6 +730,7 @@ name = "edgefirst-python-kernels"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "numpy",
  "pyo3",
@@ -719,6 +742,7 @@ name = "edgefirst-python-tensor"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "edgefirst-tensor",
  "numpy",
@@ -732,6 +756,7 @@ name = "edgefirst-python-tracker"
 version = "0.41.0"
 dependencies = [
  "edgefirst-build-support",
+ "edgefirst-py-guard",
  "edgefirst-python-common",
  "numpy",
  "pyo3",
@@ -744,6 +769,7 @@ version = "0.41.0"
 dependencies = [
  "ctor",
  "dma-heap",
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-tensor-abi",
  "edgefirst-tensor-ffi",
@@ -782,6 +808,7 @@ dependencies = [
 name = "edgefirst-tracker"
 version = "0.41.0"
 dependencies = [
+ "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-tensor",
  "enum_dispatch",

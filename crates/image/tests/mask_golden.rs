@@ -7,6 +7,7 @@
 //! outputs. The fixture is stored per architecture; an architecture with no
 //! frozen file skips with a warning.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{CPUProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorTrait};
 use serde::{Deserialize, Serialize};

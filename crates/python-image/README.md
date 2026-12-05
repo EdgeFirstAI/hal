@@ -75,6 +75,19 @@ Use `create_image()` rather than allocating tensors yourself: it supplies DMA-BU
 | `TilingConfig`, `TileSpec`, `tile_grid()` | Tiled (SAHI) inference layout. Merge (`TiledFrameAccumulator`, `lift_tile_boxes`) lives on `edgefirst-decoder`. |
 | `MaskResolution`, drawing APIs | Segmentation mask and bounding box annotation |
 | `align_width_for_gpu_pitch()` and friends | Pitch alignment helpers |
+| `ImageProcessor.buffer_stats()` / `release_buffers()`, `BufferStats` | The intermediate buffers a processor keeps between converts, and their release |
+
+### Buffer statistics
+
+A processor keeps intermediate buffers between converts. Each grows to the largest frame and crop a convert path has needed, and is reused after that. `buffer_stats()` lists them as `BufferStats` objects with `backend`, `name`, `memory`, `bytes`, `allocations` and `uses`. `release_buffers()` frees them and keeps the counts; the next convert allocates what it needs again. With the OpenGL backend, a packed RGB destination smaller on either axis than the largest packed RGB destination converted since the last release can take slightly longer to convert; a processor that converts to one destination size, such as a model's input size, does not incur this. To allocate them up front, convert once with the largest frame, once with a crop offset one pixel from the frame origin and one pixel short of the frame on each axis, and once with a near-full-size sub-region crop.
+
+```python
+for s in processor.buffer_stats():
+    print(s.backend, s.name, s.memory, s.bytes)
+processor.release_buffers()
+```
+
+An allocation that fails raises `MemoryError`.
 
 ### Tiled inference (SAHI)
 

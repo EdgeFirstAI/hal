@@ -10,7 +10,7 @@ use num_traits::{AsPrimitive, Float};
 use super::configs::{self};
 use super::{ArrayViewDQuantized, Decoder};
 use crate::{
-    dequantize_ndarray_on,
+    alloc, dequantize_ndarray_on,
     instance_mask::{dequant_array, Isa},
     modelpack::{
         decode_modelpack_det, decode_modelpack_float, decode_modelpack_split_float,
@@ -29,18 +29,18 @@ use crate::{
 macro_rules! dequant_3d {
     ($tensor:expr, $config:expr, $quant:expr) => {{
         with_quantized!($tensor, t, {
-            let t = Self::swap_axes_if_needed(t, $config.into());
+            let t = Self::swap_axes_if_needed(t, $config.into())?;
             let t = t.slice(s![0, .., ..]);
-            dequant_array(t, $quant, Isa::current()?)
+            dequant_array(t, $quant, Isa::current()?)?
         })
     }};
 }
 macro_rules! dequant_4d {
     ($tensor:expr, $config:expr, $quant:expr) => {{
         with_quantized!($tensor, t, {
-            let t = Self::swap_axes_if_needed(t, $config.into());
+            let t = Self::swap_axes_if_needed(t, $config.into())?;
             let t = t.slice(s![0, .., .., ..]);
-            dequant_array(t, $quant, Isa::current()?)
+            dequant_array(t, $quant, Isa::current()?)?
         })
     }};
 }
@@ -70,10 +70,10 @@ impl Decoder {
 
         with_quantized!(boxes_tensor, b, {
             with_quantized!(scores_tensor, s, {
-                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let boxes_tensor = boxes_tensor.slice(s![0, .., 0, ..]);
 
-                let scores_tensor = Self::swap_axes_if_needed(s, scores.into());
+                let scores_tensor = Self::swap_axes_if_needed(s, scores.into())?;
                 let scores_tensor = scores_tensor.slice(s![0, .., ..]);
                 decode_modelpack_det(
                     (boxes_tensor, quant_boxes),
@@ -106,9 +106,12 @@ impl Decoder {
 
         macro_rules! modelpack_seg {
             ($seg:expr, $body:expr) => {{
-                let seg = Self::swap_axes_if_needed($seg, segmentation.into());
+                let seg = Self::swap_axes_if_needed($seg, segmentation.into())?;
                 let seg = seg.slice(s![0, .., .., ..]);
-                seg_to_u8_array(isa, &seg).unwrap_or_else(|| seg.mapv($body))
+                match seg_to_u8_array(isa, &seg)? {
+                    Some(seg) => seg,
+                    None => alloc::mapv(&seg, $body)?,
+                }
             }};
         }
         use ArrayViewDQuantized::*;
@@ -133,13 +136,17 @@ impl Decoder {
             }
         };
 
-        output_masks.push(Segmentation {
-            xmin: 0.0,
-            ymin: 0.0,
-            xmax: 1.0,
-            ymax: 1.0,
-            segmentation: crate::mask_to_tensor(seg.view())?,
-        });
+        let segmentation = crate::mask_to_tensor(seg.view())?;
+        alloc::try_push(
+            output_masks,
+            Segmentation {
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 1.0,
+                ymax: 1.0,
+                segmentation,
+            },
+        )?;
         Ok(())
     }
 
@@ -151,34 +158,30 @@ impl Decoder {
         multi_label: bool,
         output_boxes: &mut Vec<DetectBox>,
     ) -> Result<Vec<usize>, DecoderError> {
-        let new_detection = detection
-            .iter()
-            .map(|x| match &x.anchors {
+        let new_detection =
+            alloc::try_collect_results(detection.iter().map(|x| match &x.anchors {
                 None => Err(DecoderError::InvalidConfig(
                     "ModelPack Split Detection missing anchors".to_string(),
                 )),
                 Some(a) => Ok(ModelPackDetectionConfig {
-                    anchors: a.clone(),
+                    anchors: alloc::try_to_vec(a)?,
                     quantization: None,
                 }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            }))?;
         let (new_outputs, indices) = Self::match_outputs_to_detect_quantized(detection, outputs)?;
         let isa = Isa::current()?;
 
-        let layers: Vec<_> = new_outputs
-            .iter()
-            .zip(detection)
-            .map(|(t, d)| {
+        let layers: Vec<_> =
+            alloc::try_collect_results(new_outputs.iter().zip(detection).map(|(t, d)| {
                 let anchors = d.anchors.as_ref().map_or(0, Vec::len);
                 with_quantized!(t, t, {
-                    let t = Self::swap_axes_if_needed(t, d.into());
-                    (t.slice(s![0, .., .., ..]).dim(), anchors)
+                    let t = Self::swap_axes_if_needed(t, d.into())?;
+                    Ok((t.slice(s![0, .., .., ..]).dim(), anchors))
                 })
-            })
-            .collect();
-        if let Some(mut split) = SplitDecode::new(isa, &layers) {
-            let decoded = new_outputs.iter().zip(detection).all(|(t, d)| {
+            }))?;
+        if let Some(mut split) = SplitDecode::new(isa, &layers)? {
+            let mut decoded = true;
+            for (t, d) in new_outputs.iter().zip(detection) {
                 let anchors = d.anchors.as_deref().unwrap_or_default();
                 // The scale and bias `dequantize_ndarray` applies.
                 let dequant = d.quantization.map(|q| {
@@ -186,11 +189,14 @@ impl Decoder {
                     let (zero_point, scale) = (q.zero_point as f32, q.scale);
                     (scale, (zero_point != 0.0).then(|| -zero_point * scale))
                 });
-                with_quantized!(t, t, {
-                    let t = Self::swap_axes_if_needed(t, d.into());
-                    split.push(t.slice(s![0, .., .., ..]), anchors, dequant)
-                })
-            });
+                decoded = with_quantized!(t, t, {
+                    let t = Self::swap_axes_if_needed(t, d.into())?;
+                    split.push(t.slice(s![0, .., .., ..]), anchors, dequant)?
+                });
+                if !decoded {
+                    break;
+                }
+            }
             if let Some(decoded) = decoded.then(|| split.finish()).flatten() {
                 impl_modelpack_split_boxes::<XYWH>(
                     isa,
@@ -209,28 +215,22 @@ impl Decoder {
 
         macro_rules! dequant_output {
             ($det_tensor:expr, $detection:expr) => {{
-                let det_tensor = Self::swap_axes_if_needed($det_tensor, $detection.into());
+                let det_tensor = Self::swap_axes_if_needed($det_tensor, $detection.into())?;
                 let det_tensor = det_tensor.slice(s![0, .., .., ..]);
                 if let Some(q) = $detection.quantization {
                     dequantize_ndarray_on(isa, det_tensor, q.into())
                 } else {
-                    det_tensor.map(|x| *x as f32)
+                    alloc::mapv(&det_tensor, |x| x as f32)
                 }
             }};
         }
 
-        let new_outputs = new_outputs
-            .iter()
-            .zip(detection)
-            .map(|(det_tensor, detection)| {
-                with_quantized!(det_tensor, d, dequant_output!(d, detection))
-            })
-            .collect::<Vec<_>>();
+        let new_outputs = alloc::try_collect_results(new_outputs.iter().zip(detection).map(
+            |(det_tensor, detection)| with_quantized!(det_tensor, d, dequant_output!(d, detection)),
+        ))?;
 
-        let new_outputs_view = new_outputs
-            .iter()
-            .map(|d: &Array3<f32>| d.view())
-            .collect::<Vec<_>>();
+        let new_outputs_view =
+            alloc::try_collect(new_outputs.iter().map(|d: &Array3<f32>| d.view()))?;
         decode_modelpack_split_float(
             isa,
             &new_outputs_view,
@@ -261,7 +261,7 @@ impl Decoder {
             .unwrap_or_default();
 
         with_quantized!(boxes_tensor, b, {
-            let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into());
+            let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
             let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
             decode_yolo_det(
                 (boxes_tensor, quant_boxes),
@@ -301,14 +301,14 @@ impl Decoder {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        output_boxes.reserve(self.max_det.saturating_sub(output_boxes.len()));
-        output_masks.reserve(self.max_det.saturating_sub(output_masks.len()));
+        alloc::reserve_output(output_boxes, self.max_det)?;
+        alloc::reserve_output(output_masks, self.max_det)?;
         with_quantized!(boxes_tensor, b, {
             with_quantized!(protos_tensor, p, {
-                let box_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let box_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let box_tensor = box_tensor.slice(s![0, .., ..]);
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
                 impl_yolo_segdet_quant::<XYWH, _, _>(
                     (box_tensor, quant_boxes),
@@ -351,10 +351,10 @@ impl Decoder {
 
         with_quantized!(boxes_tensor, b, {
             with_quantized!(scores_tensor, s, {
-                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
 
-                let scores_tensor = Self::swap_axes_if_needed(s, scores.into());
+                let scores_tensor = Self::swap_axes_if_needed(s, scores.into())?;
                 let scores_tensor = scores_tensor.slice(s![0, .., ..]);
                 decode_yolo_split_det_quant(
                     (boxes_tensor, quant_boxes),
@@ -402,7 +402,7 @@ impl Decoder {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes.shape, outputs, &skip)?;
@@ -421,11 +421,11 @@ impl Decoder {
 
         let mut boxes = with_quantized!(boxes_tensor, b, {
             with_quantized!(scores_tensor, s, {
-                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
                 let boxes_tensor = boxes_tensor.reversed_axes();
 
-                let scores_tensor = Self::swap_axes_if_needed(s, scores.into());
+                let scores_tensor = Self::swap_axes_if_needed(s, scores.into())?;
                 let scores_tensor = scores_tensor.slice(s![0, .., ..]);
                 let scores_tensor = scores_tensor.reversed_axes();
 
@@ -445,11 +445,11 @@ impl Decoder {
 
         with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into());
+                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]);
                 let mask_tensor = mask_tensor.reversed_axes();
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 impl_yolo_split_segdet_quant_process_masks::<_, _>(
@@ -489,7 +489,7 @@ impl Decoder {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (det_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&detection.shape, outputs, &skip)?;
@@ -505,7 +505,7 @@ impl Decoder {
         // Step 1: Slice combined detection into boxes[0:4] and scores[4:],
         // run NMS. Both slices share the detection tensor's quantization.
         let mut boxes = with_quantized!(det_tensor, d, {
-            let det = Self::swap_axes_if_needed(d, detection.into());
+            let det = Self::swap_axes_if_needed(d, detection.into())?;
             let det = det.slice(s![0, .., ..]);
             let boxes_view = det.slice(s![..4, ..]).reversed_axes();
             let scores_view = det.slice(s![4.., ..]).reversed_axes();
@@ -525,10 +525,10 @@ impl Decoder {
         // Step 2: Process masks with separate mask_coeff tensor.
         with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into());
+                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]).reversed_axes();
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
                 impl_yolo_split_segdet_quant_process_masks::<_, _>(
                     boxes,
@@ -558,19 +558,19 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + 'static,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (det_tensor, ind) = Self::find_outputs_with_shape(&detection.shape, outputs, &skip)?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         // Slice combined detection into boxes and scores
@@ -606,24 +606,20 @@ impl Decoder {
     where
         D: AsPrimitive<f32> + Send + Sync + 'static,
     {
-        let new_detection = detection
-            .iter()
-            .map(|x| match &x.anchors {
+        let new_detection =
+            alloc::try_collect_results(detection.iter().map(|x| match &x.anchors {
                 None => Err(DecoderError::InvalidConfig(
                     "ModelPack Split Detection missing anchors".to_string(),
                 )),
                 Some(a) => Ok(ModelPackDetectionConfig {
-                    anchors: a.clone(),
+                    anchors: alloc::try_to_vec(a)?,
                     quantization: None,
                 }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            }))?;
 
         let (new_outputs, indices) = Self::match_outputs_to_detect(detection, outputs)?;
-        let new_outputs = new_outputs
-            .into_iter()
-            .map(|x| x.slice(s![0, .., .., ..]))
-            .collect::<Vec<_>>();
+        let new_outputs =
+            alloc::try_collect(new_outputs.into_iter().map(|x| x.slice(s![0, .., .., ..])))?;
 
         decode_modelpack_split_float(
             Isa::current()?,
@@ -655,24 +651,28 @@ impl Decoder {
     {
         let (seg, _) = Self::find_outputs_with_shape(&segmentation.shape, outputs, skip)?;
 
-        let seg = Self::swap_axes_if_needed(seg, segmentation.into());
+        let seg = Self::swap_axes_if_needed(seg, segmentation.into())?;
         let seg = seg.slice(s![0, .., .., ..]);
-        let seg = match seg_normalize_array(Isa::current()?, &seg) {
+        let seg = match seg_normalize_array(Isa::current()?, &seg)? {
             Some((seg, _)) => seg,
             None => {
                 let u8_max = 255.0_f32.as_();
                 let max = *seg.max().unwrap_or(&u8_max);
                 let min = *seg.min().unwrap_or(&0.0_f32.as_());
-                seg.mapv(|x| ((x - min) / (max - min) * u8_max).as_())
+                alloc::mapv(&seg, |x| ((x - min) / (max - min) * u8_max).as_())?
             }
         };
-        output_masks.push(Segmentation {
-            xmin: 0.0,
-            ymin: 0.0,
-            xmax: 1.0,
-            ymax: 1.0,
-            segmentation: crate::mask_to_tensor(seg.view())?,
-        });
+        let segmentation = crate::mask_to_tensor(seg.view())?;
+        alloc::try_push(
+            output_masks,
+            Segmentation {
+                xmin: 0.0,
+                ymin: 0.0,
+                xmax: 1.0,
+                ymax: 1.0,
+                segmentation,
+            },
+        )?;
         Ok(())
     }
 
@@ -692,12 +692,12 @@ impl Decoder {
         let (boxes_tensor, boxes_index) =
             Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., 0, ..]);
 
         let (scores_tensor, scores_index) =
             Self::find_outputs_with_shape(&scores.shape, outputs, &[boxes_index])?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
 
         decode_modelpack_float(
@@ -727,7 +727,7 @@ impl Decoder {
     {
         let (boxes_tensor, _) = Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         decode_yolo_det_float(
             boxes_tensor,
@@ -757,15 +757,15 @@ impl Decoder {
     {
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &[ind])?;
 
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
-        output_boxes.reserve(self.max_det.saturating_sub(output_boxes.len()));
-        output_masks.reserve(self.max_det.saturating_sub(output_masks.len()));
+        alloc::reserve_output(output_boxes, self.max_det)?;
+        alloc::reserve_output(output_masks, self.max_det)?;
         impl_yolo_segdet_float::<XYWH, _, _>(
             boxes_tensor,
             protos_tensor,
@@ -795,12 +795,12 @@ impl Decoder {
         f32: AsPrimitive<T>,
     {
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
 
         let (scores_tensor, _) = Self::find_outputs_with_shape(&scores.shape, outputs, &[ind])?;
 
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
 
         decode_yolo_split_det_float(
@@ -833,26 +833,26 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + 'static,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &skip)?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) = Self::find_outputs_with_shape(&scores.shape, outputs, &skip)?;
 
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
         crate::yolo::impl_yolo_split_segdet_float::<XYWH, _, _, _, _>(
             boxes_tensor,
@@ -888,7 +888,7 @@ impl Decoder {
         f32: AsPrimitive<T>,
     {
         let (det_tensor, _) = Self::find_outputs_with_shape(&boxes_config.shape, outputs, &[])?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
 
         crate::yolo::decode_yolo_end_to_end_det_float(
@@ -927,12 +927,12 @@ impl Decoder {
 
         let (det_tensor, det_ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &[])?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &[det_ind])?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::decode_yolo_end_to_end_segdet_float(
@@ -962,12 +962,12 @@ impl Decoder {
             .unwrap_or_default();
 
         with_quantized!(det_tensor, d, {
-            let d = Self::swap_axes_if_needed(d, boxes_config.into());
+            let d = Self::swap_axes_if_needed(d, boxes_config.into())?;
             let d = d.slice(s![0, .., ..]);
-            let dequant = d.map(|v| {
+            let dequant = alloc::mapv(&d, |v| {
                 let val: f32 = v.as_();
                 (val - quant.zero_point as f32) * quant.scale
-            });
+            })?;
             crate::yolo::decode_yolo_end_to_end_det_float(
                 dequant.view(),
                 self.score_threshold,
@@ -1029,22 +1029,22 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + 'static,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &skip)?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) =
             Self::find_outputs_with_shape(&scores_config.shape, outputs, &skip)?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (classes_tensor, _) =
             Self::find_outputs_with_shape(&classes_config.shape, outputs, &skip)?;
-        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into());
+        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into())?;
         let classes_tensor = classes_tensor.slice(s![0, .., ..]);
 
         crate::yolo::decode_yolo_split_end_to_end_det_float(
@@ -1075,34 +1075,34 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + 'static,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &skip)?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) =
             Self::find_outputs_with_shape(&scores_config.shape, outputs, &skip)?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (classes_tensor, ind) =
             Self::find_outputs_with_shape(&classes_config.shape, outputs, &skip)?;
-        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into());
+        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into())?;
         let classes_tensor = classes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) =
             Self::find_outputs_with_shape(&mask_coeff_config.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::decode_yolo_split_end_to_end_segdet_float(
@@ -1129,7 +1129,7 @@ impl Decoder {
         classes_config: &configs::Classes,
         output_boxes: &mut Vec<DetectBox>,
     ) -> Result<(), DecoderError> {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes_config.shape, outputs, &skip)?;
         skip.push(ind);
@@ -1180,7 +1180,7 @@ impl Decoder {
         output_boxes: &mut Vec<DetectBox>,
         output_masks: &mut Vec<Segmentation>,
     ) -> Result<(), DecoderError> {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes_config.shape, outputs, &skip)?;
         skip.push(ind);
@@ -1265,10 +1265,10 @@ impl Decoder {
 
         let proto = with_quantized!(boxes_tensor, b, {
             with_quantized!(protos_tensor, p, {
-                let box_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let box_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let box_tensor = box_tensor.slice(s![0, .., ..]);
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
                 crate::yolo::impl_yolo_segdet_quant_proto::<XYWH, _, _>(
                     (box_tensor, quant_boxes),
@@ -1301,11 +1301,11 @@ impl Decoder {
         f32: AsPrimitive<T>,
     {
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &[ind])?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::impl_yolo_segdet_float_proto::<XYWH, _, _>(
@@ -1351,7 +1351,7 @@ impl Decoder {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes.shape, outputs, &skip)?;
@@ -1371,11 +1371,11 @@ impl Decoder {
         // Step 1: boxes + scores.
         let mut det_indices = with_quantized!(boxes_tensor, b, {
             with_quantized!(scores_tensor, s, {
-                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into());
+                let boxes_tensor = Self::swap_axes_if_needed(b, boxes.into())?;
                 let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
                 let boxes_tensor = boxes_tensor.reversed_axes();
 
-                let scores_tensor = Self::swap_axes_if_needed(s, scores.into());
+                let scores_tensor = Self::swap_axes_if_needed(s, scores.into())?;
                 let scores_tensor = scores_tensor.slice(s![0, .., ..]);
                 let scores_tensor = scores_tensor.reversed_axes();
 
@@ -1400,11 +1400,11 @@ impl Decoder {
         // Step 2: masks + protos.
         let proto = with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into());
+                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]);
                 let mask_tensor = mask_tensor.reversed_axes();
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 crate::yolo::extract_proto_data_quant(
@@ -1418,7 +1418,7 @@ impl Decoder {
                 )
             })
         });
-        Ok(proto)
+        proto
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,24 +1436,24 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + FloatProtoElem,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &skip)?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) = Self::find_outputs_with_shape(&scores.shape, outputs, &skip)?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::impl_yolo_split_segdet_float_proto::<XYWH, _, _, _, _>(
@@ -1497,7 +1497,7 @@ impl Decoder {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (det_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&detection.shape, outputs, &skip)?;
@@ -1512,7 +1512,7 @@ impl Decoder {
 
         // Step 1: Slice detection into boxes + scores, run NMS.
         let mut det_indices = with_quantized!(det_tensor, d, {
-            let det = Self::swap_axes_if_needed(d, detection.into());
+            let det = Self::swap_axes_if_needed(d, detection.into())?;
             let det = det.slice(s![0, .., ..]);
             let boxes_view = det.slice(s![..4, ..]).reversed_axes();
             let scores_view = det.slice(s![4.., ..]).reversed_axes();
@@ -1536,11 +1536,11 @@ impl Decoder {
         // Step 2: Extract proto data from separate mask_coeff + protos.
         let proto = with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into());
+                let mask_tensor = Self::swap_axes_if_needed(m, mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]);
                 let mask_tensor = mask_tensor.reversed_axes();
 
-                let protos_tensor = Self::swap_axes_if_needed(p, protos.into());
+                let protos_tensor = Self::swap_axes_if_needed(p, protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 crate::yolo::extract_proto_data_quant(
@@ -1554,7 +1554,7 @@ impl Decoder {
                 )
             })
         });
-        Ok(proto)
+        proto
     }
 
     /// Decode 2-way split proto (float): combined detection + separate
@@ -1572,19 +1572,19 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + FloatProtoElem,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (det_tensor, ind) = Self::find_outputs_with_shape(&detection.shape, outputs, &skip)?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         // Slice combined detection into boxes and scores
@@ -1627,12 +1627,12 @@ impl Decoder {
 
         let (det_tensor, det_ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &[])?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &[det_ind])?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::decode_yolo_end_to_end_segdet_float_proto(
@@ -1693,34 +1693,34 @@ impl Decoder {
         T: Float + AsPrimitive<f32> + Send + Sync + FloatProtoElem,
         f32: AsPrimitive<T>,
     {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &skip)?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) =
             Self::find_outputs_with_shape(&scores_config.shape, outputs, &skip)?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (classes_tensor, ind) =
             Self::find_outputs_with_shape(&classes_config.shape, outputs, &skip)?;
-        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into());
+        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into())?;
         let classes_tensor = classes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) =
             Self::find_outputs_with_shape(&mask_coeff_config.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         crate::yolo::decode_yolo_split_end_to_end_segdet_float_proto(
@@ -1746,7 +1746,7 @@ impl Decoder {
         protos_config: &configs::Protos,
         output_boxes: &mut Vec<DetectBox>,
     ) -> Result<ProtoData, DecoderError> {
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes_config.shape, outputs, &skip)?;
         skip.push(ind);
@@ -1825,11 +1825,11 @@ macro_rules! process_tracked_yolo_segmentation {
         let proto = with_quantized!(boxes_tensor, b, {
             with_quantized!(protos_tensor, p, {
                 // Slice and reshape boxes
-                let box_tensor = Decoder::swap_axes_if_needed(b, $boxes.into());
+                let box_tensor = Decoder::swap_axes_if_needed(b, $boxes.into())?;
                 let box_tensor = box_tensor.slice(s![0, .., ..]);
 
                 // Slice and reshape protos
-                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into());
+                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 let num_protos = protos_tensor.shape()[2];
@@ -1863,7 +1863,7 @@ macro_rules! process_tracked_yolo_segmentation {
                     $timestamp,
                     detect_boxes,
                     $output_tracks,
-                );
+                )?;
 
                 // Extract mask data
                 let mask_data = $mask_body(
@@ -1876,7 +1876,7 @@ macro_rules! process_tracked_yolo_segmentation {
                     $output_masks,
                 );
 
-                $output_boxes.extend(old_boxes);
+                alloc::try_extend($output_boxes, old_boxes)?;
 
                 mask_data
             })
@@ -1919,7 +1919,7 @@ macro_rules! process_tracked_yolo_segmentation_split {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (boxes_tensor, ind) =
             Decoder::find_outputs_with_shape_quantized(&$boxes.shape, $outputs, &skip)?;
@@ -1938,11 +1938,11 @@ macro_rules! process_tracked_yolo_segmentation_split {
 
         let mut boxes = with_quantized!(boxes_tensor, b, {
             with_quantized!(scores_tensor, s, {
-                let boxes_tensor = Decoder::swap_axes_if_needed(b, $boxes.into());
+                let boxes_tensor = Decoder::swap_axes_if_needed(b, $boxes.into())?;
                 let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
                 let boxes_tensor = boxes_tensor.reversed_axes();
 
-                let scores_tensor = Decoder::swap_axes_if_needed(s, $scores.into());
+                let scores_tensor = Decoder::swap_axes_if_needed(s, $scores.into())?;
                 let scores_tensor = scores_tensor.slice(s![0, .., ..]);
                 let scores_tensor = scores_tensor.reversed_axes();
 
@@ -1963,15 +1963,15 @@ macro_rules! process_tracked_yolo_segmentation_split {
         crate::yolo::maybe_normalize_boxes_in_place(&mut boxes, $self.normalized, $self.input_dims);
 
         let (new_boxes, old_boxes) =
-            Decoder::update_tracker_yolo_segdet($tracker, $timestamp, boxes, $output_tracks);
+            Decoder::update_tracker_yolo_segdet($tracker, $timestamp, boxes, $output_tracks)?;
 
         let mask_data = with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Decoder::swap_axes_if_needed(m, $mask_coeff.into());
+                let mask_tensor = Decoder::swap_axes_if_needed(m, $mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]);
                 let mask_tensor = mask_tensor.reversed_axes();
 
-                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into());
+                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 // Extract mask data
@@ -1986,7 +1986,7 @@ macro_rules! process_tracked_yolo_segmentation_split {
                 )
             })
         });
-        $output_boxes.extend(old_boxes);
+        alloc::try_extend($output_boxes, old_boxes)?;
         mask_data
     }};
 }
@@ -2025,7 +2025,7 @@ macro_rules! process_tracked_yolo_segmentation_2way {
             .map(Quantization::from)
             .unwrap_or_default();
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
 
         let (det_tensor, ind) =
             Decoder::find_outputs_with_shape_quantized(&$detection.shape, $outputs, &skip)?;
@@ -2040,7 +2040,7 @@ macro_rules! process_tracked_yolo_segmentation_2way {
 
         // Step 1: Slice combined detection into boxes + scores, run NMS
         let mut boxes = with_quantized!(det_tensor, d, {
-            let det = Decoder::swap_axes_if_needed(d, $detection.into());
+            let det = Decoder::swap_axes_if_needed(d, $detection.into())?;
             let det = det.slice(s![0, .., ..]);
             let boxes_view = det.slice(s![..4, ..]).reversed_axes();
             let scores_view = det.slice(s![4.., ..]).reversed_axes();
@@ -2061,16 +2061,16 @@ macro_rules! process_tracked_yolo_segmentation_2way {
 
         // Tracker: integrate before mask extraction
         let (new_boxes, old_boxes) =
-            Decoder::update_tracker_yolo_segdet($tracker, $timestamp, boxes, $output_tracks);
+            Decoder::update_tracker_yolo_segdet($tracker, $timestamp, boxes, $output_tracks)?;
 
         // Step 2: Process separate mask_coeff + protos
         let mask_data = with_quantized!(mask_tensor, m, {
             with_quantized!(protos_tensor, p, {
-                let mask_tensor = Decoder::swap_axes_if_needed(m, $mask_coeff.into());
+                let mask_tensor = Decoder::swap_axes_if_needed(m, $mask_coeff.into())?;
                 let mask_tensor = mask_tensor.slice(s![0, .., ..]);
                 let mask_tensor = mask_tensor.reversed_axes();
 
-                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into());
+                let protos_tensor = Decoder::swap_axes_if_needed(p, $protos.into())?;
                 let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
                 $mask_body(
@@ -2084,7 +2084,7 @@ macro_rules! process_tracked_yolo_segmentation_2way {
                 )
             })
         });
-        $output_boxes.extend(old_boxes);
+        alloc::try_extend($output_boxes, old_boxes)?;
         mask_data
     }};
 }
@@ -2094,6 +2094,10 @@ use edgefirst_tracker::TrackInfo;
 
 #[cfg(feature = "tracker")]
 use crate::yolo::postprocess_yolo_seg;
+
+/// The live boxes with their indices, and the boxes of tracks not seen this frame.
+#[cfg(feature = "tracker")]
+type TrackedBoxes = (Vec<(DetectBox, usize)>, Vec<DetectBox>);
 
 #[cfg(feature = "tracker")]
 impl Decoder {
@@ -2200,12 +2204,12 @@ impl Decoder {
 
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &[])?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &[ind])?;
 
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         let num_protos = protos_tensor.shape()[2];
@@ -2225,7 +2229,7 @@ impl Decoder {
         // Normalizes pixel-space boxes to `[0, 1]` before tracking.
         crate::yolo::maybe_normalize_boxes_in_place(&mut boxes, self.normalized, self.input_dims);
 
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2235,7 +2239,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2298,26 +2302,26 @@ impl Decoder {
     {
         use crate::yolo::{impl_yolo_segdet_get_boxes, postprocess_yolo_split_segdet};
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) = Self::find_outputs_with_shape(&boxes.shape, outputs, &skip)?;
 
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) = Self::find_outputs_with_shape(&scores.shape, outputs, &skip)?;
 
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         let (boxes_tensor, scores_tensor, mask_tensor) =
@@ -2336,7 +2340,7 @@ impl Decoder {
         // Normalizes pixel-space boxes to `[0, 1]` before tracking.
         crate::yolo::maybe_normalize_boxes_in_place(&mut boxes, self.normalized, self.input_dims);
 
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2346,7 +2350,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2428,12 +2432,12 @@ impl Decoder {
 
         let (det_tensor, det_ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &[])?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, boxes_config.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &[det_ind])?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         let (boxes, scores, classes, mask_coeff) =
@@ -2447,7 +2451,7 @@ impl Decoder {
         )?;
 
         // No NMS — model output is already post-NMS
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2457,7 +2461,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     /// Decodes end-to-end YOLO detection + segmentation outputs (post-NMS from
@@ -2559,7 +2563,7 @@ impl Decoder {
         )?;
 
         // No NMS — model output is already post-NMS
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2569,7 +2573,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     /// Decodes monolithic end-to-end YOLO seg detection from quantized tensors.
@@ -2646,34 +2650,34 @@ impl Decoder {
         };
         use crate::XYXY;
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape(&boxes_config.shape, outputs, &skip)?;
-        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into());
+        let boxes_tensor = Self::swap_axes_if_needed(boxes_tensor, boxes_config.into())?;
         let boxes_tensor = boxes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (scores_tensor, ind) =
             Self::find_outputs_with_shape(&scores_config.shape, outputs, &skip)?;
-        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into());
+        let scores_tensor = Self::swap_axes_if_needed(scores_tensor, scores_config.into())?;
         let scores_tensor = scores_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (classes_tensor, ind) =
             Self::find_outputs_with_shape(&classes_config.shape, outputs, &skip)?;
-        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into());
+        let classes_tensor = Self::swap_axes_if_needed(classes_tensor, classes_config.into())?;
         let classes_tensor = classes_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) =
             Self::find_outputs_with_shape(&mask_coeff_config.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff_config.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) =
             Self::find_outputs_with_shape(&protos_config.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos_config.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         let (boxes, scores, classes, mask_coeff) = postprocess_yolo_split_end_to_end_segdet(
@@ -2690,7 +2694,7 @@ impl Decoder {
             self.max_det,
         )?;
 
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2700,7 +2704,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     /// Decodes split end-to-end YOLO seg detection from float tensors.
@@ -2775,7 +2779,7 @@ impl Decoder {
         };
         use crate::XYXY;
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (boxes_tensor, ind) =
             Self::find_outputs_with_shape_quantized(&boxes_config.shape, outputs, &skip)?;
         skip.push(ind);
@@ -2836,7 +2840,7 @@ impl Decoder {
             self.max_det,
         )?;
 
-        Ok(Self::finish_tracked_yolo_segdet_with_masks(
+        Self::finish_tracked_yolo_segdet_with_masks(
             tracker,
             timestamp,
             boxes,
@@ -2846,7 +2850,7 @@ impl Decoder {
             output_masks,
             output_tracks,
             mask_fn,
-        ))
+        )
     }
 
     /// Decodes split end-to-end YOLO seg detection from quantized tensors.
@@ -2929,7 +2933,7 @@ impl Decoder {
                 )
             }
         );
-        Ok(protos)
+        protos
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2975,7 +2979,7 @@ impl Decoder {
                 )
             }
         );
-        Ok(proto)
+        proto
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3008,7 +3012,7 @@ impl Decoder {
             &mut Vec::new(),
             output_tracks,
             |boxes, masks, protos, out, _| extract_proto_data_float(boxes, masks, protos, out),
-        )
+        )?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3045,7 +3049,7 @@ impl Decoder {
             &mut Vec::new(),
             output_tracks,
             |boxes, masks, protos, out, _| extract_proto_data_float(boxes, masks, protos, out),
-        )
+        )?
     }
     /// Tracked 2-way split quantized decode (non-proto, full mask materialization).
     #[allow(clippy::too_many_arguments)]
@@ -3112,19 +3116,19 @@ impl Decoder {
             postprocess_yolo_split_segdet,
         };
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (det_tensor, ind) = Self::find_outputs_with_shape(&detection.shape, outputs, &skip)?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         // Slice combined detection into boxes and scores
@@ -3149,7 +3153,7 @@ impl Decoder {
 
         // Tracker integrates after NMS, before mask materialization
         let (new_boxes, old_boxes) =
-            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks);
+            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks)?;
 
         impl_yolo_split_segdet_process_masks(
             new_boxes,
@@ -3159,7 +3163,7 @@ impl Decoder {
             output_masks,
         )?;
 
-        output_boxes.extend(old_boxes);
+        alloc::try_extend(output_boxes, old_boxes)?;
         Ok(())
     }
 
@@ -3206,7 +3210,7 @@ impl Decoder {
                 )
             }
         );
-        Ok(proto)
+        proto
     }
 
     /// Tracked 2-way split float proto decode.
@@ -3237,19 +3241,19 @@ impl Decoder {
             extract_proto_data_float, impl_yolo_segdet_get_boxes, postprocess_yolo_split_segdet,
         };
 
-        let mut skip = vec![];
+        let mut skip = Vec::new();
         let (det_tensor, ind) = Self::find_outputs_with_shape(&detection.shape, outputs, &skip)?;
-        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into());
+        let det_tensor = Self::swap_axes_if_needed(det_tensor, detection.into())?;
         let det_tensor = det_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (mask_tensor, ind) = Self::find_outputs_with_shape(&mask_coeff.shape, outputs, &skip)?;
-        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into());
+        let mask_tensor = Self::swap_axes_if_needed(mask_tensor, mask_coeff.into())?;
         let mask_tensor = mask_tensor.slice(s![0, .., ..]);
         skip.push(ind);
 
         let (protos_tensor, _) = Self::find_outputs_with_shape(&protos.shape, outputs, &skip)?;
-        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into());
+        let protos_tensor = Self::swap_axes_if_needed(protos_tensor, protos.into())?;
         let protos_tensor = protos_tensor.slice(s![0, .., .., ..]);
 
         // Slice combined detection into boxes and scores
@@ -3274,11 +3278,11 @@ impl Decoder {
 
         // Tracker integrates before mask extraction
         let (new_boxes, old_boxes) =
-            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks);
+            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks)?;
 
-        let proto = extract_proto_data_float(new_boxes, mask_tensor, protos_tensor, output_boxes);
+        let proto = extract_proto_data_float(new_boxes, mask_tensor, protos_tensor, output_boxes)?;
 
-        output_boxes.extend(old_boxes);
+        alloc::try_extend(output_boxes, old_boxes)?;
         Ok(proto)
     }
 
@@ -3314,7 +3318,7 @@ impl Decoder {
             |new_boxes, mask_coeff, protos_tensor, output_boxes, _| {
                 extract_proto_data_float(new_boxes, mask_coeff, protos_tensor, output_boxes)
             },
-        )
+        )?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3344,7 +3348,7 @@ impl Decoder {
             |new_boxes, mask_coeff, protos_tensor, output_boxes, _| {
                 extract_proto_data_float(new_boxes, mask_coeff, protos_tensor, output_boxes)
             },
-        )
+        )?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3384,7 +3388,7 @@ impl Decoder {
             |new_boxes, mask_coeff, protos_tensor, output_boxes, _| {
                 extract_proto_data_float(new_boxes, mask_coeff, protos_tensor, output_boxes)
             },
-        )
+        )?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3420,7 +3424,7 @@ impl Decoder {
             |new_boxes, mask_coeff, protos_tensor, output_boxes, _| {
                 extract_proto_data_float(new_boxes, mask_coeff, protos_tensor, output_boxes)
             },
-        )
+        )?
     }
 
     /// Tracked-segdet finish stage: update the tracker, run `mask_fn` on live
@@ -3447,9 +3451,9 @@ impl Decoder {
             &mut Vec<DetectBox>,
             &mut Vec<Segmentation>,
         ) -> M,
-    ) -> M {
+    ) -> Result<M, DecoderError> {
         let (new_boxes, old_boxes) =
-            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks);
+            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks)?;
         let mask_data = mask_fn(
             new_boxes,
             mask_tensor,
@@ -3457,8 +3461,8 @@ impl Decoder {
             output_boxes,
             output_masks,
         );
-        output_boxes.extend(old_boxes);
-        mask_data
+        alloc::try_extend(output_boxes, old_boxes)?;
+        Ok(mask_data)
     }
 
     pub(super) fn update_tracker_yolo_segdet<TR: edgefirst_tracker::Tracker<DetectBox>>(
@@ -3466,44 +3470,48 @@ impl Decoder {
         timestamp: u64,
         boxes: Vec<(DetectBox, usize)>,
         tracks: &mut Vec<TrackInfo>,
-    ) -> (Vec<(DetectBox, usize)>, Vec<DetectBox>) {
+    ) -> Result<TrackedBoxes, DecoderError> {
         // Returns the live boxes, which get masks, apart from the old boxes,
         // which do not.
-        let (new_boxes, boxes_indices): (Vec<_>, Vec<_>) = boxes.into_iter().unzip();
-        let live_tracks = tracker.update(&new_boxes, timestamp);
-        let old_tracks = tracker
-            .get_active_tracks()
-            .into_iter()
-            .filter(|x| x.info.last_updated != timestamp)
-            .collect::<Vec<_>>();
+        let mut new_boxes = alloc::try_vec_with_capacity(boxes.len())?;
+        let mut boxes_indices = alloc::try_vec_with_capacity(boxes.len())?;
+        for (b, i) in boxes {
+            new_boxes.push(b);
+            boxes_indices.push(i);
+        }
+        let live_tracks = tracker.update(&new_boxes, timestamp)?;
+        let mut old_tracks = tracker.get_active_tracks()?;
+        old_tracks.retain(|x| x.info.last_updated != timestamp);
 
-        let live_boxes = live_tracks
-            .iter()
-            .zip(new_boxes)
-            .zip(boxes_indices)
-            .filter_map(|((t, mut b), ind)| {
-                if let Some(t) = t {
-                    b.bbox = t.tracked_location.into();
-                    Some((b, ind))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let live_boxes = alloc::try_collect(
+            live_tracks
+                .iter()
+                .zip(new_boxes)
+                .zip(boxes_indices)
+                .filter_map(|((t, mut b), ind)| {
+                    if let Some(t) = t {
+                        b.bbox = t.tracked_location.into();
+                        Some((b, ind))
+                    } else {
+                        None
+                    }
+                }),
+        )?;
 
-        let old_boxes = old_tracks
-            .iter()
-            .map(|t| {
-                let mut b = t.last_box;
-                b.bbox = t.info.tracked_location.into();
-                b
-            })
-            .collect::<Vec<_>>();
+        let old_boxes = alloc::try_collect(old_tracks.iter().map(|t| {
+            let mut b = t.last_box;
+            b.bbox = t.info.tracked_location.into();
+            b
+        }))?;
 
         tracks.clear();
+        let live = live_tracks.iter().flatten().count();
+        tracks
+            .try_reserve(live.saturating_add(old_tracks.len()))
+            .map_err(|_| alloc::vec_error::<TrackInfo>(live.saturating_add(old_tracks.len())))?;
         tracks.extend(live_tracks.into_iter().flatten());
         tracks.extend(old_tracks.into_iter().map(|x| x.info));
-        (live_boxes, old_boxes)
+        Ok((live_boxes, old_boxes))
     }
 
     pub(super) fn update_tracker<TR: edgefirst_tracker::Tracker<DetectBox>>(
@@ -3511,22 +3519,21 @@ impl Decoder {
         timestamp: u64,
         output_boxes: &mut Vec<DetectBox>,
         output_tracks: &mut Vec<TrackInfo>,
-    ) {
-        tracker.update(output_boxes, timestamp);
-        let tracks = tracker.get_active_tracks();
+    ) -> Result<(), DecoderError> {
+        tracker.update(output_boxes, timestamp)?;
+        let tracks = tracker.get_active_tracks()?;
 
-        let (new_tracks, new_boxes): (Vec<_>, Vec<_>) = tracks
-            .into_iter()
-            .map(|t| {
-                let mut box_ = t.last_box;
-                box_.bbox = t.info.tracked_location.into();
-                (t.info, box_)
-            })
-            .unzip();
         output_boxes.clear();
-        output_boxes.extend(new_boxes);
+        alloc::reserve_output(output_boxes, tracks.len())?;
         output_tracks.clear();
-        output_tracks.extend(new_tracks);
+        alloc::reserve_output(output_tracks, tracks.len())?;
+        for t in tracks {
+            let mut box_ = t.last_box;
+            box_.bbox = t.info.tracked_location.into();
+            output_boxes.push(box_);
+            output_tracks.push(t.info);
+        }
+        Ok(())
     }
 }
 
@@ -3535,15 +3542,21 @@ impl Decoder {
 mod tracked_finish_tests {
     use super::*;
     use crate::{BoundingBox, DetectBox};
-    use edgefirst_tracker::{ActiveTrackInfo, DetectionBox, TrackInfo, Tracker, Uuid};
+    use edgefirst_tracker::{
+        ActiveTrackInfo, DetectionBox, TrackInfo, Tracker, TrackerError, Uuid,
+    };
     use ndarray::{Array2, Array3};
 
     /// Passthrough tracker: every detection becomes a live track at `timestamp`.
     struct PassthroughTracker;
 
     impl Tracker<DetectBox> for PassthroughTracker {
-        fn update(&mut self, boxes: &[DetectBox], timestamp: u64) -> Vec<Option<TrackInfo>> {
-            boxes
+        fn update(
+            &mut self,
+            boxes: &[DetectBox],
+            timestamp: u64,
+        ) -> Result<Vec<Option<TrackInfo>>, TrackerError> {
+            Ok(boxes
                 .iter()
                 .map(|b| {
                     Some(TrackInfo {
@@ -3554,11 +3567,64 @@ mod tracked_finish_tests {
                         last_updated: timestamp,
                     })
                 })
-                .collect()
+                .collect())
         }
 
-        fn get_active_tracks(&self) -> Vec<ActiveTrackInfo<DetectBox>> {
-            Vec::new()
+        fn get_active_tracks(&self) -> Result<Vec<ActiveTrackInfo<DetectBox>>, TrackerError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Refuses `update` when `update` is set, else `get_active_tracks`.
+    struct RefusingTracker {
+        update: bool,
+    }
+
+    impl Tracker<DetectBox> for RefusingTracker {
+        fn update(
+            &mut self,
+            boxes: &[DetectBox],
+            _: u64,
+        ) -> Result<Vec<Option<TrackInfo>>, TrackerError> {
+            if self.update {
+                Err(TrackerError::AllocationFailed { bytes: 11 })
+            } else {
+                Ok(vec![None; boxes.len()])
+            }
+        }
+
+        fn get_active_tracks(&self) -> Result<Vec<ActiveTrackInfo<DetectBox>>, TrackerError> {
+            Err(TrackerError::AllocationFailed { bytes: 13 })
+        }
+    }
+
+    #[test]
+    fn tracker_allocation_failures_return_allocation_failed() {
+        let boxes = || {
+            vec![(
+                DetectBox {
+                    bbox: BoundingBox::new(0.1, 0.2, 0.3, 0.4),
+                    score: 0.9,
+                    label: 1,
+                },
+                0usize,
+            )]
+        };
+        for (update, bytes) in [(true, 11), (false, 13)] {
+            let mut tracker = RefusingTracker { update };
+            let mut tracks = Vec::new();
+            let r = Decoder::update_tracker_yolo_segdet(&mut tracker, 1, boxes(), &mut tracks);
+            assert!(
+                matches!(r, Err(DecoderError::AllocationFailed { bytes: b }) if b == bytes),
+                "got {:?}",
+                r.err()
+            );
+            let mut out = vec![boxes()[0].0];
+            let r = Decoder::update_tracker(&mut tracker, 1, &mut out, &mut tracks);
+            assert!(
+                matches!(r, Err(DecoderError::AllocationFailed { bytes: b }) if b == bytes),
+                "got {r:?}"
+            );
         }
     }
 
@@ -3594,7 +3660,8 @@ mod tracked_finish_tests {
                 out_boxes.push(new_boxes[0].0);
                 7u8
             },
-        );
+        )
+        .unwrap();
 
         assert_eq!(marker, 7);
         assert_eq!(output_boxes.len(), 1);

@@ -11,6 +11,7 @@ autogen_warning = "/* WARNING: The generated portion of this file is produced by
 include_version = true
 documentation = true
 documentation_style = "doxy"
+usize_is_size_t = true
 documentation_length = "full"
 
 header = """
@@ -113,6 +114,9 @@ exclude = [
   "EfLetterboxPlacement",
   "EfPadSpace",
   "EfInterpolation",
+  # Declared in tensor.h.
+  "EfBufferMemory",
+  "EfBufferStats",
 ]
 # The option vocabularies, which no function signature references.
 include = [
@@ -147,6 +151,8 @@ include = [
 "EfPadSpace" = "ef_pad_space"
 "EfInterpolation" = "ef_interpolation"
 "EfPreprocessSpec" = "ef_preprocess_spec"
+"EfBufferMemory" = "ef_buffer_memory"
+"EfBufferStats" = "ef_buffer_stats"
 
 [enum]
 rename_variants = "ScreamingSnakeCase"

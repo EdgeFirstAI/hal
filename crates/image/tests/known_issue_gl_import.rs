@@ -8,6 +8,7 @@
 //! with the CPU backend's. A probe reads its mode from the environment and
 //! never sets a variable.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "opengl"))]
 
 use std::io::{Read, Seek};
@@ -1601,4 +1602,156 @@ fn known_issue_vivante_packed_rgb_row_limit() {
         "the imported Rgb source converts wrongly: {}",
         d.describe()
     );
+}
+
+/// Whether the logged `GL_RENDERER` names a Mesa software rasterizer.
+fn mesa_software_rasterizer() -> bool {
+    logged("GL_RENDERER").iter().any(|l| {
+        let l = l.to_ascii_lowercase();
+        ["llvmpipe", "softpipe", "swrast"]
+            .iter()
+            .any(|r| l.contains(r))
+    })
+}
+
+/// Renders the test picture into `dst` and returns a finding when the
+/// rendered `w`x`h` RGBA pixels differ from it.
+fn software_raster_finding(gl: &mut GLProcessorThreaded, dst: &mut TensorDyn) -> Option<String> {
+    let (w, h) = (dst.width().unwrap(), dst.height().unwrap());
+    let pitch = dst.effective_row_stride().unwrap_or(w * 4);
+    render_test_picture(gl, dst);
+    let m = dst.map_bytes(CpuAccess::Read).expect("map destination");
+    let d = picture_diff(m.as_slice(), w, h, 4, pitch);
+    (d.max > 2).then(|| format!("Rgba {w}x{h} at pitch {pitch}: {}", d.describe()))
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/365
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_software_raster_dmabuf_destination() {
+    let Some(mut gl) = gl_or_skip() else { return };
+    if !mesa_software_rasterizer() {
+        probe::skip("GL_RENDERER is not a Mesa software rasterizer");
+        return;
+    }
+    if !imports_dma_or_skip(&mut gl) {
+        return;
+    }
+    let mut findings = Vec::new();
+    let (w, h, rounds) = (601, 399, 10);
+    for _ in 0..rounds {
+        let Some(mut dst) = dma_image(w, h, PixelFormat::Rgba) else {
+            return;
+        };
+        findings.extend(software_raster_finding(&mut gl, &mut dst));
+    }
+    probe::note(&format!(
+        "{rounds} Rgba {w}x{h} DMA-BUF destinations rendered without a fault"
+    ));
+    let (w, h, pitch) = (321, 240, 321 * 4);
+    let mut dst = match TensorDyn::image_with_stride(
+        w,
+        h,
+        PixelFormat::Rgba,
+        DType::U8,
+        pitch,
+        Some(TensorMemory::DmaBuf),
+        CpuAccess::ReadWrite,
+    ) {
+        Ok(t) if t.memory() == TensorMemory::DmaBuf => t,
+        other => {
+            probe::skip(&format!(
+                "no {w}x{h} Rgba DMA-BUF at pitch {pitch}: {:?}",
+                other.map(|t| t.memory())
+            ));
+            return;
+        }
+    };
+    findings.extend(software_raster_finding(&mut gl, &mut dst));
+    probe::note(&format!(
+        "an Rgba {w}x{h} DMA-BUF destination at pitch {pitch} rendered without a fault"
+    ));
+    if !findings.is_empty() {
+        wrong("wrong-pixels", &findings.join("; "));
+    }
+}
+
+/// The largest difference between the planar `F16` image `dst` and the
+/// test picture scaled to `[0, 1]`.
+fn planar_f16_picture_error(dst: &TensorDyn) -> f32 {
+    let (w, h) = (dst.width().unwrap(), dst.height().unwrap());
+    let m = dst
+        .as_f16()
+        .expect("F16 tensor")
+        .map()
+        .expect("map destination");
+    let got = m.as_slice();
+    let mut max = 0.0f32;
+    for c in 0..3 {
+        for y in 0..h {
+            for x in 0..w {
+                let want = f32::from(rgba_at(x, y, w, h)[c]) / 255.0;
+                max = max.max((got[(c * h + y) * w + x].to_f32() - want).abs());
+            }
+        }
+    }
+    max
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/365
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_software_raster_float_destination() {
+    let Some(mut gl) = gl_or_skip() else { return };
+    if !mesa_software_rasterizer() {
+        probe::skip("GL_RENDERER is not a Mesa software rasterizer");
+        return;
+    }
+    let (w, h, rounds) = (640, 481, 10);
+    let src = mem_image(w, h, PixelFormat::Rgba);
+    fill_rgb(&src);
+    let mut findings = Vec::new();
+    let mut rendered = 0;
+    for _ in 0..rounds {
+        let mut dst = match TensorDyn::image(
+            w,
+            h,
+            PixelFormat::PlanarRgb,
+            DType::F16,
+            Some(TensorMemory::DmaBuf),
+            CpuAccess::ReadWrite,
+        ) {
+            Ok(t) if t.memory() == TensorMemory::DmaBuf => t,
+            other => {
+                probe::skip(&format!(
+                    "no {w}x{h} PlanarRgb F16 DMA-BUF: {:?}",
+                    other.map(|t| t.memory())
+                ));
+                return;
+            }
+        };
+        if !gl_convert(
+            &mut gl,
+            &src,
+            &mut dst,
+            Some("software rasterizer cannot render"),
+        ) {
+            continue;
+        }
+        rendered += 1;
+        let err = planar_f16_picture_error(&dst);
+        if err > 1.0 / 128.0 {
+            findings.push(format!("PlanarRgb F16 {w}x{h}: max error {err}"));
+        }
+    }
+    probe::note(&format!(
+        "{rendered} of {rounds} PlanarRgb F16 {w}x{h} DMA-BUF destinations rendered on GL \
+         without a fault"
+    ));
+    if probe::mode() == Mode::Off && rendered == 0 {
+        panic!("the GL float route rendered no destination with the workaround off");
+    }
+    if !findings.is_empty() {
+        wrong("wrong-pixels", &findings.join("; "));
+    }
 }

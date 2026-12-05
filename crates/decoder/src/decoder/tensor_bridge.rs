@@ -55,7 +55,7 @@ pub(crate) fn padded_strides(t: &TensorDyn) -> Result<Option<Vec<usize>>, Decode
              {elem}-byte elements (shape {shape:?})"
         )));
     }
-    let mut strides = vec![0usize; ndim];
+    let mut strides = crate::alloc::try_vec_filled(ndim, 0usize)?;
     let mut acc = 1usize;
     for i in (row_start..ndim).rev() {
         strides[i] = acc;
@@ -76,6 +76,8 @@ pub(crate) fn strided_view<'a, T>(
     strides: Option<&[usize]>,
     slice: &'a [T],
 ) -> Result<ArrayViewD<'a, T>, DecoderError> {
+    // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+    // axes, and aborts when that allocation fails.
     match strides {
         None => ArrayViewD::from_shape(shape, slice),
         Some(s) => ArrayViewD::from_shape(IxDyn(shape).strides(IxDyn(s)), slice),
@@ -216,7 +218,7 @@ fn map_float_tensors(
 ) -> Result<MappedOutputs, DecoderError> {
     match first_dtype {
         edgefirst_tensor::DType::F16 => {
-            let mut maps = Vec::with_capacity(outputs.len());
+            let mut maps = crate::alloc::try_vec_with_capacity(outputs.len())?;
             for &t in outputs {
                 match t.dtype() {
                     edgefirst_tensor::DType::F16 => maps.push(map_input!(t, f16)),
@@ -233,7 +235,7 @@ fn map_float_tensors(
             Ok(MappedOutputs::Float16(maps))
         }
         edgefirst_tensor::DType::F32 => {
-            let mut maps = Vec::with_capacity(outputs.len());
+            let mut maps = crate::alloc::try_vec_with_capacity(outputs.len())?;
             for &t in outputs {
                 match t.dtype() {
                     edgefirst_tensor::DType::F32 => maps.push(map_input!(t, f32)),
@@ -250,7 +252,7 @@ fn map_float_tensors(
             Ok(MappedOutputs::Float32(maps))
         }
         edgefirst_tensor::DType::F64 => {
-            let mut maps = Vec::with_capacity(outputs.len());
+            let mut maps = crate::alloc::try_vec_with_capacity(outputs.len())?;
             for &t in outputs {
                 match t.dtype() {
                     edgefirst_tensor::DType::F64 => maps.push(map_input!(t, f64)),
@@ -270,7 +272,7 @@ fn map_float_tensors(
 
 /// Map all outputs as quantized (integer) tensors.
 fn map_quantized_tensors(outputs: &[&TensorDyn]) -> Result<MappedOutputs, DecoderError> {
-    let mut maps = Vec::with_capacity(outputs.len());
+    let mut maps = crate::alloc::try_vec_with_capacity(outputs.len())?;
     for &t in outputs {
         let qmap = match t.dtype() {
             edgefirst_tensor::DType::U8 => QuantizedMap::U8(map_input!(t, u8)),
@@ -295,22 +297,22 @@ fn map_quantized_tensors(outputs: &[&TensorDyn]) -> Result<MappedOutputs, Decode
 pub(super) fn quantized_views(
     maps: &[QuantizedMap],
 ) -> Result<Vec<ArrayViewDQuantized<'_>>, DecoderError> {
-    maps.iter().map(QuantizedMap::as_view).collect()
+    crate::alloc::try_collect_results(maps.iter().map(QuantizedMap::as_view))
 }
 
 /// Convert a slice of mapped f16 outputs into `ArrayViewD<f16>` views.
 pub(super) fn f16_views(maps: &[Mapped<f16>]) -> Result<Vec<ArrayViewD<'_, f16>>, DecoderError> {
-    maps.iter().map(Mapped::view).collect()
+    crate::alloc::try_collect_results(maps.iter().map(Mapped::view))
 }
 
 /// Convert a slice of mapped f32 outputs into `ArrayViewD<f32>` views.
 pub(super) fn f32_views(maps: &[Mapped<f32>]) -> Result<Vec<ArrayViewD<'_, f32>>, DecoderError> {
-    maps.iter().map(Mapped::view).collect()
+    crate::alloc::try_collect_results(maps.iter().map(Mapped::view))
 }
 
 /// Convert a slice of mapped f64 outputs into `ArrayViewD<f64>` views.
 pub(super) fn f64_views(maps: &[Mapped<f64>]) -> Result<Vec<ArrayViewD<'_, f64>>, DecoderError> {
-    maps.iter().map(Mapped::view).collect()
+    crate::alloc::try_collect_results(maps.iter().map(Mapped::view))
 }
 
 #[cfg(test)]

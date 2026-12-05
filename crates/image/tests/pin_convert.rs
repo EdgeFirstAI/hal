@@ -13,6 +13,7 @@
 //! IOSurface on macOS); the file skips where none can be allocated. The
 //! CPU-fallback count is reported in a note.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{Flip, ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{
     CpuAccess, DType, HostPin, PixelFormat, TensorDyn, TensorMapTrait, TensorTrait,

@@ -16,6 +16,7 @@
 //! Linux, and `EDGEFIRST_CODEC_MF_DECODER=<name>|hardware|software` the
 //! Media Foundation transform on Windows.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::collections::VecDeque;
 use std::io::Write;
 use std::time::{Duration, Instant};

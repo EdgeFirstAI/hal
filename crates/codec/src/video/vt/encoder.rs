@@ -210,6 +210,7 @@ fn fill(
         source: std::io::Error::other("the pool buffer's planes are not in one mapping"),
     };
     // SAFETY: the buffer is locked, so its base addresses are valid.
+    #[allow(clippy::disallowed_macros, reason = "at most two planes")]
     let (base, len, to) = unsafe {
         if CVPixelBufferGetPlaneCount(buffer) >= 2 {
             let luma = CVPixelBufferGetBaseAddressOfPlane(buffer, 0).cast::<u8>();
@@ -300,7 +301,7 @@ impl VtEncoder {
                 ..State::default()
             }),
         });
-        let encoders = h264_encoders();
+        let encoders = h264_encoders()?;
         if encoders.is_empty() {
             return Err(CodecError::NoDevice(
                 "VideoToolbox lists no H.264 encoder".into(),

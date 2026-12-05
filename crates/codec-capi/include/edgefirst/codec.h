@@ -23,10 +23,18 @@
  * There is no software video codec: where no engine runs a codec, opening
  * it fails with ENOTSUP or ENODEV.
  *
- * Calls return 0 or an errno. Functions that create an object return NULL
- * and set errno (on Windows, the thread's last-error code, read with
- * GetLastError). ef_codec_last_error says why the calling thread's last
- * call failed. Each object is used from one thread at a time.
+ * A call that returns int returns 0 on success and -1 with errno set on
+ * failure; a call that returns a pointer returns NULL with errno set on
+ * failure. A call that returns a count, flag or other value documents how
+ * it reports failure. On Windows errno is also the thread's last-error code,
+ * read with GetLastError. EINVAL is an invalid argument, ENOMEM an
+ * allocation failure and EIO an internal error; ef_codec_last_error_message
+ * says why the calling thread's last failing call failed, and
+ * ef_codec_last_error_bytes the size of an allocation it could not make.
+ * Each object is used from one thread at a time.
+ *
+ * ef_image_decoder_buffer_stats fills ef_buffer_stats entries, a type and
+ * ef_buffer_memory codes declared in edgefirst/tensor.h.
  *
  * Platform-specific entry points are declared on every platform and fail at
  * run time where no engine runs them; a "Platforms:" line says where:
@@ -58,8 +66,11 @@ typedef struct ef_image_decoder ef_image_decoder;
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+
 
 /**
  * Encode the frame as a key frame (an IDR picture); a flag of
@@ -379,7 +390,7 @@ typedef struct ef_codec_capability {
   /**
    * Entries in `formats`.
    */
-  uintptr_t format_count;
+  size_t format_count;
 } ef_codec_capability;
 
 /**
@@ -415,7 +426,7 @@ typedef struct ef_video_packet {
   /**
    * Bytes at `data`.
    */
-  uintptr_t len;
+  size_t len;
   /**
    * The `pts` the source frame was passed with.
    */
@@ -520,11 +531,16 @@ extern "C" {
 
 /**
  * ABI version of this library's C surface.
+ *
+ * @return the version; this call cannot fail.
  */
 uint32_t ef_codec_abi_version(void);
 
 /**
- * Create a decoder. `NULL` on failure.
+ * Create a decoder.
+ *
+ * @return the decoder, freed with [`ef_image_decoder_free`]; `NULL` with
+ *         `errno` `EIO` on an internal error.
  */
 ef_image_decoder *ef_image_decoder_new(void);
 
@@ -542,24 +558,28 @@ void ef_image_decoder_free(ef_image_decoder *d);
  * The container is detected from magic bytes. `dst` must be large enough;
  * a smaller allocation is an error.
  *
- * @return 0 on success, `ENOSPC` when `dst` is too small, `EACCES` when the
- *         CPU decoder must write a `dst` not declared CPU-writable,
- *         `EBADMSG` for data that is not a decodable image, `ENOTSUP` for a
- *         feature or destination format the decoder does not support,
- *         otherwise an errno, with the reason in `ef_codec_last_error`.
+ * @return 0, or -1 with `errno` set: `ENOSPC` when `dst` is too small,
+ *         `EACCES` when the CPU decoder must write a `dst` not declared
+ *         CPU-writable, `EBADMSG` for data that is not a decodable image,
+ *         `ENOTSUP` for a feature or destination format the decoder does not
+ *         support, `EINVAL` for a `NULL` argument or empty data, `ENOMEM`
+ *         when an allocation fails, `ENODEV` when the engine selected by
+ *         name is not present, otherwise `EIO` or the device's `errno`. The
+ *         reason is in `ef_codec_last_error_message`.
  *
  * # Safety
  * `data` must be readable for `len` bytes; `dst` must be a live handle.
  */
 int ef_image_decoder_decode_into(ef_image_decoder *d,
                                  const uint8_t *data,
-                                 uintptr_t len,
+                                 size_t len,
                                  ef_tensor *dst);
 
 /**
  * Decode an image file into `dst`.
  *
- * @return as [`ef_image_decoder_decode_into`], plus `ENOENT` for a missing file.
+ * @return as [`ef_image_decoder_decode_into`], plus `ENOENT` for a missing
+ *         file and `EINVAL` for a path that is not UTF-8.
  *
  * # Safety
  * `path` must be a NUL-terminated string; `dst` must be a live handle.
@@ -568,11 +588,19 @@ int ef_image_decoder_decode_file_into(ef_image_decoder *d, const char *path, ef_
 
 /**
  * Whether a hardware V4L2 JPEG decoder is present.
+ *
+ * @return 1 when present; 0 when absent, or with `errno` `EIO` on an
+ *         internal error. Set `errno` to 0 before the call to tell the two
+ *         apart.
  */
 int ef_codec_v4l2_available(void);
 
 /**
  * Whether nvJPEG is present.
+ *
+ * @return 1 when present; 0 when absent, or with `errno` `EIO` on an
+ *         internal error. Set `errno` to 0 before the call to tell the two
+ *         apart.
  */
 int ef_codec_nvjpeg_available(void);
 
@@ -583,15 +611,19 @@ int ef_codec_nvjpeg_available(void);
  * `EF_CODEC_ENGINE_NVJPEG`). PNG is decoded on the CPU under `AUTO` and
  * `CPU` only.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a value
+ *         outside `ef_codec_engine`.
  *
  * # Safety
- * `d` must be a live decoder.
+ * `d` must be `NULL` or a live decoder.
  */
 int ef_image_decoder_set_engine(ef_image_decoder *d, uint32_t engine);
 
 /**
  * Select the software JPEG IDCT kernel. `0` = accurate, `1` = fast.
+ *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a method
+ *         other than 0 or 1.
  *
  * # Safety
  * `d` must be `NULL` or a live decoder.
@@ -601,13 +633,19 @@ int ef_image_decoder_set_dct_method(ef_image_decoder *d, uint32_t method);
 /**
  * Request a fused JPEG output format (`"rgb8"`, `"NV12"`, …). `NULL` resets.
  *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a string
+ *         that names no pixel format.
+ *
  * # Safety
- * `format` must be `NULL` or a NUL-terminated string.
+ * `d` must be `NULL` or a live decoder; `format` must be `NULL` or a
+ * NUL-terminated string.
  */
 int ef_image_decoder_set_output_format(ef_image_decoder *d, const char *format);
 
 /**
  * Reset fused JPEG output to the source's native format.
+ *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder.
  *
  * # Safety
  * `d` must be `NULL` or a live decoder.
@@ -624,8 +662,10 @@ int ef_image_decoder_reset_output_format(ef_image_decoder *d);
  * recognised colorspace; and unset (range byte 0) for a YUV format in a
  * `DEFAULT` or unrecognised colorspace.
  *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` `out`.
+ *
  * # Safety
- * `out` must be writable.
+ * `out` must be `NULL` or writable.
  */
 int ef_codec_colorimetry_from_v4l2(uint32_t colorspace,
                                    uint32_t xfer,
@@ -639,8 +679,13 @@ int ef_codec_colorimetry_from_v4l2(uint32_t colorspace,
  *
  * `quality` in 1–100; `0` or out-of-range uses 80.
  *
- * @return 0 on success, `EACCES` when `t` is not declared CPU-readable,
- *         otherwise an errno.
+ * @return 0, or -1 with `errno` set: `EACCES` when `t` is not declared
+ *         CPU-readable, `EINVAL` for a `NULL` argument, a path that is not
+ *         UTF-8, or a tensor that is not a `u8` image, `ENOTSUP` for an image
+ *         that is not RGB or RGBA or is larger than 65535x65535, `ENOMEM`
+ *         when an allocation fails, with the size in
+ *         `ef_codec_last_error_bytes()`, otherwise `EIO`. A failed encode
+ *         writes no file.
  *
  * # Safety
  * `path` must be a NUL-terminated string; `t` must be a live handle.
@@ -657,8 +702,8 @@ int ef_codec_save_jpeg(const ef_tensor *t, const char *path, int quality);
  * YUYV, GREY, RGB and RGBA images at any row stride.
  *
  * @return the encoder, freed with [`ef_image_encoder_free`]; `NULL` with
- *         `errno` `ENOTSUP` for a codec it does not encode or `EINVAL` for
- *         a value outside `ef_codec`.
+ *         `errno` `ENOTSUP` for a codec it does not encode, `EINVAL` for a
+ *         value outside `ef_codec`, or `EIO` on an internal error.
  */
 struct ef_image_encoder *ef_image_encoder_new(uint32_t codec);
 
@@ -674,20 +719,22 @@ void ef_image_encoder_free(struct ef_image_encoder *e);
  * Selects the engine, an `ef_codec_engine`: `EF_CODEC_ENGINE_AUTO`, or
  * one engine used alone (`EF_CODEC_ENGINE_CPU`, `EF_CODEC_ENGINE_V4L2`).
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` encoder or a value
+ *         outside `ef_codec_engine`.
  *
  * # Safety
- * `e` must be a live encoder.
+ * `e` must be `NULL` or a live encoder.
  */
 int ef_image_encoder_set_engine(struct ef_image_encoder *e, uint32_t engine);
 
 /**
  * Sets the JPEG quality, 1 (smallest) to 100 (best).
  *
- * @return 0, or `EINVAL` outside 1 to 100.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` encoder or a quality
+ *         outside 1 to 100.
  *
  * # Safety
- * `e` must be a live encoder.
+ * `e` must be `NULL` or a live encoder.
  */
 int ef_image_encoder_set_quality(struct ef_image_encoder *e, int quality);
 
@@ -697,12 +744,14 @@ int ef_image_encoder_set_quality(struct ef_image_encoder *e, int quality);
  * The bytes belong to the encoder and stay valid until its next encode or
  * until it is freed; the next encode reuses the buffer.
  *
- * @return 0; `EACCES` when the CPU must read a `src` not declared
- *         CPU-readable; `ENOTSUP` for a source format or element type no
- *         engine takes; `EINVAL` for a bad argument or source (for example
- *         an odd-width YUYV image); `ENODEV` when the engine selected by
- *         name is not present; otherwise an errno, with the reason in
- *         [`ef_codec_last_error`](crate::error::ef_codec_last_error).
+ * @return 0, or -1 with `errno` set: `EACCES` when the CPU must read a
+ *         `src` not declared CPU-readable; `ENOTSUP` for a source format or
+ *         element type no engine takes; `EINVAL` for a bad argument or
+ *         source (for example an odd-width YUYV image); `ENODEV` when the
+ *         engine selected by name is not present; `ENOMEM` when an
+ *         allocation fails; otherwise `EIO` or the device's `errno`. The
+ *         reason is in `ef_codec_last_error_message`. On failure `*data` is
+ *         `NULL` and `*len` 0 when both are writable.
  *
  * # Safety
  * `e` must be a live encoder, `src` a live tensor handle, and `data` and
@@ -711,18 +760,24 @@ int ef_image_encoder_set_quality(struct ef_image_encoder *e, int quality);
 int ef_image_encoder_encode(struct ef_image_encoder *e,
                             const ef_tensor *src,
                             const uint8_t **data,
-                            uintptr_t *len);
+                            size_t *len);
 
 /**
- * The usual name of an `ef_codec` value (`"H.264"`, `"JPEG"`), or `NULL`
- * for a value outside the enum. The string is static.
+ * The usual name of an `ef_codec` value (`"H.264"`, `"JPEG"`). The string
+ * is static.
+ *
+ * @return the name; `NULL` with `errno` `EINVAL` for a value outside the
+ *         enum.
  */
 const char *ef_codec_name(uint32_t codec);
 
 /**
  * The name of an `ef_codec_engine` value, as `EDGEFIRST_CODEC_ENGINE` and
- * [`ef_codec_engine_from_name`] take it (`"v4l2"`, `"media-foundation"`),
- * or `NULL` for a value outside the enum. The string is static.
+ * [`ef_codec_engine_from_name`] take it (`"v4l2"`, `"media-foundation"`).
+ * The string is static.
+ *
+ * @return the name; `NULL` with `errno` `EINVAL` for a value outside the
+ *         enum.
  */
 const char *ef_codec_engine_name(uint32_t engine);
 
@@ -730,10 +785,12 @@ const char *ef_codec_engine_name(uint32_t engine);
  * Parses an engine name, ignoring case (`"mf"` and `"vt"` are accepted for
  * Media Foundation and VideoToolbox), into `*out`.
  *
- * @return 0, or `EINVAL` for an unknown name.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument or an
+ *         unknown name. `*out` is unchanged on failure.
  *
  * # Safety
- * `name` must be a NUL-terminated string and `out` writable.
+ * `name` must be `NULL` or a NUL-terminated string, and `out` `NULL` or
+ * writable.
  */
 int ef_codec_engine_from_name(const char *name, uint32_t *out);
 
@@ -743,27 +800,36 @@ int ef_codec_engine_from_name(const char *name, uint32_t *out);
  * Probing opens no stream; it opens device nodes and enumerates (on
  * Windows, activates) transforms.
  *
- * @return the list, freed with [`ef_codec_capabilities_free`]; `NULL` only
- *         if allocation fails.
+ * @return the list, freed with [`ef_codec_capabilities_free`]; `NULL` with
+ *         `errno` set: `ENOMEM` when an allocation fails, otherwise the
+ *         `errno` of the engine that cannot list its devices (`EIO` for a
+ *         device that fails).
  */
 struct ef_codec_capabilities *ef_codec_capabilities_new(void);
 
 /**
- * Entries in the list; 0 for `NULL`.
+ * Entries in the list.
+ *
+ * @return the count; 0 with `errno` `EINVAL` for a `NULL` list. An empty
+ *         list also returns 0: set `errno` to 0 before the call to tell the
+ *         two apart.
  *
  * # Safety
  * `list` must be `NULL` or a live list.
  */
-uintptr_t ef_codec_capabilities_count(const struct ef_codec_capabilities *list);
+size_t ef_codec_capabilities_count(const struct ef_codec_capabilities *list);
 
 /**
- * Entry `index`, valid until the list is freed, or `NULL` past the end.
+ * Entry `index`, valid until the list is freed.
+ *
+ * @return the entry; `NULL` with `errno` `EINVAL` for a `NULL` list or an
+ *         `index` past the end.
  *
  * # Safety
  * `list` must be `NULL` or a live list.
  */
 const struct ef_codec_capability *ef_codec_capabilities_get(const struct ef_codec_capabilities *list,
-                                                            uintptr_t index);
+                                                            size_t index);
 
 /**
  * Frees a list. Freeing `NULL` is a no-op.
@@ -774,13 +840,97 @@ const struct ef_codec_capability *ef_codec_capabilities_get(const struct ef_code
 void ef_codec_capabilities_free(struct ef_codec_capabilities *list);
 
 /**
- * Why the calling thread's last failed codec call failed, or `NULL` when
- * its last call succeeded.
+ * Advisory detail for the calling thread's last failing `codec-capi` call,
+ * `""` if none has failed yet.
  *
- * The text is for people, not for parsing. The pointer stays valid until
- * the same thread's next codec call.
+ * The returned pointer is valid only until this thread's next failing
+ * `codec-capi` call (or the thread's exit); a caller that wants to keep the
+ * text must copy it out before calling in again. The string is a log line
+ * and is not meant to be parsed. A call that caught an internal panic
+ * records `"internal error"`.
+ *
+ * Every failing call sets `errno`. On Windows it also sets
+ * `GetLastError()` to the same value, after `errno`: read
+ * `GetLastError()` when the caller's C runtime is not this library's.
+ *
+ * @return the message; never `NULL`. Sets no `errno`.
+ *
+ * # Safety
+ * The returned pointer must not be read after this thread makes another
+ * `codec-capi` call, or after this thread exits.
  */
-const char *ef_codec_last_error(void);
+const char *ef_codec_last_error_message(void);
+
+/**
+ * The size in bytes of the allocation the calling thread's last failing
+ * `codec-capi` call could not make.
+ *
+ * Thread-local, set by every failing call, unchanged by a successful one.
+ * Read it immediately after the call that failed with `errno` `ENOMEM`,
+ * before making another.
+ *
+ * @return the byte count; `SIZE_MAX` when the size overflowed. 0 when
+ *         nothing has failed yet, when the last failure was not an
+ *         allocation failure, or when it reported no size. Sets no `errno`.
+ *
+ * # Safety
+ * Safe to call at any time.
+ */
+size_t ef_codec_last_error_bytes(void);
+
+/**
+ * Free every internal buffer [`ef_image_decoder_buffer_stats`] lists.
+ * Allocation and use counts are kept, and the next decode allocates the
+ * buffers it needs again. An open V4L2 JPEG decoder stops its stream to
+ * free its driver buffer.
+ *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder, or `EIO` on
+ *         an internal error.
+ *
+ * # Safety
+ * `d` must be `NULL` or a live decoder.
+ */
+int ef_image_decoder_release_buffers(ef_image_decoder *d);
+
+/**
+ * Usage of every internal buffer the decoder holds: one entry per buffer,
+ * each naming the backend `"codec"`. The entries are `png_scratch`,
+ * `input_buffer`, `mcu_scratch` and `huffman_cache`, then, once the V4L2
+ * JPEG decoder is open, `v4l2_output_buffer` (driver-mapped memory) and
+ * `v4l2_capture_scratch` (DMA-BUF). The `ef_buffer_stats` type and
+ * `ef_buffer_memory` codes are declared in `edgefirst/tensor.h`.
+ *
+ * Writes `*count`, the number of entries, and when `capacity` is at least
+ * that, the entries to `out`. A call with `out` `NULL` and `capacity` 0
+ * asks for the count.
+ *
+ * ```c
+ * size_t n = 0;
+ * ef_image_decoder_buffer_stats(d, NULL, 0, &n); // -1, ENOSPC
+ * ef_buffer_stats *stats = calloc(n, sizeof *stats);
+ * if (stats && ef_image_decoder_buffer_stats(d, stats, n, &n) == 0) {
+ *     for (size_t i = 0; i < n; i++)
+ *         printf("%s/%s: %ju bytes\n", stats[i].backend, stats[i].name,
+ *                (uintmax_t)stats[i].bytes);
+ * }
+ * free(stats);
+ * ```
+ *
+ * @return 0 with `*count` entries written, or -1 with `errno` set:
+ *         `ENOSPC` when `capacity` is less than the count, with `*count` set
+ *         to the count and nothing written to `out` (including a count
+ *         query); `EINVAL` for a `NULL` decoder or `count`, or a `NULL`
+ *         `out` with a non-zero `capacity`; `EIO` on an internal error.
+ *         `*count` is unchanged on any failure but `ENOSPC`.
+ *
+ * # Safety
+ * `d` must be `NULL` or a live decoder; `out` must be `NULL` or hold
+ * `capacity` writable entries; `count` must be `NULL` or writable.
+ */
+int ef_image_decoder_buffer_stats(const ef_image_decoder *d,
+                                  ef_buffer_stats *out,
+                                  size_t capacity,
+                                  size_t *count);
 
 /**
  * Creates an encoder configuration for `codec` (an `ef_codec`): sources of
@@ -791,10 +941,11 @@ const char *ef_codec_last_error(void);
  *
  * @return the configuration, freed with
  *         [`ef_video_encoder_config_free`]; `NULL` with `errno` `EINVAL`
- *         for a value outside `ef_codec` or an unknown pixel format.
+ *         for a value outside `ef_codec`, a `NULL` format or an unknown
+ *         pixel format.
  *
  * # Safety
- * `format` must be a NUL-terminated string.
+ * `format` must be `NULL` or a NUL-terminated string.
  */
 struct ef_video_encoder_config *ef_video_encoder_config_new(uint32_t codec,
                                                             uint32_t width,
@@ -813,10 +964,11 @@ void ef_video_encoder_config_free(struct ef_video_encoder_config *c);
 /**
  * Selects the engine, an `ef_codec_engine`.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+ *         value outside `ef_codec_engine`.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_engine(struct ef_video_encoder_config *c, uint32_t engine);
 
@@ -824,10 +976,10 @@ int ef_video_encoder_config_set_engine(struct ef_video_encoder_config *c, uint32
  * Sets a constant target bitrate in bits per second; 0 chooses one from
  * the frame size and rate (0.16 bits per pixel, within 1 to 100 Mbps).
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_bitrate(struct ef_video_encoder_config *c, uint32_t bps);
 
@@ -835,10 +987,10 @@ int ef_video_encoder_config_set_bitrate(struct ef_video_encoder_config *c, uint3
  * Sets the frames from one key frame to the next; 0 keeps the device
  * default.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_gop(struct ef_video_encoder_config *c, uint32_t gop);
 
@@ -846,20 +998,21 @@ int ef_video_encoder_config_set_gop(struct ef_video_encoder_config *c, uint32_t 
  * Whether to emit the parameter sets with every key frame (on by default).
  * The first frame always carries them.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_repeat_headers(struct ef_video_encoder_config *c, bool repeat);
 
 /**
  * Sets the H.264 profile, an `ef_h264_profile`.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+ *         value outside `ef_h264_profile`.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_h264_profile(struct ef_video_encoder_config *c, uint32_t profile);
 
@@ -868,10 +1021,11 @@ int ef_video_encoder_config_set_h264_profile(struct ef_video_encoder_config *c, 
  * for level 1b, or 0 for the lowest level that covers the size, frame
  * rate and bitrate.
  *
- * @return 0, or `EINVAL` for a level H.264 does not define.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+ *         level H.264 does not define.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_h264_level(struct ef_video_encoder_config *c, uint32_t level);
 
@@ -879,10 +1033,11 @@ int ef_video_encoder_config_set_h264_level(struct ef_video_encoder_config *c, ui
  * Sets the JPEG quality of MJPEG pictures, 1 (smallest) to 100 (best);
  * 0 uses the default, 85.
  *
- * @return 0, or `EINVAL` above 100.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+ *         quality above 100.
  *
  * # Safety
- * `c` must be a live configuration.
+ * `c` must be `NULL` or a live configuration.
  */
 int ef_video_encoder_config_set_quality(struct ef_video_encoder_config *c, uint32_t quality);
 
@@ -903,12 +1058,14 @@ int ef_video_encoder_config_set_quality(struct ef_video_encoder_config *c, uint3
  * encoder where there is one and Apple's software encoder otherwise.
  *
  * @return the encoder, freed with [`ef_video_encoder_free`]; `NULL` with
- *         `errno` `EINVAL` for an invalid configuration or one the device
- *         rejects, `ENOTSUP` when no engine here encodes the codec or takes
- *         the input format, or `ENODEV` when there is no encoder.
+ *         `errno` `EINVAL` for a `NULL` or invalid configuration or one the
+ *         device rejects, `ENOTSUP` when no engine here encodes the codec or
+ *         takes the input format, `ENODEV` when there is no encoder,
+ *         `ENOMEM` when an allocation fails, otherwise `EIO` or the device's
+ *         `errno`.
  *
  * # Safety
- * `c` must be a live configuration; it is not kept.
+ * `c` must be `NULL` or a live configuration; it is not kept.
  */
 struct ef_video_encoder *ef_video_encoder_new(const struct ef_video_encoder_config *c);
 
@@ -948,16 +1105,19 @@ void ef_video_encoder_free(struct ef_video_encoder *e);
  *
  * Platforms: Linux, Windows, macOS and iOS.
  *
- * @return 0; `EINVAL` for a source that does not match the configuration;
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, unknown
+ *         flags, or a source that does not match the configuration;
  *         `ETIMEDOUT` when the device does not finish in time, and on
  *         VideoToolbox when the frame was not accepted because the encoder
  *         holds too many frames (8 read in place, or 8 copied and not yet
- *         submitted): submit it again later; otherwise an errno, with the
- *         reason in `ef_codec_last_error`.
+ *         submitted): submit it again later; `ENOMEM` when an allocation
+ *         fails, before the frame is encoded: pull access units with
+ *         [`ef_video_encoder_next_packet`], then encode it again; otherwise
+ *         `EIO` or the device's `errno`. The reason is in `ef_codec_last_error_message`.
  *
  * # Safety
- * `e` must be a live encoder, `src` a live tensor handle, and `crop`
- * `NULL` or readable.
+ * `e` must be `NULL` or a live encoder, `src` `NULL` or a live tensor
+ * handle, and `crop` `NULL` or readable.
  */
 int ef_video_encoder_encode(struct ef_video_encoder *e,
                             const ef_tensor *src,
@@ -984,8 +1144,9 @@ int ef_video_encoder_encode(struct ef_video_encoder *e,
  *
  * @return a tensor the caller owns, freed with `ef_tensor_free`; `NULL`
  *         with `errno` `EINVAL` for a `NULL` encoder, `ENODEV` when there
- *         is no GPU buffer allocator, or `EIO` when the image cannot be
- *         allocated or the device does not report its layout.
+ *         is no GPU buffer allocator, `ENOMEM` when an allocation fails, or
+ *         `EIO` when the image cannot be allocated or the device does not
+ *         report its layout.
  *
  * # Safety
  * `e` must be `NULL` or a live encoder.
@@ -996,17 +1157,27 @@ ef_tensor *ef_video_encoder_create_source(const struct ef_video_encoder *e);
  * Drains the encoder, queueing every access unit not yet queued. The
  * encoder accepts new frames afterwards.
  *
- * @return 0, or an errno.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` encoder;
+ *         `ENOMEM` when an allocation fails, and before the encoder is
+ *         drained when access units an earlier call queued cannot be moved
+ *         into the queue: pull access units with
+ *         [`ef_video_encoder_next_packet`], then flush again; otherwise
+ *         `EIO` or the device's `errno`. A call that returns 0 has queued
+ *         every access unit it drained.
  *
  * # Safety
- * `e` must be a live encoder.
+ * `e` must be `NULL` or a live encoder.
  */
 int ef_video_encoder_flush(struct ef_video_encoder *e);
 
 /**
- * The next queued access unit, in decode order, or `NULL` when none is
- * queued. It belongs to the encoder and stays valid until the next call of
- * this function or until the encoder is freed.
+ * The next queued access unit, in decode order. It belongs to the encoder
+ * and stays valid until the next call of this function or until the
+ * encoder is freed.
+ *
+ * @return the access unit; `NULL` with `errno` unchanged when none is
+ *         queued, or `NULL` with `errno` `EINVAL` for a `NULL` encoder. Set
+ *         `errno` to 0 before the call to tell the two apart.
  *
  * # Safety
  * `e` must be `NULL` or a live encoder.
@@ -1015,8 +1186,10 @@ const struct ef_video_packet *ef_video_encoder_next_packet(struct ef_video_encod
 
 /**
  * The engine and device that encode, and how sources reach them, valid
- * until the next call of this function or until the encoder is freed;
- * `NULL` for a `NULL` encoder.
+ * until the next call of this function or until the encoder is freed.
+ *
+ * @return the information; `NULL` with `errno` `EINVAL` for a `NULL`
+ *         encoder or `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `e` must be `NULL` or a live encoder.
@@ -1044,11 +1217,11 @@ const struct ef_video_encoder_info *ef_video_encoder_get_info(struct ef_video_en
  *
  * @return the decoder, freed with [`ef_video_decoder_free`]; `NULL` with
  *         `errno` `ENOTSUP` when no engine here decodes the codec, `ENODEV`
- *         when there is no decoder, or `EINVAL`.
+ *         when there is no decoder, `EINVAL` for a value outside `ef_codec`
+ *         or `ef_codec_engine`, `ENOMEM` when an allocation fails, otherwise
+ *         `EIO` or the device's `errno`.
  */
-struct ef_video_decoder *ef_video_decoder_new(uint32_t codec,
-                                              uint32_t engine,
-                                              uintptr_t pool_count);
+struct ef_video_decoder *ef_video_decoder_new(uint32_t codec, uint32_t engine, size_t pool_count);
 
 /**
  * Opens a decoder that decodes into the caller's tensors, one buffer each.
@@ -1072,15 +1245,17 @@ struct ef_video_decoder *ef_video_decoder_new(uint32_t codec,
  *
  * Platforms: Linux, Windows, macOS and iOS.
  *
- * @return as [`ef_video_decoder_new`].
+ * @return as [`ef_video_decoder_new`], and `NULL` with `errno` `EINVAL` for
+ *         an empty pool, a `NULL` tensor, or a tensor that holds the same
+ *         buffer as another.
  *
  * # Safety
- * `pool` must point to `count` live tensor handles.
+ * `pool` must be `NULL` or point to `count` live tensor handles.
  */
 struct ef_video_decoder *ef_video_decoder_new_with_pool(uint32_t codec,
                                                         uint32_t engine,
                                                         ef_tensor *const *pool,
-                                                        uintptr_t count);
+                                                        size_t count);
 
 /**
  * Frees a decoder, dropping events not yet pulled. Frames already pulled
@@ -1102,19 +1277,24 @@ void ef_video_decoder_free(struct ef_video_decoder *d);
  *
  * Platforms: Linux, Windows, macOS and iOS.
  *
- * @return 0; `EAGAIN` when the caller holds every frame of the pool (free
- *         some, then decode the same access unit again); `EBADMSG` for data
- *         the decoder cannot parse; `EINVAL` for a provided pool that does
- *         not fit the stream; `ETIMEDOUT` when the device does not finish
- *         in time; otherwise an errno, with the reason in
- *         `ef_codec_last_error`.
+ * @return 0, or -1 with `errno` set: `EAGAIN` when the caller holds every
+ *         frame of the pool (free some, then decode the same access unit
+ *         again); `EBADMSG` for data the decoder cannot parse; `EINVAL` for
+ *         a `NULL` decoder, empty data, or a provided pool that does not fit
+ *         the stream; `ETIMEDOUT` when the device does not finish in time;
+ *         `ENOMEM` when an allocation fails, and before the access unit is
+ *         decoded when events an earlier call queued cannot be moved into
+ *         the queue: pull events with [`ef_video_decoder_next_event`], then
+ *         decode the same access unit again; otherwise `EIO` or the device's
+ *         `errno`. The reason is in `ef_codec_last_error_message`. A call
+ *         that returns 0 has queued every event the access unit produced.
  *
  * # Safety
- * `d` must be a live decoder and `data` readable for `len` bytes.
+ * `d` must be `NULL` or a live decoder and `data` readable for `len` bytes.
  */
 int ef_video_decoder_decode(struct ef_video_decoder *d,
                             const uint8_t *data,
-                            uintptr_t len,
+                            size_t len,
                             uint64_t pts);
 
 /**
@@ -1124,15 +1304,21 @@ int ef_video_decoder_decode(struct ef_video_decoder *d,
  * On macOS and iOS a drain into a pool from
  * [`ef_video_decoder_new_with_pool`] queues every waiting frame or none.
  *
- * @return 0; `EAGAIN` when the caller holds frames the drain needs (free
- *         some, then flush again); `EINVAL` on Windows, macOS and iOS when a
- *         pool from [`ef_video_decoder_new_with_pool`] holds fewer tensors
- *         than the frames the drain releases; `ETIMEDOUT` when the device
- *         does not finish draining; otherwise an errno, with the reason in
- *         `ef_codec_last_error`.
+ * @return 0, or -1 with `errno` set: `EAGAIN` when the caller holds frames
+ *         the drain needs (free some, then flush again); `EINVAL` for a
+ *         `NULL` decoder, and on Windows, macOS and iOS when a pool from
+ *         [`ef_video_decoder_new_with_pool`] holds fewer tensors than the
+ *         frames the drain releases; `ETIMEDOUT` when the device does not
+ *         finish draining; `ENOMEM` when an allocation fails, and before the
+ *         decoder is drained when events an earlier call queued cannot be
+ *         moved into the queue: pull events with
+ *         [`ef_video_decoder_next_event`], then flush again; otherwise `EIO`
+ *         or the device's `errno`. The reason is in
+ *         `ef_codec_last_error_message`. A call that returns 0 has queued
+ *         every event the drain produced.
  *
  * # Safety
- * `d` must be a live decoder.
+ * `d` must be `NULL` or a live decoder.
  */
 int ef_video_decoder_flush(struct ef_video_decoder *d);
 
@@ -1145,10 +1331,12 @@ int ef_video_decoder_flush(struct ef_video_decoder *d);
  * [`ef_video_decoder_stream_info`] now describes the frames that follow.
  * `EF_VIDEO_EVENT_NONE` means the queue is empty.
  *
- * @return 0, or `EINVAL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument, or
+ *         `ENOMEM` when an allocation fails (the event stays queued).
  *
  * # Safety
- * `d` must be a live decoder; `kind` and `frame` writable.
+ * `d` must be `NULL` or a live decoder; `kind` and `frame` `NULL` or
+ * writable.
  */
 int ef_video_decoder_next_event(struct ef_video_decoder *d,
                                 uint32_t *kind,
@@ -1157,7 +1345,12 @@ int ef_video_decoder_next_event(struct ef_video_decoder *d,
 /**
  * The stream's geometry and format as of the last
  * `EF_VIDEO_EVENT_RECONFIGURED` pulled, valid until the next one is pulled
- * or the decoder is freed; `NULL` before the first.
+ * or the decoder is freed.
+ *
+ * @return the information; `NULL` with `errno` unchanged before the first
+ *         `EF_VIDEO_EVENT_RECONFIGURED`, or `NULL` with `errno` `EINVAL`
+ *         for a `NULL` decoder. Set `errno` to 0 before the call to tell the
+ *         two apart.
  *
  * # Safety
  * `d` must be `NULL` or a live decoder.
@@ -1165,8 +1358,7 @@ int ef_video_decoder_next_event(struct ef_video_decoder *d,
 const struct ef_video_stream_info *ef_video_decoder_stream_info(const struct ef_video_decoder *d);
 
 /**
- * The decoded picture: an image tensor of the visible size, `NULL` for a
- * `NULL` frame.
+ * The decoded picture: an image tensor of the visible size.
  *
  * The handle belongs to the frame and is valid until the frame is freed;
  * do not free it, or change its shape or format. Pass it to any EdgeFirst
@@ -1174,13 +1366,19 @@ const struct ef_video_stream_info *ef_video_decoder_stream_info(const struct ef_
  * reference with `ef_tensor_retain`, but the pool may decode a later
  * picture into the same memory once the frame is freed.
  *
+ * @return the tensor; `NULL` with `errno` `EINVAL` for a `NULL` frame.
+ *
  * # Safety
  * `f` must be `NULL` or a live frame.
  */
 ef_tensor *ef_video_frame_tensor(const struct ef_video_frame *f);
 
 /**
- * The `pts` passed with the frame's access unit; 0 for `NULL`.
+ * The `pts` passed with the frame's access unit.
+ *
+ * @return the `pts`; 0 with `errno` `EINVAL` for a `NULL` frame. A `pts`
+ *         of 0 is also returned for a frame passed 0: set `errno` to 0
+ *         before the call to tell the two apart.
  *
  * # Safety
  * `f` must be `NULL` or a live frame.
@@ -1190,6 +1388,10 @@ uint64_t ef_video_frame_pts(const struct ef_video_frame *f);
 /**
  * Whether the device reported an error decoding this picture, so it may be
  * partly wrong (a missing reference, a damaged slice).
+ *
+ * @return `true` when it did; `false` when it did not, or with `errno`
+ *         `EINVAL` for a `NULL` frame. Set `errno` to 0 before the call to
+ *         tell the two apart.
  *
  * # Safety
  * `f` must be `NULL` or a live frame.

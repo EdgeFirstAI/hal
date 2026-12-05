@@ -269,6 +269,7 @@ impl AngleDisplay {
             native_fence_sync: false,
             has_bgra: false,
             cpu_latency_qos: false,
+            recreates_uploaded_nv_textures: false,
         }
     }
 }

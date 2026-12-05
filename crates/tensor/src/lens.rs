@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
-//! `Tensor<T>` as a typed lens over [`TensorDyn`].
+//! `Tensor<T>` as a typed lens over [`crate::TensorDyn`].
 //!
 //! Rust code that needs the element type known at compile time opens a lens
-//! onto a `TensorDyn` with [`TensorDyn::as_typed`]/[`TensorDyn::as_typed_mut`].
+//! onto a `TensorDyn` with [`crate::TensorDyn::as_typed`]/[`crate::TensorDyn::as_typed_mut`].
 //! Both backends implement them: `static_lens` for the enum-of-`Tensor<T>`
 //! backend, `dynamic_lens` for the opaque-handle one.
 
@@ -15,7 +15,7 @@ use num_traits::Num;
 use std::fmt;
 
 /// An element type a `Tensor<T>` lens may be opened for. Sealed: the eleven
-/// variants of [`TensorDyn`] are the only implementors.
+/// variants of [`crate::TensorDyn`] are the only implementors.
 pub trait Element: Sealed + Num + Clone + fmt::Debug + Send + Sync + 'static {
     /// The runtime dtype this element type corresponds to.
     const DTYPE: DType;

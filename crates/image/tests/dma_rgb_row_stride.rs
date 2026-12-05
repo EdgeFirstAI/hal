@@ -8,6 +8,7 @@
 //! Every comparison reads the tight bytes through `copy_to_flat`, and every
 //! fill writes each row at the tensor's own stride.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
 
 use edgefirst_image::{CPUProcessor, ImageProcessor, ImageProcessorTrait};

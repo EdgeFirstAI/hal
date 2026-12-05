@@ -8,6 +8,7 @@
 //! (`[1, 4, anchors]`); a segmentation model with as many classes as protos
 //! has scores the shape of its mask coefficients.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{
     configs::{self, DecoderType, DimName},
     ConfigOutput, DecoderBuilder, DecoderError, DetectBox, Segmentation,

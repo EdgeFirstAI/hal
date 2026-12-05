@@ -21,9 +21,11 @@ type PlatformDisplay = <Platform as GlPlatform>::Display;
 type PlatformImport = <Platform as GlPlatform>::Import;
 /// The `Copy` import handle (`egl::Image` / `egl::Surface`).
 type PlatformHandle = <Platform as GlPlatform>::ImportHandle;
-use super::resources::{Buffer, FrameBuffer, GlProgram, LazyProgram, Texture, UploadSource};
+use super::resources::{
+    texture_bytes, Buffer, FrameBuffer, GlProgram, LazyProgram, Texture, UploadSource,
+};
 use super::shaders::{
-    check_gl_error, generate_color_shader, generate_float_nhwc_packed_shader,
+    check_gl_error, check_gl_storage, generate_color_shader, generate_float_nhwc_packed_shader,
     generate_float_rgba_shader, generate_instanced_segmentation_shader,
     generate_nv_to_rgba_bilinear_int8_shader_2d, generate_nv_to_rgba_bilinear_shader_2d,
     generate_nv_to_rgba_hw_bilinear_int8_shader_2d, generate_nv_to_rgba_hw_bilinear_shader_2d,
@@ -46,6 +48,9 @@ use super::shaders::{
 };
 use super::{Int8InterpolationMode, RegionOfInterest, TransferBackend};
 use crate::{Error, Flip, ImageProcessorTrait, ResolvedCrop, Rotation, DEFAULT_COLORS};
+use edgefirst_tensor::scratch::{
+    BufferCounters, BufferMemory, BufferStats, ScratchImage, ScratchVec,
+};
 use edgefirst_tensor::TensorDyn;
 
 /// GL float (F16/F32) preprocessing paths.
@@ -824,7 +829,26 @@ pub struct GLProcessorST {
     camera_eglimage_texture: Texture,
     camera_normal_texture: Texture,
     render_texture: Texture,
+    /// Render target of Mem and PBO destinations, drawn into its
+    /// bottom-left destination-sized texels.
+    cpu_render_texture: Texture,
+    /// Storage of `cpu_render_texture`: `(width, height, internal_format,
+    /// client_format, type)`, as large in each axis as the largest target so
+    /// far in that format; all zero when it holds none.
+    cpu_render_spec: (usize, usize, i32, u32, u32),
+    cpu_render_counters: BufferCounters,
+    /// Test hook: report `GL_OUT_OF_MEMORY` for the next allocation of
+    /// `cpu_render_texture`.
+    #[cfg(test)]
+    pub(super) fail_next_render_allocation: bool,
     segmentation_texture: Texture,
+    /// Storage of `segmentation_texture`: `(target, width, height, layers)`;
+    /// all zero when it holds none.
+    segmentation_tex_spec: (u32, usize, usize, usize),
+    /// The target `segmentation_texture` was first bound to; zero when it has
+    /// not been bound.
+    segmentation_tex_target: u32,
+    segmentation_counters: BufferCounters,
     segmentation_program: LazyProgram,
     instanced_segmentation_program: LazyProgram,
     proto_texture: Texture,
@@ -840,6 +864,7 @@ pub struct GLProcessorST {
     draw_uniforms: std::rc::Rc<std::cell::RefCell<DrawUniforms>>,
     /// Allocated proto texture dimensions: (w, h, layers, internal_fmt).
     proto_tex_dims: (usize, usize, usize, u32),
+    proto_texture_counters: BufferCounters,
     /// Whether GL_OES_texture_float_linear is available (allows GL_LINEAR on R32F textures).
     has_float_linear: bool,
     /// Whether GL_EXT_texture_format_BGRA8888 is available (allows BGRA destinations).
@@ -856,6 +881,7 @@ pub struct GLProcessorST {
     proto_dequant_texture: Texture,
     /// Allocated dequant texture dims: (w, h, layers, internal_fmt).
     proto_dequant_tex_dims: (usize, usize, usize, u32),
+    proto_dequant_counters: BufferCounters,
     /// Persistent FBO for the two-pass int8 dequant render.
     proto_dequant_fbo: FrameBuffer,
     /// Per-detection quad uniform locations, `(program_id, mask_coeff,
@@ -871,6 +897,7 @@ pub struct GLProcessorST {
     proto_ssbo: u32,
     /// Current allocated size of proto SSBO in bytes (0 = not allocated).
     proto_ssbo_size: usize,
+    proto_ssbo_counters: BufferCounters,
     vertex_buffer: Buffer,
     texture_buffer: Buffer,
     /// Persistent FBO for the convert() render path.
@@ -885,9 +912,8 @@ pub struct GLProcessorST {
     dst_egl_cache: ImportCache<PlatformImport>,
     /// Whether the BGRA byte-swap warning has been logged.
     bgra_warned: bool,
-    /// Reusable RGBA staging buffer for `read_pixels_into`'s indirect read.
-    /// Grown on demand.
-    readback_scratch: Vec<u8>,
+    /// RGBA staging buffer for `read_pixels_into`'s indirect read.
+    readback_scratch: ScratchVec<u8>,
     /// Test hook: make every zero-copy destination import fail
     /// (`get_or_create_egl_image` for `CacheKind::Dst` and
     /// `get_or_create_egl_image_rgb`).
@@ -924,6 +950,9 @@ pub struct GLProcessorST {
     /// Whether the GPU is a Qualcomm Adreno on the proprietary driver
     /// (GL_RENDERER); see [`RendererTraits::adreno`].
     pub(super) is_adreno: bool,
+    /// Whether the GL implementation is a software rasterizer (GL_RENDERER);
+    /// see [`RendererTraits::software`].
+    is_software_renderer: bool,
     /// The NV12 destinations this GPU renders.
     nv12_policy: Nv12DstPolicy,
     /// Whether [`DeclineClass::Soft`] declines apply.
@@ -933,14 +962,23 @@ pub struct GLProcessorST {
     /// Whether to use renderbuffer-backed EGLImages for DMA destinations.
     /// Enabled by `EDGEFIRST_OPENGL_RENDERSURFACE=1`; defaults to `false`
     /// (texture path).
-    use_renderbuffer: bool,
-    /// Intermediate RGBA texture for two-pass packed RGB conversion.
-    /// Pass 1 renders YUYV/NV12→RGBA here; Pass 2 packs RGBA→RGB to DMA dest.
+    pub(super) use_renderbuffer: bool,
+    /// Intermediate RGBA texture of the two-pass converts: pass 1 renders
+    /// the source into its bottom-left `packed_rgb_intermediate_written`
+    /// texels, pass 2 reads them.
     packed_rgb_intermediate_tex: Texture,
     /// FBO for pass 1 of packed RGB conversion (renders to intermediate texture).
     packed_rgb_fbo: FrameBuffer,
-    /// Current allocated size of the intermediate texture (0,0 = unallocated).
+    /// Allocated size of the intermediate texture, as large in each axis as
+    /// the largest pass 1 so far; `(0, 0)` when it holds no storage.
     packed_rgb_intermediate_size: (usize, usize),
+    /// The size the latest pass 1 rendered into the intermediate texture.
+    packed_rgb_intermediate_written: (usize, usize),
+    packed_rgb_intermediate_counters: BufferCounters,
+    /// Test hook: report `GL_OUT_OF_MEMORY` for the next allocation of the
+    /// intermediate texture.
+    #[cfg(test)]
+    pub(super) fail_next_intermediate_allocation: bool,
     /// The `sampler2D` source program, with its `src_extent` location.
     texture_program: LazyProgram<i32>,
     /// External-OES sampler programs (`None` where the platform lacks
@@ -994,9 +1032,11 @@ pub struct GLProcessorST {
     float_rgba_program: LazyProgram,
     /// Float render target texture (R32F or RGBA16F), reattached to `convert_fbo`.
     float_render_texture: Texture,
-    /// Cached storage spec of `float_render_texture`: `(packed_w, packed_h,
-    /// internal_format)`. `(0, 0, 0)` means unallocated.
+    /// Storage of `float_render_texture`: `(width, height, internal_format)`,
+    /// as large in each axis as the largest packed surface so far in that
+    /// format. `(0, 0, 0)` means unallocated.
     float_render_tex_dims: (usize, usize, u32),
+    pub(super) float_render_counters: BufferCounters,
     /// NV12/NV16/NV24 R8 → RGBA8 shaders, indexed by
     /// [`NvSampling::program`]: one per sampling, u8 or int8 (XOR 0x80 bias)
     /// output, then the pair at [`NV_HW_NEAREST_PROGRAM`].
@@ -1011,21 +1051,26 @@ pub struct GLProcessorST {
     nv_uv_egl_cache: ImportCache<PlatformImport>,
     /// A `Yuyv` pair import was refused; YUYV sources take the external
     /// sampler.
-    yuyv_pairs_import_refused: bool,
+    pub(super) yuyv_pairs_import_refused: bool,
     /// Whether the last YUYV colour draw read the source through the pair
     /// import.
     #[cfg(test)]
     pub(super) last_yuyv_pairs: bool,
     /// RGBA DMA-BUF image a magnified YUYV region is converted into before
-    /// it is resampled, as large in each axis as the largest region so far
-    /// (see [`Self::convert_magnified_yuyv`]).
-    yuyv_stage: Option<TensorDyn>,
+    /// it is resampled (see [`Self::convert_magnified_yuyv`]).
+    yuyv_stage: ScratchImage,
+    /// Size of the staging image, as large in each axis as the largest
+    /// region so far; `(0, 0)` when none is held.
+    yuyv_stage_size: (usize, usize),
+    /// Buffer identity of the held staging image.
+    yuyv_stage_id: Option<u64>,
     /// Whether the last convert took [`Self::convert_magnified_yuyv`].
     #[cfg(test)]
     pub(super) last_yuyv_staged: bool,
-    /// How many times `yuyv_stage` has been allocated.
+    /// Test hook: fail the next allocation of `yuyv_stage` with
+    /// `AllocationFailed`.
     #[cfg(test)]
-    pub(super) yuyv_stage_allocations: usize,
+    pub(super) fail_next_stage_allocation: bool,
     /// Y2Y NV programs (u8, int8), linked at creation, where
     /// `GL_EXT_YUV_target` is available ([`NvSampling::HardwareYuv`]).
     nv_y2y_programs: Option<[LazyProgram<NvUniformState>; 2]>,
@@ -1588,7 +1633,7 @@ unsafe fn direct_read_supported(format: u32) -> bool {
 
 /// `GL_BGRA_EXT`, the texture and read format of
 /// `GL_EXT_texture_format_BGRA8888`.
-const BGRA_EXT: u32 = 0x80E1;
+pub(super) const BGRA_EXT: u32 = 0x80E1;
 
 /// Bytes `glReadPixels` writes per pixel for a pack format.
 fn pack_channels(format: u32) -> usize {
@@ -1875,17 +1920,24 @@ unsafe fn with_mapped_pbo(
     Ok(())
 }
 
-/// `glReadPixels` a `w`x`h` RGBA frame into `scratch`, growing it to
-/// `w * h * 4` bytes first. `scratch` is not shrunk.
+/// `glReadPixels` a `w`x`h` RGBA frame into the first `w * h * 4` bytes of
+/// `scratch`, which it returns.
+///
+/// # Errors
+///
+/// `AllocationFailed` when `scratch` cannot grow to `w * h * 4` bytes;
+/// nothing is read.
 ///
 /// # Safety
 /// Must run on the GL thread with a complete read framebuffer bound,
 /// `ReadBuffer` selected and no `PIXEL_PACK_BUFFER` bound.
-unsafe fn read_pixels_rgba_scratch(w: usize, h: usize, scratch: &mut Vec<u8>) {
-    if scratch.len() < w * h * 4 {
-        scratch.resize(w * h * 4, 0);
-    }
-    // SAFETY: the caller's contract, and `scratch` holds `w * h * 4` bytes,
+unsafe fn read_pixels_rgba_scratch(
+    w: usize,
+    h: usize,
+    scratch: &mut ScratchVec<u8>,
+) -> crate::Result<&mut [u8]> {
+    let rgba = scratch.get(frame_bytes(w, h, 4)?)?;
+    // SAFETY: the caller's contract, and `rgba` holds `w * h * 4` bytes,
     // which is what an RGBA/UNSIGNED_BYTE read of this frame writes at
     // `PACK_ALIGNMENT` 1.
     unsafe {
@@ -1896,23 +1948,40 @@ unsafe fn read_pixels_rgba_scratch(w: usize, h: usize, scratch: &mut Vec<u8>) {
             h as i32,
             edgefirst_gl::gl::RGBA,
             edgefirst_gl::gl::UNSIGNED_BYTE,
-            scratch.as_mut_ptr() as *mut c_void,
+            rgba.as_mut_ptr() as *mut c_void,
         );
     }
+    Ok(rgba)
+}
+
+/// `w * h * bytes_per_pixel`.
+///
+/// # Errors
+///
+/// `AllocationFailed { bytes: usize::MAX }` when the product overflows.
+fn frame_bytes(w: usize, h: usize, bytes_per_pixel: usize) -> crate::Result<usize> {
+    w.checked_mul(h)
+        .and_then(|n| n.checked_mul(bytes_per_pixel))
+        .ok_or(Error::AllocationFailed { bytes: usize::MAX })
 }
 
 /// `glReadPixels` the bound read-framebuffer into `out`. When the direct
 /// read of `format` is unsupported, reads RGBA into `scratch` and repacks
 /// the leading channels.
 ///
-/// `scratch` is the caller's reusable staging buffer
-/// (`GLProcessorST::readback_scratch`), grown on demand.
+/// `scratch` is the caller's staging buffer
+/// (`GLProcessorST::readback_scratch`).
 ///
 /// `stride` is how far apart `out`'s rows sit; only the first
 /// `w * channels` bytes of each row are written. Where the pitch is a
 /// whole number of pixels GL lays the rows out through
 /// `GL_PACK_ROW_LENGTH`; where it is not, the frame is read tight into
 /// `scratch` and the rows are copied out one at a time.
+///
+/// # Errors
+///
+/// `AllocationFailed` when `scratch` cannot grow to the frame; nothing is
+/// read.
 ///
 /// # Safety
 /// Must run on the GL thread with a complete read framebuffer bound and
@@ -1922,10 +1991,10 @@ unsafe fn read_pixels_into(
     w: usize,
     h: usize,
     format: u32,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchVec<u8>,
     out: &mut [u8],
     stride: usize,
-) {
+) -> crate::Result<()> {
     let channels = pack_channels(format);
     let tight_row = w * channels;
     unsafe {
@@ -1940,7 +2009,7 @@ unsafe fn read_pixels_into(
                     edgefirst_gl::gl::UNSIGNED_BYTE,
                     out.as_mut_ptr() as *mut c_void,
                 );
-                return;
+                return Ok(());
             }
             if let Some(px) = pack_row_length(tight_row, stride, channels) {
                 edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::PACK_ROW_LENGTH, px);
@@ -1955,13 +2024,11 @@ unsafe fn read_pixels_into(
                 );
                 // Resets `PACK_ROW_LENGTH` to its default.
                 edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::PACK_ROW_LENGTH, 0);
-                return;
+                return Ok(());
             }
             // A pitch `GL_PACK_ROW_LENGTH` cannot express: the tight frame is read
             // into the scratch and each row is copied to its place.
-            if scratch.len() < h * tight_row {
-                scratch.resize(h * tight_row, 0);
-            }
+            let tight = scratch.get(frame_bytes(w, h, channels)?)?;
             edgefirst_gl::gl::ReadPixels(
                 0,
                 0,
@@ -1969,17 +2036,17 @@ unsafe fn read_pixels_into(
                 h as i32,
                 format,
                 edgefirst_gl::gl::UNSIGNED_BYTE,
-                scratch.as_mut_ptr() as *mut c_void,
+                tight.as_mut_ptr() as *mut c_void,
             );
             for y in 0..h {
                 out[y * stride..y * stride + tight_row]
-                    .copy_from_slice(&scratch[y * tight_row..y * tight_row + tight_row]);
+                    .copy_from_slice(&tight[y * tight_row..y * tight_row + tight_row]);
             }
-            return;
+            return Ok(());
         }
-        read_pixels_rgba_scratch(w, h, scratch);
+        let rgba = read_pixels_rgba_scratch(w, h, scratch)?;
         // Row by row, at the destination's pitch.
-        let rgba = scratch.as_chunks::<4>().0;
+        let rgba = rgba.as_chunks::<4>().0;
         for y in 0..h {
             for (px, dst_px) in rgba[y * w..]
                 .iter()
@@ -1990,6 +2057,7 @@ unsafe fn read_pixels_into(
             }
         }
     }
+    Ok(())
 }
 
 /// Set the green and blue swizzles of the `TEXTURE_EXTERNAL_OES` texture
@@ -2228,6 +2296,63 @@ fn chroma_in_separate_buffer(img: &Tensor<u8>) -> bool {
 /// EGL: `pitch * height` past the luma offset, saturating.
 fn nv12_plane1_offset(plane0_offset: usize, pitch: usize, height: usize) -> usize {
     plane0_offset.saturating_add(pitch.saturating_mul(height))
+}
+
+/// One buffer a zero-copy destination import renders into: its row pitch
+/// and the byte offset the import starts at, in a buffer `buffer_len` bytes
+/// long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DstImportPlane {
+    pitch: usize,
+    offset: usize,
+    buffer_len: usize,
+}
+
+/// The row-pitch alignment, in bytes, a software rasterizer's render target
+/// needs.
+const SOFTWARE_RASTER_PITCH_ALIGN: usize = 16;
+
+/// The row count a software rasterizer's render target must hold whole
+/// groups of.
+const SOFTWARE_RASTER_ROW_GROUP: usize = 4;
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/365
+/// Whether a software rasterizer faults rendering the zero-copy import of a
+/// `width`x`height` `fmt` destination: an imported plane's pitch is not a
+/// multiple of [`SOFTWARE_RASTER_PITCH_ALIGN`], or its buffer ends before
+/// its imported rows rounded up to a multiple of
+/// [`SOFTWARE_RASTER_ROW_GROUP`]. Arithmetic overflow counts as a fault.
+///
+/// `plane0` is the import's first plane: an NV12 destination's luma, or
+/// its combined plane when `chroma` is `None`. `chroma` is the separate
+/// chroma plane of a two-plane NV12 destination. A packed `Rgb` destination
+/// whose width is not a multiple of 4 is not imported and returns `false`.
+fn software_raster_faults(
+    fmt: PixelFormat,
+    width: usize,
+    height: usize,
+    plane0: DstImportPlane,
+    chroma: Option<DstImportPlane>,
+) -> bool {
+    let faults = |plane: DstImportPlane, rows: Option<usize>| {
+        !plane.pitch.is_multiple_of(SOFTWARE_RASTER_PITCH_ALIGN)
+            || rows
+                .and_then(|r| r.checked_next_multiple_of(SOFTWARE_RASTER_ROW_GROUP))
+                .and_then(|r| plane.pitch.checked_mul(r))
+                .and_then(|bytes| bytes.checked_add(plane.offset))
+                .is_none_or(|end| end > plane.buffer_len)
+    };
+    match (fmt, chroma) {
+        (PixelFormat::Rgb, _) if !width.is_multiple_of(4) => false,
+        (PixelFormat::Nv12, Some(chroma)) => {
+            faults(plane0, Some(height)) || faults(chroma, Some(height / 2))
+        }
+        (PixelFormat::Nv12, None) => faults(plane0, fmt.combined_plane_height(height)),
+        _ if fmt.layout() == PixelLayout::Planar => {
+            faults(plane0, height.checked_mul(fmt.channels()))
+        }
+        _ => faults(plane0, Some(height)),
+    }
 }
 
 impl GLProcessorST {
@@ -2526,7 +2651,7 @@ impl GLProcessorST {
         };
 
         let camera_eglimage_texture = Texture::new();
-        let camera_normal_texture = Texture::new();
+        let camera_normal_texture = Texture::counted("source_texture");
         let render_texture = Texture::new();
         let draw_render_texture = Texture::new();
         let segmentation_texture = Texture::new();
@@ -2583,6 +2708,10 @@ impl GLProcessorST {
             float_rgba_program,
             float_render_texture: Texture::new(),
             float_render_tex_dims: (0, 0, 0),
+            float_render_counters: BufferCounters::new(
+                "float_render_texture",
+                BufferMemory::GpuTexture,
+            ),
             camera_eglimage_texture,
             camera_normal_texture,
             segmentation_texture,
@@ -2598,6 +2727,10 @@ impl GLProcessorST {
             int8_interpolation_mode: Int8InterpolationMode::Bilinear,
             proto_dequant_texture,
             proto_dequant_tex_dims: (0, 0, 0, 0),
+            proto_dequant_counters: BufferCounters::new(
+                "proto_dequant_texture",
+                BufferMemory::GpuTexture,
+            ),
             proto_dequant_fbo: FrameBuffer::new(),
             proto_quad_locs: std::cell::Cell::new((0, -1, -1)),
             vertex_buffer,
@@ -2608,7 +2741,7 @@ impl GLProcessorST {
             src_egl_cache: ImportCache::new(egl_cache_capacity),
             dst_egl_cache: ImportCache::new(egl_cache_capacity),
             bgra_warned: false,
-            readback_scratch: Vec::new(),
+            readback_scratch: ScratchVec::new("readback_scratch"),
             #[cfg(test)]
             fail_dst_import: false,
             #[cfg(test)]
@@ -2626,6 +2759,7 @@ impl GLProcessorST {
             is_virtual_gpu,
             is_angle,
             is_adreno,
+            is_software_renderer,
             nv12_policy: Nv12DstPolicy::for_renderer(renderer),
             soft_declines: true,
             renderer_name,
@@ -2636,7 +2770,25 @@ impl GLProcessorST {
             packed_rgb_intermediate_tex: Texture::new(),
             packed_rgb_fbo: FrameBuffer::new(),
             packed_rgb_intermediate_size: (0, 0),
+            packed_rgb_intermediate_written: (0, 0),
+            packed_rgb_intermediate_counters: BufferCounters::new(
+                "packed_rgb_intermediate",
+                BufferMemory::GpuTexture,
+            ),
+            #[cfg(test)]
+            fail_next_intermediate_allocation: false,
             render_texture,
+            cpu_render_texture: Texture::new(),
+            cpu_render_spec: (0, 0, 0, 0, 0),
+            cpu_render_counters: BufferCounters::new("render_texture", BufferMemory::GpuTexture),
+            #[cfg(test)]
+            fail_next_render_allocation: false,
+            segmentation_tex_spec: (0, 0, 0, 0),
+            segmentation_tex_target: 0,
+            segmentation_counters: BufferCounters::new(
+                "segmentation_texture",
+                BufferMemory::GpuTexture,
+            ),
             segmentation_program,
             instanced_segmentation_program,
             proto_segmentation_program,
@@ -2644,10 +2796,12 @@ impl GLProcessorST {
             box_line_width: crate::DEFAULT_BOX_LINE_WIDTH as f32,
             draw_uniforms,
             proto_tex_dims: (0, 0, 0, 0),
+            proto_texture_counters: BufferCounters::new("proto_texture", BufferMemory::GpuTexture),
             proto_repack_compute_program: None,
             proto_compute_locs: (-1, -1, -1),
             proto_ssbo: 0,
             proto_ssbo_size: 0,
+            proto_ssbo_counters: BufferCounters::new("proto_ssbo", BufferMemory::GpuTexture),
             nv_r8_programs,
             rgb_r8_programs,
             yuyv_luma_r8_programs,
@@ -2658,19 +2812,21 @@ impl GLProcessorST {
             rgb_native_import,
             packed_r8_import: Platform::PACKED_R8_IMPORT,
             last_rgb_source_path: None,
-            nv_r8_texture: Texture::new(),
+            nv_r8_texture: Texture::counted("nv_luma_texture"),
             nv_r8_egl_cache: ImportCache::new(egl_cache_capacity),
-            nv_uv_texture: Texture::new(),
+            nv_uv_texture: Texture::counted("nv_chroma_texture"),
             nv_uv_egl_cache: ImportCache::new(egl_cache_capacity),
             nv_uv_import_refused: false,
             yuyv_pairs_import_refused: false,
             #[cfg(test)]
             last_yuyv_pairs: false,
-            yuyv_stage: None,
+            yuyv_stage: ScratchImage::new("yuyv_stage"),
+            yuyv_stage_size: (0, 0),
+            yuyv_stage_id: None,
             #[cfg(test)]
             last_yuyv_staged: false,
             #[cfg(test)]
-            yuyv_stage_allocations: 0,
+            fail_next_stage_allocation: false,
             nv_y2y_programs,
             last_nv_convert_path: NvConvertPath::None,
             last_nv_sampling: None,
@@ -2941,6 +3097,111 @@ impl GLProcessorST {
         self.convert_stats
     }
 
+    /// Usage of every internal buffer and texture this processor holds,
+    /// attributed to backend `"opengl"`: one entry per buffer.
+    ///
+    /// The YUYV staging image, the intermediate texture and the render
+    /// targets of Mem, PBO and float destinations grow to the largest width
+    /// and the largest height a convert has requested of them, and are reused
+    /// for any request within both; a render target whose format changes is
+    /// reallocated at the requested size. Source upload, proto and mask
+    /// textures are reallocated when their dimensions change and reused
+    /// otherwise; on Adreno the NV source textures are recreated for every
+    /// upload. To
+    /// pre-allocate, the caller warms each convert path up with converts that
+    /// together cover its largest width and its largest height; later
+    /// converts within those sizes then allocate nothing.
+    pub(crate) fn buffer_stats(&self) -> Vec<BufferStats> {
+        const BACKEND: &str = "opengl";
+        let entries = [
+            Some(self.yuyv_stage.stats(BACKEND)),
+            Some(self.packed_rgb_intermediate_counters.stats(BACKEND)),
+            Some(self.readback_scratch.stats(BACKEND)),
+            Some(self.cpu_render_counters.stats(BACKEND)),
+            Some(self.float_render_counters.stats(BACKEND)),
+            Some(self.proto_texture_counters.stats(BACKEND)),
+            Some(self.proto_dequant_counters.stats(BACKEND)),
+            Some(self.proto_ssbo_counters.stats(BACKEND)),
+            Some(self.segmentation_counters.stats(BACKEND)),
+            self.camera_normal_texture.stats(BACKEND),
+            self.nv_r8_texture.stats(BACKEND),
+            self.nv_uv_texture.stats(BACKEND),
+        ];
+        entries.into_iter().flatten().collect()
+    }
+
+    /// Completes the GL work issued so far, then frees every buffer and
+    /// texture [`Self::buffer_stats`] lists. The framebuffers and the textures
+    /// that render into or sample imported buffers are recreated, and the
+    /// staging image's imports leave the import caches, so no GL object keeps
+    /// a freed buffer alive. Allocation and use counts are kept. The next
+    /// convert allocates the buffers it needs again.
+    pub(crate) fn release_buffers(&mut self) {
+        self.flush_pending();
+        self.convert_fbo = FrameBuffer::new();
+        self.draw_fbo = FrameBuffer::new();
+        self.packed_rgb_fbo = FrameBuffer::new();
+        self.proto_dequant_fbo = FrameBuffer::new();
+        self.forget_yuyv_stage_imports();
+        self.yuyv_stage.release();
+        self.yuyv_stage_size = (0, 0);
+        self.render_texture = Texture::new();
+        self.draw_render_texture = Texture::new();
+        self.camera_eglimage_texture = Texture::new();
+        self.nv12_chroma_texture = Texture::new();
+        self.camera_normal_texture.recreate();
+        self.nv_r8_texture.recreate();
+        self.nv_uv_texture.recreate();
+        self.packed_rgb_intermediate_tex = Texture::new();
+        self.packed_rgb_intermediate_size = (0, 0);
+        self.packed_rgb_intermediate_written = (0, 0);
+        self.packed_rgb_intermediate_counters.record_release();
+        self.readback_scratch.release();
+        self.cpu_render_texture = Texture::new();
+        self.cpu_render_spec = (0, 0, 0, 0, 0);
+        self.cpu_render_counters.record_release();
+        self.float_render_texture = Texture::new();
+        self.float_render_tex_dims = (0, 0, 0);
+        self.float_render_counters.record_release();
+        self.segmentation_texture = Texture::new();
+        self.segmentation_tex_spec = (0, 0, 0, 0);
+        self.segmentation_tex_target = 0;
+        self.segmentation_counters.record_release();
+        self.proto_texture = Texture::new();
+        self.proto_tex_dims = (0, 0, 0, 0);
+        self.proto_texture_counters.record_release();
+        self.proto_dequant_texture = Texture::new();
+        self.proto_dequant_tex_dims = (0, 0, 0, 0);
+        self.proto_dequant_counters.record_release();
+        if self.proto_ssbo != 0 {
+            // SAFETY: on the GL thread; `proto_ssbo` is a buffer this processor
+            // generated.
+            unsafe {
+                edgefirst_gl::gl::BindBuffer(
+                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
+                    self.proto_ssbo,
+                );
+                edgefirst_gl::gl::BufferData(
+                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
+                    0,
+                    std::ptr::null(),
+                    edgefirst_gl::gl::STREAM_DRAW,
+                );
+                edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
+            }
+        }
+        self.proto_ssbo_size = 0;
+        self.proto_ssbo_counters.record_release();
+    }
+
+    /// Drops the import caches' imports of the held staging image.
+    fn forget_yuyv_stage_imports(&mut self) {
+        if let Some(id) = self.yuyv_stage_id.take() {
+            self.src_egl_cache.forget_buffer(id);
+            self.dst_egl_cache.forget_buffer(id);
+        }
+    }
+
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
     /// `NotSupported` for a source [`declines_sampler_only_nv`] declines on
     /// this GPU, whether or not soft declines are on. Logs a warning the
@@ -3035,7 +3296,9 @@ impl GLProcessorST {
     /// Converts `region` of a YUYV source unscaled into a view at the origin
     /// of the RGBA staging image, then that view's rectangle of the staging
     /// image into `dst` under the rest of `options`. The staging image is
-    /// reallocated only when `region` is wider or taller than it.
+    /// reallocated only when `region` is wider or taller than it. When the
+    /// staging image cannot be allocated, converts `src` into `dst` in one
+    /// pass instead.
     fn convert_magnified_yuyv(
         &mut self,
         src: &TensorDyn,
@@ -3043,27 +3306,20 @@ impl GLProcessorST {
         options: &crate::ConvertOptions,
         region: crate::Region,
     ) -> crate::Result<()> {
-        let held = self
-            .yuyv_stage
-            .as_ref()
-            .and_then(|t| Some((t.width()?, t.height()?)))
-            .unwrap_or((0, 0));
-        let stage = match self.yuyv_stage.take() {
-            Some(t) if held.0 >= region.width && held.1 >= region.height => t,
-            _ => {
+        let stage = match self.yuyv_stage_image(region.width, region.height) {
+            Ok(stage) => stage,
+            Err(Error::AllocationFailed { bytes }) => {
+                log::debug!(
+                    "the {bytes}-byte YUYV staging image cannot be allocated; \
+                     converting in one pass"
+                );
                 #[cfg(test)]
                 {
-                    self.yuyv_stage_allocations += 1;
+                    self.last_yuyv_staged = false;
                 }
-                TensorDyn::image(
-                    held.0.max(region.width),
-                    held.1.max(region.height),
-                    PixelFormat::Rgba,
-                    edgefirst_tensor::DType::U8,
-                    Some(TensorMemory::DmaBuf),
-                    edgefirst_tensor::CpuAccess::None,
-                )?
+                return self.convert_resampling(src, dst, options);
             }
+            Err(e) => return Err(e),
         };
         let area = crate::Region::new(0, 0, region.width, region.height);
         let mut view = stage.view(area)?;
@@ -3085,8 +3341,38 @@ impl GLProcessorST {
             self.last_yuyv_pairs = pairs;
             self.last_yuyv_staged = result.is_ok();
         }
-        self.yuyv_stage = Some(stage);
         result
+    }
+
+    /// The whole staging image, grown first to hold `width` x `height`.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the staging image cannot be grown, or the
+    /// allocation's other error. The held image is then unchanged.
+    fn yuyv_stage_image(&mut self, width: usize, height: usize) -> crate::Result<TensorDyn> {
+        let (held_w, held_h) = self.yuyv_stage_size;
+        let size = (held_w.max(width), held_h.max(height));
+        #[cfg(test)]
+        if size != self.yuyv_stage_size && std::mem::take(&mut self.fail_next_stage_allocation) {
+            return Err(Error::AllocationFailed {
+                bytes: size.0.saturating_mul(size.1).saturating_mul(4),
+            });
+        }
+        if size != self.yuyv_stage_size {
+            self.forget_yuyv_stage_imports();
+        }
+        let stage = self.yuyv_stage.view(
+            size.0,
+            size.1,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::DmaBuf),
+            edgefirst_tensor::CpuAccess::None,
+        )?;
+        self.yuyv_stage_size = size;
+        self.yuyv_stage_id = Some(stage.buffer_identity().id());
+        Ok(stage)
     }
 
     /// [`Self::convert_inner`] with `self.interpolation` already chosen.
@@ -3222,15 +3508,34 @@ impl GLProcessorST {
                     | FloatRenderPath::ZeroCopyFloatNhwc
                     | FloatRenderPath::ZeroCopyFloatRgba
             ) {
-                let places = match dst_dtype {
-                    edgefirst_tensor::DType::F16 => Platform::dst_import_places(
-                        dst.as_typed::<half::f16>().expect("dtype checked"),
-                    ),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/365
+                let software_raster = self.is_software_renderer
+                    && !edgefirst_tensor::known_issue::workaround_off(365);
+                let (places, software_faults) = match dst_dtype {
+                    edgefirst_tensor::DType::F16 => {
+                        let t = dst.as_typed::<half::f16>().expect("dtype checked");
+                        (
+                            Platform::dst_import_places(t),
+                            software_raster && Self::software_raster_faults_on_float(t, dst_fmt),
+                        )
+                    }
                     edgefirst_tensor::DType::F32 => {
-                        Platform::dst_import_places(dst.as_typed::<f32>().expect("dtype checked"))
+                        let t = dst.as_typed::<f32>().expect("dtype checked");
+                        (
+                            Platform::dst_import_places(t),
+                            software_raster && Self::software_raster_faults_on_float(t, dst_fmt),
+                        )
                     }
                     _ => unreachable!("dst_dtype is F16 or F32 in this branch"),
                 };
+                if software_faults {
+                    return Err(Error::NotSupported(format!(
+                        "GL float destination: the software rasterizer cannot render into \
+                         this {dst_fmt} destination's row pitch or rows, and there is no \
+                         mapped-texture readback for a float DMA destination to lower to; \
+                         CPU fallback handles it"
+                    )));
+                }
                 if !places {
                     return Err(Error::NotSupported(format!(
                         "GL float destination at plane offset {} cannot be placed by \
@@ -3479,6 +3784,68 @@ impl GLProcessorST {
         self.convert_via_engine(dst, dst_fmt, src, src_fmt, is_int8, rotation, flip, crop)
     }
 
+    /// Whether a software rasterizer faults rendering the zero-copy import of
+    /// the Linux DMA-BUF destination `dst`, imported at base `dst_offset`;
+    /// see [`software_raster_faults`]. `false` for any other destination.
+    fn software_raster_faults_on(
+        dst: &Tensor<u8>,
+        dst_fmt: PixelFormat,
+        dst_offset: usize,
+    ) -> bool {
+        if !cfg!(target_os = "linux") || dst.memory() != TensorMemory::DmaBuf {
+            return false;
+        }
+        let (width, height, pitch) = match dst.view_origin() {
+            Some(vo) => (
+                Some(vo.parent_width),
+                Some(vo.parent_height),
+                Some(vo.parent_row_stride),
+            ),
+            None => (dst.width(), dst.height(), dst.effective_row_stride()),
+        };
+        let (Some(width), Some(height), Some(pitch)) = (width, height, pitch) else {
+            return false;
+        };
+        let plane0 = DstImportPlane {
+            pitch,
+            offset: dst_offset,
+            buffer_len: dst.capacity_bytes(),
+        };
+        let chroma = dst
+            .chroma()
+            .filter(|_| dst_fmt == PixelFormat::Nv12)
+            .map(|c| DstImportPlane {
+                pitch: crate::cpu::semi_planar_strides(dst).1,
+                offset: c.plane_offset().unwrap_or(0),
+                buffer_len: c.capacity_bytes(),
+            });
+        software_raster_faults(dst_fmt, width, height, plane0, chroma)
+    }
+
+    /// Whether a software rasterizer faults rendering the zero-copy float
+    /// import of the Linux DMA-BUF destination `dst`, which imports its own
+    /// width and height at its plane offset and row stride; see
+    /// [`software_raster_faults`]. `false` for any other destination.
+    fn software_raster_faults_on_float<T>(dst: &Tensor<T>, dst_fmt: PixelFormat) -> bool
+    where
+        T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+    {
+        if !cfg!(target_os = "linux") || dst.memory() != TensorMemory::DmaBuf {
+            return false;
+        }
+        let (Some(width), Some(height), Some(pitch)) =
+            (dst.width(), dst.height(), dst.effective_row_stride())
+        else {
+            return false;
+        };
+        let plane0 = DstImportPlane {
+            pitch,
+            offset: dst.plane_offset().unwrap_or(0),
+            buffer_len: dst.capacity_bytes(),
+        };
+        software_raster_faults(dst_fmt, width, height, plane0, None)
+    }
+
     /// The u8/i8 convert engine: classify the destination
     /// ([`super::render::lower_dst`]), pick the render plan
     /// ([`super::render::plan_convert`]), then `bind_dst` → render →
@@ -3527,6 +3894,19 @@ impl GLProcessorST {
                  to a texture and reading back through map()"
             );
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/365
+        let software_faults = places
+            && self.is_software_renderer
+            && !edgefirst_tensor::known_issue::workaround_off(365)
+            && Self::software_raster_faults_on(dst, dst_fmt, dst_offset);
+        if software_faults {
+            log::debug!(
+                "convert_via_engine: the software rasterizer cannot render into this \
+                 {dst_fmt} destination's row pitch or rows; rendering to a texture and \
+                 reading back through map()"
+            );
+        }
+        let places = places && !software_faults;
         // The `image.convert.gl` span, captured before the engine span is
         // entered.
         let convert_span = tracing::Span::current();
@@ -3921,7 +4301,7 @@ impl GLProcessorST {
     /// - background + zero-copy destination: draw bg into the destination
     ///   framebuffer (see `draw_background_into_bound_fbo`).
     /// - background + non-DMA destination: upload bg pixels into the
-    ///   render_texture that backs the FBO.
+    ///   `cpu_render_texture` that backs the FBO.
     /// - no background: glClear(0x00000000) on the framebuffer.
     ///
     /// Blending is off on return. On an error the GL work issued has
@@ -4365,6 +4745,7 @@ impl GLProcessorST {
                     edgefirst_gl::gl::RENDERBUFFER,
                     rbo,
                 );
+                self.render_texture.invalidate_egl_binding();
                 check_gl_error(function!(), line!())?;
             },
             None => unsafe {
@@ -4445,6 +4826,7 @@ impl GLProcessorST {
                     edgefirst_gl::gl::RENDERBUFFER,
                     rbo,
                 );
+                self.draw_render_texture.invalidate_egl_binding();
                 check_gl_error(function!(), line!())?;
             },
             None => unsafe {
@@ -4714,7 +5096,7 @@ impl GLProcessorST {
         // bound; the rows fit `out` at this pitch by the check above.
         unsafe {
             edgefirst_gl::gl::ReadBuffer(edgefirst_gl::gl::COLOR_ATTACHMENT0);
-            read_pixels_into(width, rows, format, &mut self.readback_scratch, out, stride);
+            read_pixels_into(width, rows, format, &mut self.readback_scratch, out, stride)?;
         }
         check_gl_error(function!(), line!())?;
         if swap_rb {
@@ -4794,8 +5176,7 @@ impl GLProcessorST {
             } else {
                 // Reads RGBA into the scratch and repacks each row's leading channels
                 // into the mapped PBO at the pitch.
-                read_pixels_rgba_scratch(width, rows, &mut self.readback_scratch);
-                let scratch = &self.readback_scratch;
+                let scratch = read_pixels_rgba_scratch(width, rows, &mut self.readback_scratch)?;
                 // A padded destination is mapped read-write; a tight one with the
                 // invalidating map.
                 let access = if stride > tight_row {
@@ -4951,31 +5332,17 @@ impl GLProcessorST {
 
         unsafe {
             edgefirst_gl::gl::UseProgram(self.texture_program.id()?);
-            edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
-            edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, self.render_texture.id);
+            self.ensure_cpu_render_texture(
+                width as usize,
+                height as usize,
+                (
+                    self.render_internal_format(format),
+                    format,
+                    edgefirst_gl::gl::UNSIGNED_BYTE,
+                ),
+            )?;
             super::core::set_tex_filter(edgefirst_gl::gl::TEXTURE_2D, edgefirst_gl::gl::LINEAR);
-
-            edgefirst_gl::gl::TexImage2D(
-                edgefirst_gl::gl::TEXTURE_2D,
-                0,
-                self.render_internal_format(format),
-                width,
-                height,
-                0,
-                format,
-                edgefirst_gl::gl::UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            // Drops the EGLImage binding the upload replaced.
-            self.render_texture.invalidate_egl_binding();
-            check_gl_error(function!(), line!())?;
-            edgefirst_gl::gl::FramebufferTexture2D(
-                edgefirst_gl::gl::FRAMEBUFFER,
-                edgefirst_gl::gl::COLOR_ATTACHMENT0,
-                edgefirst_gl::gl::TEXTURE_2D,
-                self.render_texture.id,
-                0,
-            );
+            self.attach_cpu_render_texture();
             check_gl_error(function!(), line!())?;
             edgefirst_gl::gl::Viewport(0, 0, width, height);
         }
@@ -5035,9 +5402,10 @@ impl GLProcessorST {
         }
     }
 
-    /// Upload CPU-side pixel data into `self.render_texture` and attach it as
-    /// the FBO color attachment. A BGRA source is byte-swapped (R↔B) into a
-    /// scratch buffer first.
+    /// Upload CPU-side pixel data into the bottom-left `dst_w`x`dst_h` texels
+    /// of `cpu_render_texture` with `TexSubImage2D`, growing it first, and
+    /// attach it as the FBO color attachment. A BGRA source is byte-swapped
+    /// (R↔B) into a scratch buffer first.
     fn upload_pixels_to_render_texture(
         &mut self,
         src: &Tensor<u8>,
@@ -5058,7 +5426,7 @@ impl GLProcessorST {
             }
         };
         let swapped: Option<Vec<u8>> = if src_fmt == PixelFormat::Bgra {
-            let mut v = src_slice.to_vec();
+            let mut v = edgefirst_tensor::alloc::try_to_vec(src_slice)?;
             for chunk in v.as_chunks_mut::<4>().0 {
                 chunk.swap(0, 2);
             }
@@ -5069,38 +5437,121 @@ impl GLProcessorST {
         let pixels = swapped.as_deref().unwrap_or(src_slice).as_ptr() as *const c_void;
 
         unsafe {
-            edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, self.render_texture.id);
-            edgefirst_gl::gl::TexImage2D(
+            self.ensure_cpu_render_texture(
+                dst_w,
+                dst_h,
+                (format as i32, format, edgefirst_gl::gl::UNSIGNED_BYTE),
+            )?;
+            edgefirst_gl::gl::TexSubImage2D(
                 edgefirst_gl::gl::TEXTURE_2D,
                 0,
-                format as i32,
+                0,
+                0,
                 dst_w as i32,
                 dst_h as i32,
-                0,
                 format,
                 edgefirst_gl::gl::UNSIGNED_BYTE,
                 pixels,
             );
-            // Drops the EGLImage binding the upload replaced.
-            self.render_texture.invalidate_egl_binding();
             check_gl_error(function!(), line!())?;
-            edgefirst_gl::gl::FramebufferTexture2D(
-                edgefirst_gl::gl::FRAMEBUFFER,
-                edgefirst_gl::gl::COLOR_ATTACHMENT0,
-                edgefirst_gl::gl::TEXTURE_2D,
-                self.render_texture.id,
-                0,
-            );
+            self.attach_cpu_render_texture();
             check_gl_error(function!(), line!())?;
         }
         Ok(())
     }
 
+    /// Binds `cpu_render_texture` on `TEXTURE0` and grows its storage to at
+    /// least `width`x`height` texels of `(internal_format, client_format,
+    /// type)`, each axis to the largest size requested so far in that format.
+    /// A different format reallocates at `width`x`height`.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`; the
+    /// texture then holds no storage.
+    ///
+    /// # Safety
+    /// Must run on the GL thread with no buffer bound to
+    /// `PIXEL_UNPACK_BUFFER`.
+    unsafe fn ensure_cpu_render_texture(
+        &mut self,
+        width: usize,
+        height: usize,
+        format: (i32, u32, u32),
+    ) -> crate::Result<()> {
+        let (held_w, held_h, held_internal, held_client, held_type) = self.cpu_render_spec;
+        unsafe {
+            edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
+            edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, self.cpu_render_texture.id);
+        }
+        let same_format = (held_internal, held_client, held_type) == format;
+        if !same_format || width > held_w || height > held_h {
+            let (w, h) = if same_format {
+                (held_w.max(width), held_h.max(height))
+            } else {
+                (width, height)
+            };
+            let (internal, client, gl_type) = format;
+            let bytes = texture_bytes(w, h, 1, internal as u32)?;
+            check_gl_error(function!(), line!())?;
+            unsafe {
+                edgefirst_gl::gl::TexImage2D(
+                    edgefirst_gl::gl::TEXTURE_2D,
+                    0,
+                    internal,
+                    w as i32,
+                    h as i32,
+                    0,
+                    client,
+                    gl_type,
+                    std::ptr::null(),
+                );
+            }
+            let stored = check_gl_storage(bytes, function!(), line!());
+            #[cfg(test)]
+            let stored = match std::mem::take(&mut self.fail_next_render_allocation) {
+                true => Err(Error::AllocationFailed { bytes }),
+                false => stored,
+            };
+            if let Err(e) = stored {
+                self.cpu_render_texture = Texture::new();
+                self.cpu_render_spec = (0, 0, 0, 0, 0);
+                self.cpu_render_counters.record_release();
+                return Err(e);
+            }
+            self.cpu_render_spec = (w, h, internal, client, gl_type);
+            self.cpu_render_counters.record_allocation(bytes);
+        }
+        self.cpu_render_counters.record_use();
+        Ok(())
+    }
+
+    /// Attaches `cpu_render_texture` as the bound framebuffer's colour
+    /// attachment and clears `render_texture`'s recorded import binding.
+    ///
+    /// # Safety
+    /// Must run on the GL thread.
+    unsafe fn attach_cpu_render_texture(&mut self) {
+        unsafe {
+            edgefirst_gl::gl::FramebufferTexture2D(
+                edgefirst_gl::gl::FRAMEBUFFER,
+                edgefirst_gl::gl::COLOR_ATTACHMENT0,
+                edgefirst_gl::gl::TEXTURE_2D,
+                self.cpu_render_texture.id,
+                0,
+            );
+        }
+        self.render_texture.invalidate_egl_binding();
+    }
+
     /// Low-level PBO render-target setup with explicit GL format and type.
     ///
-    /// Binds `buffer_id` as `GL_PIXEL_UNPACK_BUFFER`, calls `TexImage2D` with
-    /// the provided `internal_format`, `client_format`, and `gl_type`, then
-    /// attaches the texture to the FBO color attachment and sets the viewport.
+    /// Grows `cpu_render_texture` to `(width, height)` in `internal_format`,
+    /// `client_format` and `gl_type`, binds `buffer_id` as
+    /// `GL_PIXEL_UNPACK_BUFFER` and copies it into the bottom-left
+    /// `(width, height)` texels with `TexSubImage2D`, then attaches the
+    /// texture to the FBO color attachment and sets the viewport to that
+    /// region.
     ///
     /// The `(width, height)` are the pixel dimensions of the render target.
     /// `row_length` is the destination's pitch in pixels, when it has one.
@@ -5122,24 +5573,27 @@ impl GLProcessorST {
         self.convert_fbo.bind();
         unsafe {
             edgefirst_gl::gl::UseProgram(self.texture_program.id()?);
-            edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
-            edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, self.render_texture.id);
+            self.ensure_cpu_render_texture(
+                width as usize,
+                height as usize,
+                (internal_format as i32, client_format, gl_type),
+            )?;
             super::core::set_tex_filter(edgefirst_gl::gl::TEXTURE_2D, edgefirst_gl::gl::LINEAR);
 
             // Uploads the PBO's content to the render texture: with the PBO bound
-            // as the UNPACK buffer, TexImage2D reads from it at offset 0.
+            // as the UNPACK buffer, TexSubImage2D reads from it at offset 0.
             // `row_length` is the destination's pitch in pixels.
             edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::PIXEL_UNPACK_BUFFER, buffer_id);
             if let Some(px) = row_length {
                 edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::UNPACK_ROW_LENGTH, px);
             }
-            edgefirst_gl::gl::TexImage2D(
+            edgefirst_gl::gl::TexSubImage2D(
                 edgefirst_gl::gl::TEXTURE_2D,
                 0,
-                internal_format as i32,
+                0,
+                0,
                 width,
                 height,
-                0,
                 client_format,
                 gl_type,
                 std::ptr::null(),
@@ -5148,17 +5602,9 @@ impl GLProcessorST {
                 edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::UNPACK_ROW_LENGTH, 0);
             }
             edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::PIXEL_UNPACK_BUFFER, 0);
-            // Drops the EGLImage binding the upload replaced.
-            self.render_texture.invalidate_egl_binding();
 
             check_gl_error(function!(), line!())?;
-            edgefirst_gl::gl::FramebufferTexture2D(
-                edgefirst_gl::gl::FRAMEBUFFER,
-                edgefirst_gl::gl::COLOR_ATTACHMENT0,
-                edgefirst_gl::gl::TEXTURE_2D,
-                self.render_texture.id,
-                0,
-            );
+            self.attach_cpu_render_texture();
             check_gl_error(function!(), line!())?;
             edgefirst_gl::gl::Viewport(0, 0, width, height);
         }
@@ -5974,6 +6420,7 @@ impl GLProcessorST {
                         edgefirst_gl::gl::RENDERBUFFER,
                         rbo,
                     );
+                    self.render_texture.invalidate_egl_binding();
                 }
                 None => {
                     Self::attach_import_target(
@@ -5994,7 +6441,7 @@ impl GLProcessorST {
             &self.packed_rgba8_program_2d
         }
         .program()?;
-        program.load_uniform_1f(c"src_dx", 1.0 / dst_w as f32)?;
+        program.load_uniform_1f(c"src_dx", 1.0 / self.packed_rgb_intermediate_size.0 as f32)?;
         unsafe {
             edgefirst_gl::gl::UseProgram(program.id);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE1);
@@ -6006,7 +6453,7 @@ impl GLProcessorST {
         }
 
         // Draw full-viewport quad to pack RGBA→RGB
-        let drawn = self.draw_fullscreen_quad();
+        let drawn = self.draw_intermediate_quad();
 
         // Unbinds the intermediate from TEXTURE1 and restores unit 0 as the
         // active unit.
@@ -6180,7 +6627,7 @@ impl GLProcessorST {
                 self.set_plane_quant(program, Some(0));
             }
         }
-        let drawn = self.draw_fullscreen_quad();
+        let drawn = self.draw_intermediate_quad();
         if is_int8 {
             // SAFETY: on the GL thread with `program` bound.
             unsafe { self.set_plane_quant(program, None) };
@@ -6571,7 +7018,7 @@ impl GLProcessorST {
             edgefirst_gl::gl::Uniform1f(y_offset, coeffs.y_offset as f32);
         }
         self.bind_intermediate();
-        self.draw_fullscreen_quad()?;
+        self.draw_intermediate_quad()?;
         drop(_pass2);
 
         let _pass3 = tracing::trace_span!("image.convert.gl.nv12.pass3_chroma", w, h).entered();
@@ -6782,36 +7229,93 @@ impl GLProcessorST {
         rendered
     }
 
-    /// Allocates or resizes the intermediate RGBA texture for two-pass packed RGB.
+    /// Grows `packed_rgb_intermediate_tex` to at least `width`x`height`, each
+    /// axis to the largest size requested so far, and records `width`x`height`
+    /// as the region pass 1 writes.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`; the
+    /// texture then holds no storage.
     fn ensure_packed_rgb_intermediate(&mut self, width: usize, height: usize) -> crate::Result<()> {
-        if self.packed_rgb_intermediate_size == (width, height) {
-            return Ok(());
-        }
-        unsafe {
-            edgefirst_gl::gl::BindTexture(
-                edgefirst_gl::gl::TEXTURE_2D,
-                self.packed_rgb_intermediate_tex.id,
-            );
-            super::core::set_tex_filter(edgefirst_gl::gl::TEXTURE_2D, edgefirst_gl::gl::NEAREST);
-            edgefirst_gl::gl::TexImage2D(
-                edgefirst_gl::gl::TEXTURE_2D,
-                0,
-                edgefirst_gl::gl::RGBA as i32,
-                width as i32,
-                height as i32,
-                0,
-                edgefirst_gl::gl::RGBA,
-                edgefirst_gl::gl::UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
+        let (held_w, held_h) = self.packed_rgb_intermediate_size;
+        if width > held_w || height > held_h {
+            let (w, h) = (held_w.max(width), held_h.max(height));
+            let bytes = texture_bytes(w, h, 1, edgefirst_gl::gl::RGBA8)?;
             check_gl_error(function!(), line!())?;
+            unsafe {
+                edgefirst_gl::gl::BindTexture(
+                    edgefirst_gl::gl::TEXTURE_2D,
+                    self.packed_rgb_intermediate_tex.id,
+                );
+                super::core::set_tex_filter(
+                    edgefirst_gl::gl::TEXTURE_2D,
+                    edgefirst_gl::gl::NEAREST,
+                );
+                edgefirst_gl::gl::TexImage2D(
+                    edgefirst_gl::gl::TEXTURE_2D,
+                    0,
+                    edgefirst_gl::gl::RGBA as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    edgefirst_gl::gl::RGBA,
+                    edgefirst_gl::gl::UNSIGNED_BYTE,
+                    std::ptr::null(),
+                );
+            }
+            let stored = check_gl_storage(bytes, function!(), line!());
+            #[cfg(test)]
+            let stored = match std::mem::take(&mut self.fail_next_intermediate_allocation) {
+                true => Err(Error::AllocationFailed { bytes }),
+                false => stored,
+            };
+            if let Err(e) = stored {
+                self.packed_rgb_intermediate_tex = Texture::new();
+                self.packed_rgb_intermediate_size = (0, 0);
+                self.packed_rgb_intermediate_counters.record_release();
+                return Err(e);
+            }
+            self.packed_rgb_intermediate_size = (w, h);
+            self.packed_rgb_intermediate_counters
+                .record_allocation(bytes);
         }
-        self.packed_rgb_intermediate_size = (width, height);
+        self.packed_rgb_intermediate_counters.record_use();
+        self.packed_rgb_intermediate_written = (width, height);
         Ok(())
+    }
+
+    /// The far corner of the region pass 1 wrote into
+    /// `packed_rgb_intermediate_tex`, in its texture coordinates.
+    fn intermediate_extent(&self) -> (f32, f32) {
+        let (w, h) = self.packed_rgb_intermediate_written;
+        let (held_w, held_h) = self.packed_rgb_intermediate_size;
+        (w as f32 / held_w as f32, h as f32 / held_h as f32)
+    }
+
+    /// Where the region pass 1 wrote sits on `packed_rgb_intermediate_tex`.
+    fn intermediate_map(&self) -> super::render::ImportMap {
+        let (held_w, held_h) = self.packed_rgb_intermediate_size;
+        super::render::ImportMap {
+            extent: Some((held_w as u32, held_h as u32)),
+            origin: (0, 0),
+        }
+    }
+
+    /// [`Self::draw_fullscreen_quad`] sampling the region pass 1 wrote into
+    /// `packed_rgb_intermediate_tex`.
+    fn draw_intermediate_quad(&self) -> Result<(), crate::Error> {
+        self.draw_quad_over(self.intermediate_extent())
     }
 
     /// Draw a fullscreen quad for the currently-bound shader program.
     fn draw_fullscreen_quad(&self) -> Result<(), crate::Error> {
+        self.draw_quad_over((1.0, 1.0))
+    }
+
+    /// Draw a fullscreen quad whose texture coordinates run from `(0, 0)` to
+    /// `(u, v)`.
+    fn draw_quad_over(&self, (u, v): (f32, f32)) -> Result<(), crate::Error> {
         unsafe {
             edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::ARRAY_BUFFER, self.vertex_buffer.id);
             edgefirst_gl::gl::EnableVertexAttribArray(self.vertex_buffer.buffer_index);
@@ -6833,7 +7337,7 @@ impl GLProcessorST {
             edgefirst_gl::gl::EnableVertexAttribArray(self.texture_buffer.buffer_index);
 
             // Texture coordinates for the vertex attribute layout.
-            let tex_coords: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+            let tex_coords: [f32; 8] = [0.0, v, u, v, u, 0.0, 0.0, 0.0];
             edgefirst_gl::gl::BufferSubData(
                 edgefirst_gl::gl::ARRAY_BUFFER,
                 0,
@@ -6966,10 +7470,10 @@ impl GLProcessorST {
                     src_key.luma_id
                 );
             }
-            let y_centers = if alpha {
-                vec![-3.0 / 4.0, -1.0 / 4.0, 1.0 / 4.0, 3.0 / 4.0]
+            let y_centers: &[f32] = if alpha {
+                &[-3.0 / 4.0, -1.0 / 4.0, 1.0 / 4.0, 3.0 / 4.0]
             } else {
-                vec![-2.0 / 3.0, 0.0, 2.0 / 3.0]
+                &[-2.0 / 3.0, 0.0, 2.0 / 3.0]
             };
             let planes = y_centers.len() as f32;
             let swizzles = if luma {
@@ -7112,10 +7616,10 @@ impl GLProcessorST {
 
             check_gl_error(function!(), line!())?;
 
-            let y_centers = if alpha {
-                vec![-3.0 / 4.0, -1.0 / 4.0, 1.0 / 4.0, 3.0 / 4.0]
+            let y_centers: &[f32] = if alpha {
+                &[-3.0 / 4.0, -1.0 / 4.0, 1.0 / 4.0, 3.0 / 4.0]
             } else {
-                vec![-2.0 / 3.0, 0.0, 2.0 / 3.0]
+                &[-2.0 / 3.0, 0.0, 2.0 / 3.0]
             };
             let planes = y_centers.len() as f32;
             let swizzles = [
@@ -7125,11 +7629,12 @@ impl GLProcessorST {
                 edgefirst_gl::gl::ALPHA,
             ];
 
-            // The source ROI is the whole intermediate.
+            // The source ROI is the region pass 1 wrote.
+            let (u, v) = self.intermediate_extent();
             let src_roi = RegionOfInterest {
                 left: 0.0,
-                top: 1.0,
-                right: 1.0,
+                top: v,
+                right: u,
                 bottom: 0.0,
             };
 
@@ -7916,17 +8421,15 @@ impl GLProcessorST {
                     pixels.record(&mut self.convert_stats, convert_span);
                     // Uploads into a fresh texture name on Adreno.
                     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
-                    if self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313) {
-                        self.nv_r8_texture = Texture::new();
+                    if self.recreates_uploaded_nv_textures() {
+                        self.nv_r8_texture.recreate();
                         edgefirst_gl::gl::BindTexture(
                             edgefirst_gl::gl::TEXTURE_2D,
                             self.nv_r8_texture.id,
                         );
                         super::core::set_tex_filter_clamp(edgefirst_gl::gl::TEXTURE_2D, r8_filter);
                     }
-                    // Allocates fresh storage every frame.
-                    self.nv_r8_texture.forget_storage();
-                    self.nv_r8_texture.upload(
+                    let allocated = self.nv_r8_texture.upload(
                         edgefirst_gl::gl::TEXTURE_2D,
                         tex_width as usize,
                         combined_h,
@@ -7934,7 +8437,9 @@ impl GLProcessorST {
                         needed,
                         pixels.source(),
                     )?;
-                    check_gl_error(function!(), line!())?;
+                    if !allocated {
+                        check_gl_error(function!(), line!())?;
+                    }
                     log::trace!("draw_nv_texture_2d: uploaded R8 ({tex_width}x{combined_h})");
                 }
             }
@@ -8382,10 +8887,9 @@ impl GLProcessorST {
         filter: u32,
     ) -> Result<(), Error> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
-        if self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313) && import.is_none()
-        {
+        if self.recreates_uploaded_nv_textures() && import.is_none() {
             // Replaces the texture before an upload on Adreno.
-            self.nv_uv_texture = Texture::new();
+            self.nv_uv_texture.recreate();
         }
         unsafe {
             edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, self.nv_uv_texture.id);
@@ -8410,7 +8914,6 @@ impl GLProcessorST {
         let stride = src.effective_row_stride().unwrap_or(src_w);
         let pitch = stride * layout.uv_rows_per_luma;
         let pixels = SrcPixels::open(src, &self.owned_pbos)?;
-        self.nv_uv_texture.forget_storage();
         unsafe {
             edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::UNPACK_ROW_LENGTH, (pitch / 2) as i32);
         }
@@ -8425,7 +8928,9 @@ impl GLProcessorST {
         unsafe {
             edgefirst_gl::gl::PixelStorei(edgefirst_gl::gl::UNPACK_ROW_LENGTH, 0);
         }
-        uploaded?;
+        if uploaded? {
+            return Ok(());
+        }
         check_gl_error(function!(), line!())
     }
 
@@ -8893,8 +9398,17 @@ impl GLProcessorST {
         })
     }
 
-    // Reshapes the segmentation to be compatible with RGBA texture array rendering.
-    fn reshape_segmentation_to_rgba(&self, segmentation: &[u8], shape: [usize; 3]) -> Vec<u8> {
+    /// Reshapes the segmentation to be compatible with RGBA texture array
+    /// rendering.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the reshaped copy cannot be allocated.
+    fn reshape_segmentation_to_rgba(
+        &self,
+        segmentation: &[u8],
+        shape: [usize; 3],
+    ) -> crate::Result<Vec<u8>> {
         let [height, width, classes] = shape;
 
         let n_layer_stride = height * width * 4;
@@ -8903,7 +9417,10 @@ impl GLProcessorST {
         let row_stride = width * classes;
         let col_stride = classes;
 
-        let mut new_segmentation = vec![0u8; n_layer_stride * classes.div_ceil(4)];
+        let mut new_segmentation = edgefirst_tensor::alloc::try_vec_filled(
+            texture_bytes(width, height, classes.div_ceil(4), edgefirst_gl::gl::RGBA8)?,
+            0u8,
+        )?;
 
         for i in 0..height {
             for j in 0..width {
@@ -8923,7 +9440,7 @@ impl GLProcessorST {
             }
         }
 
-        new_segmentation
+        Ok(new_segmentation)
     }
 
     fn render_modelpack_segmentation(
@@ -8935,7 +9452,7 @@ impl GLProcessorST {
         log::debug!("start render_segmentation_to_image");
 
         // TODO: Specialize 2 and 4 classes without rearranging the data.
-        let new_segmentation = self.reshape_segmentation_to_rgba(segmentation, shape);
+        let new_segmentation = self.reshape_segmentation_to_rgba(segmentation, shape)?;
 
         let [height, width, classes] = shape;
 
@@ -8947,7 +9464,7 @@ impl GLProcessorST {
 
         edgefirst_gl::use_program(self.segmentation_program.id()?);
 
-        edgefirst_gl::bind_texture(texture_target, self.segmentation_texture.id);
+        self.bind_segmentation_texture(texture_target);
         edgefirst_gl::active_texture(edgefirst_gl::gl::TEXTURE0);
         edgefirst_gl::tex_parameteri(
             texture_target,
@@ -8971,18 +9488,13 @@ impl GLProcessorST {
             edgefirst_gl::gl::CLAMP_TO_EDGE as i32,
         );
 
-        edgefirst_gl::tex_image3d(
+        self.upload_segmentation_mask(
             texture_target,
-            0,
-            format as i32,
-            width as i32,
-            height as i32,
-            classes.div_ceil(4) as i32,
-            0,
+            edgefirst_gl::gl::RGBA8,
             format,
-            edgefirst_gl::gl::UNSIGNED_BYTE,
-            Some(&new_segmentation),
-        );
+            (width, height, classes.div_ceil(4)),
+            &new_segmentation,
+        )?;
 
         let src_roi = RegionOfInterest {
             left: 0.,
@@ -9048,13 +9560,118 @@ impl GLProcessorST {
         Ok(())
     }
 
+    /// Uploads `data`, `(width, height, layers)` texels of `format` bytes, into
+    /// the bound `segmentation_texture` on `target` (`TEXTURE_2D` for one
+    /// layer, `TEXTURE_2D_ARRAY` otherwise). The storage is reallocated, in
+    /// `internal_format`, only when the target or the dimensions change.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`, or
+    /// `OpenGl` for another GL error; the next upload then reallocates.
+    fn upload_segmentation_mask(
+        &mut self,
+        target: u32,
+        internal_format: u32,
+        format: u32,
+        (width, height, layers): (usize, usize, usize),
+        data: &[u8],
+    ) -> crate::Result<()> {
+        let spec = (target, width, height, layers);
+        let array = target == edgefirst_gl::gl::TEXTURE_2D_ARRAY;
+        if spec != self.segmentation_tex_spec {
+            let bytes = texture_bytes(width, height, layers, internal_format)?;
+            check_gl_error(function!(), line!())?;
+            if array {
+                edgefirst_gl::tex_image3d(
+                    target,
+                    0,
+                    internal_format as i32,
+                    width as i32,
+                    height as i32,
+                    layers as i32,
+                    0,
+                    format,
+                    edgefirst_gl::gl::UNSIGNED_BYTE,
+                    Some(data),
+                );
+            } else {
+                edgefirst_gl::tex_image2d(
+                    target,
+                    0,
+                    internal_format as i32,
+                    width as i32,
+                    height as i32,
+                    0,
+                    format,
+                    edgefirst_gl::gl::UNSIGNED_BYTE,
+                    Some(data),
+                );
+            }
+            if let Err(e) = check_gl_storage(bytes, function!(), line!()) {
+                self.segmentation_tex_spec = (0, 0, 0, 0);
+                self.segmentation_counters.record_release();
+                return Err(e);
+            }
+            self.segmentation_tex_spec = spec;
+            self.segmentation_counters.record_allocation(bytes);
+        } else {
+            // SAFETY: on the GL thread with `segmentation_texture` bound on
+            // `target`, whose storage is `(width, height, layers)` texels that
+            // `data` covers.
+            unsafe {
+                if array {
+                    edgefirst_gl::gl::TexSubImage3D(
+                        target,
+                        0,
+                        0,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        layers as i32,
+                        format,
+                        edgefirst_gl::gl::UNSIGNED_BYTE,
+                        data.as_ptr() as *const c_void,
+                    );
+                } else {
+                    edgefirst_gl::gl::TexSubImage2D(
+                        target,
+                        0,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        format,
+                        edgefirst_gl::gl::UNSIGNED_BYTE,
+                        data.as_ptr() as *const c_void,
+                    );
+                }
+            }
+        }
+        self.segmentation_counters.record_use();
+        Ok(())
+    }
+
+    /// Binds `segmentation_texture` on `target`, first replacing it with a new
+    /// texture that holds no storage when it was bound to another target.
+    fn bind_segmentation_texture(&mut self, target: u32) {
+        if self.segmentation_tex_target != 0 && self.segmentation_tex_target != target {
+            self.segmentation_texture = Texture::new();
+            self.segmentation_tex_spec = (0, 0, 0, 0);
+            self.segmentation_counters.record_release();
+        }
+        self.segmentation_tex_target = target;
+        edgefirst_gl::bind_texture(target, self.segmentation_texture.id);
+    }
+
     /// Bind the instanced segmentation program and configure the persistent
     /// mask texture for a batch of `render_yolo_segmentation` calls.
-    fn setup_yolo_segmentation_pass(&self) -> Result<(), Error> {
+    fn setup_yolo_segmentation_pass(&mut self) -> Result<(), Error> {
         let texture_target = edgefirst_gl::gl::TEXTURE_2D;
         edgefirst_gl::use_program(self.instanced_segmentation_program.id()?);
         edgefirst_gl::active_texture(edgefirst_gl::gl::TEXTURE0);
-        edgefirst_gl::bind_texture(texture_target, self.segmentation_texture.id);
+        self.bind_segmentation_texture(texture_target);
         edgefirst_gl::tex_parameteri(
             texture_target,
             edgefirst_gl::gl::TEXTURE_MIN_FILTER,
@@ -9094,18 +9711,14 @@ impl GLProcessorST {
         let [height, width] = shape;
         let texture_target = edgefirst_gl::gl::TEXTURE_2D;
 
-        // Allocates and uploads the mask for this instance.
-        edgefirst_gl::tex_image2d(
+        // Uploads the mask for this instance.
+        self.upload_segmentation_mask(
             texture_target,
-            0,
-            edgefirst_gl::gl::R8 as i32,
-            width as i32,
-            height as i32,
-            0,
+            edgefirst_gl::gl::R8,
             edgefirst_gl::gl::RED,
-            edgefirst_gl::gl::UNSIGNED_BYTE,
-            Some(segmentation),
-        );
+            (width, height, 1),
+            segmentation,
+        )?;
 
         self.instanced_segmentation_program
             .program()?
@@ -9269,13 +9882,15 @@ impl GLProcessorST {
             DType::F16 => {
                 let t = proto_data.mask_coefficients.as_f16().expect("F16");
                 mc_map_f16 = t.map_read()?;
-                coeff_widen_f16 = mc_map_f16.as_slice().iter().map(|v| v.to_f32()).collect();
+                coeff_widen_f16 = edgefirst_tensor::alloc::try_collect(
+                    mc_map_f16.as_slice().iter().map(|v| v.to_f32()),
+                )?;
                 &coeff_widen_f16[..]
             }
             DType::I8 => {
                 let t = proto_data.mask_coefficients.as_i8().expect("I8");
                 mc_map_i8 = t.map_read()?;
-                let quant = t.quantization();
+                let quant = t.quantization()?;
                 coeff_dequant = super::proto_dispatch::dequant_coeffs(
                     mc_map_i8.as_slice(),
                     quant.as_ref().map(|q| q.mode()),
@@ -9286,7 +9901,7 @@ impl GLProcessorST {
             DType::I16 => {
                 let t = proto_data.mask_coefficients.as_i16().expect("I16");
                 let mc_map_i16 = t.map_read()?;
-                let quant = t.quantization();
+                let quant = t.quantization()?;
                 coeff_dequant = super::proto_dispatch::dequant_coeffs(
                     mc_map_i16.as_slice(),
                     quant.as_ref().map(|q| q.mode()),
@@ -9307,7 +9922,7 @@ impl GLProcessorST {
             DType::I8 => {
                 let t = proto_data.protos.as_i8().expect("I8");
                 let m = t.map_read()?;
-                let quant = t.quantization().ok_or_else(|| {
+                let quant = t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 // Per-tensor quantization only; per-channel returns NotSupported.
@@ -9538,12 +10153,15 @@ impl GLProcessorST {
             // first.
             let mut data = match protos.as_slice() {
                 Some(s) => std::borrow::Cow::Borrowed(s),
-                None => std::borrow::Cow::Owned(protos.iter().copied().collect()),
+                None => std::borrow::Cow::Owned(edgefirst_tensor::alloc::try_collect(
+                    protos.iter().copied(),
+                )?),
             };
             // Pads a copy to a 4-byte boundary for SSBO int[] alignment.
             if data.len() % 4 != 0 {
                 let mut owned = data.into_owned();
-                owned.resize(owned.len().next_multiple_of(4), 0);
+                let padded = owned.len().next_multiple_of(4);
+                edgefirst_tensor::alloc::try_resize(&mut owned, padded, 0)?;
                 data = std::borrow::Cow::Owned(owned);
             }
             let data_bytes = data.len();
@@ -9555,10 +10173,13 @@ impl GLProcessorST {
                 width,
                 height,
                 num_protos,
-            ) {
+            )? {
                 Self::set_proto_tex_params(texture_target, edgefirst_gl::gl::NEAREST);
             }
 
+            if data_bytes > self.proto_ssbo_size {
+                check_gl_error(function!(), line!())?;
+            }
             unsafe {
                 // Upload HWC data to SSBO
                 edgefirst_gl::gl::BindBuffer(
@@ -9572,7 +10193,14 @@ impl GLProcessorST {
                         data.as_ptr() as *const std::ffi::c_void,
                         edgefirst_gl::gl::STREAM_DRAW,
                     );
+                    if let Err(e) = check_gl_storage(data_bytes, function!(), line!()) {
+                        edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
+                        self.proto_ssbo_size = 0;
+                        self.proto_ssbo_counters.record_release();
+                        return Err(e);
+                    }
                     self.proto_ssbo_size = data_bytes;
+                    self.proto_ssbo_counters.record_allocation(data_bytes);
                 } else {
                     edgefirst_gl::gl::BufferSubData(
                         edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
@@ -9581,6 +10209,7 @@ impl GLProcessorST {
                         data.as_ptr() as *const std::ffi::c_void,
                     );
                 }
+                self.proto_ssbo_counters.record_use();
                 edgefirst_gl::gl::BindBufferBase(
                     edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
                     0,
@@ -9625,7 +10254,7 @@ impl GLProcessorST {
             }
         } else {
             // GLES 3.0 path: CPU repack
-            let tex_data = super::proto_dispatch::repack_layers(protos);
+            let tex_data = super::proto_dispatch::repack_layers(protos)?;
 
             self.upload_proto_texture(
                 texture_target,
@@ -9637,7 +10266,7 @@ impl GLProcessorST {
                 edgefirst_gl::gl::BYTE,
                 edgefirst_gl::gl::NEAREST,
                 &tex_data,
-            );
+            )?;
         }
 
         let (proto_scale, proto_zp) = quantization;
@@ -9718,12 +10347,11 @@ impl GLProcessorST {
         if Self::ensure_immutable_tex_array(
             &mut self.proto_dequant_texture,
             &mut self.proto_dequant_tex_dims,
+            &mut self.proto_dequant_counters,
             texture_target,
             edgefirst_gl::gl::RGBA16F,
-            width,
-            height,
-            num_layers,
-        ) {
+            (width, height, num_layers),
+        )? {
             Self::set_proto_tex_params(texture_target, edgefirst_gl::gl::LINEAR);
         }
 
@@ -9816,7 +10444,7 @@ impl GLProcessorST {
         match (plan.upload, &data) {
             (ProtoUpload::F32R32f, ProtoLayersData::F32(v)) => {
                 // Repack protos to layer-first layout: (num_protos, H, W)
-                let tex_data = super::proto_dispatch::repack_layers(*v);
+                let tex_data = super::proto_dispatch::repack_layers(*v)?;
                 self.upload_proto_texture(
                     texture_target,
                     edgefirst_gl::gl::R32F,
@@ -9827,11 +10455,11 @@ impl GLProcessorST {
                     edgefirst_gl::gl::FLOAT,
                     edgefirst_gl::gl::LINEAR,
                     &tex_data,
-                );
+                )?;
             }
             (ProtoUpload::F32ToRgba16f, ProtoLayersData::F32(v)) => {
                 let (tex_data, _) =
-                    super::proto_dispatch::repack_rgba_f16_layers(*v, half::f16::from_f32);
+                    super::proto_dispatch::repack_rgba_f16_layers(*v, half::f16::from_f32)?;
                 self.upload_proto_texture(
                     texture_target,
                     edgefirst_gl::gl::RGBA16F,
@@ -9842,10 +10470,10 @@ impl GLProcessorST {
                     edgefirst_gl::gl::HALF_FLOAT,
                     edgefirst_gl::gl::LINEAR,
                     &tex_data,
-                );
+                )?;
             }
             (ProtoUpload::F16Rgba16f, ProtoLayersData::F16(v)) => {
-                let (tex_data, _) = super::proto_dispatch::repack_rgba_f16_layers(*v, |x| x);
+                let (tex_data, _) = super::proto_dispatch::repack_rgba_f16_layers(*v, |x| x)?;
                 self.upload_proto_texture(
                     texture_target,
                     edgefirst_gl::gl::RGBA16F,
@@ -9856,7 +10484,7 @@ impl GLProcessorST {
                     edgefirst_gl::gl::HALF_FLOAT,
                     edgefirst_gl::gl::LINEAR,
                     &tex_data,
-                );
+                )?;
             }
             (upload, _) => {
                 return Err(crate::Error::InvalidShape(format!(
@@ -9993,14 +10621,19 @@ impl GLProcessorST {
                     edgefirst_gl::gl::INFO_LOG_LENGTH,
                     &mut log_len,
                 );
-                let mut log_buf: Vec<u8> = vec![0; log_len as usize];
-                edgefirst_gl::gl::GetProgramInfoLog(
-                    program,
-                    log_len,
-                    std::ptr::null_mut(),
-                    log_buf.as_mut_ptr() as *mut std::ffi::c_char,
-                );
-                let msg = String::from_utf8_lossy(&log_buf);
+                let msg =
+                    match edgefirst_tensor::alloc::try_vec_filled(log_len.max(0) as usize, 0u8) {
+                        Ok(mut log_buf) => {
+                            edgefirst_gl::gl::GetProgramInfoLog(
+                                program,
+                                log_len,
+                                std::ptr::null_mut(),
+                                log_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                            );
+                            String::from_utf8_lossy(&log_buf).into_owned()
+                        }
+                        Err(e) => format!("<program log not read: {e}>"),
+                    };
                 edgefirst_gl::gl::DeleteProgram(program);
                 return Err(Error::OpenGl(format!("compute program link failed: {msg}")));
             }
@@ -10008,11 +10641,15 @@ impl GLProcessorST {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Ensure `proto_texture` is an immutable-storage (`TexStorage3D`) array
     /// of exactly `(w, h, layers, internal_fmt)`, recreating the texture
     /// object on any change, and bind it on `TEXTURE0`. Returns `true` when
     /// the object was recreated, which resets its sampler parameters.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`; the
+    /// texture then holds no storage.
     fn ensure_proto_texture(
         &mut self,
         target: u32,
@@ -10020,38 +10657,46 @@ impl GLProcessorST {
         w: usize,
         h: usize,
         layers: usize,
-    ) -> bool {
+    ) -> crate::Result<bool> {
         Self::ensure_immutable_tex_array(
             &mut self.proto_texture,
             &mut self.proto_tex_dims,
+            &mut self.proto_texture_counters,
             target,
             internal_fmt,
-            w,
-            h,
-            layers,
+            (w, h, layers),
         )
     }
 
     /// Bind `texture` on `TEXTURE0`, first recreating it with immutable
-    /// storage of `(w, h, layers, internal_fmt)` when `tex_dims` differs.
-    /// Returns `true` when the object was recreated.
+    /// storage of `(w, h, layers)` texels in `internal_fmt` when `tex_dims`
+    /// differs. Returns `true` when the object was recreated.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`, or
+    /// `OpenGl` for another GL error; `texture` then holds no storage.
     fn ensure_immutable_tex_array(
         texture: &mut Texture,
         tex_dims: &mut (usize, usize, usize, u32),
+        counters: &mut BufferCounters,
         target: u32,
         internal_fmt: u32,
-        w: usize,
-        h: usize,
-        layers: usize,
-    ) -> bool {
+        (w, h, layers): (usize, usize, usize),
+    ) -> crate::Result<bool> {
         let dims = (w, h, layers, internal_fmt);
         edgefirst_gl::active_texture(edgefirst_gl::gl::TEXTURE0);
         if dims == *tex_dims {
             edgefirst_gl::bind_texture(target, texture.id);
-            return false;
+            counters.record_use();
+            return Ok(false);
         }
+        let bytes = texture_bytes(w, h, layers, internal_fmt)?;
+        check_gl_error(function!(), line!())?;
         // Replaces the texture object; the previous one is deleted on drop.
         *texture = Texture::new();
+        *tex_dims = (0, 0, 0, 0);
+        counters.record_release();
         edgefirst_gl::bind_texture(target, texture.id);
         unsafe {
             edgefirst_gl::gl::TexStorage3D(
@@ -10063,8 +10708,14 @@ impl GLProcessorST {
                 layers as i32,
             );
         }
+        if let Err(e) = check_gl_storage(bytes, function!(), line!()) {
+            *texture = Texture::new();
+            return Err(e);
+        }
         *tex_dims = dims;
-        true
+        counters.record_allocation(bytes);
+        counters.record_use();
+        Ok(true)
     }
 
     /// Apply the proto texture sampler params (`filter` + CLAMP_TO_EDGE).
@@ -10094,8 +10745,8 @@ impl GLProcessorST {
         dtype: u32,
         filter: u32,
         data: &[T],
-    ) {
-        if self.ensure_proto_texture(target, internal_fmt, w, h, layers) {
+    ) -> crate::Result<()> {
+        if self.ensure_proto_texture(target, internal_fmt, w, h, layers)? {
             Self::set_proto_tex_params(target, filter);
         }
         unsafe {
@@ -10113,6 +10764,7 @@ impl GLProcessorST {
                 data.as_ptr() as *const std::ffi::c_void,
             );
         }
+        Ok(())
     }
 
     /// The segmentation and colour programs that are linked.
@@ -10306,9 +10958,12 @@ impl GLProcessorST {
                 r.height as f32 / dst_h as f32,
             ];
         }
-        // The sampling extent is the whole intermediate texture.
-        let src_extent =
-            super::render::sample_clamp_rect((dst_w, dst_h), super::render::ImportMap::WHOLE);
+        // Maps the rectangle onto the region pass 1 wrote, and clamps samples
+        // to its texels.
+        let written = self.packed_rgb_intermediate_written;
+        let map = self.intermediate_map();
+        let src_rect_uv = super::render::scale_uv_rect_to_import(src_rect_uv, written, map);
+        let src_extent = super::render::sample_clamp_rect(written, map);
         self.render_float_to_zero_copy_tail(
             self.packed_rgb_intermediate_tex.id,
             src_rect_uv,
@@ -10343,6 +10998,13 @@ impl GLProcessorST {
     pub(super) fn misplaces_unaligned_offsets(&self) -> bool {
         (self.is_mali && !edgefirst_tensor::known_issue::workaround_off(306))
             || (self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(311))
+    }
+
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+    /// Whether an uploaded NV source goes into freshly created luma and
+    /// chroma textures on every upload: Adreno.
+    pub(super) fn recreates_uploaded_nv_textures(&self) -> bool {
+        self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313)
     }
 
     /// Whether this driver refuses every float DMA-BUF destination import:
@@ -10380,6 +11042,7 @@ impl GLProcessorST {
             has_bgra: self.has_bgra,
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
             cpu_latency_qos: self.is_adreno,
+            recreates_uploaded_nv_textures: self.recreates_uploaded_nv_textures(),
         }
     }
 }
@@ -11237,6 +11900,165 @@ mod tests {
         // An ungated driver.
         assert!(!rejects_unaligned_import_offset(false, 2080));
         assert!(!rejects_unaligned_import_offset(false, 32));
+    }
+
+    // Checks `software_raster_faults` for the packed and planar imports.
+    #[test]
+    fn software_raster_faults_on_unaligned_pitch_or_short_rows() {
+        use super::{software_raster_faults as faults, DstImportPlane};
+        use edgefirst_tensor::PixelFormat::{Grey, PlanarRgb, Rgba};
+        let plane = |pitch, offset, buffer_len| DstImportPlane {
+            pitch,
+            offset,
+            buffer_len,
+        };
+
+        // A 1284-byte pitch is not a multiple of 16, however large the buffer.
+        assert!(faults(Rgba, 321, 240, plane(1284, 0, 1284 * 400), None));
+        assert!(!faults(Rgba, 321, 240, plane(1296, 0, 1296 * 240), None));
+        assert!(!faults(Rgba, 601, 400, plane(2432, 0, 2432 * 400), None));
+
+        // 399 rows need 400 rows of buffer.
+        assert!(faults(Rgba, 601, 399, plane(2432, 0, 2432 * 399), None));
+        assert!(faults(Rgba, 601, 399, plane(2432, 0, 2432 * 400 - 1), None));
+        assert!(!faults(Rgba, 601, 399, plane(2432, 0, 2432 * 400), None));
+        assert!(!faults(Rgba, 601, 399, plane(2432, 0, 2432 * 402), None));
+        // The page-rounded 970752-byte buffer of a 601x399 allocation.
+        assert!(faults(Rgba, 601, 399, plane(2432, 0, 970_752), None));
+
+        // A height that is a multiple of 4 needs no spare bytes.
+        assert!(!faults(Rgba, 600, 480, plane(2432, 0, 2432 * 480), None));
+        assert!(!faults(Grey, 640, 480, plane(640, 0, 640 * 480), None));
+        assert!(faults(Grey, 642, 480, plane(642, 0, 642 * 480), None));
+
+        // The plane offset counts against the buffer.
+        assert!(!faults(
+            Rgba,
+            600,
+            480,
+            plane(2432, 4096, 2432 * 480 + 4096),
+            None
+        ));
+        assert!(faults(
+            Rgba,
+            600,
+            480,
+            plane(2432, 4096, 2432 * 480 + 4095),
+            None
+        ));
+
+        // A planar import is `channels * height` rows.
+        assert!(!faults(
+            PlanarRgb,
+            640,
+            480,
+            plane(640, 0, 640 * 1440),
+            None
+        ));
+        assert!(faults(PlanarRgb, 640, 481, plane(640, 0, 640 * 1443), None));
+        assert!(!faults(
+            PlanarRgb,
+            640,
+            481,
+            plane(640, 0, 640 * 1444),
+            None
+        ));
+
+        // A planar F16 import: a 2-byte-per-sample pitch over `channels * height` rows.
+        assert!(!faults(
+            PlanarRgb,
+            640,
+            480,
+            plane(1280, 0, 1280 * 1440),
+            None
+        ));
+        assert!(faults(PlanarRgb, 640, 481, plane(1280, 0, 1_847_296), None));
+        assert!(!faults(
+            PlanarRgb,
+            640,
+            481,
+            plane(1280, 0, 1280 * 1444),
+            None
+        ));
+        assert!(faults(
+            PlanarRgb,
+            644,
+            480,
+            plane(1288, 0, 1288 * 1440),
+            None
+        ));
+
+        // Overflow counts as a fault.
+        assert!(faults(Rgba, 1, usize::MAX, plane(16, 0, usize::MAX), None));
+    }
+
+    // Checks `software_raster_faults` for the packed RGB and NV12 imports.
+    #[test]
+    fn software_raster_faults_on_packed_rgb_and_nv12_imports() {
+        use super::{software_raster_faults as faults, DstImportPlane};
+        use edgefirst_tensor::PixelFormat::{Nv12, Rgb};
+        let plane = |pitch, offset, buffer_len| DstImportPlane {
+            pitch,
+            offset,
+            buffer_len,
+        };
+
+        // Packed RGB imports `height` rows at the tensor's pitch.
+        assert!(!faults(Rgb, 640, 480, plane(1920, 0, 1920 * 480), None));
+        assert!(faults(Rgb, 644, 480, plane(1932, 0, 1932 * 480), None));
+        assert!(faults(Rgb, 640, 479, plane(1920, 0, 1920 * 479), None));
+        assert!(!faults(Rgb, 640, 479, plane(1920, 0, 1920 * 480), None));
+        // A width that is not a multiple of 4 is not imported.
+        assert!(!faults(Rgb, 642, 479, plane(1926, 0, 1926 * 479), None));
+
+        // A single-plane NV12 import is `height + height / 2` rows.
+        assert!(!faults(Nv12, 640, 480, plane(640, 0, 640 * 720), None));
+        assert!(faults(Nv12, 640, 482, plane(640, 0, 640 * 723), None));
+        assert!(!faults(Nv12, 640, 482, plane(640, 0, 640 * 724), None));
+        assert!(faults(Nv12, 644, 480, plane(644, 0, 644 * 720), None));
+
+        // A two-plane NV12 import checks each plane in its own buffer.
+        let luma = plane(640, 0, 640 * 480);
+        assert!(!faults(
+            Nv12,
+            640,
+            480,
+            luma,
+            Some(plane(640, 0, 640 * 240))
+        ));
+        assert!(faults(Nv12, 640, 480, luma, Some(plane(648, 0, 648 * 240))));
+        let luma = plane(640, 0, 640 * 484);
+        assert!(faults(Nv12, 640, 482, luma, Some(plane(640, 0, 640 * 241))));
+        assert!(!faults(
+            Nv12,
+            640,
+            482,
+            luma,
+            Some(plane(640, 0, 640 * 244))
+        ));
+        assert!(faults(
+            Nv12,
+            640,
+            482,
+            plane(640, 0, 640 * 482),
+            Some(plane(640, 0, 640 * 244))
+        ));
+        // Chroma at an offset into the luma's buffer.
+        let shared = 640 * 480 + 640 * 240;
+        assert!(!faults(
+            Nv12,
+            640,
+            480,
+            plane(640, 0, shared),
+            Some(plane(640, 640 * 480, shared))
+        ));
+        assert!(faults(
+            Nv12,
+            640,
+            480,
+            plane(640, 0, shared - 1),
+            Some(plane(640, 640 * 480, shared - 1))
+        ));
     }
 
     // Checks the base `view_collapsed_dst_base` gives with and without a view origin.

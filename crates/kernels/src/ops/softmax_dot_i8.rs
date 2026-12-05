@@ -160,11 +160,8 @@ impl SoftmaxDotI8Plan {
         let projection = MatMulI8Plan::with_features(p.projection, CpuFeatures::default())?;
         let scale = -p.softmax.input.scale * p.softmax.beta;
         let unit = 1.0 / p.softmax.output.scale;
-        let weights: Vec<i16> = p
-            .weights
-            .iter()
-            .map(|&w| (i32::from(w) - zr) as i16)
-            .collect();
+        let weights: Vec<i16> =
+            crate::alloc::try_collect(p.weights.iter().map(|&w| (i32::from(w) - zr) as i16))?;
         let kernel = if exp12_within_one_lsb(&weights, unit, requant) {
             select_kernel(f)
         } else {

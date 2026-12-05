@@ -8,6 +8,7 @@
 //!
 //! macOS/iOS only.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(any(target_os = "macos", target_os = "ios"), feature = "opengl"))]
 
 use edgefirst_image::{GLProcessorThreaded, ImageProcessor, ImageProcessorTrait};

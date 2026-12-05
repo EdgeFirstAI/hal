@@ -5,6 +5,7 @@
 //! the direction the mapping was taken with, and a map outside the tensor's
 //! declared access is refused.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{
     CpuAccess, DType, Error, ImageDesc, PixelFormat, Tensor, TensorDyn, TensorMapTrait,
     TensorMemory, TensorTrait,

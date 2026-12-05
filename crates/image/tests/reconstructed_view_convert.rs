@@ -18,6 +18,7 @@
 //! Linux, IOSurface on macOS, a D3D11 texture on Windows. A runs on all three;
 //! B–E run on Apple and Windows.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, Region, TensorDyn, TensorMapTrait, TensorMemory,

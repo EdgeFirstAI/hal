@@ -32,7 +32,7 @@ pub(crate) fn dtype_of(d: crate::DType) -> u32 {
 }
 
 /// Map a wire [`dtype`] code back to a [`crate::DType`]. Inverse of
-/// [`dtype_of`]. `None` for a code this build does not recognise.
+/// `dtype_of`. `None` for a code this build does not recognise.
 pub fn dtype_to_dtype(code: u32) -> Option<crate::DType> {
     crate::DType::from_code(code)
 }
@@ -68,11 +68,11 @@ pub fn format_from_code(code: u32) -> Option<crate::PixelFormat> {
 
 /// Bit flags, as reported in [`TensorDesc::flags`].
 pub mod flags {
-    /// [`TensorDesc::sync`] carries a real handle. When clear, `sync` is
+    /// [`super::TensorDesc::sync`] carries a real handle. When clear, `sync` is
     /// meaningless and must not be waited on.
     ///
-    /// Under [`kind::D3D11_TEXTURE`] `sync` is not a handle: it is a value on
-    /// the timeline of the fence whose NT handle [`TensorDesc::ptr`] carries,
+    /// Under [`super::kind::D3D11_TEXTURE`] `sync` is not a handle: it is a value on
+    /// the timeline of the fence whose NT handle [`super::TensorDesc::ptr`] carries,
     /// so a producer that sets this flag must also fill in `ptr`.
     ///
     /// Bit 0.
@@ -254,13 +254,25 @@ impl TensorDesc {
     }
 
     /// Total element count.
-    pub fn len(&self) -> u64 {
-        self.shape().iter().product()
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::InvalidShape`] when the count overflows `u64`.
+    pub fn len(&self) -> crate::Result<u64> {
+        self.shape()
+            .iter()
+            .try_fold(1u64, |n, &d| n.checked_mul(d))
+            .ok_or_else(|| {
+                crate::Error::InvalidShape(format!(
+                    "descriptor element count overflows u64 (shape={:?})",
+                    self.shape()
+                ))
+            })
     }
 
     /// True when the descriptor addresses no elements.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.shape().contains(&0)
     }
 }
 
@@ -585,23 +597,45 @@ pub(crate) struct DescParts<'a, 'p> {
 /// Row-major byte strides for `shape`, with the row dimension replaced by
 /// `row_stride` when one is recorded.
 ///
-/// The stride convention of the descriptor ([`from_parts`]), the blob
-/// (`blob::export`) and the C API's `ef_tensor_strides`. See [`from_parts`]
+/// The stride convention of the descriptor (`from_parts`), the blob
+/// (`blob::export`) and the C API's `ef_tensor_strides`. See `from_parts`
 /// for which dimension is the row dimension per layout.
+///
+/// # Errors
+///
+/// [`crate::Error::AllocationFailed`] when the strides cannot be allocated.
 pub fn c_byte_strides(
     shape: &[u64],
     esz: i64,
     layout: Option<crate::PixelLayout>,
     row_stride: Option<usize>,
-) -> Vec<i64> {
-    let mut strides = vec![0i64; shape.len()];
+) -> crate::Result<Vec<i64>> {
+    let mut strides = crate::alloc::try_vec_filled(shape.len(), 0i64)?;
+    fill_c_byte_strides(shape, esz, layout, row_stride, &mut strides);
+    Ok(strides)
+}
+
+/// Writes [`c_byte_strides`] into `strides` without allocating.
+///
+/// Uses the first `strides.len()` dimensions of `shape` when `strides` is the
+/// shorter, and leaves the entries past `shape.len()` untouched when it is the
+/// longer.
+pub fn fill_c_byte_strides(
+    shape: &[u64],
+    esz: i64,
+    layout: Option<crate::PixelLayout>,
+    row_stride: Option<usize>,
+    strides: &mut [i64],
+) {
+    let rank = shape.len().min(strides.len());
+    let (shape, strides) = (&shape[..rank], &mut strides[..rank]);
     let mut acc = esz;
     for (stride, dim) in strides.iter_mut().zip(shape).rev() {
         *stride = acc;
         acc *= *dim as i64;
     }
     let Some(rs) = row_stride.map(|rs| rs as i64) else {
-        return strides;
+        return;
     };
     // A formatted tensor one rank above its image rank is a batch `[N, ...]`
     // of images stacked at the padded pitch: the row override applies to the
@@ -627,12 +661,11 @@ pub fn c_byte_strides(
             *row = rs;
             rs * *rows as i64
         }
-        _ => return strides,
+        _ => return,
     };
     if let [n] = lead {
         *n = image_bytes;
     }
-    strides
 }
 
 /// Build a descriptor from its parts.
@@ -698,13 +731,13 @@ pub(crate) fn from_parts(parts: DescParts) -> TensorDesc {
         shape[i] = *d as u64;
     }
     // `filled`, not `ndim`: the arrays hold MAX_NDIM slots.
-    let byte_strides = c_byte_strides(
+    fill_c_byte_strides(
         &shape[..filled],
         dtype.size() as i64,
         format.map(|f| f.layout()),
         row_stride,
+        &mut strides[..filled],
     );
-    strides[..filled].copy_from_slice(&byte_strides);
     TensorDesc {
         version: ABI_VERSION,
         kind: desc_kind,
@@ -836,11 +869,14 @@ impl QuantDesc {
         // SAFETY: the producer's `quant_keepalive` owns these arrays and the
         // capsule holding it is alive; `len` came from the same producer as the
         // pointers.
-        let scales = unsafe { std::slice::from_raw_parts(self.scales.0, len) }.to_vec();
+        let scales =
+            crate::alloc::try_to_vec(unsafe { std::slice::from_raw_parts(self.scales.0, len) })?;
         let zero_points = if self.zero_points.0.is_null() {
             None
         } else {
-            Some(unsafe { std::slice::from_raw_parts(self.zero_points.0, len) }.to_vec())
+            Some(crate::alloc::try_to_vec(unsafe {
+                std::slice::from_raw_parts(self.zero_points.0, len)
+            })?)
         };
         // Rebuilt through the named constructors, which validate the descriptor.
         let axis = self.axis_plus_one.checked_sub(1).map(|a| a as usize);
@@ -961,38 +997,38 @@ mod quant_desc_tests {
 
 #[cfg(test)]
 mod desc_tests {
-    use super::{c_byte_strides, from_parts, DescParts};
+    use super::{c_byte_strides, fill_c_byte_strides, from_parts, DescParts};
     use crate::{DType, PixelFormat, PixelLayout, TensorMemory};
 
     #[test]
     fn a_padded_batch_steps_n_over_one_padded_image() {
         // [N, H, W, C] = [2, 2, 8, 3] at a 32 B pitch: each tile is 2 rows.
         assert_eq!(
-            c_byte_strides(&[2, 2, 8, 3], 1, Some(PixelLayout::Packed), Some(32)),
+            c_byte_strides(&[2, 2, 8, 3], 1, Some(PixelLayout::Packed), Some(32)).unwrap(),
             [64, 32, 3, 1]
         );
         // [N, C, H, W] = [2, 3, 4, 8] at 16 B: 3 planes of 4 rows per image.
         assert_eq!(
-            c_byte_strides(&[2, 3, 4, 8], 1, Some(PixelLayout::Planar), Some(16)),
+            c_byte_strides(&[2, 3, 4, 8], 1, Some(PixelLayout::Planar), Some(16)).unwrap(),
             [192, 64, 16, 1]
         );
         // [N, H*k, W] = [2, 6, 8] NV12 at 32 B: 6 combined rows per image.
         assert_eq!(
-            c_byte_strides(&[2, 6, 8], 1, Some(PixelLayout::SemiPlanar), Some(32)),
+            c_byte_strides(&[2, 6, 8], 1, Some(PixelLayout::SemiPlanar), Some(32)).unwrap(),
             [192, 32, 1]
         );
         // Unformatted rank 4 has no batch reading: the pitch lands on dim 0.
         assert_eq!(
-            c_byte_strides(&[2, 2, 8, 3], 1, None, Some(64)),
+            c_byte_strides(&[2, 2, 8, 3], 1, None, Some(64)).unwrap(),
             [64, 24, 3, 1]
         );
     }
 
     #[test]
     fn a_tight_tensor_gets_row_major_byte_strides() {
-        assert_eq!(c_byte_strides(&[3, 8], 4, None, None), [32, 4]);
+        assert_eq!(c_byte_strides(&[3, 8], 4, None, None).unwrap(), [32, 4]);
         assert_eq!(
-            c_byte_strides(&[48, 64, 3], 1, Some(PixelLayout::Packed), None),
+            c_byte_strides(&[48, 64, 3], 1, Some(PixelLayout::Packed), None).unwrap(),
             [192, 3, 1]
         );
     }
@@ -1000,11 +1036,11 @@ mod desc_tests {
     #[test]
     fn a_recorded_pitch_replaces_the_row_stride_of_a_packed_or_semi_planar_image() {
         assert_eq!(
-            c_byte_strides(&[48, 64, 3], 1, Some(PixelLayout::Packed), Some(256)),
+            c_byte_strides(&[48, 64, 3], 1, Some(PixelLayout::Packed), Some(256)).unwrap(),
             [256, 3, 1]
         );
         assert_eq!(
-            c_byte_strides(&[48, 64], 1, Some(PixelLayout::SemiPlanar), Some(128)),
+            c_byte_strides(&[48, 64], 1, Some(PixelLayout::SemiPlanar), Some(128)).unwrap(),
             [128, 1]
         );
     }
@@ -1013,19 +1049,35 @@ mod desc_tests {
     #[test]
     fn a_recorded_pitch_moves_both_the_row_and_the_plane_stride_of_a_planar_image() {
         assert_eq!(
-            c_byte_strides(&[3, 48, 64], 1, Some(PixelLayout::Planar), Some(128)),
+            c_byte_strides(&[3, 48, 64], 1, Some(PixelLayout::Planar), Some(128)).unwrap(),
             [128 * 48, 128, 1]
         );
         // Bytes, not elements: an f32 planar image at a 320-byte pitch.
         assert_eq!(
-            c_byte_strides(&[3, 48, 64], 4, Some(PixelLayout::Planar), Some(320)),
+            c_byte_strides(&[3, 48, 64], 4, Some(PixelLayout::Planar), Some(320)).unwrap(),
             [320 * 48, 320, 4]
         );
     }
 
     #[test]
+    fn fill_writes_the_strides_of_the_dimensions_both_slices_cover() {
+        let mut long = [0i64; 4];
+        fill_c_byte_strides(
+            &[48, 64, 3],
+            1,
+            Some(PixelLayout::Packed),
+            Some(256),
+            &mut long,
+        );
+        assert_eq!(long, [256, 3, 1, 0]);
+        let mut short = [0i64; 2];
+        fill_c_byte_strides(&[48, 64, 3], 1, None, None, &mut short);
+        assert_eq!(short, [64, 1]);
+    }
+
+    #[test]
     fn a_rank_one_tensor_has_no_row_to_pad() {
-        assert_eq!(c_byte_strides(&[16], 1, None, Some(64)), [1]);
+        assert_eq!(c_byte_strides(&[16], 1, None, Some(64)).unwrap(), [1]);
     }
 
     fn parts(

@@ -5,6 +5,7 @@
 //!
 //! Skips on a host without nvJPEG, CUDA or a CUDA-backed destination.
 //! `HAL_TEST_REQUIRE_NVJPEG=1` turns each skip into a failure.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "codec", feature = "opengl"))]
 
 use edgefirst_codec::{nvjpeg_available, peek_info, Engine, ImageDecoder, ImageLoad};

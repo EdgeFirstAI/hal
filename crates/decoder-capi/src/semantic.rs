@@ -4,14 +4,14 @@
 //! Semantic segmentation decode: a class map written into a caller tensor.
 
 use std::ffi::c_int;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_decoder::schema::DecodeMode;
 use edgefirst_decoder::semantic::SemanticOptions;
 use edgefirst_tensor::TensorDyn;
 use edgefirst_tensor_ffi::EfTensor;
 
-use crate::decode::{borrow_outputs, EfDecoder};
+use crate::decode::{borrow_outputs, refs_of, EfDecoder};
+use crate::last_error::{fail, fail_with, invalid, shield_ptr, shield_status, shield_void};
 
 /// Runtime options of a semantic decode. Build with
 /// [`ef_semantic_options_new`], free with [`ef_semantic_options_free`].
@@ -20,15 +20,16 @@ pub struct EfSemanticOptions {
 }
 
 /// New default options: the model's decode mode, content filling the model
-/// input. `NULL` on allocation failure.
+/// input.
+///
+/// @return the options, or `NULL` with `errno` set.
 #[no_mangle]
 pub extern "C" fn ef_semantic_options_new() -> *mut EfSemanticOptions {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfSemanticOptions {
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfSemanticOptions {
             inner: SemanticOptions::new(),
-        }))
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free options from [`ef_semantic_options_new`]. `NULL` is a no-op.
@@ -37,15 +38,17 @@ pub extern "C" fn ef_semantic_options_new() -> *mut EfSemanticOptions {
 /// `o` must be `NULL` or a live handle, not used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ef_semantic_options_free(o: *mut EfSemanticOptions) {
-    if !o.is_null() {
-        // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(o) })));
-    }
+    shield_void(|| {
+        if !o.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(o) });
+        }
+    })
 }
 
 /// Override the model's decode mode: an `EF_DECODE_MODE_*` code.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -54,12 +57,17 @@ pub unsafe extern "C" fn ef_semantic_options_set_mode(
     o: *mut EfSemanticOptions,
     mode: u32,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let (Some(o), Some(mode)) = (unsafe { o.as_mut() }, DecodeMode::from_code(mode)) else {
-        return libc::EINVAL;
-    };
-    o.inner = o.inner.with_mode(mode);
-    0
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let Some(o) = (unsafe { o.as_mut() }) else {
+            return Err(invalid("ef_semantic_options_set_mode: null options"));
+        };
+        let Some(mode) = DecodeMode::from_code(mode) else {
+            return Err(invalid("ef_semantic_options_set_mode: unknown decode mode"));
+        };
+        o.inner = o.inner.with_mode(mode);
+        Ok(())
+    })
 }
 
 /// Where the image content sits in the model input, as normalized
@@ -67,7 +75,7 @@ pub unsafe extern "C" fn ef_semantic_options_set_mode(
 /// the input (`ef_convert_options_content_region` in libedgefirst_image).
 /// `NULL` clears it: the image fills the input.
 ///
-/// @return 0, or `EINVAL` for a `NULL` handle.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle; `content_region` `NULL` or four
@@ -77,20 +85,24 @@ pub unsafe extern "C" fn ef_semantic_options_set_content_region(
     o: *mut EfSemanticOptions,
     content_region: *const f32,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let Some(o) = (unsafe { o.as_mut() }) else {
-        return libc::EINVAL;
-    };
-    // SAFETY: the caller's contract.
-    o.inner.content_region = unsafe { content_region.cast::<[f32; 4]>().as_ref() }.copied();
-    0
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let Some(o) = (unsafe { o.as_mut() }) else {
+            return Err(invalid(
+                "ef_semantic_options_set_content_region: null options",
+            ));
+        };
+        // SAFETY: the caller's contract.
+        o.inner.content_region = unsafe { content_region.cast::<[f32; 4]>().as_ref() }.copied();
+        Ok(())
+    })
 }
 
 /// Number of classes of the model's semantic output: the channel count, 2
 /// for a single thresholded channel, 0 for a class map.
 ///
-/// @return 0, `ENOENT` when the model has no semantic output, or `EINVAL`
-///         for a `NULL` argument.
+/// @return 0, or -1 with `errno` set: `ENOENT` when the model has no
+///         semantic output; `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `d` must be `NULL` or live; `out` `NULL` or writable.
@@ -99,18 +111,24 @@ pub unsafe extern "C" fn ef_decoder_semantic_classes(
     d: *const EfDecoder,
     out: *mut usize,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let (Some(d), false) = (unsafe { d.as_ref() }, out.is_null()) else {
-        return libc::EINVAL;
-    };
-    match d.inner.semantic() {
-        Some(s) => {
-            // SAFETY: checked non-null; the caller's contract.
-            unsafe { *out = s.classes() };
-            0
+    shield_status(|| {
+        const WHAT: &str = "ef_decoder_semantic_classes";
+        // SAFETY: the caller's contract.
+        let (Some(d), false) = (unsafe { d.as_ref() }, out.is_null()) else {
+            return Err(invalid(&format!("{WHAT}: null argument")));
+        };
+        match d.inner.semantic() {
+            Some(s) => {
+                // SAFETY: checked non-null; the caller's contract.
+                unsafe { *out = s.classes() };
+                Ok(())
+            }
+            None => Err(fail_with(
+                libc::ENOENT,
+                &format!("{WHAT}: the model has no semantic output"),
+            )),
         }
-        None => libc::ENOENT,
-    }
+    })
 }
 
 /// Decode the model's semantic segmentation output into `dst`, an `[H, W]`
@@ -123,10 +141,11 @@ pub unsafe extern "C" fn ef_decoder_semantic_classes(
 /// computed at the model's resolution and upsampled: approximate, for
 /// overlays. `options` may be `NULL` for the defaults.
 ///
-/// @return 0, `ENOENT` when the model has no semantic output, `EBADMSG` when
-///         the tensors do not match it or cannot hold the result, `EACCES`
-///         when an output is not declared CPU-readable or `dst`/`confidence`
-///         not CPU-writable, or `EINVAL` for a `NULL` argument.
+/// @return 0, or -1 with `errno` set: `ENOENT` when the model has no
+///         semantic output; `EBADMSG` when the tensors do not match it or
+///         cannot hold the result; `EACCES` when an output is not declared
+///         CPU-readable or `dst`/`confidence` not CPU-writable; `ENOMEM`
+///         when an allocation fails; `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `outputs` must point to `count` live tensor handles; `dst` and
@@ -141,22 +160,24 @@ pub unsafe extern "C" fn ef_decoder_decode_semantic(
     confidence: *mut EfTensor,
     options: *const EfSemanticOptions,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_status(|| {
+        const WHAT: &str = "ef_decoder_decode_semantic";
         // SAFETY: the caller's contract.
         let Some(d) = (unsafe { d.as_ref() }) else {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: null decoder")));
         };
         if outputs.is_null() || count == 0 || dst.is_null() {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: null argument or zero count")));
         }
         if d.inner.semantic().is_none() {
-            return libc::ENOENT;
+            return Err(fail_with(
+                libc::ENOENT,
+                &format!("{WHAT}: the model has no semantic output"),
+            ));
         }
         // SAFETY: the caller's contract.
-        let Ok(borrowed) = (unsafe { borrow_outputs(outputs, count) }) else {
-            return libc::EINVAL;
-        };
-        let refs: Vec<&TensorDyn> = borrowed.iter().map(|t| &**t).collect();
+        let borrowed = unsafe { borrow_outputs(outputs, count) }?;
+        let refs = refs_of(&borrowed, WHAT)?;
         // SAFETY: live, distinct handles; the caller's contract.
         let mut dst = unsafe { TensorDyn::borrow_raw(dst) };
         let mut confidence = (!confidence.is_null())
@@ -166,15 +187,10 @@ pub unsafe extern "C" fn ef_decoder_decode_semantic(
         let options = unsafe { options.as_ref() }
             .map(|o| o.inner)
             .unwrap_or_default();
-        match d
-            .inner
+        d.inner
             .decode_semantic(&refs, &mut dst, confidence.as_deref_mut(), &options)
-        {
-            Ok(()) => 0,
-            Err(e) => crate::decode::decode_errno(&e),
-        }
-    }))
-    .unwrap_or(libc::EINVAL)
+            .map_err(|e| fail(WHAT, &e))
+    })
 }
 
 #[cfg(test)]
@@ -184,6 +200,7 @@ mod tests {
         ef_decoder_free, ef_decoder_new, ef_decoder_params_free, ef_decoder_params_new,
         ef_decoder_params_set_config_json,
     };
+    use crate::last_error::outcome;
     use edgefirst_tensor::{CpuAccess, DType, TensorMemory};
 
     const SCHEMA: &str = r#"{
@@ -240,9 +257,9 @@ mod tests {
             let o = ef_semantic_options_new();
             assert!(!o.is_null());
             assert_eq!(ef_semantic_options_set_mode(o, 1), 0);
-            assert_eq!(ef_semantic_options_set_mode(o, 2), libc::EINVAL);
+            assert_eq!(outcome(ef_semantic_options_set_mode(o, 2)), libc::EINVAL);
             assert_eq!(
-                ef_semantic_options_set_mode(std::ptr::null_mut(), 0),
+                outcome(ef_semantic_options_set_mode(std::ptr::null_mut(), 0)),
                 libc::EINVAL
             );
             let lb = [0.0f32, 0.0, 1.0, 0.5];
@@ -252,7 +269,10 @@ mod tests {
                 0
             );
             assert_eq!(
-                ef_semantic_options_set_content_region(std::ptr::null_mut(), lb.as_ptr()),
+                outcome(ef_semantic_options_set_content_region(
+                    std::ptr::null_mut(),
+                    lb.as_ptr()
+                )),
                 libc::EINVAL
             );
             ef_semantic_options_free(o);
@@ -295,7 +315,14 @@ mod tests {
 
             let wrong = tensor(&[2, 6], DType::F32).into_raw();
             assert_eq!(
-                ef_decoder_decode_semantic(d, outputs.as_ptr(), 1, wrong, std::ptr::null_mut(), o),
+                outcome(ef_decoder_decode_semantic(
+                    d,
+                    outputs.as_ptr(),
+                    1,
+                    wrong,
+                    std::ptr::null_mut(),
+                    o
+                )),
                 libc::EBADMSG
             );
             drop(TensorDyn::from_raw(wrong));
@@ -303,20 +330,27 @@ mod tests {
             read_only.restrict_cpu_access(CpuAccess::Read);
             let read_only = read_only.into_raw();
             assert_eq!(
-                ef_decoder_decode_semantic(
+                outcome(ef_decoder_decode_semantic(
                     d,
                     outputs.as_ptr(),
                     1,
                     read_only,
                     std::ptr::null_mut(),
                     o
-                ),
+                )),
                 libc::EACCES
             );
             drop(TensorDyn::from_raw(read_only));
             let spare = tensor(&[2, 6], DType::U8).into_raw();
             assert_eq!(
-                ef_decoder_decode_semantic(d, std::ptr::null(), 1, spare, std::ptr::null_mut(), o),
+                outcome(ef_decoder_decode_semantic(
+                    d,
+                    std::ptr::null(),
+                    1,
+                    spare,
+                    std::ptr::null_mut(),
+                    o
+                )),
                 libc::EINVAL
             );
             drop(TensorDyn::from_raw(spare));
@@ -335,19 +369,22 @@ mod tests {
         );
         unsafe {
             let mut classes = 0usize;
-            assert_eq!(ef_decoder_semantic_classes(d, &mut classes), libc::ENOENT);
+            assert_eq!(
+                outcome(ef_decoder_semantic_classes(d, &mut classes)),
+                libc::ENOENT
+            );
             let t = tensor(&[1, 84, 8400], DType::F32).into_raw();
             let dst = tensor(&[4, 4], DType::U8).into_raw();
             let outputs = [t as *const EfTensor];
             assert_eq!(
-                ef_decoder_decode_semantic(
+                outcome(ef_decoder_decode_semantic(
                     d,
                     outputs.as_ptr(),
                     1,
                     dst,
                     std::ptr::null_mut(),
                     std::ptr::null()
-                ),
+                )),
                 libc::ENOENT
             );
             drop(TensorDyn::from_raw(t));

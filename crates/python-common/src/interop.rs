@@ -469,7 +469,13 @@ fn reconstruct_planes(
         .map_err(|e| failed(&e))?;
     planes.set_colorimetry(tensor.colorimetry());
     let mut planes = TensorDyn::from(planes);
-    apply_quantization(&mut planes, tensor.quantization().cloned())?;
+    apply_quantization(
+        &mut planes,
+        tensor
+            .quantization()
+            .map_err(crate::tensor::Error::from)?
+            .cloned(),
+    )?;
     Ok((planes, luma_pin.into_iter().chain(chroma_pin).collect()))
 }
 
@@ -511,7 +517,13 @@ fn reconstruct_plane(
         ))
     })?;
     // Copy the quantization and the sub-region offset from the source tensor.
-    apply_quantization(&mut imported, tensor.quantization().cloned())?;
+    apply_quantization(
+        &mut imported,
+        tensor
+            .quantization()
+            .map_err(crate::tensor::Error::from)?
+            .cloned(),
+    )?;
     apply_plane_offset(
         &mut imported,
         &desc,

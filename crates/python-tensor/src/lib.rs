@@ -3,6 +3,7 @@
 
 //! `edgefirst.tensor` — buffers, memory backends and colorimetry.
 
+use edgefirst_py_guard::py_guard;
 use edgefirst_python_common::{colorimetry, tensor};
 use pyo3::prelude::*;
 
@@ -45,6 +46,8 @@ fn _tensor(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_shm_available, m)?)?;
     m.add_function(wrap_pyfunction!(is_cuda_available, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(edgefirst_python_common::_test_panic, m)?)?;
     m.add_function(wrap_pyfunction!(build_info, m)?)?;
     #[cfg(target_os = "windows")]
     {
@@ -55,6 +58,7 @@ fn _tensor(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[py_guard]
 #[pyfunction]
 fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -64,6 +68,7 @@ fn version() -> String {
 ///
 /// Declared and answered on every platform; ``True`` only on Linux. Use
 /// :func:`is_gpu_buffer_available` for the portable question.
+#[py_guard]
 #[pyfunction]
 fn is_dma_available() -> bool {
     edgefirst_tensor::is_dma_available()
@@ -73,6 +78,7 @@ fn is_dma_available() -> bool {
 ///
 /// Declared and answered on every platform; ``True`` only on macOS and iOS.
 /// Use :func:`is_gpu_buffer_available` for the portable question.
+#[py_guard]
 #[pyfunction]
 fn is_iosurface_available() -> bool {
     edgefirst_tensor::is_iosurface_available()
@@ -84,6 +90,7 @@ fn is_iosurface_available() -> bool {
 /// Android, a D3D11 texture on Windows. Declared and answered on every
 /// platform. Reports whether ``TensorMemory.DMABUF`` allocation can succeed,
 /// whichever primitive backs it.
+#[py_guard]
 #[pyfunction]
 fn is_gpu_buffer_available() -> bool {
     edgefirst_tensor::is_gpu_buffer_available()
@@ -93,6 +100,7 @@ fn is_gpu_buffer_available() -> bool {
 ///
 /// Declared and answered on every platform; ``True`` only where ``/dev/shm``
 /// is writable, so not on Windows.
+#[py_guard]
 #[pyfunction]
 fn is_shm_available() -> bool {
     edgefirst_tensor::is_shm_available()
@@ -102,6 +110,7 @@ fn is_shm_available() -> bool {
 ///
 /// Declared and answered on every platform; ``True`` only where a CUDA
 /// runtime loaded.
+#[py_guard]
 #[pyfunction]
 fn is_cuda_available() -> bool {
     edgefirst_tensor::is_cuda_available()
@@ -119,6 +128,7 @@ fn is_cuda_available() -> bool {
 /// This is the device inside ``libedgefirst_tensor``, on which the tensors
 /// this wheel allocates live.
 #[cfg(target_os = "windows")]
+#[py_guard]
 #[pyfunction]
 fn d3d11_device() -> PyResult<usize> {
     // The device of the tensor backend library.
@@ -143,6 +153,7 @@ fn d3d11_device() -> PyResult<usize> {
 ///     RuntimeError: If the device is already initialized, or ``ptr`` is
 ///         not a live ``ID3D11Device``.
 #[cfg(target_os = "windows")]
+#[py_guard]
 #[pyfunction]
 fn d3d11_use_external_device(ptr: usize) -> PyResult<()> {
     // SAFETY: the caller guarantees `ptr` names a live `ID3D11Device` that
@@ -154,6 +165,7 @@ fn d3d11_use_external_device(ptr: usize) -> PyResult<()> {
 }
 
 /// Build configuration, including which f16 implementation is compiled in.
+#[py_guard]
 #[pyfunction]
 fn build_info() -> String {
     #[cfg(nightly)]
@@ -181,6 +193,7 @@ struct PyTracing {
     active: bool,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyTracing {
     #[new]
@@ -232,8 +245,8 @@ impl PyTracing {
         _exc_type: Option<&Bound<'_, pyo3::types::PyAny>>,
         _exc_val: Option<&Bound<'_, pyo3::types::PyAny>>,
         _exc_tb: Option<&Bound<'_, pyo3::types::PyAny>>,
-    ) -> bool {
-        self.stop();
-        false
+    ) -> PyResult<bool> {
+        self.stop()?;
+        Ok(false)
     }
 }

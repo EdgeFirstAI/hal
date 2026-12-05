@@ -6,6 +6,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::{gl, Error, GLchar, GLeglImageOES, GLenum, GLint, GLsizei, GLuint};
+use std::borrow::Cow;
 use std::ffi::CStr;
 
 /// Select active texture unit.
@@ -52,13 +53,34 @@ pub fn finish() {
 }
 
 /// Return a string describing the current GL connection.
+///
+/// # Errors
+///
+/// The GL error when `glGetString` returns null, or `GL_OUT_OF_MEMORY` when
+/// the copy of the string cannot be allocated.
 pub fn get_string(name: GLenum) -> Result<String, Error> {
     unsafe {
         let name: *const GLchar = gl::GetString(name) as *const GLchar;
         if name.is_null() {
             Err(Error::new())
         } else {
-            Ok(CStr::from_ptr(name).to_string_lossy().into_owned())
+            owned_string(CStr::from_ptr(name))
+        }
+    }
+}
+
+/// `text` as an owned `String`, invalid UTF-8 replaced; `GL_OUT_OF_MEMORY`
+/// when the copy cannot be allocated.
+fn owned_string(text: &CStr) -> Result<String, Error> {
+    match text.to_string_lossy() {
+        Cow::Owned(owned) => Ok(owned),
+        Cow::Borrowed(text) => {
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(text.len())
+                .map_err(|_| Error::out_of_memory())?;
+            owned.push_str(text);
+            Ok(owned)
         }
     }
 }
@@ -142,5 +164,25 @@ pub fn tex_parameteri(target: GLenum, pname: GLenum, param: GLint) {
 pub fn use_program(program: GLuint) {
     unsafe {
         gl::UseProgram(program);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_string_copies_and_replaces_invalid_utf8() {
+        assert_eq!(owned_string(c"OpenGL ES 3.1").unwrap(), "OpenGL ES 3.1");
+        assert_eq!(owned_string(c"a\xffb").unwrap(), "a\u{fffd}b");
+        assert_eq!(owned_string(c"").unwrap(), "");
+    }
+
+    #[test]
+    fn out_of_memory_is_the_gl_error() {
+        assert_eq!(
+            Error::out_of_memory().to_str(),
+            "There is not enough memory left to execute the command"
+        );
     }
 }

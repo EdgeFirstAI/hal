@@ -26,7 +26,7 @@ _Static_assert(offsetof(ef_segmentation, mask) == 16, "");
 _Static_assert(offsetof(ef_segmentation, width) == 24, "");
 _Static_assert(offsetof(ef_segmentation, height) == 28, "");
 
-/* max_det is uintptr_t: 4 bytes of pad after class_agnostic. */
+/* max_det is size_t: 4 bytes of pad after class_agnostic. */
 _Static_assert(sizeof(ef_merge_config) == 32, "merge config is 32 bytes");
 _Static_assert(offsetof(ef_merge_config, metric) == 0, "");
 _Static_assert(offsetof(ef_merge_config, threshold) == 4, "");
@@ -36,7 +36,7 @@ _Static_assert(offsetof(ef_merge_config, score_threshold) == 24, "");
 /* `mode` occupies the last 4 bytes. */
 _Static_assert(offsetof(ef_merge_config, mode) == 28, "");
 
-/* Two uintptr_t, four f32, c_int, content_region[4], two f32: 60, align 8 -> 64. */
+/* Two size_t, four f32, c_int, content_region[4], two f32: 60, align 8 -> 64. */
 _Static_assert(sizeof(ef_tile_placement) == 64, "tile placement frozen at 64");
 _Static_assert(offsetof(ef_tile_placement, index) == 0, "");
 _Static_assert(offsetof(ef_tile_placement, count) == 8, "");

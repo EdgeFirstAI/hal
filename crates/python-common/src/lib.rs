@@ -6,11 +6,15 @@
 //! This is an rlib: every extension module statically links its own copy of
 //! the PyO3 wrapper types and has its own type objects. Cross-module tensor
 //! handoff goes through the capsule protocol
-//! ([`edgefirst_tensor::TensorDesc`]). The codec, image and decoder modules
+//! (`edgefirst_tensor::protocol::TensorDesc`). The codec, image and decoder modules
 //! link `libedgefirst_tensor.so`; the tracker module does not.
 
 #![cfg_attr(nightly, feature(f16))]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+pub mod alloc;
+#[cfg(any(feature = "image", feature = "codec"))]
+pub mod buffer_stats;
 #[cfg(feature = "codec")]
 pub mod codec;
 #[cfg(feature = "tensor")]
@@ -39,6 +43,21 @@ pub mod tiling;
 pub mod tiling_merge;
 #[cfg(feature = "tracker")]
 pub mod tracker;
+
+#[cfg(feature = "test-hooks")]
+use edgefirst_py_guard::py_guard;
+
+#[cfg(feature = "test-hooks")]
+#[global_allocator]
+static ALLOCATOR: edgefirst_alloc_fault::FailingAllocator = edgefirst_alloc_fault::FailingAllocator;
+
+/// Panics inside the panic guard, which raises `RuntimeError("internal error")`.
+#[cfg(feature = "test-hooks")]
+#[py_guard]
+#[pyo3::pyfunction]
+pub fn _test_panic() {
+    panic!("_test_panic");
+}
 
 /// Install the coverage flush-on-abort handler for an instrumented cdylib.
 ///

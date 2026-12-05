@@ -6,6 +6,7 @@
 //! The test sets `EDGEFIRST_KERNELS_FORCE_TIER` to an unknown tier, which makes every
 //! env-reading constructor fail.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_kernels::{
     CpuFeatures, DType, KernelError, LutI8Plan, Quant, SigmoidParams, SigmoidPlan, Tier,
 };
