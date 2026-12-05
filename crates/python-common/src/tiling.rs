@@ -7,6 +7,7 @@
 use crate::image::{PyConvertOptions, Result};
 use crate::tensor::PyRegion;
 use edgefirst_image::{tile_grid, TilePlacement, TileSpec, TilingConfig};
+use edgefirst_py_guard::py_guard;
 use pyo3::prelude::*;
 
 /// Static tiling configuration for one model. Independent of frame size.
@@ -20,6 +21,7 @@ use pyo3::prelude::*;
 #[derive(Debug, Clone, Copy)]
 pub struct PyTilingConfig(pub(crate) TilingConfig);
 
+#[py_guard]
 #[pymethods]
 impl PyTilingConfig {
     #[new]
@@ -84,6 +86,7 @@ impl PyTilingConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct PyTileSpec(pub(crate) TileSpec);
 
+#[py_guard]
 #[pymethods]
 impl PyTileSpec {
     /// Native crop in full-frame pixels as a :class:`Region`.
@@ -138,6 +141,7 @@ impl PyTileSpec {
 #[derive(Debug, Clone, Copy)]
 pub struct PyTilePlacement(pub(crate) TilePlacement);
 
+#[py_guard]
 #[pymethods]
 impl PyTilePlacement {
     #[new]
@@ -226,6 +230,7 @@ impl PyTilePlacement {
 /// crop.
 ///
 /// Arguments are width-first.
+#[py_guard]
 #[pyfunction]
 #[pyo3(name = "tile_grid", signature = (frame_w, frame_h, tile_w, tile_h, overlap = 0.2))]
 pub fn py_tile_grid(
@@ -238,7 +243,7 @@ pub fn py_tile_grid(
     TilingConfig::new(tile_w, tile_h)
         .with_overlap(overlap)
         .validate()?;
-    Ok(tile_grid(frame_h, frame_w, tile_h, tile_w, overlap)
+    Ok(tile_grid(frame_h, frame_w, tile_h, tile_w, overlap)?
         .into_iter()
         .map(PyTileSpec)
         .collect())

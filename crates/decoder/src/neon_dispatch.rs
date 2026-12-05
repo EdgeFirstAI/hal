@@ -20,12 +20,10 @@
 use edgefirst_kernels::CpuFeatures;
 use ndarray::{Array, ArrayView, ArrayView1, ArrayView2, Dimension, ShapeBuilder};
 use num_traits::AsPrimitive;
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
-};
 use rayon::slice::ParallelSliceMut;
 use std::mem::MaybeUninit;
 
+use crate::alloc;
 use crate::per_scale::kernels::decoder_cpu_features;
 use crate::DecoderResult;
 
@@ -34,7 +32,9 @@ mod nms;
 pub(crate) mod semantic;
 
 pub(crate) use modelpack::{channel_argmax, seg_normalize_array, seg_to_u8_array, SplitDecode};
-pub(crate) use nms::{jaccard4_kernel, keep_unflagged, nms_dead, nms_isa, sort_by_score_desc};
+pub(crate) use nms::{
+    jaccard4_kernel, keep_unflagged, nms_dead, nms_isa, sort_by_int_score_desc, sort_by_score_desc,
+};
 
 /// Candidate filters over fewer score elements than this run on the calling thread.
 pub(crate) const PAR_MIN_SCORES: usize = 1 << 16;
@@ -411,9 +411,9 @@ pub(crate) fn scale_bias_array<T: 'static, F: Copy + 'static, D: Dimension>(
     view: &ArrayView<'_, T, D>,
     scale: F,
     bias: Option<F>,
-) -> Option<Array<F, D>> {
+) -> DecoderResult<Option<Array<F, D>>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
     map_array(view, |src, dst| {
         scale_bias(isa, src, scale, bias, dst) != Ran::Scalar
@@ -426,32 +426,44 @@ pub(crate) fn scale_bias_array<T: 'static, F: Copy + 'static, D: Dimension>(
 pub(crate) fn map_array<T, U, D: Dimension>(
     view: &ArrayView<'_, T, D>,
     kernel: impl FnOnce(&[T], &mut [MaybeUninit<U>]) -> bool,
-) -> Option<Array<U, D>> {
-    if view.strides().iter().any(|&s| s < 0) {
-        return None;
-    }
-    let src = view.as_slice_memory_order()?;
+) -> DecoderResult<Option<Array<U, D>>> {
+    let Some(strides) = alloc::memory_order_strides(view) else {
+        return Ok(None);
+    };
+    let Some(src) = view.as_slice_memory_order() else {
+        return Ok(None);
+    };
     let n = src.len();
-    let mut out: Vec<U> = Vec::with_capacity(n);
-    if !kernel(src, out.spare_capacity_mut().get_mut(..n)?) {
-        return None;
+    let mut out: Vec<U> = alloc::try_vec_with_capacity(n)?;
+    let Some(dst) = out.spare_capacity_mut().get_mut(..n) else {
+        return Ok(None);
+    };
+    if !kernel(src, dst) {
+        return Ok(None);
     }
     // SAFETY: `kernel` wrote all `n` elements, within the capacity.
     unsafe { out.set_len(n) };
-    let mut strides = view.raw_dim();
-    for (d, &s) in strides.slice_mut().iter_mut().zip(view.strides()) {
-        *d = s as usize;
-    }
-    Array::from_shape_vec(view.raw_dim().strides(strides), out).ok()
+    // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+    // axes, and aborts when that allocation fails.
+    Ok(Array::from_shape_vec(view.raw_dim().strides(strides), out).ok())
 }
 
 /// The score columns as slices when every class column is contiguous (the transposed view of a
 /// `[C, N]` output).
-pub(crate) fn score_columns<'a, T>(scores: &'a ArrayView2<'_, T>) -> Option<Vec<&'a [T]>> {
+pub(crate) fn score_columns<'a, T>(
+    scores: &'a ArrayView2<'_, T>,
+) -> DecoderResult<Option<Vec<&'a [T]>>> {
     if scores.dim().0 > 1 && scores.strides()[0] != 1 {
-        return None;
+        return Ok(None);
     }
-    scores.columns().into_iter().map(|c| c.to_slice()).collect()
+    let mut cols = alloc::try_vec_with_capacity(scores.dim().1)?;
+    for c in scores.columns() {
+        let Some(c) = c.to_slice() else {
+            return Ok(None);
+        };
+        alloc::try_push(&mut cols, c)?;
+    }
+    Ok(Some(cols))
 }
 
 /// `(anchor, class)` of every anchor whose best class clears `threshold`, in anchor order, from
@@ -461,30 +473,45 @@ pub(crate) fn column_argmax<T: Copy + Send + Sync + 'static>(
     isa: Isa,
     cols: &[&[T]],
     threshold: T,
-) -> Option<Vec<(usize, usize)>> {
+) -> DecoderResult<Option<Vec<(usize, usize)>>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
-    let n = cols.first()?.len();
-    let scan = |start: usize, end: usize| {
-        let range: Option<Vec<&[T]>> = cols.iter().map(|c| c.get(start..end)).collect();
-        let mut kept = Vec::new();
-        let ran = column_argmax_kernel(isa, &range?, threshold, |i, c| {
-            kept.push((start + i, c));
+    let Some(n) = cols.first().map(|c| c.len()) else {
+        return Ok(None);
+    };
+    let scan = |start: usize, end: usize, kept: &mut Vec<(usize, usize)>| -> DecoderResult<bool> {
+        let mut range = alloc::try_vec_with_capacity(cols.len())?;
+        for c in cols {
+            let Some(c) = c.get(start..end) else {
+                return Ok(false);
+            };
+            alloc::try_push(&mut range, c)?;
+        }
+        let mut failed = Ok(());
+        let ran = column_argmax_kernel(isa, &range, threshold, |i, c| {
+            if failed.is_ok() {
+                failed = alloc::try_push(kept, (start + i, c));
+            }
         });
-        (ran != Ran::Scalar).then_some(kept)
+        failed?;
+        Ok(ran != Ran::Scalar)
     };
     if n * cols.len() < PAR_MIN_SCORES {
-        return scan(0, n);
+        let mut kept = Vec::new();
+        return Ok(scan(0, n, &mut kept)?.then_some(kept));
     }
     let piece = n
         .div_ceil(2 * rayon::current_num_threads())
         .next_multiple_of(COLUMN_PIECE_ALIGN);
-    let pieces: Option<Vec<Vec<(usize, usize)>>> = (0..n.div_ceil(piece))
-        .into_par_iter()
-        .map(|k| scan(k * piece, ((k + 1) * piece).min(n)))
-        .collect();
-    pieces.map(|p| p.concat())
+    let ran = std::sync::atomic::AtomicBool::new(true);
+    let kept = alloc::par_ranges(n, piece, |r, kept| {
+        if !scan(r.start, r.end, kept)? {
+            ran.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    })?;
+    Ok(ran.into_inner().then_some(kept))
 }
 
 /// `(anchor, class)` of every score at or above `threshold`, ordered by anchor then class, from
@@ -493,24 +520,46 @@ pub(crate) fn column_hits<T: Copy + Send + Sync + 'static>(
     isa: Isa,
     cols: &[&[T]],
     threshold: T,
-) -> Option<Vec<(usize, usize)>> {
+) -> DecoderResult<Option<Vec<(usize, usize)>>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
-    let scan = |(c, col): (usize, &&[T])| {
-        let mut hits = Vec::new();
-        let ran = ge_indices_kernel(isa, col, threshold, |i| hits.push((i, c)));
-        (ran != Ran::Scalar).then_some(hits)
+    let scan = |c: usize, hits: &mut Vec<(usize, usize)>| -> DecoderResult<bool> {
+        let mut failed = Ok(());
+        let ran = ge_indices_kernel(isa, cols[c], threshold, |i| {
+            if failed.is_ok() {
+                failed = alloc::try_push(hits, (i, c));
+            }
+        });
+        failed?;
+        Ok(ran != Ran::Scalar)
     };
     let n: usize = cols.iter().map(|c| c.len()).sum();
-    let per_class: Option<Vec<Vec<(usize, usize)>>> = if n < PAR_MIN_SCORES {
-        cols.iter().enumerate().map(scan).collect()
+    let ran = std::sync::atomic::AtomicBool::new(true);
+    let piece = if n < PAR_MIN_SCORES { cols.len() } else { 1 };
+    let mut hits = if piece == cols.len() {
+        let mut hits = Vec::new();
+        for c in 0..cols.len() {
+            if !scan(c, &mut hits)? {
+                return Ok(None);
+            }
+        }
+        hits
     } else {
-        cols.par_iter().enumerate().map(scan).collect()
+        alloc::par_ranges(cols.len(), piece, |r, hits| {
+            for c in r {
+                if !scan(c, hits)? {
+                    ran.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        })?
     };
-    let mut hits = per_class?.concat();
+    if !ran.into_inner() {
+        return Ok(None);
+    }
     hits.par_sort_unstable();
-    Some(hits)
+    Ok(Some(hits))
 }
 
 /// [`crate::arg_max`] of a score row, on `isa` when the row is contiguous.

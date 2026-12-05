@@ -6892,4 +6892,357 @@ mod cpu_tests {
         assert!(msg.contains("BGRA") && !msg.contains("RGBA"), "{msg}");
         Ok(())
     }
+
+    use crate::test_support::STEADY_STATE_CROPS;
+
+    fn allocations_by_name(cpu: &CPUProcessor) -> Vec<(&'static str, u64)> {
+        cpu.buffer_stats()
+            .iter()
+            .map(|s| (s.name, s.allocations))
+            .collect()
+    }
+
+    type CropBox = (usize, usize, usize, usize);
+
+    /// Runs `convert` from `src` into a `dst_fmt` destination: a full frame
+    /// at 640x640, a full frame at the source size, then every crop at
+    /// 640x640. Checks that a second run allocates nothing, that every buffer
+    /// in `used` holds bytes, and that a crop converted after
+    /// `release_buffers` reproduces the output from before it.
+    fn assert_crops_reuse_buffers(
+        src: &TensorDyn,
+        dst_fmt: PixelFormat,
+        used: &[&str],
+        convert: impl Fn(&mut CPUProcessor, &TensorDyn, &mut TensorDyn, Option<CropBox>) -> Result<()>,
+    ) {
+        let (src_w, src_h) = (src.width().unwrap(), src.height().unwrap());
+        let mut cpu = CPUProcessor::new();
+        let run = |cpu: &mut CPUProcessor, crop: Option<CropBox>, (w, h): (usize, usize)| {
+            let mut dst = TensorDyn::image(
+                w,
+                h,
+                dst_fmt,
+                DType::U8,
+                mem(),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            convert(cpu, src, &mut dst, crop).unwrap();
+            dyn_dst_bytes(&dst)
+        };
+        let pass = |cpu: &mut CPUProcessor| {
+            run(cpu, None, (640, 640));
+            run(cpu, None, (src_w, src_h));
+            let mut last = None;
+            for c in STEADY_STATE_CROPS {
+                last = Some(run(cpu, Some(c), (640, 640)));
+            }
+            last
+        };
+
+        pass(&mut cpu);
+        let warm = allocations_by_name(&cpu);
+        let last = pass(&mut cpu);
+        assert_eq!(allocations_by_name(&cpu), warm);
+        for name in used {
+            let stats = cpu.buffer_stats();
+            let held = stats.iter().find(|s| s.name == *name).unwrap();
+            assert!(held.bytes > 0, "{name} was not used");
+        }
+
+        cpu.release_buffers();
+        for s in cpu.buffer_stats() {
+            assert_eq!(s.bytes, 0, "{} holds bytes after a release", s.name);
+        }
+        let again = run(&mut cpu, Some(STEADY_STATE_CROPS[11]), (640, 640));
+        assert!(
+            last.as_ref() == Some(&again),
+            "output changed after release_buffers"
+        );
+    }
+
+    /// Converts through [`CPUProcessor::convert`] with `base`, sampling the
+    /// crop as the source region.
+    fn convert_with(
+        base: crate::ConvertOptions,
+    ) -> impl Fn(&mut CPUProcessor, &TensorDyn, &mut TensorDyn, Option<CropBox>) -> Result<()> {
+        move |cpu, src, dst, crop| {
+            let options = crop.map_or(base, |(x, y, w, h)| {
+                base.source(Some(Region::new(x, y, w, h)))
+            });
+            cpu.convert(src, dst, Some(options))
+        }
+    }
+
+    fn camera_1080p(format: PixelFormat) -> TensorDyn {
+        let file = match format {
+            PixelFormat::Nv12 => "camera1080p.nv12",
+            PixelFormat::Rgba => "camera1080p.rgba",
+            PixelFormat::Yuyv => "camera1080p.yuyv",
+            other => panic!("no 1080p capture in {other}"),
+        };
+        load_bytes_to_tensor(
+            1920,
+            1080,
+            format,
+            mem(),
+            &edgefirst_bench::testdata::read(file),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cpu_nv12_crops_reuse_buffers_after_warm_up() {
+        assert_crops_reuse_buffers(
+            &camera_1080p(PixelFormat::Nv12),
+            PixelFormat::Rgb,
+            &["convert_tmp", "convert_src_sub"],
+            convert_with(crate::ConvertOptions::new()),
+        );
+    }
+
+    #[test]
+    fn cpu_rgba_flip_crops_reuse_buffers_after_warm_up() {
+        assert_crops_reuse_buffers(
+            &camera_1080p(PixelFormat::Rgba),
+            PixelFormat::Rgb,
+            &["flip_rotate"],
+            convert_with(crate::ConvertOptions::new().flip(Flip::Horizontal)),
+        );
+    }
+
+    #[test]
+    fn cpu_bgra_crops_reuse_buffers_after_warm_up() {
+        let rgba = camera_1080p(PixelFormat::Rgba);
+        let bgra = TensorDyn::image(
+            1920,
+            1080,
+            PixelFormat::Bgra,
+            DType::U8,
+            mem(),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        {
+            let src = rgba.as_u8().unwrap().map().unwrap();
+            let mut dst = bgra.as_u8().unwrap().map().unwrap();
+            for (s, d) in src
+                .chunks_exact(4)
+                .zip(dst.as_mut_slice().chunks_exact_mut(4))
+            {
+                d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+            }
+        }
+        assert_crops_reuse_buffers(
+            &bgra,
+            PixelFormat::Rgb,
+            &["bgra_src_scratch"],
+            convert_with(crate::ConvertOptions::new()),
+        );
+    }
+
+    #[test]
+    fn cpu_yuyv_planar_crops_reuse_buffers_after_warm_up() {
+        assert_crops_reuse_buffers(
+            &camera_1080p(PixelFormat::Yuyv),
+            PixelFormat::PlanarRgb,
+            &["packed_yuv_rgb", "convert_tmp"],
+            convert_with(crate::ConvertOptions::new()),
+        );
+    }
+
+    /// Resizes NV12 crops into a placement covering part of a BGRA
+    /// destination.
+    #[test]
+    fn cpu_bgra_placement_crops_reuse_buffers_after_warm_up() {
+        assert_crops_reuse_buffers(
+            &camera_1080p(PixelFormat::Nv12),
+            PixelFormat::Bgra,
+            &["bgra_rgba", "convert_tmp2"],
+            |cpu, src, dst, crop| {
+                let (w, h) = (dst.width().unwrap(), dst.height().unwrap());
+                let placement = crate::ResolvedCrop {
+                    src_rect: crop.map(|(x, y, cw, ch)| Rect::new(x, y, cw, ch)),
+                    dst_rect: Some(Rect::new(w / 8, h / 8, w / 2, h / 2)),
+                    dst_color: None,
+                };
+                cpu.convert_impl(src, dst, Rotation::None, Flip::None, placement)
+            },
+        );
+    }
+
+    #[test]
+    fn cpu_crop_past_the_frame_is_refused() {
+        let src = camera_1080p(PixelFormat::Nv12);
+        let mut dst = TensorDyn::image(
+            640,
+            640,
+            PixelFormat::Rgb,
+            DType::U8,
+            mem(),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let result = convert_with(crate::ConvertOptions::new())(
+            &mut CPUProcessor::new(),
+            &src,
+            &mut dst,
+            Some((2, 3, 1919, 1079)),
+        );
+        assert!(matches!(result, Err(Error::CropInvalid(_))), "{result:?}");
+    }
+
+    /// Over a fixed set of random geometries and every pixel size, a fresh
+    /// processor's bilinear resize holds exactly the intermediate bytes
+    /// `intermediate_bytes` gives.
+    #[test]
+    fn the_resizer_holds_the_modelled_intermediate_bytes() {
+        use crate::cpu::resize::{intermediate_bytes, ResizeSpan};
+        use fast_image_resize::{FilterType, ResizeAlg};
+        let (src_w, src_h) = (797usize, 451usize);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let mut cpu = CPUProcessor::new();
+        let mut checked = 0;
+        for (mode, algorithm) in [
+            (
+                crate::Interpolation::Bilinear,
+                ResizeAlg::Interpolation(FilterType::Bilinear),
+            ),
+            (crate::Interpolation::Nearest, ResizeAlg::Nearest),
+        ] {
+            cpu.set_interpolation(mode);
+            for format in [PixelFormat::Grey, PixelFormat::Rgb, PixelFormat::Rgba] {
+                let src = TensorDyn::image(
+                    src_w,
+                    src_h,
+                    format,
+                    DType::U8,
+                    mem(),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .unwrap();
+                for _ in 0..120 {
+                    let (cw, ch) = (2 + rnd(src_w - 1), 2 + rnd(src_h - 1));
+                    let (left, top) = (rnd(src_w - cw + 1), rnd(src_h - ch + 1));
+                    let (dw, dh) = (1 + rnd(400), 1 + rnd(400));
+                    let mut dst = TensorDyn::image(
+                        dw,
+                        dh,
+                        format,
+                        DType::U8,
+                        mem(),
+                        edgefirst_tensor::CpuAccess::ReadWrite,
+                    )
+                    .unwrap();
+                    cpu.release_buffers();
+                    cpu.convert(
+                        &src,
+                        &mut dst,
+                        Some(
+                            crate::ConvertOptions::new()
+                                .source(Some(Region::new(left, top, cw, ch))),
+                        ),
+                    )
+                    .unwrap();
+                    let held = cpu
+                        .buffer_stats()
+                        .into_iter()
+                        .find(|s| s.name == "resizer")
+                        .unwrap()
+                        .bytes;
+                    let span = ResizeSpan {
+                        src_w,
+                        left,
+                        crop: (cw, ch),
+                        dst: (dw, dh),
+                        pixel: format.channels(),
+                    };
+                    assert_eq!(
+                    held,
+                    intermediate_bytes(span, algorithm).unwrap(),
+                    "{mode:?} {format} {cw}x{ch} at ({left}, {top}) of {src_w}x{src_h} to {dw}x{dh}"
+                );
+                    checked += usize::from(held > 0);
+                }
+            }
+        }
+        assert!(
+            checked > 300,
+            "only {checked} geometries used the intermediate"
+        );
+    }
+
+    #[test]
+    fn cpu_buffer_stats_names_every_buffer_once() {
+        let cpu = CPUProcessor::new();
+        let stats = cpu.buffer_stats();
+        let mut names: Vec<_> = stats.iter().map(|s| s.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), stats.len());
+        assert!(names.contains(&"resizer"));
+        assert!(names.contains(&"flip_rotate"));
+        assert!(stats.iter().all(|s| s.backend == "cpu" && s.bytes == 0));
+    }
+
+    /// A flipped resize into a placement that leaves part of the destination
+    /// uncovered writes the same bytes from a processor whose flip buffer
+    /// holds an earlier frame as from a new processor.
+    #[test]
+    fn cpu_flip_into_partial_placement_ignores_earlier_frames() {
+        let (src, _) = rgba_and_bgra_sources(640, 480, None, bgra_test_pixel).unwrap();
+        let placement = crate::ResolvedCrop {
+            src_rect: None,
+            dst_rect: Some(Rect::new(40, 30, 200, 150)),
+            dst_color: None,
+        };
+        let render = |cpu: &mut CPUProcessor| {
+            let mut dst = TensorDyn::image(
+                320,
+                240,
+                PixelFormat::Rgba,
+                DType::U8,
+                mem(),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            dst.as_u8()
+                .unwrap()
+                .map()
+                .unwrap()
+                .as_mut_slice()
+                .fill(0x5A);
+            cpu.convert_impl(&src, &mut dst, Rotation::None, Flip::Vertical, placement)
+                .unwrap();
+            dyn_dst_bytes(&dst)
+        };
+
+        let mut reused = CPUProcessor::new();
+        let (bright, _) = rgba_and_bgra_sources(640, 480, None, |_, _| [255; 4]).unwrap();
+        let mut full = TensorDyn::image(
+            320,
+            240,
+            PixelFormat::Rgba,
+            DType::U8,
+            mem(),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        reused
+            .convert(
+                &bright,
+                &mut full,
+                Some(crate::ConvertOptions::new().flip(Flip::Vertical)),
+            )
+            .unwrap();
+
+        let want = render(&mut CPUProcessor::new());
+        assert!(render(&mut reused) == want);
+    }
 }

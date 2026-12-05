@@ -54,6 +54,12 @@ pub enum DecoderError {
     /// A caller tensor refused the operation, e.g. a CPU access its declared
     /// [`CpuAccess`](edgefirst_tensor::CpuAccess) does not cover.
     Tensor(edgefirst_tensor::Error),
+    /// An allocation of `bytes` bytes failed, or its size overflowed `usize`
+    /// (reported as `usize::MAX`).
+    AllocationFailed {
+        /// The requested size in bytes.
+        bytes: usize,
+    },
 }
 
 impl fmt::Display for DecoderError {
@@ -71,6 +77,7 @@ impl fmt::Display for DecoderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DecoderError::Tensor(e) => write!(f, "Tensor({e})"),
+            DecoderError::AllocationFailed { bytes } => write!(f, "cannot allocate {bytes} bytes"),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -89,13 +96,17 @@ impl DecoderError {
     }
 
     /// A failed map: a `CpuAccessDenied` refusal stays typed as
-    /// [`DecoderError::Tensor`], any other error goes through `other`.
+    /// [`DecoderError::Tensor`], an allocation failure becomes
+    /// [`DecoderError::AllocationFailed`], any other error goes through `other`.
     pub(crate) fn from_map(
         e: edgefirst_tensor::Error,
         other: impl FnOnce(edgefirst_tensor::Error) -> DecoderError,
     ) -> DecoderError {
         match e {
             e @ edgefirst_tensor::Error::CpuAccessDenied { .. } => DecoderError::Tensor(e),
+            edgefirst_tensor::Error::AllocationFailed { bytes } => {
+                DecoderError::AllocationFailed { bytes }
+            }
             e => other(e),
         }
     }
@@ -103,7 +114,42 @@ impl DecoderError {
 
 impl From<edgefirst_tensor::Error> for DecoderError {
     fn from(err: edgefirst_tensor::Error) -> Self {
-        DecoderError::Tensor(err)
+        match err {
+            edgefirst_tensor::Error::AllocationFailed { bytes } => {
+                DecoderError::AllocationFailed { bytes }
+            }
+            err => DecoderError::Tensor(err),
+        }
+    }
+}
+
+impl From<edgefirst_kernels::KernelError> for DecoderError {
+    fn from(err: edgefirst_kernels::KernelError) -> Self {
+        use edgefirst_kernels::KernelError;
+        match err {
+            KernelError::AllocationFailed { bytes } => DecoderError::AllocationFailed { bytes },
+            KernelError::ForcedTierUnavailable {
+                tier,
+                missing_feature,
+            } => DecoderError::ForcedKernelUnavailable {
+                tier,
+                missing_feature,
+            },
+            KernelError::Unsupported(m) => DecoderError::NotSupported(m.into_owned()),
+            err => DecoderError::Internal(err.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "tracker")]
+impl From<edgefirst_tracker::TrackerError> for DecoderError {
+    fn from(err: edgefirst_tracker::TrackerError) -> Self {
+        match err {
+            edgefirst_tracker::TrackerError::AllocationFailed { bytes } => {
+                DecoderError::AllocationFailed { bytes }
+            }
+            err => DecoderError::Internal(err.to_string()),
+        }
     }
 }
 
@@ -125,9 +171,71 @@ impl From<ndarray::ShapeError> for DecoderError {
     }
 }
 
+/// Formats the shapes of tensors as a list.
+pub(crate) struct Shapes<'a, 'b>(pub(crate) &'a [&'b edgefirst_tensor::TensorDyn]);
+
+impl std::fmt::Debug for Shapes<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|t| t.shape()))
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_allocation_failure_converts_to_allocation_failed() {
+        let e = DecoderError::from(edgefirst_tensor::Error::AllocationFailed { bytes: 42 });
+        assert!(matches!(e, DecoderError::AllocationFailed { bytes: 42 }));
+        assert_eq!(e.to_string(), "cannot allocate 42 bytes");
+        let e = DecoderError::from_map(
+            edgefirst_tensor::Error::AllocationFailed { bytes: 7 },
+            |e| DecoderError::Internal(e.to_string()),
+        );
+        assert!(matches!(e, DecoderError::AllocationFailed { bytes: 7 }));
+        let e = DecoderError::from(edgefirst_tensor::Error::InvalidSize(3));
+        assert!(matches!(
+            e,
+            DecoderError::Tensor(edgefirst_tensor::Error::InvalidSize(3))
+        ));
+    }
+
+    #[test]
+    fn kernel_errors_convert_by_kind() {
+        use edgefirst_kernels::KernelError;
+        assert!(matches!(
+            DecoderError::from(KernelError::AllocationFailed { bytes: 9 }),
+            DecoderError::AllocationFailed { bytes: 9 }
+        ));
+        assert!(matches!(
+            DecoderError::from(KernelError::ForcedTierUnavailable {
+                tier: "a",
+                missing_feature: "b",
+            }),
+            DecoderError::ForcedKernelUnavailable {
+                tier: "a",
+                missing_feature: "b",
+            }
+        ));
+        assert!(matches!(
+            DecoderError::from(KernelError::Unsupported("x".into())),
+            DecoderError::NotSupported(m) if m == "x"
+        ));
+        assert!(matches!(
+            DecoderError::from(KernelError::InvalidArgument("y")),
+            DecoderError::Internal(m) if m == "invalid argument: y"
+        ));
+    }
+
+    #[cfg(feature = "tracker")]
+    #[test]
+    fn tracker_allocation_failure_converts_to_allocation_failed() {
+        let e = DecoderError::from(edgefirst_tracker::TrackerError::AllocationFailed { bytes: 5 });
+        assert!(matches!(e, DecoderError::AllocationFailed { bytes: 5 }));
+    }
 
     #[test]
     fn test_decoder_error_display() {

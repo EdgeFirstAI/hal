@@ -55,7 +55,7 @@ Minimal usage (decode a JPEG into a tensor)
                                              1, EF_STORAGE_KIND_MEM, EF_CPU_ACCESS_READ_WRITE);
       if (!dst) { ef_image_decoder_free(d); return 1; }
       if (ef_image_decoder_decode_into(d, jpeg, sizeof jpeg, dst) != 0) {
-          fprintf(stderr, "%s\n", ef_tensor_last_error_message());
+          fprintf(stderr, "%s\n", ef_codec_last_error_message());
           ef_tensor_free(dst);
           ef_image_decoder_free(d);
           return 1;

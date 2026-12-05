@@ -89,6 +89,31 @@ pub enum BlobError {
     InvalidUtf8(&'static str),
     /// The blob is internally inconsistent in a way no single field explains.
     Malformed(&'static str),
+    /// Memory for the parsed records could not be allocated.
+    AllocationFailed {
+        /// Bytes requested; `usize::MAX` when the size overflows.
+        bytes: usize,
+    },
+}
+
+impl BlobError {
+    /// [`BlobError::AllocationFailed`] for a refused allocation, else
+    /// [`BlobError::Malformed`] with `why`.
+    fn from_alloc(e: crate::Error, why: &'static str) -> Self {
+        match e {
+            crate::Error::AllocationFailed { bytes } => Self::AllocationFailed { bytes },
+            _ => Self::Malformed(why),
+        }
+    }
+}
+
+/// The crate error for a blob refusal: [`crate::Error::AllocationFailed`] for
+/// an allocation failure, [`crate::Error::InvalidArgument`] otherwise.
+fn blob_error(e: BlobError) -> crate::Error {
+    match e {
+        BlobError::AllocationFailed { bytes } => crate::Error::AllocationFailed { bytes },
+        e => crate::Error::InvalidArgument(e.to_string()),
+    }
 }
 
 impl std::fmt::Display for BlobError {
@@ -107,6 +132,7 @@ impl std::fmt::Display for BlobError {
             }
             Self::InvalidUtf8(which) => write!(f, "blob string `{which}` is not valid UTF-8"),
             Self::Malformed(why) => write!(f, "malformed blob: {why}"),
+            Self::AllocationFailed { bytes } => write!(f, "cannot allocate {bytes} bytes"),
         }
     }
 }
@@ -419,7 +445,12 @@ pub fn strings_encoded_len(s: &BlobStrings<'_>, start: usize) -> usize {
 
 /// Append the strings region to `out`, which holds the blob from its first
 /// byte, padded until `out` is a whole number of 8-byte words.
-pub fn write_strings(s: &BlobStrings<'_>, out: &mut Vec<u8>) {
+///
+/// # Errors
+///
+/// [`crate::Error::AllocationFailed`] when `out` cannot grow; `out` may then
+/// hold part of the region.
+pub fn write_strings(s: &BlobStrings<'_>, out: &mut Vec<u8>) -> crate::Result<()> {
     for part in [
         s.format,
         s.color_space,
@@ -427,12 +458,13 @@ pub fn write_strings(s: &BlobStrings<'_>, out: &mut Vec<u8>) {
         s.color_encoding,
         s.color_range,
     ] {
-        out.extend_from_slice(&(part.len() as u32).to_le_bytes());
-        out.extend_from_slice(part.as_bytes());
+        crate::alloc::try_extend_from_slice(out, &(part.len() as u32).to_le_bytes())?;
+        crate::alloc::try_extend_from_slice(out, part.as_bytes())?;
     }
     while !out.len().is_multiple_of(8) {
-        out.push(0);
+        crate::alloc::try_push(out, 0)?;
     }
+    Ok(())
 }
 
 /// Parse the five strings from a strings region.
@@ -544,21 +576,35 @@ impl BlobPlane<'_> {
 }
 
 /// Append one plane record to `out`, padded so the next record starts 8-aligned.
-pub fn write_plane(p: &BlobPlane<'_>, out: &mut Vec<u8>) {
+///
+/// # Errors
+///
+/// [`crate::Error::AllocationFailed`] when `out` cannot grow; `out` is then
+/// unchanged.
+pub fn write_plane(p: &BlobPlane<'_>, out: &mut Vec<u8>) -> crate::Result<()> {
     let start = out.len();
-    out.extend_from_slice(&p.handle.to_le_bytes());
-    out.extend_from_slice(&p.offset.to_le_bytes());
-    out.extend_from_slice(&p.stride.to_le_bytes());
-    out.extend_from_slice(&p.size.to_le_bytes());
-    out.extend_from_slice(&p.used.to_le_bytes());
-    out.extend_from_slice(&p.modifier.to_le_bytes());
-    out.extend_from_slice(&(p.handle_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(p.data.len() as u32).to_le_bytes());
-    out.extend_from_slice(p.handle_bytes);
-    out.extend_from_slice(p.data);
-    while !(out.len() - start).is_multiple_of(8) {
-        out.push(0);
+    out.try_reserve(p.encoded_len())
+        .map_err(|_| crate::Error::AllocationFailed {
+            bytes: start.saturating_add(p.encoded_len()),
+        })?;
+    for field in [
+        p.handle.to_le_bytes(),
+        p.offset.to_le_bytes(),
+        p.stride.to_le_bytes(),
+        p.size.to_le_bytes(),
+        p.used.to_le_bytes(),
+        p.modifier.to_le_bytes(),
+    ] {
+        crate::alloc::try_extend_from_slice(out, &field)?;
     }
+    crate::alloc::try_extend_from_slice(out, &(p.handle_bytes.len() as u32).to_le_bytes())?;
+    crate::alloc::try_extend_from_slice(out, &(p.data.len() as u32).to_le_bytes())?;
+    crate::alloc::try_extend_from_slice(out, p.handle_bytes)?;
+    crate::alloc::try_extend_from_slice(out, p.data)?;
+    while !(out.len() - start).is_multiple_of(8) {
+        crate::alloc::try_push(out, 0)?;
+    }
+    Ok(())
 }
 
 /// Read a little-endian `i64` at `off`. The caller has already bounds-checked.
@@ -573,7 +619,14 @@ fn rd_i64(buf: &[u8], off: usize) -> i64 {
 /// `buf` is exactly the region — `blob[regions.planes..regions.end]`. Every
 /// per-record length is checked here.
 pub fn parse_planes(buf: &[u8], count: u32) -> Result<Vec<BlobPlane<'_>>, BlobError> {
-    let mut planes = Vec::with_capacity(count as usize);
+    if (count as usize).saturating_mul(PLANE_RECORD_LEN) > buf.len() {
+        return Err(BlobError::ForgedLength {
+            field: "plane_count",
+            value: u64::from(count),
+        });
+    }
+    let mut planes = crate::alloc::try_vec_with_capacity(count as usize)
+        .map_err(|e| BlobError::from_alloc(e, "plane records"))?;
     let mut off = 0usize;
     for _ in 0..count {
         let head = off
@@ -666,17 +719,28 @@ impl<'a> BlobView<'a> {
     }
 
     /// The addressing grid.
-    pub fn shape(&self) -> Vec<u64> {
-        (0..self.header.ndim as usize)
-            .map(|i| rd_u64(self.buf, self.regions.shape + i * 8))
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::AllocationFailed`] when the grid cannot be allocated.
+    pub fn shape(&self) -> Result<Vec<u64>, BlobError> {
+        crate::alloc::try_collect(
+            (0..self.header.ndim as usize).map(|i| rd_u64(self.buf, self.regions.shape + i * 8)),
+        )
+        .map_err(|e| BlobError::from_alloc(e, "shape"))
     }
 
     /// Strides in bytes; empty means densely packed C-order.
-    pub fn strides(&self) -> Vec<i64> {
-        (0..self.header.strides_len as usize)
-            .map(|i| rd_i64(self.buf, self.regions.strides + i * 8))
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::AllocationFailed`] when the strides cannot be allocated.
+    pub fn strides(&self) -> Result<Vec<i64>, BlobError> {
+        crate::alloc::try_collect(
+            (0..self.header.strides_len as usize)
+                .map(|i| rd_i64(self.buf, self.regions.strides + i * 8)),
+        )
+        .map_err(|e| BlobError::from_alloc(e, "strides"))
     }
 
     /// The five carried strings.
@@ -713,9 +777,9 @@ pub fn export(t: &crate::TensorDyn, mode: TransportMode) -> crate::Result<(Vec<u
     let shape = export_addressing_shape(t, fmt)?;
     let esz = t.dtype().size() as i64;
     let strides =
-        crate::protocol::c_byte_strides(&shape, esz, fmt.map(|f| f.layout()), t.row_stride());
+        crate::protocol::c_byte_strides(&shape, esz, fmt.map(|f| f.layout()), t.row_stride())?;
 
-    let quant = t.quantization();
+    let quant = t.quantization()?;
     let (quant_axis, scales, zeros): (i32, &[f32], &[i32]) = match quant {
         None => (-2, &[], &[]),
         Some(q) => (
@@ -764,7 +828,7 @@ pub fn export(t: &crate::TensorDyn, mode: TransportMode) -> crate::Result<(Vec<u
                     crate::Error::InvalidOperation("handle is not representable as an fd".into())
                 })?;
                 // `handle` is an index into `fds`.
-                (0, Vec::new(), vec![raw])
+                (0, Vec::new(), crate::alloc::try_to_vec(&[raw])?)
             }
         }
     };
@@ -799,23 +863,23 @@ pub fn export(t: &crate::TensorDyn, mode: TransportMode) -> crate::Result<(Vec<u
         strides_len: strides.len() as u32,
     };
 
-    let mut out = vec![0u8; HEADER_LEN];
+    let mut out = crate::alloc::try_vec_filled(HEADER_LEN, 0u8)?;
     for d in &shape {
-        out.extend_from_slice(&d.to_le_bytes());
+        crate::alloc::try_extend_from_slice(&mut out, &d.to_le_bytes())?;
     }
     for st in &strides {
-        out.extend_from_slice(&st.to_le_bytes());
+        crate::alloc::try_extend_from_slice(&mut out, &st.to_le_bytes())?;
     }
     for sc in scales {
-        out.extend_from_slice(&sc.to_le_bytes());
+        crate::alloc::try_extend_from_slice(&mut out, &sc.to_le_bytes())?;
     }
     for z in zeros {
-        out.extend_from_slice(&z.to_le_bytes());
+        crate::alloc::try_extend_from_slice(&mut out, &z.to_le_bytes())?;
     }
     let strings_start = out.len();
-    write_strings(&strings, &mut out);
+    write_strings(&strings, &mut out)?;
     let strings_bytes = out.len() - strings_start;
-    out.extend_from_slice(&planes_buf);
+    crate::alloc::try_extend_from_slice(&mut out, &planes_buf)?;
 
     let mut header = header;
     header.strings_bytes = strings_bytes as u32;
@@ -831,18 +895,20 @@ fn export_addressing_shape(
     match fmt {
         Some(f) => {
             let (w, h) = image_dims(t, f)?;
-            Ok(f.addressing_shape(w, h)
-                .ok_or_else(|| {
-                    crate::Error::InvalidArgument(format!("no addressing shape for {f:?}"))
-                })?
-                .iter()
-                .map(|d| *d as u64)
-                .collect())
+            crate::alloc::try_collect(
+                f.addressing_shape(w, h)
+                    .ok_or_else(|| {
+                        crate::Error::InvalidArgument(format!("no addressing shape for {f:?}"))
+                    })?
+                    .iter()
+                    .map(|d| *d as u64),
+            )
         }
-        None => Ok(t.shape().iter().map(|d| *d as u64).collect()),
+        None => crate::alloc::try_collect(t.shape().iter().map(|d| *d as u64)),
     }
 }
 
+#[allow(clippy::disallowed_macros, reason = "one plane")]
 fn export_plane_geoms(
     t: &crate::TensorDyn,
     fmt: Option<crate::PixelFormat>,
@@ -909,7 +975,7 @@ fn write_export_planes(
                 data,
             },
             planes_buf,
-        );
+        )?;
     }
     Ok(())
 }
@@ -986,6 +1052,7 @@ fn reference_handle(t: &crate::TensorDyn) -> crate::Result<i64> {
 /// A device with no fence, or one whose fence is private to this copy,
 /// contributes a zero handle and a zero value.
 #[cfg(target_os = "windows")]
+#[allow(clippy::disallowed_methods, reason = "D3D11_HANDLE_BYTES bytes")]
 fn reference_handle_bytes(t: &crate::TensorDyn, raw: i64) -> Vec<u8> {
     let fence = crate::d3d11::device()
         .map(|d| d.exported_fence_handle_value())
@@ -1031,11 +1098,9 @@ fn reference_completion(fence: usize, recorded: u64) -> (u64, u64) {
 pub fn import(blob: &[u8], fds: &[BlobFd]) -> crate::Result<crate::TensorDyn> {
     #[cfg(not(unix))]
     let _ = fds;
-    let v = BlobView::parse(blob).map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
+    let v = BlobView::parse(blob).map_err(blob_error)?;
     let h = v.header();
-    let planes = v
-        .planes()
-        .map_err(|e| crate::Error::InvalidArgument(e.to_string()))?;
+    let planes = v.planes().map_err(blob_error)?;
 
     // All planes inline, or none.
     let inline = planes.first().map(BlobPlane::is_inline).unwrap_or(true);
@@ -1072,7 +1137,8 @@ pub fn import(blob: &[u8], fds: &[BlobFd]) -> crate::Result<crate::TensorDyn> {
     }
 
     // Allocates the allocation geometry, not the grid.
-    let grid: Vec<usize> = v.shape().iter().map(|d| *d as usize).collect();
+    let grid =
+        crate::alloc::try_collect(v.shape().map_err(blob_error)?.iter().map(|d| *d as usize))?;
     let alloc_shape = alloc_shape_from_grid(format, &grid)?;
 
     let mut t = crate::TensorDyn::new(&alloc_shape, dtype, Some(crate::TensorMemory::Mem), None)?;
@@ -1129,7 +1195,7 @@ fn alloc_shape_from_grid(
             f.allocation_shape(w, h_px)
                 .ok_or_else(|| crate::Error::InvalidShape(format!("no allocation shape for {f:?}")))
         }
-        None => Ok(grid.to_vec()),
+        None => crate::alloc::try_to_vec(grid),
     }
 }
 
@@ -1167,7 +1233,8 @@ fn import_referenced_blob(
         }
     }
 
-    let grid: Vec<usize> = v.shape().iter().map(|d| *d as usize).collect();
+    let grid =
+        crate::alloc::try_collect(v.shape().map_err(blob_error)?.iter().map(|d| *d as usize))?;
     let alloc_shape = alloc_shape_from_grid(format, &grid)?;
     let mut t = open_referenced_tensor(h.storage_kind, raw, &alloc_shape, dtype)?;
     if let Some(f) = format {
@@ -1245,7 +1312,8 @@ fn import_referenced_d3d11_blob(
         }
     }
     // The blob's own grid is the shape hint for the geometry check.
-    let grid: Vec<usize> = v.shape().iter().map(|d| *d as usize).collect();
+    let grid =
+        crate::alloc::try_collect(v.shape().map_err(blob_error)?.iter().map(|d| *d as usize))?;
     let mut t = open_referenced_texture(h.storage_kind, first, h.pid, &grid, dtype, format)?;
     t.set_colorimetry(colorimetry_from(strings));
     if let Some(q) = import_quantization(v)? {
@@ -1438,6 +1506,7 @@ fn duplicate_out_of(
     Ok(unsafe { OwnedHandle::from_raw_handle(out.0) })
 }
 
+#[allow(clippy::disallowed_macros, reason = "one plane")]
 fn blit_inline_planes(
     t: &mut crate::TensorDyn,
     planes: &[BlobPlane<'_>],
@@ -1504,12 +1573,14 @@ fn import_quantization(v: &BlobView<'_>) -> crate::Result<Option<crate::Quantiza
     if h.quant_axis == -2 {
         return Ok(None);
     }
-    let scales: Vec<f32> = (0..h.quant_scales_len as usize)
-        .map(|i| f32::from_bits(rd_u32(v.buf, v.regions.quant_scales + i * 4)))
-        .collect();
-    let zeros: Vec<i32> = (0..h.quant_zero_points_len as usize)
-        .map(|i| rd_u32(v.buf, v.regions.quant_zero_points + i * 4) as i32)
-        .collect();
+    let scales = crate::alloc::try_collect(
+        (0..h.quant_scales_len as usize)
+            .map(|i| f32::from_bits(rd_u32(v.buf, v.regions.quant_scales + i * 4))),
+    )?;
+    let zeros = crate::alloc::try_collect(
+        (0..h.quant_zero_points_len as usize)
+            .map(|i| rd_u32(v.buf, v.regions.quant_zero_points + i * 4) as i32),
+    )?;
     quantization_from(h.quant_axis, scales, zeros).map(Some)
 }
 
@@ -1576,6 +1647,18 @@ mod tests {
         // A handle with nothing recorded keeps its zero value.
         assert_eq!(super::reference_completion(0x1234, 0), (0x1234, 0));
         assert_eq!(super::reference_completion(0x1234, 42), (0x1234, 42));
+    }
+
+    #[test]
+    fn an_allocation_error_keeps_its_size_and_any_other_error_is_malformed() {
+        assert!(matches!(
+            BlobError::from_alloc(crate::Error::AllocationFailed { bytes: 24 }, "shape"),
+            BlobError::AllocationFailed { bytes: 24 }
+        ));
+        assert!(matches!(
+            BlobError::from_alloc(crate::Error::InvalidSize(3), "strides"),
+            BlobError::Malformed("strides")
+        ));
     }
 
     #[test]
@@ -2025,7 +2108,7 @@ mod tests {
     fn build(spec: &BlobSpec<'_>) -> Vec<u8> {
         let mut planes_buf = Vec::new();
         for p in spec.planes {
-            write_plane(p, &mut planes_buf);
+            write_plane(p, &mut planes_buf).unwrap();
         }
         let mut out = vec![0u8; HEADER_LEN];
         for d in spec.grid {
@@ -2038,7 +2121,7 @@ mod tests {
             out.extend_from_slice(&z.to_le_bytes());
         }
         let strings_bytes = strings_encoded_len(&spec.strings, out.len());
-        write_strings(&spec.strings, &mut out);
+        write_strings(&spec.strings, &mut out).unwrap();
         out.extend_from_slice(&planes_buf);
         let h = BlobHeader {
             size: out.len() as u64,
@@ -2171,7 +2254,7 @@ mod tests {
             .unwrap();
         let blob = export(&src, TransportMode::Inline).unwrap().0;
         let got = import(&blob, &[]).unwrap();
-        let q = got.quantization().expect("quantization survived");
+        let q = got.quantization().unwrap().expect("quantization survived");
         assert_eq!(q.scale(), &[0.5]);
         assert_eq!(q.zero_point(), Some(&[-7i32][..]));
     }
@@ -2198,7 +2281,7 @@ mod tests {
             .0;
         let v = BlobView::parse(&blob).unwrap();
         // The grid of a 640x480 NV12.
-        assert_eq!(v.shape(), &[480, 640]);
+        assert_eq!(v.shape().unwrap(), &[480, 640]);
         assert_eq!(v.header().dtype, crate::DType::U8.code());
         assert_eq!(v.strings().format, "NV12");
     }
@@ -2276,8 +2359,8 @@ mod tests {
         let blob = export(&t, TransportMode::Inline).unwrap().0;
         let v = BlobView::parse(&blob).unwrap();
         assert_eq!(v.strings().format, "", "not an image");
-        assert_eq!(v.shape(), &[3, 8]);
-        assert_eq!(v.strides(), &[32i64, 4], "byte strides for f32");
+        assert_eq!(v.shape().unwrap(), &[3, 8]);
+        assert_eq!(v.strides().unwrap(), &[32i64, 4], "byte strides for f32");
     }
 
     fn ref_plane() -> BlobPlane<'static> {
@@ -2296,7 +2379,7 @@ mod tests {
     #[test]
     fn a_plane_record_round_trips() {
         let mut out = Vec::new();
-        write_plane(&ref_plane(), &mut out);
+        write_plane(&ref_plane(), &mut out).unwrap();
         let got = parse_planes(&out, 1).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0], ref_plane());
@@ -2306,7 +2389,7 @@ mod tests {
     fn a_plane_scalar_block_is_56_bytes() {
         // A 48-byte scalar block plus two 4-byte counts.
         let mut out = Vec::new();
-        write_plane(&ref_plane(), &mut out);
+        write_plane(&ref_plane(), &mut out).unwrap();
         assert_eq!(out.len(), PLANE_RECORD_LEN);
         assert_eq!(PLANE_RECORD_LEN, 56);
     }
@@ -2324,8 +2407,9 @@ mod tests {
                     ..ref_plane()
                 },
                 &mut out,
-            );
-            write_plane(&ref_plane(), &mut out);
+            )
+            .unwrap();
+            write_plane(&ref_plane(), &mut out).unwrap();
             assert_eq!(
                 out.len() % 8,
                 0,
@@ -2353,7 +2437,8 @@ mod tests {
                 ..ref_plane()
             },
             &mut out,
-        );
+        )
+        .unwrap();
         let got = parse_planes(&out, 1).unwrap();
         assert_eq!(got[0].handle_bytes, &hb[..]);
         assert_eq!(got[0].data, &data[..]);
@@ -2372,7 +2457,7 @@ mod tests {
     #[test]
     fn a_plane_count_larger_than_the_records_present_is_refused() {
         let mut out = Vec::new();
-        write_plane(&ref_plane(), &mut out);
+        write_plane(&ref_plane(), &mut out).unwrap();
         assert!(
             parse_planes(&out, 2).is_err(),
             "claims two records, holds one"
@@ -2392,7 +2477,7 @@ mod tests {
     #[test]
     fn the_five_strings_round_trip_in_message_order() {
         let mut out = Vec::new();
-        write_strings(&sample_strings(), &mut out);
+        write_strings(&sample_strings(), &mut out).unwrap();
         let got = parse_strings(&out).unwrap();
         assert_eq!(got, sample_strings());
     }
@@ -2409,7 +2494,7 @@ mod tests {
             color_range: "eeeee",
         };
         let mut out = Vec::new();
-        write_strings(&s, &mut out);
+        write_strings(&s, &mut out).unwrap();
         assert_eq!(parse_strings(&out).unwrap(), s);
     }
 
@@ -2417,7 +2502,7 @@ mod tests {
     fn empty_strings_are_legal_and_distinct_from_absent() {
         let s = BlobStrings::default();
         let mut out = Vec::new();
-        write_strings(&s, &mut out);
+        write_strings(&s, &mut out).unwrap();
         assert_eq!(parse_strings(&out).unwrap(), s);
         assert!(
             !out.is_empty(),
@@ -2435,7 +2520,8 @@ mod tests {
                     ..Default::default()
                 },
                 &mut out,
-            );
+            )
+            .unwrap();
             assert_eq!(out.len() % 8, 0, "region for format {f:?} is not 8-aligned");
         }
     }
@@ -2715,7 +2801,7 @@ mod tests {
         for start in [0usize, 3, 4] {
             for strings in formats.iter().chain([&all_five]) {
                 let mut out = vec![0xAAu8; start];
-                write_strings(strings, &mut out);
+                write_strings(strings, &mut out).unwrap();
                 assert_eq!(out.len() % 8, 0, "start {start}, {strings:?}");
                 assert_eq!(
                     out.len() - start,
@@ -2753,7 +2839,7 @@ mod tests {
                 };
                 // A non-aligned start.
                 let mut out = vec![0xAAu8; 3];
-                write_plane(&plane, &mut out);
+                write_plane(&plane, &mut out).unwrap();
                 assert_eq!(
                     out.len() - 3,
                     plane.encoded_len(),
@@ -2821,7 +2907,11 @@ mod tests {
             );
             fill_ramp(&src);
             let blob = export(&src, TransportMode::Inline).unwrap().0;
-            assert_eq!(BlobView::parse(&blob).unwrap().shape(), grid, "{format:?}");
+            assert_eq!(
+                BlobView::parse(&blob).unwrap().shape().unwrap(),
+                grid,
+                "{format:?}"
+            );
             let got = import(&blob, &[]).unwrap();
             assert_eq!(got.format(), Some(format));
             assert_eq!(got.shape(), src.shape(), "{format:?}");
@@ -2918,7 +3008,11 @@ mod tests {
         let h = BlobView::parse(&blob).unwrap().header();
         assert_eq!(h.quant_axis, -2);
         assert_eq!((h.quant_scales_len, h.quant_zero_points_len), (0, 0));
-        assert!(import(&blob, &[]).unwrap().quantization().is_none());
+        assert!(import(&blob, &[])
+            .unwrap()
+            .quantization()
+            .unwrap()
+            .is_none());
     }
 
     fn round_trip_quantization(q: crate::Quantization) -> crate::Quantization {
@@ -2929,6 +3023,7 @@ mod tests {
         import(&blob, &[])
             .unwrap()
             .quantization()
+            .unwrap()
             .expect("quantization survived")
             .clone()
     }
@@ -3147,7 +3242,7 @@ mod tests {
                 ..BlobSpec::new(&planes)
             });
             let got = import(&blob, &[fd.as_raw_fd()]).expect("a Shm reference imports");
-            let q = got.quantization().expect("quantization survived");
+            let q = got.quantization().unwrap().expect("quantization survived");
             assert_eq!(q.scale(), &[0.1, 0.2, 0.3]);
             assert_eq!(q.zero_point(), Some(&[-3, 0, 7][..]));
             assert_eq!(q.axis(), Some(2));
@@ -3179,13 +3274,13 @@ mod tests {
         let v = BlobView::parse(&blob).unwrap();
         let planes = v.planes().unwrap();
         assert_eq!(
-            v.strides(),
+            v.strides().unwrap(),
             &[(pitch * 48) as i64, pitch as i64, 1],
             "row stride is the pitch; plane stride is pitch * height"
         );
         assert_eq!(
             planes[1].offset as i64,
-            v.strides()[0],
+            v.strides().unwrap()[0],
             "the stride array and the plane table agree on where plane 1 starts"
         );
     }

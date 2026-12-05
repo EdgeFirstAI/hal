@@ -3,6 +3,10 @@
 
 //! `edgefirst.kernels`: quantized and floating-point compute kernel plans over numpy arrays.
 
+use crate::alloc::{
+    memory_error, try_collect, try_to_vec, try_vec_filled, AllocationFailure, SeqArg,
+};
+use edgefirst_py_guard::py_guard;
 use std::num::NonZeroUsize;
 
 use edgefirst_kernels as k;
@@ -18,6 +22,9 @@ use pyo3::{
 };
 
 fn map_err(e: k::KernelError) -> PyErr {
+    if let Some(bytes) = e.allocation_bytes() {
+        return memory_error(bytes);
+    }
     match e {
         k::KernelError::Unsupported(_) | k::KernelError::ForcedTierUnavailable { .. } => {
             PyNotImplementedError::new_err(e.to_string())
@@ -72,14 +79,12 @@ fn box_format(s: &str) -> PyResult<k::BoxFormat> {
     }
 }
 
-fn levels(l: &[(usize, usize, f32)]) -> Vec<k::Level> {
-    l.iter()
-        .map(|&(anchors, grid_w, stride)| k::Level {
-            anchors,
-            grid_w,
-            stride,
-        })
-        .collect()
+fn levels(l: &[(usize, usize, f32)]) -> PyResult<Vec<k::Level>> {
+    try_collect(l.iter().map(|&(anchors, grid_w, stride)| k::Level {
+        anchors,
+        grid_w,
+        stride,
+    }))
 }
 
 /// Element strides of a numpy array, rejecting layouts a view cannot express.
@@ -91,7 +96,7 @@ fn element_strides(
     align: usize,
 ) -> PyResult<Vec<isize>> {
     if shape.contains(&0) {
-        return Ok(vec![0; shape.len()]);
+        return try_vec_filled(shape.len(), 0);
     }
     if !ptr.is_multiple_of(align) {
         return Err(PyValueError::new_err("array data is not aligned"));
@@ -370,6 +375,7 @@ macro_rules! softmax_plan {
             plan: k::$plan,
         }
 
+        #[py_guard]
         #[pymethods]
         impl $py {
             #[new]
@@ -460,6 +466,7 @@ pub struct PySigmoidPlan {
     dtypes: Dtypes,
 }
 
+#[py_guard]
 #[pymethods]
 impl PySigmoidPlan {
     #[new]
@@ -509,6 +516,7 @@ pub struct PyDflPlan {
     dtypes: Dtypes,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyDflPlan {
     #[new]
@@ -560,6 +568,7 @@ pub struct PyDist2BboxPlan {
     dtypes: Dtypes,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyDist2BboxPlan {
     #[new]
@@ -570,7 +579,7 @@ impl PyDist2BboxPlan {
         input_quant: Option<(f32, i32)>,
         output_dtype: &Bound<'_, PyAny>,
         output_quant: Option<(f32, i32)>,
-        levels: Vec<(usize, usize, f32)>,
+        levels: SeqArg<(usize, usize, f32)>,
         box_format: &str,
     ) -> PyResult<Self> {
         let dtypes = Dtypes::parse(py, input_dtype, output_dtype)?;
@@ -579,7 +588,7 @@ impl PyDist2BboxPlan {
             input: quant(input_quant),
             output_dtype: dtypes.output,
             output: quant(output_quant),
-            levels: self::levels(&levels),
+            levels: self::levels(&levels)?,
             format: self::box_format(box_format)?,
         })
         .map_err(map_err)?;
@@ -614,6 +623,7 @@ pub struct PyDflBoxPlan {
     dtypes: Dtypes,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyDflBoxPlan {
     #[new]
@@ -626,7 +636,7 @@ impl PyDflBoxPlan {
         output_dtype: &Bound<'_, PyAny>,
         output_quant: Option<(f32, i32)>,
         reg_max: usize,
-        levels: Vec<(usize, usize, f32)>,
+        levels: SeqArg<(usize, usize, f32)>,
         box_format: &str,
     ) -> PyResult<Self> {
         let dtypes = Dtypes::parse(py, input_dtype, output_dtype)?;
@@ -636,7 +646,7 @@ impl PyDflBoxPlan {
             output_dtype: dtypes.output,
             output: quant(output_quant),
             reg_max,
-            levels: self::levels(&levels),
+            levels: self::levels(&levels)?,
             format: self::box_format(box_format)?,
         })
         .map_err(map_err)?;
@@ -671,6 +681,7 @@ pub struct PyLutI8Plan {
     dtype: k::DType,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyLutI8Plan {
     /// A plan applying ``table`` (256 uint8 entries, indexed by the input's raw byte).
@@ -681,10 +692,7 @@ impl PyLutI8Plan {
         table: PyReadonlyArray1<'_, u8>,
     ) -> PyResult<Self> {
         let dtype = parse_dtype(py, dtype)?;
-        let entries: Vec<u8> = table.as_array().iter().copied().collect();
-        let table: [u8; 256] = entries
-            .try_into()
-            .map_err(|_| PyValueError::new_err("table must have exactly 256 entries"))?;
+        let table = array_256(table.as_array())?;
         let plan = k::LutI8Plan::from_table(dtype, table).map_err(map_err)?;
         Ok(Self { plan, dtype })
     }
@@ -772,13 +780,33 @@ fn q(t: (f32, i32)) -> k::Quant {
 
 /// A 256-entry table from a numpy uint8 array or a sequence of ints.
 fn table_256(obj: &Bound<'_, PyAny>) -> PyResult<[u8; 256]> {
-    let entries: Vec<u8> = match obj.cast::<numpy::PyArray1<u8>>() {
-        Ok(a) => a.readonly().as_array().iter().copied().collect(),
-        Err(_) => obj.extract()?,
-    };
-    entries
-        .try_into()
-        .map_err(|_| PyValueError::new_err("table must have exactly 256 entries"))
+    match obj.cast::<numpy::PyArray1<u8>>() {
+        Ok(a) => array_256(a.readonly().as_array()),
+        Err(_) => {
+            let entries: SeqArg<u8> = obj.extract()?;
+            array_256(entries.iter())
+        }
+    }
+}
+
+/// The 256 entries of `entries`.
+///
+/// # Errors
+///
+/// `ValueError` when `entries` does not hold exactly 256 values.
+fn array_256<'a>(entries: impl IntoIterator<Item = &'a u8>) -> PyResult<[u8; 256]> {
+    let mut table = [0u8; 256];
+    let mut n = 0usize;
+    for &v in entries {
+        if let Some(slot) = table.get_mut(n) {
+            *slot = v;
+        }
+        n += 1;
+    }
+    if n != table.len() {
+        return Err(PyValueError::new_err("table must have exactly 256 entries"));
+    }
+    Ok(table)
 }
 
 /// int8 ``ADD``, ``SUB`` or ``MUL``, matching TFLite's int8 kernels bit for bit.
@@ -787,6 +815,7 @@ pub struct PyBinaryI8Plan {
     plan: k::BinaryI8Plan,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyBinaryI8Plan {
     #[new]
@@ -863,11 +892,21 @@ pub struct PyMatMulI8Plan {
 
 impl PyMatMulI8Plan {
     fn build(params: k::MatMulI8Params) -> PyResult<Self> {
-        let plan = k::MatMulI8Plan::new(params.clone()).map_err(map_err)?;
+        let plan = k::MatMulI8Plan::new(clone_params(&params)?).map_err(map_err)?;
         Ok(Self { plan, params })
     }
 }
 
+/// A copy of `p` with its vectors allocated fallibly.
+fn clone_params(p: &k::MatMulI8Params) -> PyResult<k::MatMulI8Params> {
+    Ok(k::MatMulI8Params {
+        requant: try_to_vec(&p.requant)?,
+        bias: try_to_vec(&p.bias)?,
+        ..*p
+    })
+}
+
+#[py_guard]
 #[pymethods]
 impl PyMatMulI8Plan {
     #[new]
@@ -876,8 +915,8 @@ impl PyMatMulI8Plan {
         lhs_zero_point: i32,
         rhs_zero_point: i32,
         output_quant: (f32, i32),
-        requant: Vec<(i32, i32)>,
-        bias: Option<Vec<i32>>,
+        requant: SeqArg<(i32, i32)>,
+        bias: Option<SeqArg<i32>>,
         activation: &str,
         kernels: &str,
     ) -> PyResult<Self> {
@@ -885,11 +924,12 @@ impl PyMatMulI8Plan {
             lhs_zero_point,
             rhs_zero_point,
             output: q(output_quant),
-            requant: requant
-                .into_iter()
-                .map(|(multiplier, shift)| k::Requant { multiplier, shift })
-                .collect(),
-            bias: bias.unwrap_or_default(),
+            requant: try_collect(
+                requant
+                    .into_iter()
+                    .map(|(multiplier, shift)| k::Requant { multiplier, shift }),
+            )?,
+            bias: bias.unwrap_or_default().0,
             activation: self::activation(activation)?,
             kernels: tflite_kernels(kernels)?,
         })
@@ -920,9 +960,9 @@ impl PyMatMulI8Plan {
     #[pyo3(signature = (input_quant, filter_scales, output_quant, bias=None, activation="none", kernels="neon_ruy"))]
     fn tflite_conv(
         input_quant: (f32, i32),
-        filter_scales: Vec<f32>,
+        filter_scales: SeqArg<f32>,
         output_quant: (f32, i32),
-        bias: Option<Vec<i32>>,
+        bias: Option<SeqArg<i32>>,
         activation: &str,
         kernels: &str,
     ) -> PyResult<Self> {
@@ -931,7 +971,7 @@ impl PyMatMulI8Plan {
                 q(input_quant),
                 &filter_scales,
                 q(output_quant),
-                bias.unwrap_or_default(),
+                bias.unwrap_or_default().0,
                 self::activation(activation)?,
                 tflite_kernels(kernels)?,
             )
@@ -982,6 +1022,7 @@ pub struct PySoftmaxDotI8Plan {
     plan: k::SoftmaxDotI8Plan,
 }
 
+#[py_guard]
 #[pymethods]
 impl PySoftmaxDotI8Plan {
     #[new]
@@ -994,8 +1035,8 @@ impl PySoftmaxDotI8Plan {
         probs_quant: (f32, i32),
     ) -> PyResult<Self> {
         let weights: Vec<i8> = match weights.cast::<numpy::PyArray1<i8>>() {
-            Ok(a) => a.readonly().as_array().iter().copied().collect(),
-            Err(_) => weights.extract()?,
+            Ok(a) => try_collect(a.readonly().as_array().iter().copied())?,
+            Err(_) => weights.extract::<SeqArg<i8>>()?.0,
         };
         let plan = k::SoftmaxDotI8Plan::new(k::SoftmaxDotI8Params {
             softmax: k::SoftmaxI8Params {
@@ -1004,7 +1045,7 @@ impl PySoftmaxDotI8Plan {
                 beta,
             },
             weights,
-            projection: projection.params.clone(),
+            projection: clone_params(&projection.params)?,
         })
         .map_err(map_err)?;
         Ok(Self { plan })
@@ -1045,6 +1086,7 @@ pub struct PyAttentionI8Plan {
     scratch: std::sync::Mutex<Option<(AttentionShape, k::AttentionScratch)>>,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyAttentionI8Plan {
     #[new]

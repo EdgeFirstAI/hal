@@ -24,9 +24,8 @@ ef_tensor *dst = ef_tensor_image_alloc(1920, 1080, "NV12", EF_DTYPE_U8,
                                        /* has_memory */ 0, 0,
                                        EF_CPU_ACCESS_READ_WRITE);
 
-int rc = ef_image_decoder_decode_into(d, jpeg_bytes, jpeg_len, dst);
-if (rc != 0) {
-    fprintf(stderr, "decode failed: %s\n", ef_codec_last_error());
+if (ef_image_decoder_decode_into(d, jpeg_bytes, jpeg_len, dst) != 0) {
+    fprintf(stderr, "decode failed: %s (errno %d)\n", ef_codec_last_error_message(), errno);
     return 1;
 }
 
@@ -39,6 +38,21 @@ ef_image_decoder_free(d);
 `decode_into` does not allocate. The caller supplies the destination, which is what lets the decode target be a dma-buf the GPU reads next with no copy in between. The destination may be minted by any EdgeFirst library and backed any way it likes: host memory, dma-buf, PBO or D3D11 texture. Every library reaches the same tensor implementation in `libedgefirst_tensor`, so there is no "foreign" destination to re-import.
 
 A destination too small is `ENOSPC`, so a caller who sized it from a JPEG header can tell "your buffer is too small" apart from "this file is not decodable" (`EBADMSG`).
+
+### Buffer statistics
+
+A decoder keeps scratch buffers between decodes. `ef_image_decoder_buffer_stats` reports each one as an `ef_buffer_stats`, declared in `edgefirst/tensor.h`: its backend (`"codec"`) and name, its `ef_buffer_memory` kind, the bytes it holds, and its allocation and use counts. Call it with `NULL` and a capacity of 0 to learn the count; it fails with `ENOSPC` and sets the count. `ef_image_decoder_release_buffers` frees them all and keeps the counts; the next decode allocates what it needs again.
+
+```c
+size_t n = 0;
+ef_image_decoder_buffer_stats(d, NULL, 0, &n);
+ef_buffer_stats stats[16];
+if (n <= 16 && ef_image_decoder_buffer_stats(d, stats, 16, &n) == 0) {
+    for (size_t i = 0; i < n; i++)
+        printf("%s/%s: %ju bytes\n", stats[i].backend, stats[i].name, (uintmax_t)stats[i].bytes);
+}
+ef_image_decoder_release_buffers(d);
+```
 
 ## Encoding JPEG
 
@@ -64,7 +78,7 @@ ef_video_encoder_config *cfg =
 ef_video_encoder_config_set_bitrate(cfg, 8000000);   /* 0: chosen from size and rate */
 ef_video_encoder *enc = ef_video_encoder_new(cfg);
 ef_video_encoder_config_free(cfg);
-if (!enc) { /* ENODEV, ENOTSUP or EINVAL; ef_codec_last_error() says why */ }
+if (!enc) { /* errno ENODEV, ENOTSUP or EINVAL; ef_codec_last_error_message() says why */ }
 
 for (uint64_t pts = 0; next_frame(src); pts++) {
     ef_video_encoder_encode(enc, src, pts, pts == 0 ? EF_VIDEO_ENCODE_KEYFRAME : 0, NULL);
@@ -119,7 +133,7 @@ The CPU engine runs no video codec: where no engine runs a codec, opening it fai
 
 ## Errors
 
-Calls return 0 or an errno; functions that create an object return `NULL` and set `errno` (on Windows the thread's last-error code, read with `GetLastError`). `ef_codec_last_error` returns the calling thread's message for its last failed call.
+Every function that returns `int` returns 0 on success and -1 with `errno` set on failure. Every function that returns a pointer returns `NULL` with `errno` set on failure; `ef_video_encoder_next_packet` and `ef_video_decoder_stream_info` also return `NULL` with `errno` unchanged when there is nothing to return yet. Functions that return a count, flag or `pts` document their failure value in `codec.h`. On Windows `errno` is also the thread's last-error code, read with `GetLastError`. `ef_codec_last_error_message()` returns a one-line reason for the calling thread's last failure, for a log line, and `ef_codec_last_error_bytes()` the size of the allocation that failed. A successful call leaves `errno` as the caller set it and leaves both unchanged.
 
 | errno | Meaning |
 |---|---|
@@ -131,6 +145,9 @@ Calls return 0 or an errno; functions that create an object return `NULL` and se
 | `EBADMSG` | data the decoder cannot parse |
 | `ENOSPC` | the destination tensor is too small |
 | `EACCES` | the CPU must read or write a tensor not declared for that access |
+| `ENOENT` | the image file does not exist |
+| `ENOMEM` | an allocation failed |
+| `EIO` | a device or internal error |
 
 Each object is used from one thread at a time.
 

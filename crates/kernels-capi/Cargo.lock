@@ -151,6 +151,7 @@ dependencies = [
  "errno",
  "half",
  "libc",
+ "log",
  "safetensors",
 ]
 

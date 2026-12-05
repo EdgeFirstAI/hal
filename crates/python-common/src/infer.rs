@@ -4,6 +4,8 @@
 //! Python binding for Ultralytics schema inference from raw model I/O
 //! signals. Registered on `edgefirst.decoder`.
 
+use crate::alloc::{try_collect_results, SeqArg};
+use edgefirst_py_guard::py_guard;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -60,23 +62,19 @@ impl fmt::Display for Dim {
 /// Converts a tensor's reported shape to concrete dimensions, refusing a
 /// dynamic axis by name.
 fn concrete_shape(name: &str, shape: Vec<Dim>) -> PyResult<Vec<usize>> {
-    shape
-        .into_iter()
-        .enumerate()
-        .map(|(axis, dim)| {
-            let concrete = match dim {
-                Dim::Concrete(v) => usize::try_from(v).ok(),
-                Dim::Symbolic(_) => None,
-            };
-            concrete.ok_or_else(|| {
-                PyValueError::new_err(format!(
-                    "tensor `{name}` has a dynamic dimension ({dim}) on \
+    try_collect_results(shape.into_iter().enumerate().map(|(axis, dim)| {
+        let concrete = match dim {
+            Dim::Concrete(v) => usize::try_from(v).ok(),
+            Dim::Symbolic(_) => None,
+        };
+        concrete.ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "tensor `{name}` has a dynamic dimension ({dim}) on \
                      axis {axis}; schema inference needs concrete shapes, \
                      so re-export the model with a fixed input size"
-                ))
-            })
+            ))
         })
-        .collect()
+    }))
 }
 
 /// A tensor spec: a 3-tuple `(name, shape, dtype)` or a 4-tuple with a
@@ -85,16 +83,16 @@ fn concrete_shape(name: &str, shape: Vec<Dim>) -> PyResult<Vec<usize>> {
 #[derive(FromPyObject)]
 pub enum TensorArg {
     #[pyo3(transparent)]
-    WithQuant((String, Vec<Dim>, String, Option<QuantArg>)),
+    WithQuant((String, SeqArg<Dim>, String, Option<QuantArg>)),
     #[pyo3(transparent)]
-    Bare((String, Vec<Dim>, String)),
+    Bare((String, SeqArg<Dim>, String)),
 }
 
 impl TensorArg {
     fn into_parts(self) -> (String, Vec<Dim>, String, Option<QuantArg>) {
         match self {
-            TensorArg::WithQuant(t) => t,
-            TensorArg::Bare((name, shape, dtype)) => (name, shape, dtype, None),
+            TensorArg::WithQuant((name, shape, dtype, quant)) => (name, shape.0, dtype, quant),
+            TensorArg::Bare((name, shape, dtype)) => (name, shape.0, dtype, None),
         }
     }
 }
@@ -132,21 +130,15 @@ pub(crate) fn model_signals(
     metadata: BTreeMap<String, String>,
 ) -> PyResult<ModelSignals> {
     let source = source_from_str(source)?;
-    let inputs = inputs
-        .into_iter()
-        .map(|t| {
-            // An input's quantization slot is accepted and ignored.
-            let (name, shape, dtype, _) = t.into_parts();
-            tensor_info(name, shape, &dtype, None)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let outputs = outputs
-        .into_iter()
-        .map(|o| {
-            let (name, shape, dtype, quant) = o.into_parts();
-            tensor_info(name, shape, &dtype, quant)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+    let inputs = try_collect_results(inputs.into_iter().map(|t| {
+        // An input's quantization slot is accepted and ignored.
+        let (name, shape, dtype, _) = t.into_parts();
+        tensor_info(name, shape, &dtype, None)
+    }))?;
+    let outputs = try_collect_results(outputs.into_iter().map(|o| {
+        let (name, shape, dtype, quant) = o.into_parts();
+        tensor_info(name, shape, &dtype, quant)
+    }))?;
     Ok(ModelSignals {
         source,
         inputs,
@@ -159,13 +151,15 @@ pub(crate) fn model_signals(
 /// object with `source`, `inputs`, `outputs` and (optionally) `metadata`.
 pub(crate) fn model_signals_from_object(obj: &Bound<'_, PyAny>) -> PyResult<ModelSignals> {
     let source: String = obj.getattr("source")?.extract()?;
-    let inputs: Vec<TensorArg> = obj.getattr("inputs")?.extract()?;
-    let outputs: Vec<TensorArg> = obj.getattr("outputs")?.extract()?;
+    let inputs: SeqArg<TensorArg> = obj.getattr("inputs")?.extract()?;
+    let outputs: SeqArg<TensorArg> = obj.getattr("outputs")?.extract()?;
+    // ABORT: `extract` into a `BTreeMap<String, String>` allocates infallibly;
+    // the process aborts when the allocator refuses a node or a copied string.
     let metadata: Option<BTreeMap<String, String>> = match obj.getattr_opt("metadata")? {
         Some(m) => m.extract()?,
         None => None,
     };
-    model_signals(&source, inputs, outputs, metadata.unwrap_or_default())
+    model_signals(&source, inputs.0, outputs.0, metadata.unwrap_or_default())
 }
 
 /// Infers an Ultralytics YOLO schema from raw model I/O signals and
@@ -198,15 +192,19 @@ pub(crate) fn model_signals_from_object(obj: &Bound<'_, PyAny>) -> PyResult<Mode
 ///     (bad/missing metadata, an unsupported task, a class-count mismatch,
 ///     an unrecognized output layout, or per-channel quantization), or a
 ///     dtype/source string isn't one of the values listed above.
+#[py_guard]
 #[pyfunction]
 #[pyo3(name = "infer_ultralytics_schema")]
 pub fn py_infer_ultralytics_schema(
     source: &str,
-    inputs: Vec<TensorArg>,
-    outputs: Vec<TensorArg>,
+    inputs: SeqArg<TensorArg>,
+    outputs: SeqArg<TensorArg>,
+    // ABORT: PyO3 extracts `metadata` into a `BTreeMap<String, String>` with
+    // infallible allocation; the process aborts when the allocator refuses a
+    // node or a copied string.
     metadata: BTreeMap<String, String>,
 ) -> PyResult<Py<PyAny>> {
-    let signals = model_signals(source, inputs, outputs, metadata)?;
+    let signals = model_signals(source, inputs.0, outputs.0, metadata)?;
 
     let result =
         infer_ultralytics_schema(&signals).map_err(|e| PyValueError::new_err(e.to_string()))?;

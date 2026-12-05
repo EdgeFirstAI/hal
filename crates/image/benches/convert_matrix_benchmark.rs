@@ -19,6 +19,7 @@
 //! ./convert_matrix_benchmark --json matrix.json
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};

@@ -23,7 +23,7 @@ ef_softmax_i8_params p = {{0.1f, 0}, {1.0f / 256.0f, -128}, 1.0f};
 ef_softmax_i8_plan *plan = NULL;
 if (ef_softmax_i8_plan_new(&p, &plan) != 0) {
     /* errno == ENOTSUP: valid but not handled; EINVAL: bad arguments */
-    fprintf(stderr, "%s\n", ef_kernels_last_error());
+    fprintf(stderr, "%s\n", ef_kernels_last_error_message());
     return -1;
 }
 

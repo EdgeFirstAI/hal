@@ -3,6 +3,8 @@
 
 //! Quantized and floating-point compute kernels for edge AI inference.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+mod alloc;
 pub mod convert;
 mod cpu;
 mod error;

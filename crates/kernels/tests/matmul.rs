@@ -3,6 +3,7 @@
 
 //! int8 `BATCH_MATMUL` and 1×1 `CONV_2D` against the TFLite fixtures, and the plan contract.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::Graph;

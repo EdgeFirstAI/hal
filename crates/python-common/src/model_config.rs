@@ -4,6 +4,10 @@
 //! Model configuration discovery (`edgefirst_decoder::model_config`).
 //! Registered on `edgefirst.decoder`.
 
+use crate::alloc::{
+    memory_error, try_collect, try_collect_results, try_join, AllocationFailure, SeqArg,
+};
+use edgefirst_py_guard::py_guard;
 use std::path::PathBuf;
 
 use edgefirst_decoder::model_config::{
@@ -13,7 +17,7 @@ use edgefirst_decoder::model_config::{
 use edgefirst_tensor::PreprocessSpec;
 use pyo3::exceptions::{PyIsADirectoryError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 use crate::decoder::PyDecodeMode;
 
@@ -42,6 +46,9 @@ fn label_count_error(py: Python<'_>, msg: String, expected: usize, found: usize)
 /// (with errno and filename) for I/O, else a `ModelConfigError` subclass
 /// (all `ValueError`s).
 fn config_err(e: ModelConfigError) -> PyErr {
+    if let Some(bytes) = e.allocation_bytes() {
+        return memory_error(bytes);
+    }
     let class = match &e {
         ModelConfigError::Io { path, source } => {
             let filename = path.display().to_string();
@@ -91,6 +98,7 @@ macro_rules! mirror_enum {
             $( assert!($py::$variant as u32 == $rs::$variant.code()); )+
         };
 
+        #[py_guard]
         #[pymethods]
         impl $py {
             fn __hash__(&self) -> isize {
@@ -213,7 +221,7 @@ pub enum DecodeArg {
 /// A `labels` override: a list of names or one comma-separated string.
 #[derive(FromPyObject)]
 pub enum LabelsArg {
-    List(Vec<String>),
+    List(SeqArg<String>),
     Joined(String),
 }
 
@@ -255,6 +263,7 @@ impl PyModelOverrides {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyModelOverrides {
     #[new]
@@ -289,7 +298,7 @@ impl PyModelOverrides {
                     let e = ModelConfigError::Override(format!("labels has an empty name at {i}"));
                     return Err(config_err(e));
                 }
-                o.0.labels = Some(l);
+                o.0.labels = Some(l.0);
             }
             Some(LabelsArg::Joined(s)) => o.set_str("labels", &s)?,
             None => {}
@@ -333,8 +342,12 @@ impl PyModelOverrides {
 
     /// The ``labels`` override, or ``None``.
     #[getter]
-    fn labels(&self) -> Option<Vec<String>> {
-        self.0.labels.clone()
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
+        self.0
+            .labels
+            .as_ref()
+            .map(|l| PyList::new(py, l))
+            .transpose()
     }
 
     /// Whether no override is set.
@@ -345,27 +358,23 @@ impl PyModelOverrides {
 
     /// The set overrides as ``key=value`` pairs, the form a command line
     /// takes them in.
-    fn __str__(&self) -> String {
-        self.pairs()
-            .into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(" ")
+    fn __str__(&self) -> PyResult<String> {
+        let pairs = self.pairs()?;
+        let args = try_collect(pairs.into_iter().map(|(k, v)| format!("{k}={v}")))?;
+        try_join(&args, " ")
     }
 
-    fn __repr__(&self) -> String {
-        let args: Vec<String> = self
-            .pairs()
-            .into_iter()
-            .map(|(k, v)| match (k, &self.0.labels) {
+    fn __repr__(&self) -> PyResult<String> {
+        let pairs = self.pairs()?;
+        let args =
+            try_collect_results(pairs.into_iter().map(|(k, v)| match (k, &self.0.labels) {
                 ("labels", Some(l)) => {
-                    let l: Vec<String> = l.iter().map(|s| py_quote(s)).collect();
-                    format!("labels=[{}]", l.join(", "))
+                    let l = try_collect(l.iter().map(|s| py_quote(s)))?;
+                    try_join(&["labels=[", &try_join(&l, ", ")?, "]"], "")
                 }
-                _ => format!("{k}={}", py_quote(&v)),
-            })
-            .collect();
-        format!("ModelOverrides({})", args.join(", "))
+                _ => Ok(format!("{k}={}", py_quote(&v))),
+            }))?;
+        try_join(&["ModelOverrides(", &try_join(&args, ", ")?, ")"], "")
     }
 }
 
@@ -375,24 +384,24 @@ fn py_quote(s: &str) -> String {
 }
 
 impl PyModelOverrides {
-    fn pairs(&self) -> Vec<(&'static str, String)> {
+    fn pairs(&self) -> PyResult<Vec<(&'static str, String)>> {
         let mut out = Vec::new();
-        if let Some(t) = self.task() {
+        if let Some(t) = self.task()? {
             out.push(("task", t.to_owned()));
         }
-        if let Some(n) = self.normalize() {
+        if let Some(n) = self.normalize()? {
             out.push(("normalize", n));
         }
-        if let Some(r) = self.resize() {
+        if let Some(r) = self.resize()? {
             out.push(("resize", r));
         }
-        if let Some(d) = self.decode() {
+        if let Some(d) = self.decode()? {
             out.push(("decode", d.to_owned()));
         }
         if let Some(l) = &self.0.labels {
-            out.push(("labels", l.join(",")));
+            out.push(("labels", try_join(l, ",")?));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -431,6 +440,7 @@ fn provenance_tuple(p: &Provenance) -> PyResult<(PyConfigSource, Option<String>)
 #[pyclass(name = "ResolvedModelConfig", frozen, module = "edgefirst.decoder")]
 pub struct PyResolvedModelConfig(pub(crate) ResolvedModelConfig);
 
+#[py_guard]
 #[pymethods]
 impl PyResolvedModelConfig {
     /// The output schema as an ``edgefirst.json`` schema v2 dict, ready for
@@ -444,8 +454,8 @@ impl PyResolvedModelConfig {
     /// Class names in channel order, with outer whitespace trimmed; empty
     /// when no source names them.
     #[getter]
-    fn labels(&self) -> Vec<String> {
-        self.0.labels.clone()
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        PyList::new(py, &self.0.labels)
     }
 
     /// The family the configuration identifies.
@@ -553,6 +563,7 @@ impl PyResolvedModelConfig {
 ///     OverrideError: An override cannot apply.
 ///     ModelConfigError: A configuration file is malformed. Every one of
 ///         these is a ``ValueError``.
+#[py_guard]
 #[pyfunction]
 #[pyo3(name = "resolve_model_config", signature = (path, signals = None, overrides = None))]
 pub fn py_resolve_model_config(

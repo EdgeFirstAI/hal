@@ -27,6 +27,7 @@ default = []
 edgefirst-kernels = { version = "0.41.0", path = "../kernels" }
 half = "2.7.1"
 errno = "0.3"
+log = "0.4.33"
 libc = "0.2.186"
 
 [dev-dependencies]

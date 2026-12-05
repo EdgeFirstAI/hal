@@ -101,7 +101,7 @@ fn every_neon_tier_runs_the_semantic_kernels() {
             ..planar
         };
         for grid in [planar, interleaved] {
-            let ran = dequantize_per_channel(isa, &data, grid, &s, &z, &mut out);
+            let ran = dequantize_per_channel(isa, &data, grid, &s, &z, &mut out).unwrap();
             assert_eq!(ran, !isa.is_scalar(), "per-channel {what} {grid:?}");
         }
     }
@@ -147,13 +147,13 @@ fn every_neon_tier_runs_the_semantic_kernels() {
         let (ys, xs) = ([0u32, 0, 1, 1], [0u32, 1, 2, 2, 3, 4, 4]);
         let map16 = [1u16; 10];
         let map32 = [0.5f32; 10];
-        let ran = nearest_classes(isa, &map16, 5, &ys, &xs, &mut [0u8; 28]);
+        let ran = nearest_classes(isa, &map16, 5, &ys, &xs, &mut [0u8; 28]).unwrap();
         assert_eq!(ran, neon, "nearest u8 on {name}");
-        let ran = nearest_classes(isa, &map16, 5, &ys, &xs, &mut [0u16; 28]);
+        let ran = nearest_classes(isa, &map16, 5, &ys, &xs, &mut [0u16; 28]).unwrap();
         assert_eq!(ran, neon, "nearest u16 on {name}");
-        let ran = nearest_confidence(isa, &map32, 5, &ys, &xs, &mut [0f32; 28]);
+        let ran = nearest_confidence(isa, &map32, 5, &ys, &xs, &mut [0f32; 28]).unwrap();
         assert_eq!(ran, neon, "nearest conf f32 on {name}");
-        let ran = nearest_confidence(isa, &map32, 5, &ys, &xs, &mut [0u8; 28]);
+        let ran = nearest_confidence(isa, &map32, 5, &ys, &xs, &mut [0u8; 28]).unwrap();
         assert_eq!(ran, neon, "nearest conf u8 on {name}");
         let frac = [0.25f32; 7];
         let taps = |p: &'static [u32], f| Taps {
@@ -168,7 +168,8 @@ fn every_neon_tier_runs_the_semantic_kernels() {
             taps(&[0, 1], &frac[..2]),
             taps(&[0, 1, 2], &frac[..3]),
             &mut [0f32; 6],
-        );
+        )
+        .unwrap();
         assert_eq!(ran, neon, "bilinear conf f32 on {name}");
         let ran = bilinear_confidence(
             isa,
@@ -177,7 +178,8 @@ fn every_neon_tier_runs_the_semantic_kernels() {
             taps(&[0, 1], &frac[..2]),
             taps(&[0, 1, 2], &frac[..3]),
             &mut [0u8; 6],
-        );
+        )
+        .unwrap();
         assert_eq!(ran, neon, "bilinear conf u8 on {name}");
         let fill = |_: usize, row: &mut [f32]| row.fill(1.0);
         let ran = bilinear_threshold(
@@ -188,7 +190,8 @@ fn every_neon_tier_runs_the_semantic_kernels() {
             taps(&[0, 1, 2], &frac[..3]),
             0.5,
             &mut [0u8; 6],
-        );
+        )
+        .unwrap();
         assert_eq!(ran, neon, "bilinear threshold u8 on {name}");
         let ran = bilinear_threshold(
             isa,
@@ -198,7 +201,8 @@ fn every_neon_tier_runs_the_semantic_kernels() {
             taps(&[0, 1, 2], &frac[..3]),
             0.5,
             &mut [0u16; 6],
-        );
+        )
+        .unwrap();
         assert_eq!(ran, neon, "bilinear threshold u16 on {name}");
         assert_eq!(
             isa.is_scalar(),

@@ -359,6 +359,7 @@ impl DecoderBuilder {
         boxes: configs::Detection,
         version: Option<DecoderVersion>,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "one output")]
         let config = ConfigOutputs {
             outputs: vec![ConfigOutput::Detection(boxes)],
             decoder_version: version,
@@ -399,6 +400,7 @@ impl DecoderBuilder {
         boxes: configs::Boxes,
         scores: configs::Scores,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "two outputs")]
         let config = ConfigOutputs {
             outputs: vec![ConfigOutput::Boxes(boxes), ConfigOutput::Scores(scores)],
             ..Default::default()
@@ -444,6 +446,7 @@ impl DecoderBuilder {
         protos: configs::Protos,
         version: Option<DecoderVersion>,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "two outputs")]
         let config = ConfigOutputs {
             outputs: vec![ConfigOutput::Detection(boxes), ConfigOutput::Protos(protos)],
             decoder_version: version,
@@ -498,6 +501,7 @@ impl DecoderBuilder {
         mask_coefficients: configs::MaskCoefficients,
         protos: configs::Protos,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "four outputs")]
         let config = ConfigOutputs {
             outputs: vec![
                 ConfigOutput::Boxes(boxes),
@@ -542,6 +546,7 @@ impl DecoderBuilder {
         boxes: configs::Boxes,
         scores: configs::Scores,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "two outputs")]
         let config = ConfigOutputs {
             outputs: vec![ConfigOutput::Boxes(boxes), ConfigOutput::Scores(scores)],
             ..Default::default()
@@ -636,6 +641,7 @@ impl DecoderBuilder {
         scores: configs::Scores,
         segmentation: configs::Segmentation,
     ) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "three outputs")]
         let config = ConfigOutputs {
             outputs: vec![
                 ConfigOutput::Boxes(boxes),
@@ -729,6 +735,7 @@ impl DecoderBuilder {
     /// # }
     /// ```
     pub fn with_config_modelpack_seg(mut self, segmentation: configs::Segmentation) -> Self {
+        #[allow(clippy::disallowed_macros, reason = "one output")]
         let config = ConfigOutputs {
             outputs: vec![ConfigOutput::Segmentation(segmentation)],
             ..Default::default()
@@ -1141,7 +1148,8 @@ impl DecoderBuilder {
         };
 
         let per_scale = per_scale_plan
-            .map(|plan| std::sync::Mutex::new(crate::per_scale::PerScaleDecoder::new(plan)));
+            .map(|plan| crate::per_scale::PerScaleDecoder::new(plan).map(std::sync::Mutex::new))
+            .transpose()?;
 
         debug_assert!(
             !matches!(nms, Some(configs::Nms::Auto)),
@@ -1202,9 +1210,9 @@ impl DecoderBuilder {
         // only a lookup order.
         let (binding, merged_order) = match (&per_scale, &program) {
             (Some(_), _) => (None, None),
-            (None, Some(_)) => (None, binding::lookup_order(&legacy.outputs)),
+            (None, Some(_)) => (None, binding::lookup_order(&legacy.outputs)?),
             (None, None) => (
-                OutputBinding::new(&configured_outputs(&schema, &legacy)),
+                OutputBinding::new(&configured_outputs(&schema, &legacy)?)?,
                 None,
             ),
         };
@@ -1239,9 +1247,10 @@ impl DecoderBuilder {
             }
             _ => None,
         });
-        let configured: Vec<_> = c.outputs.iter().map(ConfiguredOutput::unnamed).collect();
+        let configured =
+            crate::alloc::try_collect_results(c.outputs.iter().map(ConfiguredOutput::unnamed))?;
         Ok(Lowered {
-            binding: OutputBinding::new(&configured),
+            binding: OutputBinding::new(&configured)?,
             merged_order: None,
             config: c,
             decode_program: None,
@@ -1370,8 +1379,11 @@ impl DecoderBuilder {
         //    decoder_version is not set but the dshapes are (batch, num_boxes,
         //    num_features)
         let is_end_to_end_dshape = boxes.as_ref().is_some_and(|b| {
-            let dims = b.dshape.iter().map(|(d, _)| *d).collect::<Vec<_>>();
-            dims == vec![DimName::Batch, DimName::NumBoxes, DimName::NumFeatures]
+            b.dshape.iter().map(|(d, _)| *d).eq([
+                DimName::Batch,
+                DimName::NumBoxes,
+                DimName::NumFeatures,
+            ])
         });
         let tagged = configs.decoder_version.map(|v| v.is_end_to_end());
         let is_end_to_end = end2end != Some(false) && tagged.unwrap_or(is_end_to_end_dshape);
@@ -2364,20 +2376,19 @@ struct Lowered {
 /// Every output of `schema` in schema order. A decoded output takes its
 /// shape and role from `legacy`, which holds one entry per typed logical
 /// output in the same order.
-fn configured_outputs(schema: &SchemaV2, legacy: &ConfigOutputs) -> Vec<ConfiguredOutput> {
+fn configured_outputs(
+    schema: &SchemaV2,
+    legacy: &ConfigOutputs,
+) -> Result<Vec<ConfiguredOutput>, DecoderError> {
     let mut decoded = legacy.outputs.iter();
-    schema
-        .outputs
-        .iter()
-        .map(|logical| {
-            let decoded = logical.type_.is_some().then(|| decoded.next()).flatten();
-            ConfiguredOutput {
-                name: logical.name.clone(),
-                shape: decoded.map_or_else(|| logical.shape.clone(), |o| o.shape().to_vec()),
-                role: decoded.and_then(binding::Role::of),
-            }
+    crate::alloc::try_collect_results(schema.outputs.iter().map(|logical| {
+        let decoded = logical.type_.is_some().then(|| decoded.next()).flatten();
+        Ok(ConfiguredOutput {
+            name: logical.name.clone(),
+            shape: crate::alloc::try_to_vec(decoded.map_or(&logical.shape[..], |o| o.shape()))?,
+            role: decoded.and_then(binding::Role::of),
         })
-        .collect()
+    }))
 }
 
 /// Logs the reason a ModelPack segmentation output has no semantic view and

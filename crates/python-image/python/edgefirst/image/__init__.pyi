@@ -105,7 +105,14 @@ class Rotation(enum.Enum):
 
     @staticmethod
     def degrees_clockwise(angle: int) -> Rotation:
-        """Get the Rotation enum variant corresponding to the specified angle in degrees clockwise. Valid angles are 0, 90, 180, and 270."""
+        """Get the Rotation enum variant corresponding to the specified angle in degrees clockwise.
+
+        Args:
+            angle: A multiple of 90; it is taken modulo 360.
+
+        Raises:
+            ValueError: If ``angle`` is not a multiple of 90.
+        """
 
 class EglDisplayKind(enum.Enum):
     """Identifies the type of EGL display used for headless OpenGL ES rendering.
@@ -401,8 +408,59 @@ class ConvertOptions:
                 source.
         """
 
+class BufferStats:
+    """The size and usage counts of one internal buffer."""
+
+    @property
+    def backend(self) -> str:
+        """The component that owns the buffer, such as ``"cpu"`` or ``"opengl"``."""
+
+    @property
+    def name(self) -> str:
+        """The buffer's name within its component."""
+
+    @property
+    def memory(self) -> str:
+        """Where the buffer's storage lives:
+
+        - ``"heap"``: process heap memory.
+        - ``"shm"``: POSIX shared memory.
+        - ``"dmabuf"``: a DMA-BUF.
+        - ``"gpu_texture"``: GPU texture or buffer storage.
+        - ``"driver_mapped"``: memory a driver allocated and mapped into the
+          process.
+        - ``"other"``: a kind this version does not name.
+        """
+
+    @property
+    def bytes(self) -> int:
+        """Bytes currently held; ``0`` after a release."""
+
+    @property
+    def allocations(self) -> int:
+        """Allocations made since creation."""
+
+    @property
+    def uses(self) -> int:
+        """Times the buffer was handed out since creation."""
+
 class ImageProcessor:
-    """Convert images between different formats, with optional rotation, flipping, and cropping."""
+    """Convert images between different formats, with optional rotation, flipping, and cropping.
+
+    A processor keeps the intermediate buffers its converts need. Each grows
+    to the largest width and the largest height requested of it and is then
+    reused; :meth:`buffer_stats` lists them and :meth:`release_buffers` frees
+    them.
+
+    The OpenGL backend renders a packed RGB destination through an
+    intermediate texture held at the largest width and height of the packed
+    RGB destinations converted so far. A convert whose destination is smaller
+    than that texture on either axis can take slightly longer than one into a
+    texture of its own size. A processor that converts to a single
+    destination size, such as a model's input size, keeps the texture at that
+    size. After converts to other sizes, :meth:`release_buffers` followed by
+    one convert sizes the texture to the new destination.
+    """
 
     def __init__(
         self,
@@ -691,6 +749,12 @@ class ImageProcessor:
         On Windows the destination's ``gpu_completion()`` reflects this
         convert afterwards.
 
+        Intermediate buffers are kept between calls and only grow (see
+        :class:`ImageProcessor`). With the OpenGL backend, a packed RGB
+        destination smaller on either axis than the largest packed RGB
+        destination converted since :meth:`release_buffers` can take
+        slightly longer to convert.
+
         Raises:
             PermissionError: If a tensor's declared CPU access does not cover
                 the CPU work (``src`` ``"read"``; ``dst`` ``"write"``, or
@@ -735,6 +799,27 @@ class ImageProcessor:
         After this returns, every destination written by
         :meth:`convert_deferred` is finished and safe to read back or
         ``cuda_map``. Non-GL backends return immediately.
+        """
+
+    def buffer_stats(self) -> list[BufferStats]:
+        """The size and usage of every internal buffer: the CPU backend's,
+        then the OpenGL backend's.
+
+        Raises:
+            MemoryError: If the list cannot be allocated.
+            RuntimeError: If the OpenGL worker has exited.
+        """
+
+    def release_buffers(self) -> None:
+        """Free every internal buffer :meth:`buffer_stats` lists, on every
+        backend.
+
+        Allocation and use counts are kept, and the next convert allocates
+        the buffers it needs again.
+
+        Raises:
+            RuntimeError: If the OpenGL worker has exited; the other backends
+                are still released.
         """
 
     def convert_with_fence(

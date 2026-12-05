@@ -11,10 +11,11 @@
 //! a `struct ef_tensor_image_desc *` built here.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{Compression, CpuAccess, DType, ImageDesc, PixelFormat, TensorMemory};
 use edgefirst_tensor_abi::{EfCompressionRequest, EfImageDescView};
+
+use crate::last_error::{echo, fail, invalid, shield_int, shield_ptr, shield_value, shield_void};
 
 /// An image request, built up field by field.
 pub struct EfTensorImageDesc {
@@ -26,7 +27,10 @@ pub struct EfTensorImageDesc {
 /// `format` is the wire descriptor (`"NV12"`, `"rgb8"`). `dtype` is an
 /// `ef_dtype` code. CPU access defaults to `EF_CPU_ACCESS_READ_WRITE`.
 ///
-/// @return `NULL` for an unknown format or dtype, or zero dimensions.
+/// @return a new request the caller must free with
+///         `ef_tensor_image_desc_free`, or `NULL` with `errno` set: `EINVAL`
+///         for a `NULL`, non-UTF-8 or unknown format, an unknown dtype, or a
+///         zero dimension; `EIO` on an internal error.
 ///
 /// # Safety
 /// `format` must be a NUL-terminated string.
@@ -37,68 +41,78 @@ pub unsafe extern "C" fn ef_tensor_image_desc_new(
     format: *const c_char,
     dtype: u32,
 ) -> *mut EfTensorImageDesc {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if format.is_null() || width == 0 || height == 0 {
-                return std::ptr::null_mut();
-            }
-            let Ok(f) = CStr::from_ptr(format).to_str() else {
-                return std::ptr::null_mut();
-            };
-            let (Some(fmt), Some(dt)) = (PixelFormat::from_str_code(f), DType::from_code(dtype))
-            else {
-                return std::ptr::null_mut();
-            };
-            Box::into_raw(Box::new(EfTensorImageDesc {
-                inner: ImageDesc::new(width, height, fmt, dt),
-            }))
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        if format.is_null() || width == 0 || height == 0 {
+            return Err(invalid("image_desc_new: null format or zero dimension"));
+        }
+        // SAFETY: `format` is non-null and NUL-terminated by this
+        // function's contract.
+        let Ok(f) = (unsafe { CStr::from_ptr(format) }).to_str() else {
+            return Err(invalid("image_desc_new: format is not UTF-8"));
+        };
+        let Some(fmt) = PixelFormat::from_str_code(f) else {
+            return Err(invalid(&format!(
+                "image_desc_new: unknown format {:?}",
+                echo(f)
+            )));
+        };
+        let Some(dt) = DType::from_code(dtype) else {
+            return Err(invalid(&format!(
+                "image_desc_new: unknown dtype code {dtype}"
+            )));
+        };
+        Ok(Box::into_raw(Box::new(EfTensorImageDesc {
+            inner: ImageDesc::new(width, height, fmt, dt),
+        })))
+    })
 }
 
 /// Free a request. Freeing `NULL` is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error
+/// `"internal error"` and `errno` `EIO`.
 ///
 /// # Safety
 /// `d` must be `NULL` or have come from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_image_desc_free(d: *mut EfTensorImageDesc) {
-    unsafe {
-        if d.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(d))));
+    if d.is_null() {
+        return;
     }
+    // SAFETY: `d` came from `ef_tensor_image_desc_new` by this function's
+    // contract.
+    shield_void(|| drop(unsafe { Box::from_raw(d) }));
 }
 
 /// Apply a builder step in place: swap the value out for a 1x1 grey
-/// placeholder, run `body`, and store its result. Returns `EINVAL` for a
-/// `NULL` request, or when `body` returns `None`, which leaves the
-/// placeholder in place.
-unsafe fn with_desc<F>(d: *mut EfTensorImageDesc, body: F) -> c_int
+/// placeholder, run `body`, and store its result. Returns 0, or -1 with
+/// `errno` set to `EINVAL` for a `NULL` request or when `body` returns
+/// `None`, which leaves the placeholder in place.
+unsafe fn with_desc<F>(d: *mut EfTensorImageDesc, what: &str, body: F) -> c_int
 where
     F: FnOnce(ImageDesc) -> Option<ImageDesc>,
 {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if d.is_null() {
-                return libc::EINVAL;
+    shield_int(|| {
+        if d.is_null() {
+            return invalid(&format!("{what}: null request"));
+        }
+        // SAFETY: `d` is non-null and live by the caller's contract.
+        let slot = unsafe { &mut (*d).inner };
+        let taken = std::mem::replace(slot, ImageDesc::new(1, 1, PixelFormat::Grey, DType::U8));
+        match body(taken) {
+            Some(next) => {
+                *slot = next;
+                0
             }
-            let slot = &mut (*d).inner;
-            let taken = std::mem::replace(slot, ImageDesc::new(1, 1, PixelFormat::Grey, DType::U8));
-            match body(taken) {
-                Some(next) => {
-                    *slot = next;
-                    0
-                }
-                None => libc::EINVAL,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+            None => invalid(&format!("{what}: unknown code")),
+        }
+    })
 }
 
 /// Request a specific backing store, by `ef_storage_kind` code.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         request or an unknown code, `EIO` on an internal error.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request.
@@ -108,13 +122,16 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_memory(
     kind: u32,
 ) -> c_int {
     unsafe {
-        with_desc(d, |desc| {
+        with_desc(d, "image_desc_set_memory", |desc| {
             TensorMemory::from_code(kind).map(|m| desc.with_memory(Some(m)))
         })
     }
 }
 
 /// Declare CPU access, by `ef_cpu_access` code (`EF_CPU_ACCESS_*`).
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         request or an unknown code, `EIO` on an internal error.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request.
@@ -124,7 +141,7 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_access(
     access: u32,
 ) -> c_int {
     unsafe {
-        with_desc(d, |desc| {
+        with_desc(d, "image_desc_set_access", |desc| {
             Some(desc.with_access(CpuAccess::from_code(access)?))
         })
     }
@@ -132,10 +149,13 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_access(
 
 /// Request compression, by `ef_compression_request` code:
 /// `EF_COMPRESSION_REQUEST_NONE` or `EF_COMPRESSION_REQUEST_ANY` (any scheme
-/// the platform offers). Any other code is `EINVAL`.
+/// the platform offers).
 ///
 /// `Any` allocates linear when the format is not eligible and counts the
 /// fallback.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         request or any other code, `EIO` on an internal error.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request.
@@ -145,7 +165,7 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_compression(
     compression: u32,
 ) -> c_int {
     unsafe {
-        with_desc(d, |desc| {
+        with_desc(d, "image_desc_set_compression", |desc| {
             if compression == EfCompressionRequest::None as u32 {
                 Some(desc)
             } else if compression == EfCompressionRequest::Any as u32 {
@@ -163,6 +183,9 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_compression(
 /// `ef_tensor_image_desc_alloc` fails, naming the heap, when that heap
 /// cannot serve it.
 ///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         request or a value other than 0 or 1, `EIO` on an internal error.
+///
 /// # Safety
 /// `d` must be `NULL` or a live request.
 #[no_mangle]
@@ -171,7 +194,7 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_contiguous(
     contiguous: c_int,
 ) -> c_int {
     unsafe {
-        with_desc(d, |desc| match contiguous {
+        with_desc(d, "image_desc_set_contiguous", |desc| match contiguous {
             0 => Some(desc.with_contiguous(false)),
             1 => Some(desc.with_contiguous(true)),
             _ => None,
@@ -179,19 +202,23 @@ pub unsafe extern "C" fn ef_tensor_image_desc_set_contiguous(
     }
 }
 
-/// Whether the request requires physically contiguous memory: 1 if it does,
-/// 0 if not or `d` is `NULL`.
+/// Whether the request requires physically contiguous memory.
+///
+/// @return 1 if it does, 0 if not, or -1 with `errno` set: `EINVAL` for a
+///         `NULL` request, `EIO` on an internal error.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_image_desc_contiguous(d: *const EfTensorImageDesc) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            d.as_ref().map_or(0, |d| c_int::from(d.inner.contiguous()))
-        }))
-        .unwrap_or(0)
-    }
+    shield_value(-1, || {
+        // SAFETY: `d` is `NULL` or a live request by this function's
+        // contract.
+        match unsafe { d.as_ref() } {
+            Some(d) => Ok(c_int::from(d.inner.contiguous())),
+            None => Err(invalid("image_desc_contiguous: null request")),
+        }
+    })
 }
 
 /// Flatten an `ImageDesc` into the `#[repr(C)]` view a foreign library
@@ -224,7 +251,8 @@ fn view_of(d: &ImageDesc) -> EfImageDescView {
 
 /// Read a request's fields into `out`.
 ///
-/// @return 0 on success, `EINVAL` for a `NULL` argument.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         argument, `EIO` on an internal error.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request. `out` must be a valid pointer to a
@@ -234,16 +262,14 @@ pub unsafe extern "C" fn ef_tensor_image_desc_get(
     d: *const EfTensorImageDesc,
     out: *mut EfImageDescView,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if d.is_null() || out.is_null() {
-                return libc::EINVAL;
-            }
-            *out = view_of(&(*d).inner);
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_int(|| {
+        if d.is_null() || out.is_null() {
+            return invalid("image_desc_get: null request or out");
+        }
+        // SAFETY: both are non-null and valid by this function's contract.
+        unsafe { *out = view_of(&(*d).inner) };
+        0
+    })
 }
 
 /// Allocate an image tensor from a finished request. See
@@ -251,11 +277,12 @@ pub unsafe extern "C" fn ef_tensor_image_desc_get(
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`, on
 ///         success.
-/// @retval `NULL` for a `NULL` request, or if the underlying allocation
-///         fails (an incompatible `CpuAccess`/compression combination, an
-///         unsupported compression request, or an invalid `width`x`height`
-///         for the format) -- `ef_tensor_last_error_message` carries the
-///         reason.
+/// @retval `NULL` with `errno` set: `EINVAL` for a `NULL` request; `ENOMEM`
+///         when the allocation fails; `EIO` on an internal error; or the
+///         errno the backend's failure maps to (an incompatible
+///         `CpuAccess`/compression combination, an unsupported compression
+///         request, or an invalid `width`x`height` for the format) --
+///         `ef_tensor_last_error_message` carries the reason.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live request from this library.
@@ -263,31 +290,21 @@ pub unsafe extern "C" fn ef_tensor_image_desc_get(
 pub unsafe extern "C" fn ef_tensor_image_desc_alloc(
     d: *const EfTensorImageDesc,
 ) -> *mut crate::handle::EfTensor {
-    unsafe {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            if d.is_null() {
-                crate::last_error::set_last_error("image_desc_alloc: null request");
-                return std::ptr::null_mut();
-            }
-            match edgefirst_tensor::TensorDyn::image_desc(&(*d).inner) {
-                Ok(t) => crate::handle::into_handle(t),
-                Err(e) => {
-                    crate::last_error::set_last_error_classified(
-                        crate::last_error::class_of(&e),
-                        &format!("image_desc_alloc: {e}"),
-                    );
-                    std::ptr::null_mut()
-                }
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        if d.is_null() {
+            return Err(invalid("image_desc_alloc: null request"));
+        }
+        // SAFETY: `d` is non-null and live by this function's contract.
+        let t = edgefirst_tensor::TensorDyn::image_desc(unsafe { &(*d).inner })
+            .map_err(|e| fail("image_desc_alloc", &e))?;
+        crate::handle::into_handle(t)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
 
     fn desc() -> *mut EfTensorImageDesc {
         let f = std::ffi::CString::new("rgb8").unwrap();
@@ -318,6 +335,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_format_is_echoed_in_at_most_64_bytes() {
+        let long = std::ffi::CString::new("x".repeat(4096)).unwrap();
+        assert!(unsafe { ef_tensor_image_desc_new(64, 48, long.as_ptr(), 0) }.is_null());
+        assert_eq!(errno::errno().0, libc::EINVAL);
+        let msg =
+            unsafe { std::ffi::CStr::from_ptr(crate::last_error::ef_tensor_last_error_message()) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+        assert!(msg.contains(&"x".repeat(64)), "{msg}");
+        assert!(!msg.contains(&"x".repeat(65)), "{msg}");
+    }
+
+    #[test]
     fn bad_construction_arguments_are_refused() {
         unsafe {
             let f = std::ffi::CString::new("rgb8").unwrap();
@@ -334,13 +365,25 @@ mod tests {
     fn every_setter_rejects_an_unknown_code_and_a_null_handle() {
         unsafe {
             let d = desc();
-            assert_eq!(ef_tensor_image_desc_set_memory(d, 9999), libc::EINVAL);
-            assert_eq!(ef_tensor_image_desc_set_access(d, 9999), libc::EINVAL);
-            assert_eq!(ef_tensor_image_desc_set_compression(d, 9999), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_memory(d, 9999)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_access(d, 9999)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_compression(d, 9999)),
+                libc::EINVAL
+            );
             let n = std::ptr::null_mut();
-            assert_eq!(ef_tensor_image_desc_set_memory(n, 0), libc::EINVAL);
-            assert_eq!(ef_tensor_image_desc_set_access(n, 0), libc::EINVAL);
-            assert_eq!(ef_tensor_image_desc_set_compression(n, 0), libc::EINVAL);
+            assert_eq!(outcome(ef_tensor_image_desc_set_memory(n, 0)), libc::EINVAL);
+            assert_eq!(outcome(ef_tensor_image_desc_set_access(n, 0)), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_compression(n, 0)),
+                libc::EINVAL
+            );
             ef_tensor_image_desc_free(d);
         }
     }
@@ -355,12 +398,18 @@ mod tests {
             assert!((*d).inner.contiguous());
             assert_eq!(ef_tensor_image_desc_set_contiguous(d, 0), 0);
             assert_eq!(ef_tensor_image_desc_contiguous(d), 0);
-            assert_eq!(ef_tensor_image_desc_set_contiguous(d, 2), libc::EINVAL);
             assert_eq!(
-                ef_tensor_image_desc_set_contiguous(std::ptr::null_mut(), 1),
+                outcome(ef_tensor_image_desc_set_contiguous(d, 2)),
                 libc::EINVAL
             );
-            assert_eq!(ef_tensor_image_desc_contiguous(std::ptr::null()), 0);
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_contiguous(std::ptr::null_mut(), 1)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_tensor_image_desc_contiguous(std::ptr::null())),
+                libc::EINVAL
+            );
             ef_tensor_image_desc_free(d);
         }
     }
@@ -371,7 +420,10 @@ mod tests {
         // swapped in.
         unsafe {
             let d = desc();
-            assert_eq!(ef_tensor_image_desc_set_memory(d, 9999), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tensor_image_desc_set_memory(d, 9999)),
+                libc::EINVAL
+            );
             assert_eq!((*d).inner.width(), 1);
             assert_eq!((*d).inner.height(), 1);
             assert_eq!((*d).inner.format(), PixelFormat::Grey);
@@ -468,12 +520,12 @@ mod tests {
         unsafe {
             let mut view = EfImageDescView::default();
             assert_eq!(
-                ef_tensor_image_desc_get(std::ptr::null(), &mut view),
+                outcome(ef_tensor_image_desc_get(std::ptr::null(), &mut view)),
                 libc::EINVAL
             );
             let d = desc();
             assert_eq!(
-                ef_tensor_image_desc_get(d, std::ptr::null_mut()),
+                outcome(ef_tensor_image_desc_get(d, std::ptr::null_mut())),
                 libc::EINVAL
             );
             ef_tensor_image_desc_free(d);

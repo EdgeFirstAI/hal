@@ -12,6 +12,7 @@
 //! make test-tensor-dynamic
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(edgefirst_tensor_dynamic)]
 
 use edgefirst_tensor::{
@@ -44,6 +45,18 @@ fn report_skip(reason: &str) {
 /// Allocates a bare (formatless) `Tensor<u8>` of the given shape.
 fn bare_u8(shape: &[usize]) -> Tensor<u8> {
     Tensor::<u8>::new(shape, None, None).expect("bare tensor allocation")
+}
+
+// --- allocation failure --------------------------------------------
+
+#[test]
+fn an_allocation_the_library_refuses_is_allocation_failed_with_its_size() {
+    const BYTES: usize = 1 << 50;
+    match TensorDyn::new(&[BYTES], DType::U8, Some(TensorMemory::Mem), None) {
+        Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, BYTES),
+        Err(other) => panic!("expected AllocationFailed, got {other:?}"),
+        Ok(_) => panic!("expected AllocationFailed, got a tensor"),
+    }
 }
 
 // --- set_format / set_row_stride / set_plane_offset -------------
@@ -119,7 +132,7 @@ fn quantization_reads_back_metadata_set_by_another_producer() {
     let typed = handle
         .as_typed::<u8>()
         .expect("the handle's dtype must be u8");
-    let q = typed.quantization().expect(
+    let q = typed.quantization().unwrap().expect(
         "quantization set by another producer via ef_tensor_builder_quantization must \
                   be readable back through Tensor::quantization",
     );
@@ -129,15 +142,15 @@ fn quantization_reads_back_metadata_set_by_another_producer() {
 
     // `set_quantization` and `clear_quantization` on a self-allocated tensor.
     let mut own = bare_u8(&[4, 4]);
-    assert_eq!(own.quantization(), None);
+    assert_eq!(own.quantization().unwrap(), None);
     let per_tensor = Quantization::per_tensor(0.5, -7);
     own.set_quantization(per_tensor.clone()).expect(
         "set_quantization must succeed against a real ef_tensor_quantization_set primitive",
     );
-    assert_eq!(own.quantization(), Some(&per_tensor));
+    assert_eq!(own.quantization().unwrap(), Some(&per_tensor));
     own.clear_quantization();
     assert_eq!(
-        own.quantization(),
+        own.quantization().unwrap(),
         None,
         "clear_quantization must be visible back through the handle"
     );
@@ -1749,4 +1762,34 @@ fn mapping_exclusion_propagates_a_panic_without_crossing_the_c_frame() {
     );
     // The lock was released: a second exclusion runs.
     assert_eq!(edgefirst_tensor::pin::with_cpu_mappings_excluded(|| 7), 7);
+}
+
+#[test]
+fn host_scratch_images_start_on_a_cache_line_and_are_reused() {
+    let mut image = edgefirst_tensor::scratch::ScratchImage::new("scratch");
+    let mut view = |w: usize, h: usize, format: PixelFormat| {
+        image
+            .view(
+                w,
+                h,
+                format,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .expect("host scratch image")
+    };
+    let first = view(1920, 1080, PixelFormat::Rgba);
+    let address = {
+        let map = first.map_bytes(CpuAccess::Read).expect("map");
+        assert_eq!(map.len(), 1920 * 1080 * 4);
+        map.as_ptr() as usize
+    };
+    assert_eq!(address % 64, 0);
+    let reused = view(641, 481, PixelFormat::Rgb);
+    let map = reused.map_bytes(CpuAccess::Read).expect("map");
+    assert_eq!(map.as_ptr() as usize, address);
+    assert_eq!(map.len(), 641 * 481 * 3);
+    drop(map);
+    assert_eq!(image.stats("test").allocations, 1);
 }

@@ -6,6 +6,7 @@
 //! Stacked Borrows, then again with `MIRIFLAGS=-Zmiri-tree-borrows`).
 //!
 //! The file runs against the static backend (`tensor_dyn/static_backend.rs`).
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{Tensor, TensorDyn, TensorTrait};
 
 #[test]
@@ -49,7 +50,7 @@ fn borrow_guard_leaves_the_handle_live_and_writable() {
         {
             let mut g = TensorDyn::borrow_raw(raw);
             assert_eq!(g.shape(), &[8]);
-            let _ = g.quantization();
+            let _ = g.quantization().unwrap();
             g.as_typed_mut::<u8>()
                 .expect("u8")
                 .map_write()
@@ -77,7 +78,7 @@ fn borrowing_a_handle_does_not_grow_the_heap() {
         // SAFETY: `raw` is live and unaliased until `from_raw` retakes it.
         unsafe {
             let g = TensorDyn::borrow_raw(raw);
-            let _ = g.quantization();
+            let _ = g.quantization().unwrap();
             TensorDyn::with_raw(raw, |t| t.shape().len())
         }
     };

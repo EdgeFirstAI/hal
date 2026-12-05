@@ -10,6 +10,7 @@ autogen_warning = "/* WARNING: The generated portion of this file is produced by
 include_version = true
 documentation = true
 documentation_style = "doxy"
+usize_is_size_t = true
 documentation_length = "full"
 
 header = """
@@ -28,6 +29,9 @@ header = """
  * Takes detections as a `(const ef_detect_box *, size_t)` pair, the view
  * `ef_detect_box_list_data()`/`_len()` give back. `ef_detect_box` is
  * declared in edgefirst/detect.h.
+ *
+ * A caught panic is EIO with the message "internal error", and its payload is
+ * logged at error level through the Rust `log` facade.
  */
 
 #include <stdarg.h>

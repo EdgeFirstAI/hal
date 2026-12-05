@@ -609,6 +609,11 @@ impl DmaImportAttrs {
     }
 
     /// Build the EGL attribute list for `eglCreateImage`.
+    #[allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        reason = "at most 25 attributes"
+    )]
     pub fn to_egl_attribs(&self) -> Vec<Attrib> {
         let mut attrs = vec![
             egl_ext::LINUX_DRM_FOURCC as Attrib,

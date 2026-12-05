@@ -52,10 +52,15 @@ pub(crate) use transform::{Output, Transform};
 /// HAL's D3D11 device works on textures: an encoder reads native NV12
 /// textures in place at best, and a decoder (DXVA) decodes on the GPU and
 /// copies each picture there. Each such candidate is activated to ask it,
-/// as opening it would.
-pub(crate) fn capabilities(out: &mut Vec<Capability>) {
+/// as opening it would. Without Media Foundation, adds nothing.
+///
+/// # Errors
+///
+/// An error listing the transforms.
+#[allow(clippy::disallowed_macros, reason = "one entry per pixel format")]
+pub(crate) fn capabilities(out: &mut Vec<Capability>) -> Result<()> {
     let Ok(platform) = Platform::start() else {
-        return;
+        return Ok(());
     };
     let manager = platform.device_manager();
     let takes_textures = |c: Candidate| {
@@ -68,15 +73,13 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
         (MFVideoFormat_NV12, PixelFormat::Nv12),
         (MFVideoFormat_YUY2, PixelFormat::Yuyv),
     ] {
-        let candidates = platform
-            .transforms(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                Some(subtype),
-                MFVideoFormat_H264,
-                true,
-                encoder::ENV_ENCODER,
-            )
-            .unwrap_or_default();
+        let candidates = platform.transforms(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            Some(subtype),
+            MFVideoFormat_H264,
+            true,
+            encoder::ENV_ENCODER,
+        )?;
         for c in candidates {
             if let Some(e) = encoders.iter_mut().find(|e| e.device == c.name) {
                 e.formats.push(format);
@@ -103,15 +106,13 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
     out.extend(encoders);
     for codec in [Codec::H264, Codec::Mjpeg] {
         let subtype = decoder::input_subtype(codec).expect("a decoder codec");
-        let decoders = platform
-            .transforms(
-                MFT_CATEGORY_VIDEO_DECODER,
-                Some(subtype),
-                MFVideoFormat_NV12,
-                decoder::hardware_first(codec),
-                decoder::ENV_DECODER,
-            )
-            .unwrap_or_default();
+        let decoders = platform.transforms(
+            MFT_CATEGORY_VIDEO_DECODER,
+            Some(subtype),
+            MFVideoFormat_NV12,
+            decoder::hardware_first(codec),
+            decoder::ENV_DECODER,
+        )?;
         for c in decoders {
             let (name, hardware) = (c.name.clone(), c.hardware);
             let dxva = takes_textures(c);
@@ -130,6 +131,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
             });
         }
     }
+    Ok(())
 }
 
 /// HAL's process D3D11 device, which tensors' textures live on.
@@ -399,6 +401,7 @@ impl Platform {
             guidMajorType: MFMediaType_Video,
             guidSubtype: output,
         };
+        #[allow(clippy::disallowed_macros, reason = "at most two enumeration passes")]
         let mut passes = vec![(
             MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
             false,

@@ -130,14 +130,12 @@ pub(super) fn per_scale_to_proto_data<'a>(
     match mask_views(decoded)? {
         Some((mc_view, pr_view)) => {
             let _s = trace_span!("decoder.decode_proto.per_scale_to_proto_data.extract").entered();
-            let proto_data = extract_proto_data_float(det_indices, mc_view, pr_view, output_boxes);
+            let proto_data = extract_proto_data_float(det_indices, mc_view, pr_view, output_boxes)?;
             Ok(Some(proto_data))
         }
         None => {
             // Detection-only: copy boxes into output and report no proto data.
-            for (db, _) in det_indices {
-                output_boxes.push(db);
-            }
+            crate::alloc::try_extend(output_boxes, det_indices.into_iter().map(|(db, _)| db))?;
             Ok(None)
         }
     }
@@ -192,10 +190,7 @@ pub(super) fn per_scale_to_masks<'a>(
         }
         None => {
             // Detection-only: emit boxes; no masks.
-            for (db, _) in det_indices {
-                output_boxes.push(db);
-            }
-            Ok(())
+            crate::alloc::try_extend(output_boxes, det_indices.into_iter().map(|(db, _)| db))
         }
     }
 }

@@ -7,6 +7,7 @@
 //! crop rectangle. A difference between the two outputs is the contribution
 //! of pixels outside the crop.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{
     CPUProcessor, ConvertOptions, Crop, ImageProcessorTrait, Interpolation, Region,
 };

@@ -35,7 +35,6 @@ known-issues = ["edgefirst-tensor/known-issues"]
 [dependencies]
 edgefirst-tensor = { workspace = true, default-features = false }
 jpeg-encoder = { workspace = true }
-kamadak-exif = { workspace = true }
 libloading = { workspace = true, optional = true }
 log = { workspace = true }
 num-traits = { workspace = true }
@@ -68,6 +67,10 @@ image = { workspace = true }
 zune-jpeg = { workspace = true }
 # Comparison arm in codec_benchmark.
 zune-png = { workspace = true }
+# `tests/alloc_failure.rs` installs its failing global allocator.
+edgefirst-alloc-fault = { path = "../alloc-fault" }
+# The EXIF orientation tests compare against its parser.
+kamadak-exif = { workspace = true }
 
 
 [[bench]]

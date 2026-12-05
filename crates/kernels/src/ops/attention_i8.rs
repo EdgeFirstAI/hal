@@ -196,22 +196,19 @@ pub struct AttentionScratch {
     pub(super) value_partials: Vec<i32>,
 }
 
-/// A zeroed vector of the product of `dims`, or an error when it overflows or cannot be
-/// allocated.
+/// A zeroed vector of the product of `dims` plus `extra` elements.
+///
+/// # Errors
+///
+/// [`KernelError::AllocationFailed`] when the vector cannot be allocated, with
+/// `usize::MAX` bytes when its length overflows `usize`.
 fn zeroed<T: Copy + Default>(dims: &[usize], extra: usize) -> Result<Vec<T>> {
     let n = dims
         .iter()
         .try_fold(1usize, |a, &d| a.checked_mul(d))
         .and_then(|n| n.checked_add(extra))
-        .ok_or(KernelError::InvalidArgument(
-            "attention_i8 scratch size overflows",
-        ))?;
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| {
-        KernelError::Unsupported(Cow::Borrowed("attention_i8 scratch allocation failed"))
-    })?;
-    v.resize(n, T::default());
-    Ok(v)
+        .ok_or(KernelError::AllocationFailed { bytes: usize::MAX })?;
+    crate::alloc::try_vec_filled(n, T::default())
 }
 
 impl AttentionScratch {
@@ -525,8 +522,11 @@ impl AttentionI8Plan {
     /// Scratch for this plan's kernel: `heads` heads of `queries` queries attending over
     /// `tokens` key/value tokens, with `dk`-long queries and keys and `dv`-long values.
     ///
-    /// Fails as [`AttentionI8Plan::check_shape`] does, and when the sizes overflow or cannot
-    /// be allocated.
+    /// # Errors
+    ///
+    /// The errors of [`AttentionI8Plan::check_shape`], and
+    /// [`KernelError::AllocationFailed`] when the scratch cannot be allocated, with
+    /// `usize::MAX` bytes when its size overflows `usize`.
     pub fn scratch(
         &self,
         heads: usize,
@@ -767,6 +767,19 @@ mod tests {
     use crate::ops::matmul_i8::{MatMulI8Params, MatMulI8Plan};
     use crate::quant::{Activation, TfliteKernels};
     use crate::view::ViewMut;
+
+    #[test]
+    fn an_overflowing_scratch_size_is_an_allocation_failure() {
+        assert!(matches!(
+            zeroed::<i32>(&[usize::MAX, 2], 0),
+            Err(KernelError::AllocationFailed { bytes: usize::MAX })
+        ));
+        assert!(matches!(
+            zeroed::<i8>(&[usize::MAX], 1),
+            Err(KernelError::AllocationFailed { bytes: usize::MAX })
+        ));
+        assert_eq!(zeroed::<i8>(&[2, 3], 4).unwrap(), [0; 10]);
+    }
 
     /// Heads, tokens (queries attend over as many keys), and the query/key and value dims.
     #[derive(Clone, Copy, Debug)]

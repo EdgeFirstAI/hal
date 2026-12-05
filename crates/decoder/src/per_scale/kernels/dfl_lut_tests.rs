@@ -12,7 +12,7 @@ use edgefirst_kernels::prim::dfl_lut::{decode_dfl_lut, DflExpTable};
 use edgefirst_kernels::prim::grids::make_anchor_grid;
 
 fn level(w: usize, h: usize, reg_max: usize) -> LevelPlan {
-    let (grid_x, grid_y) = make_anchor_grid(h, w);
+    let (grid_x, grid_y) = make_anchor_grid(h, w).unwrap();
     LevelPlan {
         stride: 16.0,
         h,

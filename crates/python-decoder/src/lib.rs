@@ -3,6 +3,7 @@
 
 //! `edgefirst.decoder` — YOLO/ModelPack output decoding, NMS and tracking.
 
+use edgefirst_py_guard::py_guard;
 use edgefirst_python_common::{colorimetry, decoder, infer, model_config, tensor, tiling_merge};
 use pyo3::prelude::*;
 
@@ -58,9 +59,17 @@ fn _decoder(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(model_config::py_resolve_model_config, m)?)?;
 
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(edgefirst_python_common::_test_panic, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(
+        edgefirst_python_common::detect_boxes::_mask_to_numpy,
+        m
+    )?)?;
     Ok(())
 }
 
+#[py_guard]
 #[pyfunction]
 fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()

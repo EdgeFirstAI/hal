@@ -263,9 +263,10 @@ impl Normalization {
     /// assert_eq!(n, Normalization::signed());
     /// ```
     pub fn unit_mean_std(mean: &[f32], std: &[f32], scale: f64) -> Result<Self> {
-        let scaled =
-            |v: &[f32]| -> Vec<f32> { v.iter().map(|&x| (f64::from(x) * scale) as f32).collect() };
-        Self::mean_std(&scaled(mean), &scaled(std))
+        let scaled = |v: &[f32]| -> Result<Vec<f32>> {
+            crate::alloc::try_collect(v.iter().map(|&x| (f64::from(x) * scale) as f32))
+        };
+        Self::mean_std(&scaled(mean)?, &scaled(std)?)
     }
 
     /// The per-channel mean, RGB order, on the 0–255 scale.

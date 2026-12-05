@@ -422,6 +422,45 @@ Hugging Face configs map to the semantic decoder through an architecture table (
 
 Containers are read without loading a runtime. ONNX: the top-level `ModelProto` fields are walked with a varint/length scanner that seeks past every field but `metadata_props`, so the graph is never read, and every length is checked against the file size before seeking or allocating. ZIP trailers: the EOCD signature must be in the last 64 KiB; the `zip` crate reads entries over the file (`Read + Seek`) and the model payload length is the archive offset plus the first local header. Text entries over 1 MiB are skipped. The resolved preprocessing is written back into `schema.input.preprocessing`, so a consumer that only reads the schema sees the same values.
 
+## Allocation Failure
+
+Every allocation sized by an output tensor, a model's metadata, a detection or candidate count, or a caller's array is fallible, and returns `DecoderError::AllocationFailed { bytes }`, with `bytes` the size requested and `usize::MAX` for one that overflows. Tensor, kernel and tracker allocation failures convert to it with their size. Output vectors are reserved before the loops that fill them. Sorts that would allocate a merge buffer sort an index key instead (`sort_by_score_desc`, `sort_by_int_score_desc`) and give the stable order. Owned ndarray temporaries are built from fallibly allocated `Vec`s (`alloc::mapv`, `alloc::standard_layout`, `alloc::concatenate` and the others in `alloc.rs`) in ndarray's memory order.
+
+The NEON semantic kernels decline when their scratch tile cannot be allocated, and the scalar path produces the same result.
+
+### Retained buffers
+
+A `Decoder` built for a per-scale model keeps these buffers between decodes (see [Per-scale split-tensor framework](#per-scale-split-tensor-framework)). Every other decode path allocates per call and keeps nothing.
+
+| Buffer | Allocated | Size |
+|---|---|---|
+| Output buffers: boxes, scores, mask coefficients, protos | By `DecoderBuilder::build` | The model's anchor, class, mask-coefficient and proto counts |
+| NCHW transpose scratch, one per dtype | On the first decode of an NCHW level | The largest NCHW level |
+| Prefilter scratch, one per level: kept anchors, their grid cells and their compacted boxes, scores and mask coefficients | On the first decode with a score threshold | Kept anchors and grid cells: the level's anchor count, allocated whole. Compacted boxes, scores and mask coefficients: grow with the anchors a frame keeps, up to the level's anchor count |
+| DFL exp tables and score tables, one per 8-bit level | On the first decode | 256 entries; rebuilt when a level's quantization changes |
+| Parallel pieces | On the first dense parallel decode | Rebuilt when the thread count changes |
+
+Each buffer grows and never shrinks; a failed grow returns `AllocationFailed` and leaves the buffer as it was. One decode allocates everything but the compacted prefilter scratch at its largest; the compacted prefilter scratch reaches its largest on a decode whose raw scores keep every anchor of every level. The decoder has no buffer-statistics or release call: the buffers are freed when the `Decoder` is dropped.
+
+`decode_tracked` and `decode_proto_tracked` update the tracker before they copy the results out; an error after the tracker update leaves the tracker advanced by that frame.
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call. ndarray keeps the dimension and stride storage of an `IxDyn` inline up to four axes, heap-allocates it above four, and ends the process when that allocation fails. Any view, slice or clone of an output with more than four axes can therefore end the process; the `IxDyn` entries below are the calls in this crate that build or clone that storage.
+
+- `src/alloc.rs`, ndarray `IxDyn` dimension and stride storage in `array_from_elem`, `mapv`, `standard_layout`, `concatenate` and `memory_order_strides` (7 calls): as above.
+- `src/decoder/merge.rs`, ndarray `IxDyn` dimension and stride storage in `find_and_dequantize`, `tensor_to_f32` and `dequantize_integer_tensor` (4 calls): as above.
+- `src/decoder/helpers.rs`, ndarray `IxDyn` dimension and stride storage in `swap_axes_if_needed` (1 call): as above.
+- `src/decoder/tensor_bridge.rs`, ndarray `IxDyn` dimension and stride storage in `strided_view` (1 call): as above.
+- `src/instance_mask.rs`, ndarray `IxDyn` dimension and stride storage in `dequant_array` (1 call): as above.
+- `src/neon_dispatch.rs`, ndarray `IxDyn` dimension and stride storage in `map_array` (1 call): as above.
+- `src/yolo.rs`, matrixmultiply `sgemm` through `ndarray::linalg::general_mat_mul` in `make_segmentation` (1 call): allocates its packing buffers, and ends the process when that allocation fails.
+- `src/schema.rs`, serde's derived `Deserialize` of `LogicalOutput` (1 call): buffers the fields of each logical output object in the input document for `#[serde(flatten)]`, a buffer that grows with that object, and ends the process when that allocation fails.
+- `src/schema.rs`, serde_json `from_str` in `SchemaV2::parse_json` and serde_yaml `from_str` in `SchemaV2::parse_yaml` (2 calls): build the document's value tree, which grows with the document, with allocations that end the process when they fail.
+- `src/model_config/hf.rs`, serde_json `from_str` in `object` (1 call): builds the value tree of a Hugging Face `config.json` or `preprocessor_config.json`, which grows with the file, with allocations that end the process when they fail.
+- `src/infer.rs`, serde_json `from_str` in `UltralyticsMeta::from_metadata` and `parse_names` (2 calls): build the value tree of a metadata value and the class-name map, which grow with the metadata, with allocations that end the process when they fail.
+- `src/model_config/ziptrailer.rs`, zip `ZipArchive::with_config`, `ZipArchive::by_index_raw` and `ZipArchive::by_index` in `read_trailer` (3 calls): read the trailer's central directory into a list that grows with its entry count, and build each entry's reader and decompressor, with allocations that end the process when they fail.
+
 ## Tracing Spans
 
 Every public decode entry point emits a [`tracing::trace_span!`] tree. The
@@ -521,7 +560,7 @@ decoder.nms_get_boxes                                   [post-NMS candidate sele
 decoder.tiled.lift                                       [lift_tile_boxes — tile-local norm → full-frame pixel xyxy]
 fields: boxes
 
-decoder.tiled.merge                                      [the merge_tiled_detections call inside TiledFrameAccumulator::finalize / finalize_normalized]
+decoder.tiled.merge                                      [TiledFrameAccumulator::merge / merge_normalized, which finalize / finalize_normalized call]
 fields: tiles, boxes_in, boxes_out
 ```
 
@@ -551,7 +590,7 @@ fields: tiles, boxes_in, boxes_out
 | `decoder.nms_get_boxes.suppress`                | `torchvision.ops.nms` or `batched_nms`                  | IoU-based suppression. Class-agnostic or class-aware per the decoder's `Nms` setting. Emitted on every NMS path, like `top_k`. |
 | `decoder.nms_get_boxes.dequant_boxes`           | (quant path only)                                       | Int8 → f32 dequant applied only to survivors of NMS — avoids dequantising filtered candidates. |
 | `decoder.tiled.lift`                            | `metrics/tiled.py::lift_tile_boxes` (partial)            | Per-tile-decoded normalized boxes → full-frame pixel xyxy (optional content-region inversion). Called once per tile, either directly or via `TiledFrameAccumulator::push_tile`. The `boxes` field is the per-call detection count — sum across tiles to get total lift cost for a frame. |
-| `decoder.tiled.merge`                           | `metrics/tiled.py::merge_tiled_detections`                | Greedy IOS merge (keep-best by default, `MergeMode::Union` for GREEDYNMM) of one frame's accumulated lifted detections, called from `TiledFrameAccumulator::finalize`/`finalize_normalized`. `tiles` is the frame's total tile count (the fan-in fence), `boxes_in` the pre-merge detection count, `boxes_out` the post-merge count — the ratio is the seam-duplicate collapse rate. |
+| `decoder.tiled.merge`                           | `metrics/tiled.py::merge_tiled_detections`                | Greedy IOS merge (keep-best by default, `MergeMode::Union` for GREEDYNMM) of one frame's accumulated lifted detections, in `TiledFrameAccumulator::merge`/`merge_normalized`, which `finalize`/`finalize_normalized` call. `tiles` is the frame's total tile count (the fan-in fence), `boxes_in` the pre-merge detection count, `boxes_out` the post-merge count — the ratio is the seam-duplicate collapse rate. |
 
 ### Spans from `edgefirst-kernels`
 

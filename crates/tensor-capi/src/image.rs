@@ -12,13 +12,12 @@
 //! lives in `desc.rs`.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Region, Tensor, TensorDyn, TensorMemory};
 
-use crate::handle::{impl_of, into_handle, tensor_of, EfTensor, EfTensorImpl};
-use crate::last_error::{class_of, set_last_error, set_last_error_classified};
+use crate::handle::{impl_of, into_handle, tensor_arg, EfTensor, EfTensorImpl};
+use crate::last_error::{fail, invalid, set_last_error, shield_ptr, shield_value};
 
 /// Parse a `NUL`-terminated `PixelFormat` wire string.
 unsafe fn parse_format(f: *const c_char) -> Option<PixelFormat> {
@@ -44,16 +43,64 @@ fn parse_memory(has_memory: c_int, memory: u32) -> Result<Option<TensorMemory>, 
     TensorMemory::from_code(memory).map(Some).ok_or(())
 }
 
+/// The decoded arguments both image constructors take.
+struct ImageArgs {
+    format: PixelFormat,
+    dtype: DType,
+    memory: Option<TensorMemory>,
+    access: CpuAccess,
+}
+
+/// Decode the arguments both image constructors take.
+///
+/// # Errors
+/// `EINVAL`, with the reason recorded under `what`, for the first bad one.
+///
+/// # Safety
+/// `format` must be `NULL` or a NUL-terminated string.
+unsafe fn image_args(
+    format: *const c_char,
+    dtype: u32,
+    has_memory: c_int,
+    memory: u32,
+    access: u32,
+    what: &str,
+) -> Result<ImageArgs, c_int> {
+    // SAFETY: the caller's contract.
+    let Some(format) = (unsafe { parse_format(format) }) else {
+        return Err(invalid(&format!(
+            "{what}: null, non-UTF8, or unrecognized format string"
+        )));
+    };
+    let Some(dtype) = DType::from_code(dtype) else {
+        return Err(invalid(&format!("{what}: unknown dtype code")));
+    };
+    let Ok(memory) = parse_memory(has_memory, memory) else {
+        return Err(invalid(&format!("{what}: unknown memory code")));
+    };
+    let Some(access) = parse_access(access) else {
+        return Err(invalid(&format!("{what}: unknown access code")));
+    };
+    Ok(ImageArgs {
+        format,
+        dtype,
+        memory,
+        access,
+    })
+}
+
 /// Allocate an image tensor of `width` x `height` in `format`/`dtype`. See
 /// [`edgefirst_tensor::TensorDyn::image`].
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`, on
 ///         success.
-/// @retval `NULL` for a `NULL`/unrecognized `format`, an unknown `dtype` or
-///         `memory` code, an unrecognized `access` code, or if the
-///         underlying allocation fails (invalid `width`x`height` for
-///         `format`, or the requested `memory` is unavailable) --
-///         `ef_tensor_last_error_message` carries the reason.
+/// @retval `NULL` with `errno` set: `EINVAL` for a `NULL`/unrecognized
+///         `format`, an unknown `dtype` or `memory` code, or an
+///         unrecognized `access` code; `ENOMEM` when the allocation fails;
+///         `EIO` on an internal error; or the errno the backend's failure
+///         maps to (invalid `width`x`height` for `format`, or the requested
+///         `memory` is unavailable) -- `ef_tensor_last_error_message`
+///         carries the reason.
 ///
 /// # Safety
 /// `format` must be `NULL` or a NUL-terminated string.
@@ -67,35 +114,13 @@ pub unsafe extern "C" fn ef_tensor_image_alloc(
     memory: u32,
     access: u32,
 ) -> *mut EfTensor {
-    unsafe {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            let Some(fmt) = parse_format(format) else {
-                set_last_error("image_alloc: null, non-UTF8, or unrecognized format string");
-                return std::ptr::null_mut();
-            };
-            let Some(dt) = DType::from_code(dtype) else {
-                set_last_error("image_alloc: unknown dtype code");
-                return std::ptr::null_mut();
-            };
-            let Ok(mem) = parse_memory(has_memory, memory) else {
-                set_last_error("image_alloc: unknown memory code");
-                return std::ptr::null_mut();
-            };
-            let Some(acc) = parse_access(access) else {
-                set_last_error("image_alloc: unknown access code");
-                return std::ptr::null_mut();
-            };
-            match TensorDyn::image(width, height, fmt, dt, mem, acc) {
-                Ok(t) => into_handle(t),
-                Err(e) => {
-                    set_last_error_classified(class_of(&e), &format!("image_alloc: {e}"));
-                    std::ptr::null_mut()
-                }
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        // SAFETY: this function's own contract.
+        let a = unsafe { image_args(format, dtype, has_memory, memory, access, "image_alloc") }?;
+        let t = TensorDyn::image(width, height, a.format, a.dtype, a.memory, a.access)
+            .map_err(|e| fail("image_alloc", &e))?;
+        into_handle(t)
+    })
 }
 
 /// Allocate a DMA-backed image tensor with an explicit row stride, for a
@@ -105,10 +130,11 @@ pub unsafe extern "C" fn ef_tensor_image_alloc(
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`, on
 ///         success.
-/// @retval `NULL` for the same argument reasons as [`ef_tensor_image_alloc`],
-///         plus a `row_stride_bytes` smaller than the format's minimum row
-///         size, a non-packed `format` (only packed layouts support a
-///         padded stride), or non-DMA `memory` --
+/// @retval `NULL` with `errno` set, for the same reasons as
+///         [`ef_tensor_image_alloc`], plus the errno the backend's failure
+///         maps to for a `row_stride_bytes` smaller than the format's
+///         minimum row size, a non-packed `format` (only packed layouts
+///         support a padded stride), or non-DMA `memory` --
 ///         `ef_tensor_last_error_message` carries the reason.
 ///
 /// # Safety
@@ -124,40 +150,22 @@ pub unsafe extern "C" fn ef_tensor_image_with_stride_alloc(
     memory: u32,
     access: u32,
 ) -> *mut EfTensor {
-    unsafe {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            let Some(fmt) = parse_format(format) else {
-                set_last_error(
-                    "image_with_stride_alloc: null, non-UTF8, or unrecognized format string",
-                );
-                return std::ptr::null_mut();
-            };
-            let Some(dt) = DType::from_code(dtype) else {
-                set_last_error("image_with_stride_alloc: unknown dtype code");
-                return std::ptr::null_mut();
-            };
-            let Ok(mem) = parse_memory(has_memory, memory) else {
-                set_last_error("image_with_stride_alloc: unknown memory code");
-                return std::ptr::null_mut();
-            };
-            let Some(acc) = parse_access(access) else {
-                set_last_error("image_with_stride_alloc: unknown access code");
-                return std::ptr::null_mut();
-            };
-            match TensorDyn::image_with_stride(width, height, fmt, dt, row_stride_bytes, mem, acc) {
-                Ok(t) => into_handle(t),
-                Err(e) => {
-                    set_last_error_classified(
-                        class_of(&e),
-                        &format!("image_with_stride_alloc: {e}"),
-                    );
-                    std::ptr::null_mut()
-                }
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        let what = "image_with_stride_alloc";
+        // SAFETY: this function's own contract.
+        let a = unsafe { image_args(format, dtype, has_memory, memory, access, what) }?;
+        let t = TensorDyn::image_with_stride(
+            width,
+            height,
+            a.format,
+            a.dtype,
+            row_stride_bytes,
+            a.memory,
+            a.access,
+        )
+        .map_err(|e| fail(what, &e))?;
+        into_handle(t)
+    })
 }
 
 /// Borrow a rectangular `(x, y, width, height)` pixel sub-region of `t` as a
@@ -167,9 +175,12 @@ pub unsafe extern "C" fn ef_tensor_image_with_stride_alloc(
 /// @retval a new tensor the caller must free with `ef_tensor_free`
 ///         (independently of `t`; both stay valid, sharing the same
 ///         backing), on success.
-/// @retval `NULL` for a `NULL`/invalid `t`, or a region that does not fit
-///         within `t`'s frame -- `ef_tensor_last_error_message` carries the
-///         reason.
+/// @retval `NULL` with `errno` set: `EINVAL` for a `NULL` `t` or a region
+///         that does not fit within `t`'s frame (class
+///         `EF_ERROR_CLASS_REGION_OUT_OF_BOUNDS`); `ENOMEM` when the handle
+///         cannot be allocated; `EIO` on an internal error; or another
+///         errno the backend's failure maps to --
+///         `ef_tensor_last_error_message` carries the reason.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
@@ -181,26 +192,12 @@ pub unsafe extern "C" fn ef_tensor_view_region(
     width: u64,
     height: u64,
 ) -> *mut EfTensor {
-    crate::last_error::ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        if t.is_null() {
-            set_last_error("view_region: null tensor");
-            return std::ptr::null_mut();
-        }
-        let Some(inner) = tensor_of(t) else {
-            set_last_error("view_region: could not resolve handle");
-            return std::ptr::null_mut();
-        };
+    shield_ptr(|| {
+        let inner = tensor_arg(t, "view_region")?;
         let region = Region::new(x as usize, y as usize, width as usize, height as usize);
-        match inner.view(region) {
-            Ok(v) => into_handle(v),
-            Err(e) => {
-                set_last_error_classified(class_of(&e), &format!("view_region: {e}"));
-                std::ptr::null_mut()
-            }
-        }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+        let v = inner.view(region).map_err(|e| fail("view_region", &e))?;
+        into_handle(v)
+    })
 }
 
 /// Borrow batch element `n` of a batched tensor (leading `N` dimension) as a
@@ -213,36 +210,27 @@ pub unsafe extern "C" fn ef_tensor_view_region(
 /// @retval a new tensor the caller must free with `ef_tensor_free`
 ///         (independently of `t`; both stay valid, sharing the same
 ///         backing), on success.
-/// @retval `NULL` for a `NULL`/invalid `t`, or an `n` outside the leading
-///         dimension -- `ef_tensor_last_error_message` carries the reason.
+/// @retval `NULL` with `errno` set: `EINVAL` for a `NULL` `t` or an `n`
+///         outside the leading dimension (class
+///         `EF_ERROR_CLASS_BATCH_INDEX_OUT_OF_BOUNDS`); `ENOMEM` when the
+///         handle cannot be allocated; `EIO` on an internal error; or
+///         another errno the backend's failure maps to --
+///         `ef_tensor_last_error_message` carries the reason.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_batch(t: *const EfTensor, n: u64) -> *mut EfTensor {
-    crate::last_error::ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        if t.is_null() {
-            set_last_error("batch: null tensor");
-            return std::ptr::null_mut();
-        }
-        let Some(inner) = tensor_of(t) else {
-            set_last_error("batch: could not resolve handle");
-            return std::ptr::null_mut();
-        };
+    shield_ptr(|| {
+        let inner = tensor_arg(t, "batch")?;
         let Ok(n) = usize::try_from(n) else {
-            set_last_error("batch: index is out of range for this host's usize");
-            return std::ptr::null_mut();
+            return Err(invalid(
+                "batch: index is out of range for this host's usize",
+            ));
         };
-        match inner.batch(n) {
-            Ok(v) => into_handle(v),
-            Err(e) => {
-                set_last_error_classified(class_of(&e), &format!("batch: {e}"));
-                std::ptr::null_mut()
-            }
-        }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+        let v = inner.batch(n).map_err(|e| fail("batch", &e))?;
+        into_handle(v)
+    })
 }
 
 /// Combine separate luma and chroma plane tensors into one semi-planar
@@ -254,14 +242,17 @@ pub unsafe extern "C" fn ef_tensor_batch(t: *const EfTensor, n: u64) -> *mut EfT
 ///
 /// @retval a new tensor the caller must free with `ef_tensor_free`, on
 ///         success (`luma`/`chroma` consumed).
-/// @retval `NULL`, `luma`/`chroma` left valid and unconsumed -- a
-///         `NULL`/invalid `luma` or `chroma`, an unrecognized `format`, a
+/// @retval `NULL` with `errno` set to `EINVAL`, `luma`/`chroma` left valid
+///         and unconsumed -- a `NULL`/invalid `luma` or `chroma`, `luma`
+///         and `chroma` the same handle, an unrecognized `format`, a
 ///         `luma`/`chroma` element-type mismatch, or an outstanding
 ///         `ef_tensor_retain`/`ef_tensor_map` on either handle.
-/// @retval `NULL`, `luma`/`chroma` consumed -- every precondition above
-///         passed but `Tensor::from_planes` refused (it accepts only
-///         NV12/NV16, matching luma/chroma widths, and the format-specific
-///         height ratio).
+/// @retval `NULL` with `errno` set, `luma`/`chroma` consumed -- every
+///         precondition above passed but `Tensor::from_planes` refused (it
+///         accepts only NV12/NV16, matching luma/chroma widths, and the
+///         format-specific height ratio), with the errno that failure maps
+///         to; or `ENOMEM` when the handle cannot be allocated.
+/// @retval `NULL` with `errno` set to `EIO` on an internal error.
 ///
 /// Every `NULL` case sets `ef_tensor_last_error_message` with the reason.
 ///
@@ -274,115 +265,111 @@ pub unsafe extern "C" fn ef_tensor_from_planes(
     chroma: *mut EfTensor,
     format: *const c_char,
 ) -> *mut EfTensor {
-    unsafe {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            if luma.is_null() || chroma.is_null() {
-                set_last_error("from_planes: null or invalid luma/chroma handle");
-                return std::ptr::null_mut();
-            }
-            let Some(fmt) = parse_format(format) else {
-                set_last_error("from_planes: null, non-UTF8, or unrecognized format string");
-                return std::ptr::null_mut();
-            };
-            let (Some(limp), Some(cimp)) = (impl_of(luma), impl_of(chroma)) else {
-                set_last_error("from_planes: could not resolve luma/chroma handle");
-                return std::ptr::null_mut();
-            };
-            // Preconditions, checked before either handle is consumed.
-            if limp.refs.load(Ordering::Acquire) != 1 || cimp.refs.load(Ordering::Acquire) != 1 {
-                set_last_error(
-                    "from_planes: luma and chroma must each have no outstanding ef_tensor_retain",
-                );
-                return std::ptr::null_mut();
-            }
-            let outstanding_map = |imp: &EfTensorImpl| {
-                imp.map_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .is_some()
-            };
-            if outstanding_map(limp) || outstanding_map(cimp) {
-                set_last_error(
-                    "from_planes: luma and chroma must each have no outstanding ef_tensor_map",
-                );
-                return std::ptr::null_mut();
-            }
-            if limp.inner.dtype() != cimp.inner.dtype() {
-                set_last_error(
-                    "from_planes: luma and chroma tensors must have the same element type",
-                );
-                return std::ptr::null_mut();
-            }
+    shield_ptr(|| {
+        if luma.is_null() || chroma.is_null() {
+            return Err(invalid("from_planes: null or invalid luma/chroma handle"));
+        }
+        if luma == chroma {
+            return Err(invalid("from_planes: luma and chroma are the same handle"));
+        }
+        // SAFETY: this function's own contract.
+        let Some(fmt) = (unsafe { parse_format(format) }) else {
+            return Err(invalid(
+                "from_planes: null, non-UTF8, or unrecognized format string",
+            ));
+        };
+        // SAFETY: both are non-null and live by this function's contract.
+        let (Some(limp), Some(cimp)) = (unsafe { impl_of(luma) }, unsafe { impl_of(chroma) })
+        else {
+            return Err(invalid("from_planes: could not resolve luma/chroma handle"));
+        };
+        // Preconditions, checked before either handle is consumed.
+        if limp.refs.load(Ordering::Acquire) != 1 || cimp.refs.load(Ordering::Acquire) != 1 {
+            return Err(invalid(
+                "from_planes: luma and chroma must each have no outstanding ef_tensor_retain",
+            ));
+        }
+        let outstanding_map = |imp: &EfTensorImpl| {
+            imp.map_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        };
+        if outstanding_map(limp) || outstanding_map(cimp) {
+            return Err(invalid(
+                "from_planes: luma and chroma must each have no outstanding ef_tensor_map",
+            ));
+        }
+        if limp.inner.dtype() != cimp.inner.dtype() {
+            return Err(invalid(
+                "from_planes: luma and chroma tensors must have the same element type",
+            ));
+        }
 
-            // Consume both handles: `luma` and `chroma` are invalid on every
-            // path from here.
-            let luma_box = Box::from_raw(luma as *mut EfTensorImpl);
-            let chroma_box = Box::from_raw(chroma as *mut EfTensorImpl);
-            let result = match (luma_box.inner, chroma_box.inner) {
-                (TensorDyn::U8(l), TensorDyn::U8(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::I8(l), TensorDyn::I8(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::U16(l), TensorDyn::U16(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::I16(l), TensorDyn::I16(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::U32(l), TensorDyn::U32(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::I32(l), TensorDyn::I32(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::U64(l), TensorDyn::U64(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::I64(l), TensorDyn::I64(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::F16(l), TensorDyn::F16(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::F32(l), TensorDyn::F32(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                (TensorDyn::F64(l), TensorDyn::F64(c)) => {
-                    Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
-                }
-                _ => Err(edgefirst_tensor::Error::InvalidArgument(
-                    "from_planes: luma and chroma tensors must have the same element type".into(),
-                )),
-            };
-            match result {
-                Ok(t) => into_handle(t),
-                Err(e) => {
-                    set_last_error_classified(class_of(&e), &format!("from_planes: {e}"));
-                    std::ptr::null_mut()
-                }
+        // Consume both handles: `luma` and `chroma` are invalid on every
+        // path from here.
+        // SAFETY: both came from `into_handle` and have one reference each.
+        let luma_box = unsafe { Box::from_raw(luma as *mut EfTensorImpl) };
+        // SAFETY: as above.
+        let chroma_box = unsafe { Box::from_raw(chroma as *mut EfTensorImpl) };
+        let result = match (luma_box.inner, chroma_box.inner) {
+            (TensorDyn::U8(l), TensorDyn::U8(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
             }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+            (TensorDyn::I8(l), TensorDyn::I8(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::U16(l), TensorDyn::U16(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::I16(l), TensorDyn::I16(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::U32(l), TensorDyn::U32(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::I32(l), TensorDyn::I32(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::U64(l), TensorDyn::U64(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::I64(l), TensorDyn::I64(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::F16(l), TensorDyn::F16(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::F32(l), TensorDyn::F32(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            (TensorDyn::F64(l), TensorDyn::F64(c)) => {
+                Tensor::from_planes(l, c, fmt).map(TensorDyn::from)
+            }
+            _ => Err(edgefirst_tensor::Error::InvalidArgument(
+                "from_planes: luma and chroma tensors must have the same element type".into(),
+            )),
+        };
+        let t = result.map_err(|e| fail("from_planes", &e))?;
+        into_handle(t)
+    })
 }
 
 /// Whether `t` was assembled from separate luma/chroma allocations.
 ///
 /// @retval 1 `t` is a two-allocation NV12/NV16 tensor (`Tensor::from_planes`).
-/// @retval 0 `t` is `NULL`, invalid, or a single contiguous buffer.
+/// @retval 0 `t` is a single contiguous buffer.
+/// @retval -1 with `errno` set: `EINVAL` for a `NULL` `t`, `EIO` on an
+///         internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_is_multiplane(t: *const EfTensor) -> c_int {
-    crate::last_error::ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        tensor_of(t).is_some_and(|inner| inner.is_multiplane()) as c_int
-    }))
-    .unwrap_or(0)
+    shield_value(-1, || {
+        let inner = tensor_arg(t, "is_multiplane")?;
+        Ok(c_int::from(inner.is_multiplane()))
+    })
 }
 
 /// Retained handle to the chroma plane of a multiplane tensor.
@@ -394,28 +381,24 @@ pub unsafe extern "C" fn ef_tensor_is_multiplane(t: *const EfTensor) -> c_int {
 /// `ef_tensor_from_planes`.
 ///
 /// @retval a new tensor on success.
-/// @retval `NULL` if `t` is `NULL`, not multiplane, or the chroma plane
-///         cannot be cloned into its own handle.
+/// @retval `NULL` with `errno` set: `EINVAL` if `t` is `NULL` or not
+///         multiplane; `ENOMEM` when the handle cannot be allocated; `EIO`
+///         on an internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_chroma(t: *const EfTensor) -> *mut EfTensor {
-    crate::last_error::ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        let Some(inner) = tensor_of(t) else {
-            set_last_error("chroma: null or invalid tensor");
-            return std::ptr::null_mut();
-        };
+    shield_ptr(|| {
+        let inner = tensor_arg(t, "chroma")?;
         match inner.chroma_dyn() {
             Some(chroma) => into_handle(chroma),
             None => {
                 set_last_error("chroma: tensor is not multiplane");
-                std::ptr::null_mut()
+                Err(libc::EINVAL)
             }
         }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 #[cfg(test)]
@@ -541,6 +524,19 @@ mod tests {
             ef_tensor_free(luma);
             ef_tensor_free(chroma);
         }
+    }
+
+    #[test]
+    fn from_planes_rejects_one_handle_passed_as_both_planes() {
+        let dims = [8u64, 8];
+        let t = unsafe { ef_tensor_new(0, dims.as_ptr(), 2) };
+        let nv12 = u8_c("NV12");
+        errno::set_errno(errno::Errno(0));
+        let combined = unsafe { ef_tensor_from_planes(t, t, nv12.as_ptr()) };
+        assert!(combined.is_null());
+        assert_eq!(errno::errno().0, libc::EINVAL);
+        assert_eq!(inner_of(t).shape(), &[8, 8], "the handle stays valid");
+        unsafe { ef_tensor_free(t) };
     }
 
     #[test]

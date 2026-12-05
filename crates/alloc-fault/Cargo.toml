@@ -1,0 +1,12 @@
+[package]
+name = "edgefirst-alloc-fault"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Global allocator that fails large allocations on demand, for tests"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

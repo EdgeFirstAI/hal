@@ -43,12 +43,14 @@ than [`Tensor::new`]. Two things set them apart:
   is also a whole number of pixels ([`PixelFormat::dma_row_stride`]). Read the pitch from
   [`Tensor::effective_row_stride`].
  */
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #[cfg(all(target_os = "android", not(edgefirst_tensor_dynamic)))]
 mod ahardwarebuffer;
 // AHardwareBuffer layout logic: format table, descriptor geometry and
 // overflow-checked shape math.
 #[allow(dead_code)]
 mod ahardwarebuffer_layout;
+pub mod alloc;
 pub mod colorimetry;
 #[cfg(feature = "tracing")]
 pub mod trace;
@@ -87,6 +89,7 @@ mod pbo;
 pub mod pin;
 mod preprocess;
 pub mod protocol;
+pub mod scratch;
 #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
 mod shm;
 mod tensor_dyn;
@@ -166,6 +169,7 @@ pub use protocol::{
     dtype as tensor_dtype, dtype_to_dtype, format as tensor_format, format_from_code,
     kind as tensor_kind, SendPtr, TensorDesc, ABI_VERSION,
 };
+pub use scratch::{BufferMemory, BufferStats};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -704,6 +708,7 @@ pub enum QuantMode<'a> {
 
 impl Quantization {
     /// Per-tensor symmetric (zero_point = 0).
+    #[allow(clippy::disallowed_macros, reason = "one element")]
     pub fn per_tensor_symmetric(scale: f32) -> Self {
         Self {
             scale: vec![scale],
@@ -713,6 +718,7 @@ impl Quantization {
     }
 
     /// Per-tensor asymmetric.
+    #[allow(clippy::disallowed_macros, reason = "one element")]
     pub fn per_tensor(scale: f32, zero_point: i32) -> Self {
         Self {
             scale: vec![scale],
@@ -924,26 +930,32 @@ fn deserialize_scalar_or_vec_f32<'de, D: serde::Deserializer<'de>>(
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("f32 or array of f32")
         }
+        #[allow(clippy::disallowed_macros, reason = "one element")]
         fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
             Ok(vec![v as f32])
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::disallowed_macros,
+            reason = "one element"
+        )]
         fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
             Ok(vec![v as f32])
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::disallowed_macros,
+            reason = "one element"
+        )]
         fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
             Ok(vec![v as f32])
         }
         fn visit_seq<A: de::SeqAccess<'de>>(
             self,
-            mut seq: A,
+            seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1));
-            while let Some(x) = seq.next_element::<f32>()? {
-                out.push(x);
-            }
-            Ok(out)
+            collect_seq(seq)
         }
     }
     de.deserialize_any(V)
@@ -979,47 +991,73 @@ fn deserialize_opt_scalar_or_vec_i32<'de, D: serde::Deserializer<'de>>(
                 fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                     f.write_str("i32 or array of i32")
                 }
-                #[allow(clippy::cast_possible_truncation)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::disallowed_macros,
+                    reason = "one element"
+                )]
                 fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
                     Ok(vec![v as i32])
                 }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    clippy::disallowed_macros,
+                    reason = "one element"
+                )]
                 fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
                     Ok(vec![v as i32])
                 }
                 fn visit_seq<A: de::SeqAccess<'de>>(
                     self,
-                    mut seq: A,
+                    seq: A,
                 ) -> std::result::Result<Self::Value, A::Error> {
-                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1));
-                    while let Some(x) = seq.next_element::<i32>()? {
-                        out.push(x);
-                    }
-                    Ok(out)
+                    collect_seq(seq)
                 }
             }
             de.deserialize_any(Inner).map(Some)
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::disallowed_macros,
+            reason = "one element"
+        )]
         fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
             Ok(Some(vec![v as i32]))
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::disallowed_macros,
+            reason = "one element"
+        )]
         fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
             Ok(Some(vec![v as i32]))
         }
         fn visit_seq<A: de::SeqAccess<'de>>(
             self,
-            mut seq: A,
+            seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1));
-            while let Some(x) = seq.next_element::<i32>()? {
-                out.push(x);
-            }
-            Ok(Some(out))
+            collect_seq(seq).map(Some)
         }
     }
     de.deserialize_option(V)
+}
+
+/// Collects the elements of a serde sequence, reporting an allocation failure
+/// as a deserializer error.
+fn collect_seq<'de, A, T>(mut seq: A) -> std::result::Result<Vec<T>, A::Error>
+where
+    A: serde::de::SeqAccess<'de>,
+    T: serde::Deserialize<'de>,
+{
+    use serde::de::Error as _;
+    let mut out = crate::alloc::try_vec_with_capacity(seq.size_hint().unwrap_or(1))
+        .map_err(A::Error::custom)?;
+    while let Some(x) = seq.next_element::<T>()? {
+        crate::alloc::try_push(&mut out, x).map_err(A::Error::custom)?;
+    }
+    Ok(out)
 }
 
 /// Uniform guard for mutable access through a read-only map. Every
@@ -1885,7 +1923,7 @@ where
     fn view_mut(
         &'_ mut self,
     ) -> Result<ndarray::ArrayViewMut<'_, T, ndarray::Dim<ndarray::IxDynImpl>>> {
-        let shape = self.shape().to_vec();
+        let shape = crate::alloc::try_to_vec(self.shape())?;
         Ok(ndarray::ArrayViewMut::from_shape(
             shape,
             self.as_mut_slice(),
@@ -2648,11 +2686,12 @@ where
     where
         T: Copy,
     {
-        let expected: usize = shape.iter().product();
-        if values.len() != expected {
+        let expected = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+        if expected != Some(values.len()) {
             return Err(Error::InvalidShape(format!(
-                "from_slice: values.len()={} but shape product={expected} (shape={shape:?})",
-                values.len()
+                "from_slice: values.len()={} but shape product={} (shape={shape:?})",
+                values.len(),
+                expected.map_or_else(|| "overflows usize".to_owned(), |n| n.to_string()),
             )));
         }
         let t = Self::new(shape, Some(TensorMemory::Mem), None)?;
@@ -2734,7 +2773,7 @@ where
         // `MemTensor::from_foreign_with_capacity`'s contract.
         let mem = unsafe {
             MemTensor::<T>::from_foreign_with_capacity(ptr, shape, capacity_elems, owner, name)
-        };
+        }?;
         Ok(Self::wrap(TensorStorage::Mem(mem)))
     }
 
@@ -3238,8 +3277,8 @@ where
             // single-channel width * sizeof(T). Packed formats keep the
             // natural width * channels * sizeof(T) stride.
             let natural_row_bytes = match format.layout() {
-                PixelLayout::Planar => width * std::mem::size_of::<T>(),
-                _ => width * format.channels() * std::mem::size_of::<T>(),
+                PixelLayout::Planar => crate::alloc::byte_size::<T>(width)?,
+                _ => crate::alloc::shape_bytes::<T>(&[width, format.channels()])?,
             };
             // A format with a real IOSurface FourCC tolerates a non-64-aligned
             // natural pitch; planar formats and formats without a FourCC require an
@@ -3434,16 +3473,16 @@ where
         let (natural_stride, total_rows) = match format.layout() {
             PixelLayout::SemiPlanar => (width.next_multiple_of(2) * elem, shape[0]),
             PixelLayout::Packed => (width * channels * elem, height),
-            PixelLayout::Planar => (width * elem, channels * height),
+            PixelLayout::Planar => (width * elem, crate::alloc::shape_len(&[channels, height])?),
         };
         let semi = format.layout() == PixelLayout::SemiPlanar;
 
         // DMA buffers and semi-planar images carry the aligned pitch; packed
         // and planar images on host memory (Mem/Shm) keep the natural tight pitch.
         let host_stride = if semi { aligned_stride } else { natural_stride };
-        let host_byte_size = host_stride * total_rows;
+        let host_byte_size = crate::alloc::shape_len(&[host_stride, total_rows])?;
         #[cfg(target_os = "linux")]
-        let dma_byte_size = aligned_stride * total_rows;
+        let dma_byte_size = crate::alloc::shape_len(&[aligned_stride, total_rows])?;
 
         // `used_stride` is the actual row pitch of the storage created below.
         let (storage, used_stride) = match memory {
@@ -3550,7 +3589,8 @@ where
     /// - `InvalidArgument` if `row_stride_bytes < width * channels * sizeof(T)`
     ///   (the requested stride would not fit a single row)
     /// - `NotImplemented` for non-packed formats or non-DMA memory
-    /// - `IoError` if the DMA-heap allocation fails (propagated from
+    /// - `AllocationFailed` if the DMA heaps are out of memory, `IoError` if
+    ///   the DMA-heap allocation fails otherwise (propagated from
     ///   `DmaTensor::new_with_byte_size`)
     pub fn image_with_stride(
         width: usize,
@@ -3601,7 +3641,7 @@ where
                 ))
             })?;
 
-            let shape = vec![height, width, format.channels()];
+            let shape = [height, width, format.channels()];
 
             let storage = match memory {
                 Some(TensorMemory::DmaBuf) | None => TensorStorage::<T>::new_dma_with_byte_size(
@@ -4370,19 +4410,19 @@ where
         if n >= batch {
             return Err(Error::BatchIndexOutOfBounds { index: n, batch });
         }
-        let elem_shape: Vec<usize> = shape[1..].to_vec();
+        let elem_shape = &shape[1..];
         let elem_count: usize = elem_shape.iter().product();
         elem_count
             .checked_mul(std::mem::size_of::<T>())
             .ok_or(Error::InvalidSize(elem_count))?;
         // One element's footprint including row padding.
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         let elem_bytes = crate::protocol::c_byte_strides(
             &dims,
             std::mem::size_of::<T>() as i64,
             self.format.map(|f| f.layout()),
             self.row_stride,
-        )[0] as usize;
+        )?[0] as usize;
         let offset = n.checked_mul(elem_bytes).ok_or(Error::InvalidSize(n))?;
         // For a packed `[N, H, W, C]` tensor the N tiles stack vertically: the
         // parent is `(W, N*H)` and tile `n` is the row band at `y = n*H`. Other
@@ -4400,7 +4440,7 @@ where
             }
             _ => None,
         };
-        let mut t = self.subview(offset, &elem_shape)?;
+        let mut t = self.subview(offset, elem_shape)?;
         t.view_origin = view_origin;
         Ok(t)
     }
@@ -4539,7 +4579,7 @@ where
 
     /// A type-erased keepalive that must stay alive for at least as long as
     /// [`Self::pbo_vtable_ptr`]'s address is used; see
-    /// [`PboTensor::pbo_keepalive`]. `None` when the tensor is not PBO-backed.
+    /// `PboTensor::pbo_keepalive`. `None` when the tensor is not PBO-backed.
     pub fn pbo_keepalive(&self) -> Option<Arc<dyn Send + Sync>> {
         self.as_pbo().map(PboTensor::pbo_keepalive)
     }
@@ -4954,9 +4994,13 @@ impl<T> Tensor<T>
 where
     T: IntegerType + Num + Clone + fmt::Debug + Send + Sync,
 {
-    /// Quantization metadata for this tensor, if set.
-    pub fn quantization(&self) -> Option<&Quantization> {
-        self.quantization.as_ref()
+    /// Quantization metadata for this tensor: `Ok(None)` when it carries none.
+    ///
+    /// # Errors
+    ///
+    /// None with this tensor backend.
+    pub fn quantization(&self) -> Result<Option<&Quantization>> {
+        Ok(self.quantization.as_ref())
     }
 
     /// Attach quantization metadata to this tensor. Validates against the
@@ -6031,6 +6075,23 @@ mod image_tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn automatic_selection_falls_back_to_heap_memory_when_dma_fails() {
+        let _refused = crate::dma::RefuseHeaps::new();
+        let t = Tensor::<u8>::new(&[4096], None, None).unwrap();
+        assert_eq!(t.memory(), TensorMemory::Mem);
+        let image =
+            Tensor::<u8>::image(100, 10, PixelFormat::Rgb, None, crate::CpuAccess::ReadWrite)
+                .unwrap();
+        assert_eq!(image.memory(), TensorMemory::Mem);
+        assert_eq!(image.effective_row_stride(), Some(300));
+        assert!(matches!(
+            Tensor::<u8>::new(&[4096], Some(TensorMemory::DmaBuf), None),
+            Err(Error::AllocationFailed { bytes: 4096 })
+        ));
+    }
+
+    #[test]
     fn reshape_clears_format() {
         let mut t = Tensor::<u8>::image(
             640,
@@ -6352,7 +6413,7 @@ mod quantization_serde_tests {
         t.set_quantization(q)
             .expect("four channels on axis 2 of [1, 1, 4]");
         assert_eq!(
-            t.quantization().and_then(Quantization::zero_point),
+            t.quantization().unwrap().and_then(Quantization::zero_point),
             Some(&[0, 1, 2, 3][..])
         );
 
@@ -8600,13 +8661,13 @@ mod tests {
     #[test]
     fn test_tensor_quantization_roundtrip_integer() {
         let mut t = Tensor::<i8>::new(&[2, 3, 4], Some(TensorMemory::Mem), None).unwrap();
-        assert!(t.quantization().is_none());
+        assert!(t.quantization().unwrap().is_none());
         t.set_quantization(Quantization::per_tensor(0.1, -5))
             .unwrap();
-        let q = t.quantization().unwrap();
+        let q = t.quantization().unwrap().unwrap();
         assert_eq!(q.scale(), &[0.1]);
         t.clear_quantization();
-        assert!(t.quantization().is_none());
+        assert!(t.quantization().unwrap().is_none());
     }
 
     #[test]
@@ -8615,14 +8676,14 @@ mod tests {
             .unwrap()
             .with_quantization(Quantization::per_tensor_symmetric(0.05))
             .unwrap();
-        assert!(t.quantization().is_some());
+        assert!(t.quantization().unwrap().is_some());
     }
 
     #[test]
     fn test_tensor_dyn_quantization_float_arm_returns_none() {
         let t = Tensor::<f32>::new(&[2, 2], Some(TensorMemory::Mem), None).unwrap();
         let td = TensorDyn::F32(t);
-        assert!(td.quantization().is_none());
+        assert!(td.quantization().unwrap().is_none());
     }
 
     #[test]

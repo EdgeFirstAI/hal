@@ -254,7 +254,7 @@ unsafe impl PboOps for ImportedPboOps {
     }
 }
 
-/// The three parts of a [`PboOpsVtable`], read out of a descriptor's `ptr`
+/// The three parts of a `PboOpsVtable`, read out of a descriptor's `ptr`
 /// or supplied directly by a C caller.
 pub struct PboOpsVtableParts {
     pub state: EfClientState,
@@ -560,7 +560,7 @@ where
         let name = name.unwrap_or("pbo_tensor").to_owned();
         Ok(Self {
             name,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             handle: Arc::new(PboHandle {
                 ops,
                 buffer_id,
@@ -716,7 +716,7 @@ where
                 self.shape, shape
             )));
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         self.view_offset = 0;
         Ok(())
     }
@@ -738,7 +738,7 @@ where
                 capacity: self.handle.size,
             });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -785,7 +785,7 @@ where
         }
         Ok(Self {
             name: self.name.clone(),
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             handle: Arc::clone(&self.handle),
             identity: self.identity.clone(),
             view_offset: abs_offset,

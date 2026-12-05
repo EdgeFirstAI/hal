@@ -20,9 +20,9 @@ pub use static_backend::{BorrowedTensor, Raw, TensorDyn};
 mod dynamic_backend;
 #[cfg(edgefirst_tensor_dynamic)]
 pub use dynamic_backend::{BorrowedTensor, Raw, TensorDyn};
-// The C library's last error message, used by `dynamic_tensor.rs`.
+// The C library's last error message and errno, used by `dynamic_tensor.rs`.
 #[cfg(edgefirst_tensor_dynamic)]
-pub(crate) use dynamic_backend::ffi_last_error;
+pub(crate) use dynamic_backend::{errno_error, ffi_errno};
 // The typed error rebuilt from the C library's last error, used by
 // `crate::d3d11`.
 #[cfg(all(edgefirst_tensor_dynamic, target_os = "windows"))]

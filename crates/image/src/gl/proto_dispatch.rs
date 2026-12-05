@@ -136,9 +136,18 @@ pub(super) fn plan_proto(
 
 /// HWC → layer-first repack: one proto per texture layer
 /// (`out[k][y][x] = in[y][x][k]`).
-pub(super) fn repack_layers<T: Copy + Default>(protos: ndarray::ArrayView3<'_, T>) -> Vec<T> {
+///
+/// # Errors
+///
+/// `AllocationFailed` when the output cannot be allocated.
+pub(super) fn repack_layers<T: Copy + Default>(
+    protos: ndarray::ArrayView3<'_, T>,
+) -> crate::Result<Vec<T>> {
     let (height, width, num_protos) = protos.dim();
-    let mut out = vec![T::default(); height * width * num_protos];
+    let mut out = edgefirst_tensor::alloc::try_vec_filled(
+        elements(&[height, width, num_protos])?,
+        T::default(),
+    )?;
     for k in 0..num_protos {
         for y in 0..height {
             for x in 0..width {
@@ -146,21 +155,39 @@ pub(super) fn repack_layers<T: Copy + Default>(protos: ndarray::ArrayView3<'_, T
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// The product of `dims`.
+///
+/// # Errors
+///
+/// `AllocationFailed { bytes: usize::MAX }` when the product overflows.
+fn elements(dims: &[usize]) -> crate::Result<usize> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or(crate::Error::AllocationFailed { bytes: usize::MAX })
 }
 
 /// HWC → RGBA16F-packed layers: 4 protos per layer, zero-padded tail
 /// channels when `num_protos % 4 != 0`. Returns the raw f16 bits as bytes
 /// plus the layer count. `conv` converts one source element to `f16`.
+///
+/// # Errors
+///
+/// `AllocationFailed` when the output cannot be allocated.
 pub(super) fn repack_rgba_f16_layers<S: Copy>(
     protos: ndarray::ArrayView3<'_, S>,
     conv: impl Fn(S) -> half::f16,
-) -> (Vec<u8>, usize) {
+) -> crate::Result<(Vec<u8>, usize)> {
     let (height, width, num_protos) = protos.dim();
     let num_layers = num_protos.div_ceil(4);
     // Each layer is H*W*4 half-floats, each half-float is 2 bytes.
     let layer_stride = height * width * 4;
-    let mut buf = vec![0u16; layer_stride * num_layers];
+    let mut buf = edgefirst_tensor::alloc::try_vec_filled(
+        elements(&[height, width, 4, num_layers, 2])?,
+        0u8,
+    )?;
 
     for y in 0..height {
         for x in 0..width {
@@ -172,15 +199,12 @@ pub(super) fn repack_rgba_f16_layers<S: Copy>(
                 };
                 let layer = k / 4;
                 let channel = k % 4;
-                buf[layer * layer_stride + y * width * 4 + x * 4 + channel] = val.to_bits();
+                let at = (layer * layer_stride + y * width * 4 + x * 4 + channel) * 2;
+                buf[at..at + 2].copy_from_slice(&val.to_bits().to_ne_bytes());
             }
         }
     }
-
-    // Reinterpret the u16 buffer as bytes for the GL upload.
-    let byte_buf =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 2).to_vec() };
-    (byte_buf, num_layers)
+    Ok((buf, num_layers))
 }
 
 /// Widen integer mask coefficients to the f32 the GL shaders consume,
@@ -202,7 +226,9 @@ pub(super) fn dequant_coeffs<T: Copy + Into<f32>>(
             )));
         }
     };
-    Ok(vals.iter().map(|&v| (v.into() - zp) * scale).collect())
+    Ok(edgefirst_tensor::alloc::try_collect(
+        vals.iter().map(|&v| (v.into() - zp) * scale),
+    )?)
 }
 
 #[cfg(test)]
@@ -316,7 +342,7 @@ mod tests {
             })
             .collect();
         let view = ndarray::ArrayView3::from_shape((2, 2, 3), &data).unwrap();
-        let out = repack_layers(view);
+        let out = repack_layers(view).unwrap();
         assert_eq!(out.len(), 12);
         for k in 0..3 {
             for y in 0..2 {
@@ -333,7 +359,7 @@ mod tests {
         // zero-padded.
         let data: Vec<f32> = (0..2 * 6).map(|i| i as f32).collect();
         let view = ndarray::ArrayView3::from_shape((1, 2, 6), &data).unwrap();
-        let (bytes, num_layers) = repack_rgba_f16_layers(view, half::f16::from_f32);
+        let (bytes, num_layers) = repack_rgba_f16_layers(view, half::f16::from_f32).unwrap();
         assert_eq!(num_layers, 2);
         let halves: Vec<half::f16> = bytes
             .as_chunks::<2>()
@@ -353,7 +379,7 @@ mod tests {
         // The native-f16 identity conversion produces the same packing.
         let data_f16: Vec<half::f16> = data.iter().map(|v| half::f16::from_f32(*v)).collect();
         let view_f16 = ndarray::ArrayView3::from_shape((1, 2, 6), &data_f16).unwrap();
-        let (bytes_native, layers_native) = repack_rgba_f16_layers(view_f16, |v| v);
+        let (bytes_native, layers_native) = repack_rgba_f16_layers(view_f16, |v| v).unwrap();
         assert_eq!(layers_native, 2);
         assert_eq!(bytes_native, bytes);
     }

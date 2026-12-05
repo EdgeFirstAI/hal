@@ -10,9 +10,18 @@
 use crate::error::CodecError;
 use crate::jpeg::bitstream::{BitCursor, BitStream};
 use crate::jpeg::cpu;
+use edgefirst_tensor::scratch::BufferCounters;
+use edgefirst_tensor::{BufferMemory, BufferStats};
 
 /// Maximum Huffman code length in JPEG.
 const MAX_CODE_LEN: usize = 16;
+
+/// Sets `v` to `len` copies of `value`, reusing its storage.
+fn refill<T: Clone>(v: &mut Vec<T>, len: usize, value: T) -> crate::Result<()> {
+    v.clear();
+    edgefirst_tensor::alloc::try_resize(v, len, value)?;
+    Ok(())
+}
 
 /// A Huffman lookup table with a runtime-sized fast path.
 #[derive(Debug, Clone)]
@@ -76,6 +85,50 @@ impl HuffmanTable {
         fast_bits: u8,
         is_ac: bool,
     ) -> crate::Result<Self> {
+        let mut table = Self::empty();
+        table.rebuild_with_fast_bits(counts, values, fast_bits, is_ac)?;
+        Ok(table)
+    }
+
+    /// A table holding no storage, to be rebuilt before use.
+    fn empty() -> Self {
+        Self {
+            fast: Vec::new(),
+            fast_ac: Vec::new(),
+            pair_ac: Vec::new(),
+            fast_bits: 0,
+            symbols: Vec::new(),
+            max_code: [-1; MAX_CODE_LEN],
+            val_offset: [0; MAX_CODE_LEN],
+        }
+    }
+
+    /// Rebuilds the table for a new DHT payload in place, reusing its
+    /// storage. On error the table must not be used until a rebuild
+    /// succeeds.
+    pub(crate) fn rebuild(
+        &mut self,
+        counts: &[u8; 16],
+        values: &[u8],
+        is_ac: bool,
+    ) -> crate::Result<()> {
+        self.rebuild_with_fast_bits(counts, values, cpu::entropy_huffman_fast_bits(), is_ac)
+    }
+
+    /// Bytes the table's storage holds.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.fast.capacity() * std::mem::size_of::<u16>()
+            + (self.fast_ac.capacity() + self.pair_ac.capacity()) * std::mem::size_of::<u32>()
+            + self.symbols.capacity()
+    }
+
+    fn rebuild_with_fast_bits(
+        &mut self,
+        counts: &[u8; 16],
+        values: &[u8],
+        fast_bits: u8,
+        is_ac: bool,
+    ) -> crate::Result<()> {
         let fast_bits = fast_bits.clamp(8, 12);
         let fast_size = 1usize << fast_bits;
         let total: usize = counts.iter().map(|&c| c as usize).sum();
@@ -114,7 +167,8 @@ impl HuffmanTable {
             code <<= 1;
         }
 
-        let mut fast = vec![0u16; fast_size];
+        refill(&mut self.fast, fast_size, 0)?;
+        let fast = &mut self.fast;
         code = 0;
         si = 0;
         for (i, &count) in counts.iter().enumerate() {
@@ -138,7 +192,9 @@ impl HuffmanTable {
         // Combined code+magnitude table: for every window whose code hits the
         // fast table and whose magnitude bits fit in the window, store the
         // sign-extended coefficient value.
-        let mut fast_ac = vec![0u32; fast_size];
+        refill(&mut self.fast_ac, fast_size, 0)?;
+        let fast = &self.fast;
+        let fast_ac = &mut self.fast_ac;
         for (idx, &packed) in fast.iter().enumerate() {
             let len = (packed & 0xFF) as u8;
             if len == 0 {
@@ -167,9 +223,10 @@ impl HuffmanTable {
         }
 
         // Paired-coefficient table (see the `pair_ac` field docs).
-        let mut pair_ac = Vec::new();
+        self.pair_ac.clear();
         if is_ac {
-            pair_ac = vec![0u32; fast_size];
+            refill(&mut self.pair_ac, fast_size, 0)?;
+            let pair_ac = &mut self.pair_ac;
             // First code+magnitude of a window, when it is a pairable
             // coefficient: size 1..=7 (value fits i8) fully inside the window.
             let coeff_at = |idx: usize, offset: u8| -> Option<(u8, u8, i8)> {
@@ -210,15 +267,12 @@ impl HuffmanTable {
             }
         }
 
-        Ok(Self {
-            fast,
-            fast_ac,
-            pair_ac,
-            fast_bits,
-            symbols: values[..total].to_vec(),
-            max_code,
-            val_offset,
-        })
+        self.symbols.clear();
+        edgefirst_tensor::alloc::try_extend_from_slice(&mut self.symbols, &values[..total])?;
+        self.fast_bits = fast_bits;
+        self.max_code = max_code;
+        self.val_offset = val_offset;
+        Ok(())
     }
 
     /// Probe the paired-coefficient table (AC tables only — the table is empty
@@ -282,26 +336,51 @@ impl HuffmanTable {
     }
 }
 
-/// Per-slot DHT fingerprint plus the built LUT, reused across frames.
+/// Per-slot DHT fingerprint plus the built LUT, reused across frames. The
+/// storage of every table grows to the largest payload and is reused.
 ///
 /// The LUTs are moved into the parse result for the decode and
 /// [`Self::restore`]d afterwards.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HuffmanCache {
     dc: [CachedDht; 4],
     ac: [CachedDht; 4],
+    counters: BufferCounters,
+}
+
+impl Default for HuffmanCache {
+    fn default() -> Self {
+        Self {
+            dc: Default::default(),
+            ac: Default::default(),
+            counters: BufferCounters::new("huffman_cache", BufferMemory::Heap),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct CachedDht {
+    /// `counts` and `values` hold the payload `table` was built from.
+    valid: bool,
     counts: [u8; 16],
     values: Vec<u8>,
     table: Option<HuffmanTable>,
+    /// Bytes of `values` and of the table's storage at the last build.
+    bytes: usize,
 }
 
 impl HuffmanCache {
+    fn slot(&mut self, class: u8, id: usize) -> &mut CachedDht {
+        if class == 0 {
+            &mut self.dc[id]
+        } else {
+            &mut self.ac[id]
+        }
+    }
+
     /// Return a built table for this DHT payload, taking a cached LUT when the
-    /// counts and symbols match the previous frame.
+    /// counts and symbols match the previous frame, else rebuilding the
+    /// slot's table in its own storage.
     pub(crate) fn intern(
         &mut self,
         class: u8,
@@ -309,23 +388,43 @@ impl HuffmanCache {
         counts: &[u8; 16],
         values: &[u8],
     ) -> crate::Result<HuffmanTable> {
-        let slot = if class == 0 {
-            &mut self.dc[id]
-        } else {
-            &mut self.ac[id]
-        };
-        if slot.counts == *counts && slot.values.as_slice() == values {
+        let slot = self.slot(class, id);
+        if slot.valid && slot.counts == *counts && slot.values.as_slice() == values {
             if let Some(table) = slot.table.take() {
                 return Ok(table);
             }
         }
-        // Drop any table left in the slot from the previous payload.
-        slot.table = None;
-        let table = HuffmanTable::build(counts, values, class != 0)?;
-        slot.counts = *counts;
-        slot.values.clear();
-        slot.values.extend_from_slice(values);
-        Ok(table)
+        slot.valid = false;
+        let mut table = slot.table.take().unwrap_or_else(HuffmanTable::empty);
+        let built = table.rebuild(counts, values, class != 0).and_then(|()| {
+            slot.values.clear();
+            edgefirst_tensor::alloc::try_extend_from_slice(&mut slot.values, values)?;
+            Ok(())
+        });
+        let bytes = table.held_bytes() + slot.values.capacity();
+        let grew = bytes != slot.bytes;
+        slot.bytes = bytes;
+        let result = match built {
+            Ok(()) => {
+                slot.counts = *counts;
+                slot.valid = true;
+                Ok(table)
+            }
+            Err(e) => {
+                slot.table = Some(table);
+                Err(e)
+            }
+        };
+        if grew {
+            let held = self.held_bytes();
+            self.counters.record_allocation(held);
+        }
+        result
+    }
+
+    /// Return a table taken by [`Self::intern`] to its slot.
+    pub(crate) fn put_back(&mut self, class: u8, id: usize, table: HuffmanTable) {
+        self.slot(class, id).table = Some(table);
     }
 
     /// Move tables from a finished parse/decode back into the cache.
@@ -342,6 +441,28 @@ impl HuffmanCache {
                 self.ac[i].table = Some(t);
             }
         }
+    }
+
+    /// Counts one use of the cache.
+    pub(crate) fn record_use(&mut self) {
+        self.counters.record_use();
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.dc.iter().chain(&self.ac).map(|slot| slot.bytes).sum()
+    }
+
+    /// Frees every table and payload. Counts are kept.
+    pub(crate) fn release(&mut self) {
+        for slot in self.dc.iter_mut().chain(self.ac.iter_mut()) {
+            *slot = CachedDht::default();
+        }
+        self.counters.record_release();
+    }
+
+    /// A snapshot attributed to `backend`.
+    pub(crate) fn stats(&self, backend: &'static str) -> BufferStats {
+        self.counters.stats(backend)
     }
 }
 

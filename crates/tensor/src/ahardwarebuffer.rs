@@ -484,7 +484,7 @@ where
                 "reshape: byte footprint mismatch ({cur_bytes} → {new_bytes})",
             )));
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         self.view_offset = 0;
         Ok(())
     }
@@ -516,7 +516,7 @@ where
         if needed > capacity {
             return Err(Error::InsufficientCapacity { needed, capacity });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -553,7 +553,7 @@ where
         Ok(Self {
             name: self.name.clone(),
             buffer: self.buffer.clone(),
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             identity: self.identity.clone(),
             buf_size: self.buf_size,
@@ -609,7 +609,7 @@ where
             name,
             identity: buffer_identity(&buffer),
             buffer,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             buf_size,
             bytes_per_row,
@@ -742,7 +742,7 @@ where
             name,
             identity: buffer_identity(&buffer),
             buffer,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             buf_size,
             bytes_per_row,
@@ -801,7 +801,7 @@ where
                 name,
                 identity: buffer_identity(&buffer),
                 buffer,
-                shape: shape.to_vec(),
+                shape: crate::alloc::try_to_vec(shape)?,
                 _marker: PhantomData,
                 buf_size,
                 bytes_per_row,

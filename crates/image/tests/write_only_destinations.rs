@@ -11,6 +11,7 @@
 //! Needs a DMA heap; skips without one, and fails without one under
 //! `HAL_TEST_REQUIRE_DMA=1`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
 
 use edgefirst_image::{

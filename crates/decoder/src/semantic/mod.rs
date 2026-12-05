@@ -50,7 +50,7 @@ use crate::neon_dispatch::{Isa, Ran};
 use crate::schema::{
     Activation, DecodeMode, DecoderKind, LogicalOutput, LogicalType, Upsample, UpsampleMethod,
 };
-use crate::{DecoderError, DecoderResult};
+use crate::{alloc, DecoderError, DecoderResult};
 use kernels::{ClassOut, ConfKind, ConfOut, Dequant, Grid, Score};
 
 /// Largest class count a class map can index (`u16`).
@@ -160,7 +160,7 @@ impl SemanticConfig {
             input,
             name: None,
             position: None,
-            shape: shape.to_vec(),
+            shape: alloc::try_to_vec(shape)?,
             layout,
             upsample: Upsample {
                 method: UpsampleMethod::Bilinear,
@@ -397,12 +397,9 @@ impl SemanticConfig {
     }
 
     fn grid(&self) -> Grid {
-        let mut strides = vec![1usize; self.shape.len()];
-        for i in (0..self.shape.len().saturating_sub(1)).rev() {
-            strides[i] = strides[i + 1] * self.shape[i + 1];
-        }
+        let stride = |axis: usize| self.shape[axis + 1..].iter().product::<usize>();
         let (classes, cs) = match self.layout.classes {
-            Some(axis) => (self.shape[axis], strides[axis]),
+            Some(axis) => (self.shape[axis], stride(axis)),
             None => (1, 0),
         };
         Grid {
@@ -410,8 +407,8 @@ impl SemanticConfig {
             height: self.height(),
             width: self.width(),
             cs,
-            ys: strides[self.layout.height],
-            xs: strides[self.layout.width],
+            ys: stride(self.layout.height),
+            xs: stride(self.layout.width),
         }
     }
 
@@ -627,7 +624,7 @@ pub fn select_output<'a>(
         (None, _, _) => Err(DecoderError::InvalidShape(format!(
             "no output has the semantic output's shape {:?}; got {:?}",
             config.shape(),
-            outputs.iter().map(|t| t.shape().to_vec()).collect::<Vec<_>>()
+            crate::error::Shapes(outputs)
         ))),
     }
 }
@@ -784,20 +781,20 @@ impl Geometry {
         self.mode == DecodeMode::Accurate && self.method == UpsampleMethod::Bilinear
     }
 
-    fn nearest(&self) -> (Vec<u32>, Vec<u32>) {
+    fn nearest(&self) -> DecoderResult<(Vec<u32>, Vec<u32>)> {
         let [x0, y0, w, h] = self.roi;
-        (
-            kernels::nearest_taps(self.out_h, self.src_h, y0, h),
-            kernels::nearest_taps(self.out_w, self.src_w, x0, w),
-        )
+        Ok((
+            kernels::nearest_taps(self.out_h, self.src_h, y0, h)?,
+            kernels::nearest_taps(self.out_w, self.src_w, x0, w)?,
+        ))
     }
 
-    fn bilinear(&self) -> (Vec<kernels::Tap>, Vec<kernels::Tap>) {
+    fn bilinear(&self) -> DecoderResult<(Vec<kernels::Tap>, Vec<kernels::Tap>)> {
         let [x0, y0, w, h] = self.roi;
-        (
-            kernels::bilinear_taps(self.out_h, self.src_h, y0, h, self.align_corners),
-            kernels::bilinear_taps(self.out_w, self.src_w, x0, w, self.align_corners),
-        )
+        Ok((
+            kernels::bilinear_taps(self.out_h, self.src_h, y0, h, self.align_corners)?,
+            kernels::bilinear_taps(self.out_w, self.src_w, x0, w, self.align_corners)?,
+        ))
     }
 }
 
@@ -827,7 +824,7 @@ fn resolve_quant(
     if matches!(input.dtype(), DType::F16 | DType::F32) {
         return Ok(Quant::PerTensor(Dequant::IDENTITY));
     }
-    let (q, shape) = match (input.quantization(), config.quantization.as_ref()) {
+    let (q, shape) = match (input.quantization()?, config.quantization.as_ref()) {
         (Some(q), _) => (q, input.shape()),
         (None, Some(q)) => (q, config.shape()),
         (None, None) if needs_real => {
@@ -868,7 +865,7 @@ fn resolve_quant(
         }
         scales.iter().try_for_each(|&s| check(s).map(|_| ()))?;
         Ok(Quant::PerChannel {
-            scales: scales.to_vec(),
+            scales: alloc::try_to_vec(scales)?,
             zero_points: zps,
         })
     };
@@ -882,13 +879,13 @@ fn resolve_quant(
             zero_point: zero_point as f32,
         })),
         QuantMode::PerChannelSymmetric { scales, axis } => {
-            per_channel(scales, vec![0; scales.len()], axis)
+            per_channel(scales, alloc::try_vec_filled(scales.len(), 0)?, axis)
         }
         QuantMode::PerChannel {
             scales,
             zero_points,
             axis,
-        } => per_channel(scales, zero_points.to_vec(), axis),
+        } => per_channel(scales, alloc::try_to_vec(zero_points)?, axis),
     }
 }
 
@@ -934,7 +931,7 @@ fn decode_scores(
                     zero_points,
                 } => {
                     let real =
-                        dequantize_per_channel(isa, map.as_slice(), g, &scales, &zero_points);
+                        dequantize_per_channel(isa, map.as_slice(), g, &scales, &zero_points)?;
                     scores_into(
                         isa,
                         &real,
@@ -968,8 +965,8 @@ fn dequantize_per_channel<T: Score>(
     g: Grid,
     scales: &[f32],
     zero_points: &[i32],
-) -> Vec<f32> {
-    let mut out = vec![0f32; data.len()];
+) -> DecoderResult<Vec<f32>> {
+    let mut out = alloc::try_vec_zeroed::<f32>(data.len())?;
     let planes = Planes {
         classes: g.classes,
         height: g.height,
@@ -978,8 +975,8 @@ fn dequantize_per_channel<T: Score>(
         ys: g.ys,
         xs: g.xs,
     };
-    if nd::dequantize_per_channel(isa, data, planes, scales, zero_points, &mut out) {
-        return out;
+    if nd::dequantize_per_channel(isa, data, planes, scales, zero_points, &mut out)? {
+        return Ok(out);
     }
     for (c, (&s, &z)) in scales.iter().zip(zero_points).enumerate() {
         let z = z as f32;
@@ -990,7 +987,7 @@ fn dequantize_per_channel<T: Score>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1010,13 +1007,15 @@ fn scores_into<T: Score>(
     // and the confidence map; single-channel accurate decodes need them only
     // for confidence.
     let needs_winners = !single || !geometry.bilinear_scores() || confidence.is_some();
-    let winners = needs_winners.then(|| {
-        if single {
-            kernels::threshold_map(isa, data, g, cut)
-        } else {
-            kernels::argmax_map(isa, data, g)
-        }
-    });
+    let winners = needs_winners
+        .then(|| {
+            if single {
+                kernels::threshold_map(isa, data, g, cut)
+            } else {
+                kernels::argmax_map(isa, data, g)
+            }
+        })
+        .transpose()?;
     let winners = winners.as_deref();
     match dst.dtype() {
         DType::U8 => write_classes::<T, u8>(isa, data, g, cut, winners, geometry, dst)?,
@@ -1032,7 +1031,7 @@ fn scores_into<T: Score>(
         (false, None, Some(Activation::Sigmoid)) => ConfKind::Sigmoid,
         (false, None, _) => ConfKind::Softmax,
     };
-    let low = kernels::confidence_map(isa, data, g, winners, dq, kind);
+    let low = kernels::confidence_map(isa, data, g, winners, dq, kind)?;
     match conf.dtype() {
         DType::F32 => write_confidence::<f32>(isa, &low, g.width, geometry, conf),
         DType::U8 => write_confidence::<u8>(isa, &low, g.width, geometry, conf),
@@ -1059,16 +1058,16 @@ fn write_classes<T: Score, O: ClassOut + edgefirst_tensor::Element>(
     let out = map.as_mut_slice();
     match (geometry.bilinear_scores(), winners) {
         (true, Some(winners)) if g.classes > 1 => {
-            let (ys, xs) = geometry.bilinear();
-            kernels::upsample_argmax(isa, data, g, winners, &ys, &xs, out);
+            let (ys, xs) = geometry.bilinear()?;
+            kernels::upsample_argmax(isa, data, g, winners, &ys, &xs, out)?;
         }
         (true, _) => {
-            let (ys, xs) = geometry.bilinear();
-            kernels::upsample_threshold(isa, data, g, cut, &ys, &xs, out);
+            let (ys, xs) = geometry.bilinear()?;
+            kernels::upsample_threshold(isa, data, g, cut, &ys, &xs, out)?;
         }
         (false, Some(winners)) => {
-            let (ys, xs) = geometry.nearest();
-            kernels::upsample_classes(isa, winners, g.width, &ys, &xs, out);
+            let (ys, xs) = geometry.nearest()?;
+            kernels::upsample_classes(isa, winners, g.width, &ys, &xs, out)?;
         }
         (false, None) => {
             return Err(DecoderError::Internal(
@@ -1093,11 +1092,11 @@ fn write_confidence<C: ConfOut + edgefirst_tensor::Element>(
         .map_err(map_err("confidence"))?;
     let out = map.as_mut_slice();
     if geometry.bilinear_scores() {
-        let (ys, xs) = geometry.bilinear();
-        kernels::upsample_conf_bilinear(isa, low, width, &ys, &xs, out);
+        let (ys, xs) = geometry.bilinear()?;
+        kernels::upsample_conf_bilinear(isa, low, width, &ys, &xs, out)?;
     } else {
-        let (ys, xs) = geometry.nearest();
-        kernels::upsample_conf_nearest(isa, low, width, &ys, &xs, out);
+        let (ys, xs) = geometry.nearest()?;
+        kernels::upsample_conf_nearest(isa, low, width, &ys, &xs, out)?;
     }
     Ok(())
 }
@@ -1148,11 +1147,11 @@ where
         DType::U8 => u8::CAPACITY,
         _ => u16::CAPACITY,
     };
-    let classes = match class_indices_neon(isa, data, g, limit) {
+    let classes = match class_indices_neon(isa, data, g, limit)? {
         Some(classes) => classes,
         None => class_indices(data, g, limit, dst.dtype())?,
     };
-    let (ys, xs) = geometry.nearest();
+    let (ys, xs) = geometry.nearest()?;
     macro_rules! write {
         ($o:ty) => {{
             let mut map = dst
@@ -1161,7 +1160,7 @@ where
                 .map_for_write()
                 .map_err(map_err("class map"))?;
             let out = map.as_mut_slice();
-            kernels::upsample_classes(isa, &classes, geometry.src_w, &ys, &xs, out);
+            kernels::upsample_classes(isa, &classes, geometry.src_w, &ys, &xs, out)?;
         }};
     }
     match dst.dtype() {
@@ -1173,18 +1172,25 @@ where
 
 /// The class map's values as `u16` on a NEON tier when its rows are contiguous; `None` when
 /// the scalar code converts them, as it does when a value does not fit.
-fn class_indices_neon<T: 'static>(isa: Isa, data: &[T], g: Grid, limit: usize) -> Option<Vec<u16>> {
+fn class_indices_neon<T: 'static>(
+    isa: Isa,
+    data: &[T],
+    g: Grid,
+    limit: usize,
+) -> DecoderResult<Option<Vec<u16>>> {
     if isa.is_scalar() || g.xs != 1 {
-        return None;
+        return Ok(None);
     }
-    let mut classes = vec![0u16; g.height * g.width];
+    let mut classes = alloc::try_vec_zeroed::<u16>(alloc::mul(g.height, g.width)?)?;
     for (y, row) in classes.chunks_mut(g.width).enumerate() {
-        let src = data.get(y * g.ys..)?.get(..g.width)?;
+        let Some(src) = data.get(y * g.ys..).and_then(|d| d.get(..g.width)) else {
+            return Ok(None);
+        };
         if nd::class_index_row(isa, src, limit, row) == Ran::Scalar {
-            return None;
+            return Ok(None);
         }
     }
-    Some(classes)
+    Ok(Some(classes))
 }
 
 /// The class map's values as `u16`, or the error naming the first that does not fit.
@@ -1192,17 +1198,18 @@ fn class_indices<T>(data: &[T], g: Grid, limit: usize, dtype: DType) -> DecoderR
 where
     T: Copy + TryInto<u16> + std::fmt::Display,
 {
-    (0..g.height)
-        .flat_map(|y| (0..g.width).map(move |x| data[y * g.ys + x * g.xs]))
-        .map(|v| {
-            v.try_into()
-                .ok()
-                .filter(|&c: &u16| (c as usize) < limit)
-                .ok_or_else(|| {
-                    DecoderError::InvalidConfig(format!(
-                        "class index {v} does not fit a {dtype:?} class map"
-                    ))
-                })
-        })
-        .collect()
+    let mut out = alloc::try_vec_with_capacity(alloc::mul(g.height, g.width)?)?;
+    for v in (0..g.height).flat_map(|y| (0..g.width).map(move |x| data[y * g.ys + x * g.xs])) {
+        let c = v
+            .try_into()
+            .ok()
+            .filter(|&c: &u16| (c as usize) < limit)
+            .ok_or_else(|| {
+                DecoderError::InvalidConfig(format!(
+                    "class index {v} does not fit a {dtype:?} class map"
+                ))
+            })?;
+        out.push(c);
+    }
+    Ok(out)
 }

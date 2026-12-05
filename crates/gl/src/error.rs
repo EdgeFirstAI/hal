@@ -16,6 +16,11 @@ impl Error {
         Self(unsafe { GetError() })
     }
 
+    /// The `GL_OUT_OF_MEMORY` error.
+    pub(crate) fn out_of_memory() -> Self {
+        Self(OUT_OF_MEMORY)
+    }
+
     /// Return human readable text of the error code.
     pub fn to_str(self) -> &'static str {
         match self.0 {

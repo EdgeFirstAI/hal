@@ -11,6 +11,7 @@ use std::path::Path;
 
 use super::error::invalid;
 use super::ModelConfigError;
+use crate::{alloc, DecoderError, DecoderResult};
 
 /// `edgefirst.json`, as a file name and the legacy ONNX metadata key.
 pub const EDGEFIRST_JSON: &str = "edgefirst.json";
@@ -83,41 +84,44 @@ impl ModelFiles {
             && self.metadata.is_empty()
     }
 
-    fn set(slot: &mut Option<ConfigFile>, name: &str, text: &str) {
+    fn set(slot: &mut Option<ConfigFile>, name: &str, text: &str) -> DecoderResult<()> {
         if slot.is_none() {
             *slot = Some(ConfigFile {
-                name: name.to_owned(),
-                text: text.to_owned(),
+                name: alloc::try_string(name)?,
+                text: alloc::try_string(text)?,
             });
         }
+        Ok(())
     }
 
-    fn add_onnx_props(&mut self, props: BTreeMap<String, String>) {
+    fn add_onnx_props(&mut self, props: BTreeMap<String, String>) -> DecoderResult<()> {
         for (key, value) in &props {
             match key.as_str() {
-                ONNX_EDGEFIRST | EDGEFIRST_JSON => Self::set(&mut self.edgefirst_json, key, value),
-                ONNX_LABELS => Self::set(&mut self.labels_txt, key, value),
-                ONNX_HF_CONFIG => Self::set(&mut self.hf_config, key, value),
-                ONNX_HF_PREPROCESSOR => Self::set(&mut self.hf_preprocessor, key, value),
+                ONNX_EDGEFIRST | EDGEFIRST_JSON => Self::set(&mut self.edgefirst_json, key, value)?,
+                ONNX_LABELS => Self::set(&mut self.labels_txt, key, value)?,
+                ONNX_HF_CONFIG => Self::set(&mut self.hf_config, key, value)?,
+                ONNX_HF_PREPROCESSOR => Self::set(&mut self.hf_preprocessor, key, value)?,
                 _ => {}
             }
         }
         self.metadata.extend(props);
+        Ok(())
     }
 
     #[cfg(feature = "model-files")]
-    fn add_entries(&mut self, entries: Vec<(String, String)>) {
+    fn add_entries(&mut self, entries: Vec<(String, String)>) -> DecoderResult<()> {
         for (name, text) in entries {
             let base = name.rsplit('/').next().unwrap_or(&name);
             match base {
-                EDGEFIRST_JSON => Self::set(&mut self.edgefirst_json, base, &text),
-                LABELS_TXT => Self::set(&mut self.labels_txt, base, &text),
-                HF_CONFIG => Self::set(&mut self.hf_config, base, &text),
-                HF_PREPROCESSOR => Self::set(&mut self.hf_preprocessor, base, &text),
+                EDGEFIRST_JSON => Self::set(&mut self.edgefirst_json, base, &text)?,
+                LABELS_TXT => Self::set(&mut self.labels_txt, base, &text)?,
+                HF_CONFIG => Self::set(&mut self.hf_config, base, &text)?,
+                HF_PREPROCESSOR => Self::set(&mut self.hf_preprocessor, base, &text)?,
                 _ => {}
             }
             self.metadata.insert(name, text);
         }
+        Ok(())
     }
 }
 
@@ -128,8 +132,10 @@ impl ModelFiles {
 /// # Errors
 ///
 /// [`ModelConfigError::Io`] when the file cannot be read or is a
-/// directory, and [`ModelConfigError::Container`] when a `.onnx` file is not
-/// a valid `ModelProto`.
+/// directory, [`ModelConfigError::Container`] when a `.onnx` file is not
+/// a valid `ModelProto`, and [`ModelConfigError::Schema`] carrying
+/// [`DecoderError::AllocationFailed`] when an embedded file cannot be
+/// copied into memory.
 pub fn read_embedded(path: impl AsRef<Path>) -> Result<ModelFiles, ModelConfigError> {
     let path = path.as_ref();
     let io = |source| ModelConfigError::Io {
@@ -162,7 +168,9 @@ pub fn read_embedded(path: impl AsRef<Path>) -> Result<ModelFiles, ModelConfigEr
 /// # Errors
 ///
 /// [`ModelConfigError::Container`] when `onnx` is set and the bytes are not
-/// a valid `ModelProto`.
+/// a valid `ModelProto`, and [`ModelConfigError::Schema`] carrying
+/// [`DecoderError::AllocationFailed`] when an embedded file cannot be
+/// copied into memory.
 pub fn read_embedded_bytes(bytes: &[u8], onnx: bool) -> Result<ModelFiles, ModelConfigError> {
     read_from(&mut Cursor::new(bytes), bytes.len() as u64, onnx)
 }
@@ -176,7 +184,7 @@ fn read_from<R: Read + Seek>(
     #[cfg(feature = "model-files")]
     if let Some(trailer) = super::ziptrailer::read_trailer(r, len)? {
         files.payload_len = Some(trailer.payload_len);
-        files.add_entries(trailer.entries);
+        files.add_entries(trailer.entries)?;
     }
     // An appended trailer is not part of the protobuf.
     let model_len = files.payload_len.unwrap_or(len);
@@ -186,8 +194,16 @@ fn read_from<R: Read + Seek>(
     let looks_onnx = model_len > 0 && r.read_exact(&mut first).is_ok() && first[0] == 0x08;
     if onnx || looks_onnx {
         match super::onnx::metadata_props(r, model_len) {
-            Ok(props) => files.add_onnx_props(props),
-            Err(e) if onnx => return Err(e),
+            Ok(props) => files.add_onnx_props(props)?,
+            Err(e)
+                if onnx
+                    || matches!(
+                        e,
+                        ModelConfigError::Schema(DecoderError::AllocationFailed { .. })
+                    ) =>
+            {
+                return Err(e)
+            }
             Err(e) => log::debug!("not an ONNX model: {e}"),
         }
     }

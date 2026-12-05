@@ -8,6 +8,7 @@
 //! anchors score zero. Argmax therefore yields two boxes and multi-label three,
 //! with the extra box sharing anchor 0's bbox under a different label.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{
     configs::{self, DecoderType, DimName, QuantTuple},
     ConfigOutput, Decoder, DecoderBuilder, DetectBox,

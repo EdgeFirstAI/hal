@@ -11,6 +11,7 @@
 //! The fixtures are per architecture. An x86_64 CPU without AVX2 skips the
 //! matrix test.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{CPUProcessor, Crop, Fit, ImageProcessorTrait, Region};
 use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,

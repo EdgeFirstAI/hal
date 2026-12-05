@@ -20,7 +20,7 @@ use num_traits::AsPrimitive;
 #[cfg(target_arch = "aarch64")]
 use crate::neon_dispatch::cast;
 pub(crate) use crate::neon_dispatch::Isa;
-use crate::Quantization;
+use crate::{alloc, DecoderResult, Quantization};
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -192,26 +192,27 @@ pub(crate) fn dequant_array<T, D>(
     view: ArrayView<'_, T, D>,
     q: Quantization,
     isa: Isa,
-) -> Array<f32, D>
+) -> DecoderResult<Array<f32, D>>
 where
     T: Copy + AsPrimitive<f32>,
     D: Dimension,
 {
-    let neon =
-        !isa.is_scalar() && neon_dequant_type::<T>() && view.strides().iter().all(|&s| s >= 0);
-    if let (true, Some(src)) = (neon, view.as_slice_memory_order()) {
-        let mut out = vec![0f32; src.len()];
+    let neon = !isa.is_scalar() && neon_dequant_type::<T>();
+    if let (true, Some(strides), Some(src)) = (
+        neon,
+        alloc::memory_order_strides(&view),
+        view.as_slice_memory_order(),
+    ) {
+        let mut out = alloc::try_vec_filled(src.len(), 0f32)?;
         if dequant_slice(isa, src, q, &mut out) {
-            let mut strides = view.raw_dim();
-            for (d, &s) in strides.slice_mut().iter_mut().zip(view.strides()) {
-                *d = s as usize;
-            }
+            // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+            // axes, and aborts when that allocation fails.
             if let Ok(a) = Array::from_shape_vec(view.raw_dim().strides(strides), out) {
-                return a;
+                return Ok(a);
             }
         }
     }
-    view.map(|v| {
+    alloc::mapv(&view, |v| {
         let val: f32 = v.as_();
         (val - q.zero_point as f32) * q.scale
     })
@@ -238,24 +239,28 @@ pub(crate) fn threshold_mask(
     isa: Isa,
     segmentation: &ArrayView3<'_, u8>,
     threshold: u8,
-) -> Option<Array2<u8>> {
+) -> DecoderResult<Option<Array2<u8>>> {
     if isa.is_scalar() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_arch = "aarch64")]
     {
         let (h, w, _) = segmentation.dim();
-        let src = segmentation.as_slice()?;
-        let mut out = vec![0u8; src.len()];
+        let Some(src) = segmentation.as_slice() else {
+            return Ok(None);
+        };
+        let mut out = alloc::try_vec_filled(src.len(), 0u8)?;
         // SAFETY: NEON is part of the aarch64 baseline.
         let ok = unsafe {
             edgefirst_kernels::prim::neon_mask::mask_threshold_u8_neon(src, threshold, &mut out)
         };
-        ok.then(|| Array2::from_shape_vec((h, w), out).ok())?
+        Ok(ok
+            .then(|| Array2::from_shape_vec((h, w), out).ok())
+            .flatten())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (segmentation, threshold);
-        None
+        Ok(None)
     }
 }

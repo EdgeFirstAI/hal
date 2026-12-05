@@ -20,7 +20,8 @@ int main(void) {
     assert(ef_tensor_copy_to(t, out, sizeof out) == 6);
     for (size_t i = 0; i < 6; i++) assert(out[i] == 10 + i);
 
-    assert(ef_tensor_map(t, EF_CPU_ACCESS_NONE, &v) == EINVAL);
+    errno = 0;
+    assert(ef_tensor_map(t, EF_CPU_ACCESS_NONE, &v) == -1 && errno == EINVAL);
     assert(ef_tensor_retain(t) == 0);
     ef_tensor_free(t);
     assert(ef_tensor_ndim(t) == 2); /* retained: still alive */

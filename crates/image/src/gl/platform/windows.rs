@@ -122,6 +122,7 @@ impl WindowsPlatform {
             return None;
         }
         // 32 K UTF-16 units, the maximum path length.
+        #[allow(clippy::disallowed_macros, reason = "32 K UTF-16 units")]
         let mut buf = vec![0u16; 32 * 1024];
         // SAFETY: `module` is a valid module handle and `buf` is a writable
         // buffer of the passed length.

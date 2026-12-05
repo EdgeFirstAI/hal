@@ -8,6 +8,7 @@
 //! lacks the device. Test data comes from `EDGEFIRST_TESTDATA_DIR`, or from
 //! the workspace `testdata/` directory.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -209,6 +210,7 @@ fn encode_frames(
 /// The node of the V4L2 JPEG decoder, when the host has one.
 fn v4l2_jpeg_decoder() -> Option<String> {
     capabilities()
+        .unwrap()
         .into_iter()
         .find(|c| {
             c.engine == Engine::V4l2 && c.codec == Codec::Jpeg && c.direction == Direction::Decode
@@ -578,6 +580,7 @@ mod nvjpeg {
         let runtime = edgefirst_tensor::cuda_runtime_path().expect("a loaded CUDA runtime");
         note_hardware_backend();
         let engines: Vec<String> = edgefirst_codec::capabilities()
+            .unwrap()
             .into_iter()
             .filter(|c| c.codec == Codec::Jpeg && c.direction == Direction::Decode)
             .map(|c| format!("{} ({})", c.engine, c.device))
@@ -1111,6 +1114,7 @@ fn known_issue_msm_vidc_encoder_session_leak() {
         return probe::skip("no DMA-BUF heap");
     }
     let Some(node) = capabilities()
+        .unwrap()
         .into_iter()
         .find(|c| {
             c.engine == Engine::V4l2 && c.codec == Codec::H264 && c.direction == Direction::Encode

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::hint::black_box;
 use std::num::NonZeroUsize;
 

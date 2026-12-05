@@ -15,7 +15,7 @@ use num_traits::{AsPrimitive, PrimInt};
 use super::{cast, proto_memory, Crop, Isa, Layout};
 #[cfg(test)]
 use super::{FloatKernel, QuantKernel};
-use crate::{DecoderError, Quantization};
+use crate::{alloc, DecoderError, Quantization};
 
 /// Logits per kernel call: one stack buffer.
 const CHUNK: usize = 64;
@@ -66,12 +66,12 @@ enum Floats<'a> {
 }
 
 /// One detection's values as `U`, contiguous: on the stack up to `STACK_K` channels.
-fn gather<T: Copy, U: Copy, R>(
+fn gather<T: Copy, U: Copy>(
     row: ArrayView1<T>,
     zero: U,
     conv: impl Fn(T) -> U,
-    f: impl FnOnce(&[U]) -> R,
-) -> R {
+    f: impl FnOnce(&[U]) -> Result<(), DecoderError>,
+) -> Result<(), DecoderError> {
     if row.len() <= STACK_K {
         let mut buf = [zero; STACK_K];
         for (d, &s) in buf.iter_mut().zip(row.iter()) {
@@ -79,7 +79,7 @@ fn gather<T: Copy, U: Copy, R>(
         }
         f(&buf[..row.len()])
     } else {
-        f(&row.iter().map(|&s| conv(s)).collect::<Vec<U>>())
+        f(&alloc::try_collect(row.iter().map(|&s| conv(s)))?)
     }
 }
 
@@ -120,7 +120,7 @@ fn crop_mask(
     fill: impl FnOnce(&mut [u8]) -> Result<(), DecoderError>,
 ) -> Result<Array3<u8>, DecoderError> {
     let (ch, cw) = (crop.y1 - crop.y0, crop.x1 - crop.x0);
-    let mut out = vec![0u8; ch * cw];
+    let mut out = alloc::try_vec_filled(alloc::mul(ch, cw)?, 0u8)?;
     fill(&mut out)?;
     Array3::from_shape_vec((ch, cw, 1), out)
         .map_err(|e| DecoderError::Internal(format!("mask shape: {e}")))

@@ -105,6 +105,23 @@ fn g2d_policy_skips_unless_required() {
     assert!(required_but_missing.is_err());
 }
 
+/// Source crops `(x, y, width, height)` of a 1920x1080 frame, in the order
+/// the buffer-reuse tests convert them.
+pub(crate) const STEADY_STATE_CROPS: [(usize, usize, usize, usize); 12] = [
+    (0, 0, 1920, 1080),
+    (10, 7, 1600, 900),
+    (101, 53, 1280, 720),
+    (0, 0, 1000, 1000),
+    (33, 17, 960, 540),
+    (5, 5, 800, 600),
+    (0, 1, 640, 480),
+    (7, 9, 512, 512),
+    (1, 1, 320, 240),
+    (1, 1, 1919, 1079),
+    (64, 64, 1024, 768),
+    (13, 29, 1366, 768),
+];
+
 /// Background of the box-outline fixture; its alpha is not 255.
 pub(crate) const BOX_BG: [u8; 4] = [10, 20, 30, 200];
 /// Side of the square box-outline fixture.

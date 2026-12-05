@@ -156,18 +156,20 @@ Every codec runs on an `Engine`: `V4l2` (Linux), `MediaFoundation` (Windows), `V
 
 `Engine::Auto`, the default everywhere, picks the first engine that can do the request: the platform's own for video, and nvJPEG (when enabled), V4L2, then the CPU for JPEG. Naming an engine (`EncoderConfig::with_engine`, `DecoderConfig::with_engine`, `ImageDecoder::set_engine`) uses that engine alone, with no fallback. There is no CPU video codec in HAL: a video codec the platform cannot run fails with `CodecError::Unsupported(UnsupportedFeature::Codec { .. })`, and an engine this platform or build does not have with `CodecError::NoDevice`. A platform engine may itself use software, such as Microsoft's H.264 encoder on a GPU without one, or Apple's where the system has no hardware encoder; `EncoderInfo::hardware` and `Capability::hardware` say which.
 
-`capabilities()` lists what the engines on this machine can do, without opening a stream: engine, device, codec, direction, whether it is hardware, the pixel formats, and how frames move at best (`Transfer::ZeroCopy`, `GpuCopy` or `CpuCopy`). An open stream reports what it actually does: `VideoEncoder::info()` returns an `EncoderInfo`, and `StreamInfo` carries the decoder's `engine` and `transfer`.
+`capabilities()` lists what the engines on this machine can do, without opening a stream: engine, device, codec, direction, whether it is hardware, the pixel formats, and how frames move at best (`Transfer::ZeroCopy`, `GpuCopy` or `CpuCopy`). It fails with `CodecError::AllocationFailed` when a device list cannot be allocated, and with an engine's error when that engine cannot list its devices. An open stream reports what it actually does: `VideoEncoder::info()` returns an `EncoderInfo`, and `StreamInfo` carries the decoder's `engine` and `transfer`.
 
 ```rust,no_run
 use edgefirst_codec::{capabilities, Codec, Direction};
 
-for c in capabilities() {
+let caps = capabilities()?;
+for c in &caps {
     println!("{} {} {} on {} ({}, {:?}, {})", c.engine, c.direction, c.codec, c.device,
              if c.hardware { "hardware" } else { "software" }, c.formats, c.transfer);
 }
-let h264 = capabilities()
-    .into_iter()
+let h264 = caps
+    .iter()
     .any(|c| c.codec == Codec::H264 && c.direction == Direction::Encode);
+# Ok::<(), edgefirst_codec::CodecError>(())
 ```
 
 | Environment variable     | Effect                                     |
@@ -429,6 +431,8 @@ Reusable decoder with internal scratch buffers (and, on Linux, the lazily-probed
 V4L2 backend state). Create once, reuse across frames — scratch buffers and the
 hardware streaming session amortize after the first decode.
 
+`buffer_stats()` lists the buffers it keeps (each a `BufferStats` from `edgefirst_tensor`), and `release_buffers()` frees them. To allocate them up front, decode one JPEG of each chroma subsampling at the largest size, one PNG of each pixel format and bit depth at the largest size, and, for `Read` sources, the largest file; later decodes no larger allocate nothing in them.
+
 ### `ImageLoad` Extension Trait
 
 Implemented for both `Tensor<T>` and `TensorDyn`:
@@ -471,6 +475,7 @@ Every decode entry point returns `Result<ImageInfo, CodecError>`:
 | `CodecError::InvalidData` | Magic bytes match neither JPEG nor PNG, or the bitstream is malformed |
 | `CodecError::Io` | The `load_image_file` / `load_image_read` source failed |
 | `CodecError::Tensor` | The destination tensor rejected the reconfigure or map |
+| `CodecError::AllocationFailed` | An allocation the decode needed failed; `bytes` is its size |
 
 ## Footprint
 

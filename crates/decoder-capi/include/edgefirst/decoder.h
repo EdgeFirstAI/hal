@@ -76,8 +76,11 @@ typedef struct ef_decoder_track_list ef_decoder_track_list;
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+
 
 /**
  * NMS mode, for `ef_decoder_params_set_nms`.
@@ -543,18 +546,23 @@ extern "C" {
 
 /**
  * ABI version of this library's C surface.
+ *
+ * @return the version; this call cannot fail.
  */
 uint32_t ef_decoder_abi_version(void);
 
 /**
- * Create an empty detection list. `NULL` on allocation failure.
+ * Create an empty detection list.
+ *
+ * @return the list, or `NULL` with `errno` set.
  */
 struct ef_detect_box_list *ef_detect_box_list_new(void);
 
 /**
  * Append a detection.
  *
- * @return 0 on success, `EINVAL` for a null list or box.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL` list
+ *         or box; `ENOMEM` when the list cannot grow.
  *
  * # Safety
  * `l` and `b` must be `NULL` or valid.
@@ -563,6 +571,8 @@ int ef_detect_box_list_push(struct ef_detect_box_list *l, const ef_detect_box *b
 
 /**
  * Create decoder parameters with the library's defaults.
+ *
+ * @return the parameters, or `NULL` with `errno` set.
  */
 ef_decoder_params *ef_decoder_params_new(void);
 
@@ -577,6 +587,8 @@ void ef_decoder_params_free(ef_decoder_params *p);
 /**
  * Minimum confidence for a detection to be kept.
  *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
+ *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
  */
@@ -584,6 +596,8 @@ int ef_decoder_params_set_score_threshold(ef_decoder_params *p, float v);
 
 /**
  * IoU above which NMS suppresses the lower-scoring box.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
  *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
@@ -597,31 +611,41 @@ int ef_decoder_params_set_iou_threshold(ef_decoder_params *p, float v);
  * `ef_decoder_params_set_multi_label` or the model config's
  * `nms_multi_label`.
  *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
+ *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
  */
-int ef_decoder_params_set_pre_nms_top_k(ef_decoder_params *p, uintptr_t v);
+int ef_decoder_params_set_pre_nms_top_k(ef_decoder_params *p, size_t v);
 
 /**
  * Maximum detections returned per frame, on every decode path. Default 300.
  *
- * # Safety
- * `p` must be `NULL` or a live parameter set.
- */
-int ef_decoder_params_set_max_det(ef_decoder_params *p, uintptr_t v);
-
-/**
- * Set the model's input dimensions, when the config does not carry them.
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle.
  *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
  */
-int ef_decoder_params_set_input_dims(ef_decoder_params *p, uintptr_t width, uintptr_t height);
+int ef_decoder_params_set_max_det(ef_decoder_params *p, size_t v);
+
+/**
+ * Set the model's input dimensions, when the config does not carry them.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or a
+ *         zero dimension.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live parameter set.
+ */
+int ef_decoder_params_set_input_dims(ef_decoder_params *p, size_t width, size_t height);
 
 /**
  * NMS mode, an `EF_NMS_*` code: `EF_NMS_OFF`, `EF_NMS_AUTO` (the model
  * config's mode, else class-aware), `EF_NMS_CLASS_AWARE` or
- * `EF_NMS_CLASS_AGNOSTIC`. Any other value is `EINVAL`.
+ * `EF_NMS_CLASS_AGNOSTIC`.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+ *         any other value.
  *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
@@ -633,8 +657,10 @@ int ef_decoder_params_set_nms(ef_decoder_params *p, uint32_t nms);
  * 0 one per anchor. Overrides the model config's `nms_multi_label`; unset,
  * the config decides, else off. The candidates go through the NMS mode
  * unchanged: class-aware keeps every class of an anchor, class-agnostic
- * suppresses across them. Tracked decode always uses one label per box. Any
- * other value is `EINVAL`.
+ * suppresses across them. Tracked decode always uses one label per box.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+ *         any other value.
  *
  * # Safety
  * `p` must be `NULL` or a live parameter set.
@@ -644,21 +670,33 @@ int ef_decoder_params_set_multi_label(ef_decoder_params *p, int32_t enabled);
 /**
  * Configure from a JSON string. `len` may be 0 for NUL-terminated.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or string, or a non-UTF-8 string; `ENOMEM` when the string
+ *         cannot be copied.
+ *
  * # Safety
  * `json` must be readable for `len` bytes, or NUL-terminated.
  */
-int ef_decoder_params_set_config_json(ef_decoder_params *p, const char *json, uintptr_t len);
+int ef_decoder_params_set_config_json(ef_decoder_params *p, const char *json, size_t len);
 
 /**
  * Configure from a YAML string. `len` may be 0 for NUL-terminated.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or string, or a non-UTF-8 string; `ENOMEM` when the string
+ *         cannot be copied.
+ *
  * # Safety
  * `yaml` must be readable for `len` bytes, or NUL-terminated.
  */
-int ef_decoder_params_set_config_yaml(ef_decoder_params *p, const char *yaml, uintptr_t len);
+int ef_decoder_params_set_config_yaml(ef_decoder_params *p, const char *yaml, size_t len);
 
 /**
  * Configure from a file, JSON or YAML detected by extension and content.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or path, or a non-UTF-8 path; `ENOMEM` when the path cannot
+ *         be copied. The file is read by `ef_decoder_new`.
  *
  * # Safety
  * `path` must be a NUL-terminated string.
@@ -666,12 +704,18 @@ int ef_decoder_params_set_config_yaml(ef_decoder_params *p, const char *yaml, ui
 int ef_decoder_params_set_config_file(ef_decoder_params *p, const char *path);
 
 /**
- * Build a decoder. `NULL` on failure.
+ * Build a decoder.
  *
- * Exactly one configuration source must be set: JSON, YAML, or a file.
- * Supplying none or more than one is an error.
+ * Exactly one configuration source must be set: JSON, YAML, a file, or
+ * outputs added with `ef_decoder_params_add_output`. Supplying none or more
+ * than one is an error.
  *
  * The parameters are not consumed and may be reused.
+ *
+ * @return the decoder, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle, no configuration source or more than one, or a
+ *         configuration the decoder rejects; the `errno` of a failed read of
+ *         a configuration file; `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `p` must be a live parameter set.
@@ -689,17 +733,20 @@ void ef_decoder_free(ef_decoder *d);
 /**
  * The model's input dimensions, when known.
  *
- * @return 0 on success, `ENODATA` when the configuration did not declare them.
+ * @return 0 on success, or -1 with `errno` set: `ENODATA` when the
+ *         configuration did not declare them; `EINVAL` for a `NULL`
+ *         argument.
  *
  * # Safety
  * `width` and `height` must be writable.
  */
-int ef_decoder_input_dims(const ef_decoder *d, uintptr_t *width, uintptr_t *height);
+int ef_decoder_input_dims(const ef_decoder *d, size_t *width, size_t *height);
 
 /**
  * Whether the model emits normalized box coordinates.
  *
- * @return 1 yes, 0 no, -1 when the configuration does not say.
+ * @return 1 yes, 0 no, or -1 with `errno` set: `ENODATA` when the
+ *         configuration does not say; `EINVAL` for a `NULL` `d`.
  *
  * # Safety
  * `d` must be `NULL` or live.
@@ -711,7 +758,7 @@ int ef_decoder_normalized_boxes(const ef_decoder *d);
  * threshold instead of one per anchor. Tracked decode always uses one label
  * per box.
  *
- * @return 1 yes, 0 no, -1 when `d` is `NULL`.
+ * @return 1 yes, 0 no, or -1 with `errno` `EINVAL` when `d` is `NULL`.
  *
  * # Safety
  * `d` must be `NULL` or live.
@@ -722,6 +769,9 @@ int ef_decoder_multi_label(const ef_decoder *d);
  * The model type as a NUL-terminated string the caller must free with
  * [`ef_decoder_string_free`].
  *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         `d`; `ENOMEM` when it cannot be allocated.
+ *
  * # Safety
  * `d` must be `NULL` or live.
  */
@@ -729,6 +779,9 @@ char *ef_decoder_model_type(const ef_decoder *d);
 
 /**
  * Free a string this library returned. Freeing `NULL` is a no-op.
+ *
+ * Every `char *` this library returns is freed with this function, never
+ * with `free(3)`.
  *
  * # Safety
  * `s` must be `NULL` or have come from this library.
@@ -740,8 +793,9 @@ void ef_decoder_string_free(char *s);
  *
  * `out_masks` may be `NULL` when masks are not wanted.
  *
- * @return 0 on success, `EINVAL` for a `NULL` argument or zero `count`,
- *         `EACCES` when an output is not declared CPU-readable, otherwise
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         argument or zero `count`; `EACCES` when an output is not declared
+ *         CPU-readable; `ENOMEM` when an allocation fails; otherwise
  *         `EBADMSG`. Both out-parameters are written only on success.
  *
  * # Safety
@@ -749,30 +803,39 @@ void ef_decoder_string_free(char *s);
  */
 int ef_decoder_decode(const ef_decoder *d,
                       const ef_tensor *const *outputs,
-                      uintptr_t count,
+                      size_t count,
                       struct ef_detect_box_list **out_boxes,
                       ef_segmentation_list **out_masks);
 
 /**
- * Number of detections. Zero for a `NULL` list.
+ * Number of detections.
+ *
+ * @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+ *         `errno` to 0 before the call to tell an empty list from a failure.
  *
  * # Safety
  * `l` must be `NULL` or valid.
  */
-uintptr_t ef_detect_box_list_len(const struct ef_detect_box_list *l);
+size_t ef_detect_box_list_len(const struct ef_detect_box_list *l);
 
 /**
  * Copy detection `index` into `out`.
  *
- * @return 0 on success, `EINVAL` for a null argument or out-of-range index.
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+ *         out-of-range index.
  *
  * # Safety
  * `out` must be writable.
  */
-int ef_detect_box_list_get(const struct ef_detect_box_list *l, uintptr_t index, ef_detect_box *out);
+int ef_detect_box_list_get(const struct ef_detect_box_list *l, size_t index, ef_detect_box *out);
 
 /**
- * Borrow the detections as a C array, for `ef_bytetrack_update`.
+ * Borrow the detections as a C array, for `ef_bytetrack_update`. An empty
+ * list returns a non-`NULL` pointer that must not be dereferenced.
+ *
+ * @return the first element, or `NULL` with `errno` set: `EINVAL` for a
+ *         `NULL` list, `EIO` on an internal error. Pair with
+ *         [`ef_detect_box_list_len`].
  *
  * # Safety
  * `l` must be `NULL` or valid.
@@ -790,12 +853,15 @@ const ef_detect_box *ef_detect_box_list_data(const struct ef_detect_box_list *l)
 void ef_detect_box_list_free(struct ef_detect_box_list *l);
 
 /**
- * Number of masks. Zero for a `NULL` list.
+ * Number of masks.
+ *
+ * @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+ *         `errno` to 0 before the call to tell an empty list from a failure.
  *
  * # Safety
  * `l` must be `NULL` or valid.
  */
-uintptr_t ef_segmentation_list_len(const ef_segmentation_list *l);
+size_t ef_segmentation_list_len(const ef_segmentation_list *l);
 
 /**
  * The mask region for entry `index`, in normalized coordinates.
@@ -803,13 +869,14 @@ uintptr_t ef_segmentation_list_len(const ef_segmentation_list *l);
  * The region is snapped to the proto grid and encloses the companion
  * detection's box.
  *
- * @return 0 on success, `EINVAL` for a null argument or bad index.
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+ *         bad index.
  *
  * # Safety
  * All out-parameters must be writable.
  */
 int ef_segmentation_list_get_bbox(const ef_segmentation_list *l,
-                                  uintptr_t index,
+                                  size_t index,
                                   float *xmin,
                                   float *ymin,
                                   float *xmax,
@@ -819,10 +886,13 @@ int ef_segmentation_list_get_bbox(const ef_segmentation_list *l,
  * Borrow the masks as a C array.
  *
  * The views are materialised on the first call and cached; every returned
- * pointer stays valid for the list's life.
+ * pointer stays valid for the list's life. An empty list returns a
+ * non-`NULL` pointer that must not be dereferenced.
  *
- * @return the first element, or `NULL` for a null or empty list. Pair with
- *         [`ef_segmentation_list_len`].
+ * @return the first element, or `NULL` with `errno` set: `EINVAL` for a
+ *         `NULL` list; `EACCES` when a mask is not declared CPU-readable;
+ *         `ENOMEM` when the views cannot be allocated; `EIO` on an internal
+ *         error. Pair with [`ef_segmentation_list_len`].
  *
  * # Safety
  * `l` must be `NULL` or valid, and must outlive any use of the result.
@@ -830,12 +900,15 @@ int ef_segmentation_list_get_bbox(const ef_segmentation_list *l,
 const ef_segmentation *ef_segmentation_list_data(ef_segmentation_list *l);
 
 /**
- * Append a programmatic output spec. Returns the new index, or `-1`.
+ * Append a programmatic output spec.
  *
  * `type_`: an `EF_OUTPUT_TYPE_*` code.
  * `decoder`: an `EF_DECODER_TYPE_*` code.
  * `dims`, when not NULL, holds `ndim` `EF_DIM_NAME_*` codes.
- * An unknown `type_`, `decoder` or `dims` code returns `-1`.
+ *
+ * @return the new output's index, or -1 with `errno` set: `EINVAL` for a
+ *         `NULL` handle or `shape`, a zero `ndim`, or an unknown `type_`,
+ *         `decoder` or `dims` code; `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `shape` must point to `ndim` sizes; `dims` may be NULL.
@@ -843,12 +916,15 @@ const ef_segmentation *ef_segmentation_list_data(ef_segmentation_list *l);
 int ef_decoder_params_add_output(ef_decoder_params *p,
                                  uint32_t type,
                                  uint32_t decoder,
-                                 const uintptr_t *shape,
+                                 const size_t *shape,
                                  const uint32_t *dims,
-                                 uintptr_t ndim);
+                                 size_t ndim);
 
 /**
  * Set quantization on output `index`.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+ *         an `index` that names no output.
  *
  * # Safety
  * `p` must be `NULL` or a live handle from this library.
@@ -861,16 +937,25 @@ int ef_decoder_params_output_set_quantization(ef_decoder_params *p,
 /**
  * Set anchors on a detection output. `anchors` is `num_anchors` pairs.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or `anchors`, an `index` that names no output, or an output
+ *         that is not a detection; `ENOMEM` when the anchors cannot be
+ *         copied.
+ *
  * # Safety
  * `p` must be live; `anchors` must point to `num_anchors` pairs.
  */
 int ef_decoder_params_output_set_anchors(ef_decoder_params *p,
                                          int index,
                                          const float (*anchors)[2],
-                                         uintptr_t num_anchors);
+                                         size_t num_anchors);
 
 /**
  * Mark a detection/boxes output as normalized (`1`) or pixel (`0`).
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle, an
+ *         `index` that names no output, or an output that is neither a
+ *         detection nor boxes.
  *
  * # Safety
  * `p` must be `NULL` or a live handle from this library.
@@ -878,8 +963,10 @@ int ef_decoder_params_output_set_anchors(ef_decoder_params *p,
 int ef_decoder_params_output_set_normalized(ef_decoder_params *p, int index, int normalized);
 
 /**
- * Decoder version, an `EF_DECODER_VERSION_*` code. Any other value is
- * `EINVAL`.
+ * Decoder version, an `EF_DECODER_VERSION_*` code.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a `NULL` handle or
+ *         any other value.
  *
  * # Safety
  * `p` must be `NULL` or a live handle from this library.
@@ -889,12 +976,20 @@ int ef_decoder_params_set_decoder_version(ef_decoder_params *p, uint32_t version
 /**
  * Decode detections and, for segmentation models, proto tensors.
  *
+ * @return the proto data, or `NULL`. `NULL` with `errno` set on failure:
+ *         `EINVAL` for a `NULL` argument or zero `count`; `EACCES` when an
+ *         output is not declared CPU-readable; `ENOMEM` when an allocation
+ *         fails; otherwise `EBADMSG`. `NULL` without an error when the
+ *         model has no prototypes, in which case `*out_boxes` is still
+ *         written: set `errno` to 0 before the call to tell the two apart.
+ *         `*out_boxes` is written only on success.
+ *
  * # Safety
  * `outputs` must point to `count` live handles.
  */
 ef_proto_data *ef_decoder_decode_proto(const ef_decoder *d,
                                        const ef_tensor *const *outputs,
-                                       uintptr_t count,
+                                       size_t count,
                                        struct ef_detect_box_list **out_boxes);
 
 /**
@@ -906,7 +1001,9 @@ ef_proto_data *ef_decoder_decode_proto(const ef_decoder *d,
 void ef_proto_data_free(ef_proto_data *proto);
 
 /**
- * Proto layout: 0 NHWC, 1 NCHW. `-1` for NULL.
+ * Proto layout: 0 NHWC, 1 NCHW.
+ *
+ * @return the layout, or -1 with `errno` `EINVAL` for a `NULL` handle.
  *
  * # Safety
  * `proto` must be `NULL` or a live handle from this library.
@@ -914,7 +1011,10 @@ void ef_proto_data_free(ef_proto_data *proto);
 int32_t ef_proto_data_layout(const ef_proto_data *proto);
 
 /**
- * Take ownership of the proto tensor. NULL if already taken.
+ * Take ownership of the proto tensor.
+ *
+ * @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle; `ENOENT` when it was already taken.
  *
  * # Safety
  * `proto` must be `NULL` or a live handle from this library.
@@ -922,7 +1022,10 @@ int32_t ef_proto_data_layout(const ef_proto_data *proto);
 ef_tensor *ef_proto_data_take_protos(ef_proto_data *proto);
 
 /**
- * Take ownership of the mask-coefficient tensor. NULL if already taken.
+ * Take ownership of the mask-coefficient tensor.
+ *
+ * @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle; `ENOENT` when it was already taken.
  *
  * # Safety
  * `proto` must be `NULL` or a live handle from this library.
@@ -932,10 +1035,11 @@ ef_tensor *ef_proto_data_take_mask_coefficients(ef_proto_data *proto);
 /**
  * Dequantize an integer tensor into a pre-allocated f32 tensor.
  *
- * @return 0 on success, `EINVAL` for a `NULL` argument, a non-f32 `output`,
- *         an unsupported `input` dtype or mismatched element counts,
- *         `EACCES` when `input` is not declared CPU-readable or `output`
- *         not CPU-writable, otherwise `EIO`.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         argument, a non-f32 `output`, an unsupported `input` dtype or
+ *         mismatched element counts; `EACCES` when `input` is not declared
+ *         CPU-readable or `output` not CPU-writable; `ENOMEM` when an
+ *         allocation fails; otherwise `EIO`.
  *
  * # Safety
  * `input` and `output` must be live handles.
@@ -945,11 +1049,21 @@ int ef_dequantize(const ef_tensor *input, float scale, int zero_point, ef_tensor
 /**
  * Convert segmentation `index` to a new `[H, W]` u8 tensor.
  *
+ * @return the tensor, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         list or an out-of-range `index`; `EBADMSG` for a malformed mask;
+ *         `EACCES` when the mask is not declared CPU-readable; `ENOMEM` when
+ *         an allocation fails; otherwise `EIO`.
+ *
  * # Safety
  * `list` must be a live handle from this library.
  */
-ef_tensor *ef_segmentation_to_mask(const ef_segmentation_list *list, uintptr_t index);
+ef_tensor *ef_segmentation_to_mask(const ef_segmentation_list *list, size_t index);
 
+/**
+ * Create a decoder-local tracker.
+ *
+ * @return the tracker, or `NULL` with `errno` set.
+ */
 ef_decoder_tracker *ef_decoder_tracker_new(void);
 
 /**
@@ -961,21 +1075,27 @@ ef_decoder_tracker *ef_decoder_tracker_new(void);
 void ef_decoder_tracker_free(ef_decoder_tracker *t);
 
 /**
- * Number of tracks. Zero for NULL.
+ * Number of tracks.
+ *
+ * @return the count, or 0 with `errno` `EINVAL` for a `NULL` list. Set
+ *         `errno` to 0 before the call to tell an empty list from a failure.
  *
  * # Safety
  * `l` must be `NULL` or a live handle from this library.
  */
-uintptr_t ef_decoder_track_list_len(const ef_decoder_track_list *l);
+size_t ef_decoder_track_list_len(const ef_decoder_track_list *l);
 
 /**
- * Copy track `index` into `out`. Returns 0 on success.
+ * Copy track `index` into `out`.
+ *
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or
+ *         out-of-range index.
  *
  * # Safety
  * `l` and `out` must be live or NULL as documented.
  */
 int ef_decoder_track_list_get(const ef_decoder_track_list *l,
-                              uintptr_t index,
+                              size_t index,
                               struct ef_decoder_track *out);
 
 /**
@@ -989,7 +1109,18 @@ void ef_decoder_track_list_free(ef_decoder_track_list *l);
 /**
  * Decode and update a decoder-owned tracker.
  *
- * @return the codes [`ef_decoder_decode`] returns.
+ * `out_masks` and `out_tracks` may be `NULL` when not wanted.
+ *
+ * @return 0 on success, or -1 with `errno` set, as [`ef_decoder_decode`]
+ *         does: `EINVAL` for a `NULL` argument or zero `count`; `EACCES`
+ *         when an output is not declared CPU-readable; `ENOMEM` when an
+ *         allocation fails; otherwise `EBADMSG`. The out-parameters are
+ *         written only on success.
+ *
+ * The tracker may have consumed the frame when the call fails: an error
+ * raised after the tracker update, including `ENOMEM` while the results are
+ * copied out, leaves the tracker advanced by this frame. Resubmitting that
+ * frame to the same tracker advances it a second time.
  *
  * # Safety
  * `outputs` must point to `count` live handles.
@@ -998,7 +1129,7 @@ int ef_decoder_decode_tracked(const ef_decoder *d,
                               ef_decoder_tracker *tracker,
                               uint64_t timestamp,
                               const ef_tensor *const *outputs,
-                              uintptr_t count,
+                              size_t count,
                               struct ef_detect_box_list **out_boxes,
                               ef_segmentation_list **out_masks,
                               ef_decoder_track_list **out_tracks);
@@ -1013,8 +1144,10 @@ void ef_segmentation_list_free(ef_segmentation_list *l);
 
 /**
  * Create empty signals for a model read from `source`, an
- * `EF_MODEL_SOURCE_*` code. `NULL` for an unrecognized source or
- * allocation failure.
+ * `EF_MODEL_SOURCE_*` code.
+ *
+ * @return the signals, or `NULL` with `errno` set: `EINVAL` for an
+ *         unrecognized source; `ENOMEM` when an allocation fails.
  */
 struct ef_infer_signals *ef_infer_signals_new(uint32_t source);
 
@@ -1031,15 +1164,16 @@ void ef_infer_signals_free(struct ef_infer_signals *s);
  * `edgefirst/tensor.h` (`EF_INFER_DTYPE_*` are aliases of them); `u64`,
  * `f64` and unknown codes are `EINVAL`.
  *
- * @return 0 on success, `EINVAL` for a null/invalid argument.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a null or
+ *         invalid argument; `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `name` must be NUL-terminated; `shape` must point to `rank` sizes.
  */
 int ef_infer_signals_add_input(struct ef_infer_signals *s,
                                const char *name,
-                               const uintptr_t *shape,
-                               uintptr_t rank,
+                               const size_t *shape,
+                               size_t rank,
                                uint32_t dtype);
 
 /**
@@ -1054,8 +1188,9 @@ int ef_infer_signals_add_input(struct ef_infer_signals *s,
  * setter accepts and [`ef_infer_ultralytics_schema`] then refuses with a
  * message naming the tensor.
  *
- * @return 0 on success, `EINVAL` for a null/invalid argument (including a
- *         nonzero `quant_len` with a `NULL` `scale`).
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a null or
+ *         invalid argument (including a nonzero `quant_len` with a `NULL`
+ *         `scale`); `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `name` must be NUL-terminated; `shape` must point to `rank` sizes;
@@ -1063,19 +1198,20 @@ int ef_infer_signals_add_input(struct ef_infer_signals *s,
  */
 int ef_infer_signals_add_output(struct ef_infer_signals *s,
                                 const char *name,
-                                const uintptr_t *shape,
-                                uintptr_t rank,
+                                const size_t *shape,
+                                size_t rank,
                                 uint32_t dtype,
                                 const float *scale,
                                 const int32_t *zero_point,
-                                uintptr_t quant_len);
+                                size_t quant_len);
 
 /**
  * Insert a metadata key/value pair, as captured verbatim from the model's
  * container format (ONNX `metadata_props`, TFLite `metadata.json`,
  * CoreML's own metadata alongside Ultralytics' props).
  *
- * @return 0 on success, `EINVAL` for a null handle or unreadable string.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a null handle
+ *         or unreadable string; `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `key` and `value` must be NUL-terminated.
@@ -1085,8 +1221,12 @@ int ef_infer_signals_add_metadata(struct ef_infer_signals *s, const char *key, c
 /**
  * Infer an Ultralytics schema from accumulated signals.
  *
- * `NULL` on failure. When `err_out` is non-NULL, `*err_out` is set to a
- * message the caller frees with `ef_decoder_string_free`.
+ * @return the schema, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle; `EBADMSG` for metadata that cannot be interpreted. When
+ *         `err_out` is non-NULL, `*err_out` is set to a message the caller
+ *         frees with `ef_decoder_string_free`. A caught internal error
+ *         leaves `*err_out` untouched and `ef_decoder_last_error_message()`
+ *         reads `internal error`.
  *
  * Initialize the `char *` to `NULL` before calling: `*err_out` is left
  * untouched on success and when the message cannot be written. Detect
@@ -1110,9 +1250,11 @@ struct ef_inferred_schema *ef_infer_ultralytics_schema(const struct ef_infer_sig
                                                        char **err_out);
 
 /**
- * The inferred schema as `edgefirst.json` schema v2 JSON. The caller frees
- * the result with `ef_decoder_string_free`. `NULL` for a `NULL` handle or
- * on serialization failure.
+ * The inferred schema as `edgefirst.json` schema v2 JSON.
+ *
+ * @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+ *         `errno` set: `EINVAL` for a `NULL` handle; `EIO` when it cannot
+ *         be serialized; `ENOMEM` when it cannot be allocated.
  *
  * # Safety
  * `r` must be `NULL` or a live handle from this library.
@@ -1121,8 +1263,10 @@ char *ef_inferred_schema_json(const struct ef_inferred_schema *r);
 
 /**
  * The inferred class labels as a JSON array of strings, in index order.
- * The caller frees the result with `ef_decoder_string_free`. `NULL` for a
- * `NULL` handle or on serialization failure.
+ *
+ * @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+ *         `errno` set: `EINVAL` for a `NULL` handle; `EIO` when it cannot
+ *         be serialized; `ENOMEM` when it cannot be allocated.
  *
  * # Safety
  * `r` must be `NULL` or a live handle from this library.
@@ -1131,8 +1275,10 @@ char *ef_inferred_schema_labels_json(const struct ef_inferred_schema *r);
 
 /**
  * A human-readable summary, e.g. "Ultralytics YOLO26 segment, 80 classes".
- * The caller frees the result with `ef_decoder_string_free`. `NULL` for a
- * `NULL` handle.
+ *
+ * @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+ *         `errno` set: `EINVAL` for a `NULL` handle; `ENOMEM` when it
+ *         cannot be allocated.
  *
  * # Safety
  * `r` must be `NULL` or a live handle from this library.
@@ -1148,7 +1294,48 @@ char *ef_inferred_schema_description(const struct ef_inferred_schema *r);
 void ef_inferred_schema_free(struct ef_inferred_schema *r);
 
 /**
+ * Advisory detail for the calling thread's last failing `decoder-capi` call,
+ * `""` if none has failed yet.
+ *
+ * The returned pointer is valid only until this thread's next failing
+ * `decoder-capi` call (or the thread's exit); a caller that wants to keep
+ * the text must copy it out before calling in again. The string is a log
+ * line and is not meant to be parsed. A call that caught an internal panic
+ * records `"internal error"`.
+ *
+ * Every failing call sets `errno`. On Windows it also sets
+ * `GetLastError()` to the same value, after `errno`: read
+ * `GetLastError()` when the caller's C runtime is not this library's.
+ *
+ * @return the message; never `NULL`. Sets no `errno`.
+ *
+ * # Safety
+ * The returned pointer must not be read after this thread makes another
+ * `decoder-capi` call, or after this thread exits.
+ */
+const char *ef_decoder_last_error_message(void);
+
+/**
+ * The size in bytes of the allocation the calling thread's last failing
+ * `decoder-capi` call could not make.
+ *
+ * Thread-local, set by every failing call, unchanged by a successful one.
+ * Read it immediately after the call that failed with `errno` `ENOMEM`,
+ * before making another.
+ *
+ * @return the byte count; `SIZE_MAX` when the size overflowed. 0 when
+ *         nothing has failed yet, when the last failure was not an
+ *         allocation failure, or when it reported no size. Sets no `errno`.
+ *
+ * # Safety
+ * Safe to call at any time.
+ */
+size_t ef_decoder_last_error_bytes(void);
+
+/**
  * New empty overrides.
+ *
+ * @return the overrides, or `NULL` with `errno` set.
  */
 struct ef_model_overrides *ef_model_overrides_new(void);
 
@@ -1178,10 +1365,13 @@ void ef_model_overrides_free(struct ef_model_overrides *o);
  * end-to-end detections and class maps state none, so any number is
  * accepted there and the caller checks it.
  *
- * @return 0, or `EINVAL` for a `NULL` argument, an unknown key or a value
- * outside the key's grammar; `*err_out` (when `err_out` is not `NULL`)
- * then receives a message listing the accepted forms, freed with
- * `ef_decoder_string_free`. The overrides are unchanged on failure.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, an
+ * unknown key or a value outside the key's grammar, `*err_out` (when
+ * `err_out` is not `NULL`) then receiving a message listing the accepted
+ * forms, freed with `ef_decoder_string_free`; `ENOMEM` when an allocation
+ * fails. The overrides are unchanged on failure. A caught internal error
+ * leaves `*err_out` untouched and `ef_decoder_last_error_message()` reads
+ * `internal error`.
  *
  * # Safety
  * `o` must be `NULL` or live; `key` and `value` `NULL` or NUL-terminated;
@@ -1206,14 +1396,16 @@ int ef_model_overrides_set(struct ef_model_overrides *o,
  *
  * @return the configuration, or `NULL` with `errno` set and, when `err_out`
  * is not `NULL`, a message in `*err_out` freed with `ef_decoder_string_free`
- * (initialise it to `NULL`; it is untouched on success): `ENOENT` when the
+ * (initialise it to `NULL`; it is untouched on success): `ENOMEM` when an
+ * allocation fails, `ENOENT` when the
  * file does not exist, `ENODATA` when nothing configures a required piece
  * (the message names it and the override that supplies it), `EBADMSG` for a malformed
  * container or configuration file, `ENOTSUP` for a configuration the
  * library cannot run, `ERANGE` for a `labels` override that names a
  * different number of classes than the model has, `EINVAL` for a `NULL`
  * path or another override that does not apply, otherwise the errno of the
- * failed read.
+ * failed read. A caught internal error leaves `*err_out` untouched and
+ * `ef_decoder_last_error_message()` reads `internal error`.
  *
  * # Safety
  * `path` must be `NULL` or NUL-terminated; `signals` and `overrides` `NULL`
@@ -1238,6 +1430,10 @@ void ef_model_config_free(struct ef_model_config *c);
  * the resolved values when the schema has an input. Freed with
  * `ef_decoder_string_free`; `NULL` for a `NULL` handle.
  *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * handle; `EIO` when it cannot be serialized; `ENOMEM` when it cannot be
+ * allocated.
+ *
  * # Safety
  * `c` must be `NULL` or live.
  */
@@ -1249,6 +1445,10 @@ char *ef_model_config_schema_json(const struct ef_model_config *c);
  * every source, and a source with unusable names is ignored with a note.
  * Freed with `ef_decoder_string_free`; `NULL` for a `NULL` handle.
  *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * handle; `EIO` when it cannot be serialized; `ENOMEM` when it cannot be
+ * allocated.
+ *
  * # Safety
  * `c` must be `NULL` or live.
  */
@@ -1257,6 +1457,9 @@ char *ef_model_config_labels_json(const struct ef_model_config *c);
 /**
  * A one-line summary of the model. Freed with `ef_decoder_string_free`;
  * `NULL` for a `NULL` handle.
+ *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * handle; `ENOMEM` when it cannot be allocated.
  *
  * # Safety
  * `c` must be `NULL` or live.
@@ -1268,6 +1471,9 @@ char *ef_model_config_description(const struct ef_model_config *c);
  * logging, e.g. `resize=stretch [preprocessor_config.json]`. Freed
  * with `ef_decoder_string_free`; `NULL` for a `NULL` handle.
  *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * handle; `ENOMEM` when it cannot be allocated.
+ *
  * # Safety
  * `c` must be `NULL` or live.
  */
@@ -1278,6 +1484,9 @@ char *ef_model_config_describe(const struct ef_model_config *c);
  * there are none. Freed with `ef_decoder_string_free`; `NULL` for a `NULL`
  * handle.
  *
+ * @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * handle; `ENOMEM` when it cannot be allocated.
+ *
  * # Safety
  * `c` must be `NULL` or live.
  */
@@ -1286,7 +1495,7 @@ char *ef_model_config_notes(const struct ef_model_config *c);
 /**
  * The model family: an `EF_MODEL_FAMILY_*` code.
  *
- * @return 0, or `EINVAL` for a `NULL` argument.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -1296,7 +1505,7 @@ int ef_model_config_family(const struct ef_model_config *c, uint32_t *out);
 /**
  * What the outputs decode to: an `EF_MODEL_TASK_*` code.
  *
- * @return 0, or `EINVAL` for a `NULL` argument.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -1306,8 +1515,8 @@ int ef_model_config_task(const struct ef_model_config *c, uint32_t *out);
 /**
  * The semantic decode mode: an `EF_DECODE_MODE_*` code.
  *
- * @return 0, `ENOENT` for a model with no semantic output, or `EINVAL` for
- * a `NULL` argument.
+ * @return 0, or -1 with `errno` set: `ENOENT` for a model with no semantic
+ * output; `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -1321,8 +1530,10 @@ int ef_model_config_decode_mode(const struct ef_model_config *c, uint32_t *out);
  * from or the reason for a guess (freed with `ef_decoder_string_free`), or
  * `NULL` when there is none. Neither is written on failure.
  *
- * @return 0, `ENOENT` for a field with no value (such as the decode mode of
- * a detection model), or `EINVAL` for a `NULL` argument or unknown field.
+ * @return 0, or -1 with `errno` set: `ENOENT` for a field with no value
+ * (such as the decode mode of a detection model); `EINVAL` for a `NULL`
+ * argument or unknown field; `ENOMEM` when `*detail_out` cannot be
+ * allocated.
  *
  * # Safety
  * `c` must be `NULL` or live; `source_out` `NULL` or writable; `detail_out`
@@ -1338,8 +1549,8 @@ int ef_model_config_source(const struct ef_model_config *c,
  * drops its background class and shifts the rest down, else 0. Reported,
  * not applied.
  *
- * @return 0, `ENOENT` when no source says, or `EINVAL` for a `NULL`
- * argument.
+ * @return 0, or -1 with `errno` set: `ENOENT` when no source says; `EINVAL`
+ * for a `NULL` argument.
  *
  * # Safety
  * `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -1352,7 +1563,7 @@ int ef_model_config_reduce_labels(const struct ef_model_config *c, int *out);
  * image library runs bicubic and area as bilinear, and
  * `ef_model_config_notes` says so.
  *
- * @return 0, or `EINVAL` for a `NULL` argument.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `c` must be `NULL` or live; `out` `NULL` or valid for writes.
@@ -1361,7 +1572,9 @@ int ef_model_config_preprocessing(const struct ef_model_config *c, ef_preprocess
 
 /**
  * New default options: the model's decode mode, content filling the model
- * input. `NULL` on allocation failure.
+ * input.
+ *
+ * @return the options, or `NULL` with `errno` set.
  */
 struct ef_semantic_options *ef_semantic_options_new(void);
 
@@ -1376,7 +1589,7 @@ void ef_semantic_options_free(struct ef_semantic_options *o);
 /**
  * Override the model's decode mode: an `EF_DECODE_MODE_*` code.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -1389,7 +1602,7 @@ int ef_semantic_options_set_mode(struct ef_semantic_options *o, uint32_t mode);
  * the input (`ef_convert_options_content_region` in libedgefirst_image).
  * `NULL` clears it: the image fills the input.
  *
- * @return 0, or `EINVAL` for a `NULL` handle.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle.
  *
  * # Safety
  * `o` must be `NULL` or a live handle; `content_region` `NULL` or four
@@ -1402,13 +1615,13 @@ int ef_semantic_options_set_content_region(struct ef_semantic_options *o,
  * Number of classes of the model's semantic output: the channel count, 2
  * for a single thresholded channel, 0 for a class map.
  *
- * @return 0, `ENOENT` when the model has no semantic output, or `EINVAL`
- *         for a `NULL` argument.
+ * @return 0, or -1 with `errno` set: `ENOENT` when the model has no
+ *         semantic output; `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `d` must be `NULL` or live; `out` `NULL` or writable.
  */
-int ef_decoder_semantic_classes(const ef_decoder *d, uintptr_t *out);
+int ef_decoder_semantic_classes(const ef_decoder *d, size_t *out);
 
 /**
  * Decode the model's semantic segmentation output into `dst`, an `[H, W]`
@@ -1421,10 +1634,11 @@ int ef_decoder_semantic_classes(const ef_decoder *d, uintptr_t *out);
  * computed at the model's resolution and upsampled: approximate, for
  * overlays. `options` may be `NULL` for the defaults.
  *
- * @return 0, `ENOENT` when the model has no semantic output, `EBADMSG` when
- *         the tensors do not match it or cannot hold the result, `EACCES`
- *         when an output is not declared CPU-readable or `dst`/`confidence`
- *         not CPU-writable, or `EINVAL` for a `NULL` argument.
+ * @return 0, or -1 with `errno` set: `ENOENT` when the model has no
+ *         semantic output; `EBADMSG` when the tensors do not match it or
+ *         cannot hold the result; `EACCES` when an output is not declared
+ *         CPU-readable or `dst`/`confidence` not CPU-writable; `ENOMEM`
+ *         when an allocation fails; `EINVAL` for a `NULL` argument.
  *
  * # Safety
  * `outputs` must point to `count` live tensor handles; `dst` and
@@ -1433,7 +1647,7 @@ int ef_decoder_semantic_classes(const ef_decoder *d, uintptr_t *out);
  */
 int ef_decoder_decode_semantic(const ef_decoder *d,
                                const ef_tensor *const *outputs,
-                               uintptr_t count,
+                               size_t count,
                                ef_tensor *dst,
                                ef_tensor *confidence,
                                const struct ef_semantic_options *options);
@@ -1445,6 +1659,8 @@ int ef_decoder_decode_semantic(const ef_decoder *d,
  * matched group is kept and the boxes it matched are dropped. Set `mode = 1`
  * for the enclosing-union merge.
  *
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` `out`.
+ *
  * # Safety
  * `out` must be writable.
  */
@@ -1454,17 +1670,19 @@ int ef_merge_config_default(ef_merge_config *out);
  * Create an accumulator for a frame of `tiles_total` tiles, merging as
  * `cfg` says, including its `mode`.
  *
- * @return the accumulator, or `NULL` for a null `cfg`, zero tiles, or a
- *         `metric`/`mode` value this library does not know.
+ * @return the accumulator, or `NULL` with `errno` set: `EINVAL` for a null
+ *         `cfg`, zero tiles, or a `metric` or `mode` value this library does
+ *         not know; `ENOMEM` when the accumulator's buffers cannot be
+ *         allocated, `ef_decoder_last_error_bytes` then holding the size.
  *
  * # Safety
  * `cfg` must be valid.
  */
 struct ef_tiled_frame_accumulator *ef_tiled_frame_accumulator_new(float frame_width,
                                                                   float frame_height,
-                                                                  uintptr_t tiles_total,
+                                                                  size_t tiles_total,
                                                                   const ef_merge_config *cfg,
-                                                                  uintptr_t est_per_tile);
+                                                                  size_t est_per_tile);
 
 /**
  * Free an accumulator. Freeing `NULL` is a no-op.
@@ -1484,19 +1702,23 @@ void ef_tiled_frame_accumulator_free(struct ef_tiled_frame_accumulator *a);
  * Use [`ef_tiled_frame_accumulator_is_complete`] to test for completion.
  *
  * @return 1 when the tile was newly accepted, 0 when it was ignored as a
- *         duplicate or foreign placement, `-1` on a bad argument or after
- *         finalize.
+ *         duplicate or foreign placement, or -1 with `errno` set: `EINVAL`
+ *         for a bad argument or after finalize; `ENOMEM` when the
+ *         detections cannot be stored.
  *
  * # Safety
  * `boxes` must point to `count` elements; `placement` must be valid.
  */
 int ef_tiled_frame_accumulator_push_tile(struct ef_tiled_frame_accumulator *a,
                                          const ef_detect_box *boxes,
-                                         uintptr_t count,
+                                         size_t count,
                                          const ef_tile_placement *placement);
 
 /**
  * Whether every tile has been seen.
+ *
+ * @return 1 when complete, 0 when not, or -1 with `errno` `EINVAL` for a
+ *         `NULL` accumulator or one already finalized.
  *
  * # Safety
  * `a` must be `NULL` or valid.
@@ -1506,19 +1728,27 @@ int ef_tiled_frame_accumulator_is_complete(const struct ef_tiled_frame_accumulat
 /**
  * How many tiles are still outstanding.
  *
+ * @return the count, or 0 with `errno` `EINVAL` for a `NULL` accumulator or
+ *         one already finalized. Set `errno` to 0 before the call to tell
+ *         zero outstanding from a failure.
+ *
  * # Safety
  * `a` must be `NULL` or valid.
  */
-uintptr_t ef_tiled_frame_accumulator_remaining(const struct ef_tiled_frame_accumulator *a);
+size_t ef_tiled_frame_accumulator_remaining(const struct ef_tiled_frame_accumulator *a);
 
 /**
  * Merge every pushed tile into one detection list.
  *
- * Consumes the accumulator's contents: a second call returns `NULL`.
+ * A successful call consumes the accumulator's contents: a second call
+ * fails. A failed call keeps them, so the call may be made again.
  *
  * `normalized` non-zero returns frame-normalized coordinates.
  *
- * @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`.
+ * @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
+ *         with `errno` set: `EINVAL` for a `NULL` accumulator or one already
+ *         finalized; `ENOMEM` when the merge cannot allocate; `EIO` on an
+ *         internal error.
  *
  * # Safety
  * `a` must be valid.
@@ -1529,13 +1759,16 @@ struct ef_detect_box_list *ef_tiled_frame_accumulator_finalize(struct ef_tiled_f
 /**
  * Lift a tile's detections into frame coordinates.
  *
- * @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`.
+ * @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
+ *         with `errno` set: `EINVAL` for a `NULL` `placement`, or `NULL`
+ *         `boxes` with a non-zero `count`; `ENOMEM` when an allocation
+ *         fails.
  *
  * # Safety
  * `boxes` must point to `count` elements; `placement` must be valid.
  */
 struct ef_detect_box_list *ef_lift_tile_boxes(const ef_detect_box *boxes,
-                                              uintptr_t count,
+                                              size_t count,
                                               const ef_tile_placement *placement);
 
 /**
@@ -1543,14 +1776,15 @@ struct ef_detect_box_list *ef_lift_tile_boxes(const ef_detect_box *boxes,
  * merging as `cfg` says, including its `mode`.
  *
  * @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
- *         for a null `cfg`, a null `boxes` with a non-zero `count`, or a
- *         `metric`/`mode` value this library does not know.
+ *         with `errno` set: `EINVAL` for a null `cfg`, a null `boxes` with a
+ *         non-zero `count`, or a `metric` or `mode` value this library does
+ *         not know; `ENOMEM` when an allocation fails.
  *
  * # Safety
  * `boxes` must point to `count` elements; `cfg` must be valid.
  */
 struct ef_detect_box_list *ef_merge_tiled_detections(const ef_detect_box *boxes,
-                                                     uintptr_t count,
+                                                     size_t count,
                                                      const ef_merge_config *cfg);
 
 #ifdef __cplusplus

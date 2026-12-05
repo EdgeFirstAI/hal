@@ -7,8 +7,7 @@
 //! The preprocessing is exported as an `ef_preprocess_spec` (declared in
 //! `edgefirst/detect.h`).
 
-use std::ffi::{c_char, c_int, CStr, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{c_char, c_int, CStr};
 use std::path::PathBuf;
 
 use edgefirst_decoder::model_config::{
@@ -17,7 +16,11 @@ use edgefirst_decoder::model_config::{
 use edgefirst_decoder_abi::EfPreprocessSpec;
 use edgefirst_tensor::PreprocessSpec;
 
+use crate::decode::{alloc_c_string, io_errno};
 use crate::infer::{set_err, to_json_c_string, EfInferSignals};
+use crate::last_error::{
+    echo, fail_alloc, fail_sized, fail_with, invalid, shield_ptr, shield_status, shield_void,
+};
 
 /// Overrides applied after every discovered source. Build with
 /// [`ef_model_overrides_new`], free with [`ef_model_overrides_free`].
@@ -34,13 +37,11 @@ pub struct EfModelConfig {
 fn config_errno(e: &ModelConfigError) -> c_int {
     use ModelConfigError as E;
     match e {
-        E::Io { source, .. } => source.raw_os_error().unwrap_or(match source.kind() {
-            std::io::ErrorKind::NotFound => libc::ENOENT,
-            std::io::ErrorKind::IsADirectory => libc::EISDIR,
-            std::io::ErrorKind::FileTooLarge => libc::EFBIG,
-            std::io::ErrorKind::InvalidData => libc::EILSEQ,
-            _ => libc::EIO,
-        }),
+        E::Io { source, .. } => io_errno(source),
+        E::Schema(edgefirst_decoder::DecoderError::AllocationFailed { .. })
+        | E::Schema(edgefirst_decoder::DecoderError::Tensor(
+            edgefirst_tensor::Error::AllocationFailed { .. },
+        )) => libc::ENOMEM,
         E::Container(_) | E::InvalidField { .. } | E::Infer(_) | E::Schema(_) => libc::EBADMSG,
         E::NotSupported { .. } | E::UnsupportedArchitecture(_) => libc::ENOTSUP,
         E::Unresolved { .. } => libc::ENODATA,
@@ -49,11 +50,71 @@ fn config_errno(e: &ModelConfigError) -> c_int {
     }
 }
 
-/// `s` as a string the caller frees with `ef_decoder_string_free`; a NUL in
-/// it (from a model's own metadata) becomes U+FFFD.
-fn c_string(s: &str) -> *mut c_char {
-    let s = s.replace('\0', "\u{FFFD}");
-    CString::new(s).map_or(std::ptr::null_mut(), CString::into_raw)
+/// The byte count a failed resolution could not allocate, 0 when it was not
+/// an allocation failure.
+fn config_bytes(e: &ModelConfigError) -> usize {
+    use edgefirst_decoder::DecoderError as D;
+    match e {
+        ModelConfigError::Io { path, source }
+            if source.kind() == std::io::ErrorKind::OutOfMemory =>
+        {
+            crate::decode::file_len(path)
+        }
+        ModelConfigError::Schema(
+            D::AllocationFailed { bytes }
+            | D::Tensor(edgefirst_tensor::Error::AllocationFailed { bytes }),
+        ) => *bytes,
+        _ => 0,
+    }
+}
+
+/// Record a failed resolution, write its message to `err_out` and return its
+/// `errno`.
+///
+/// # Safety
+/// `err_out` must be `NULL` or writable.
+unsafe fn config_fail(e: &ModelConfigError, err_out: *mut *mut c_char) -> c_int {
+    let msg = match e {
+        ModelConfigError::Io { path, source } => {
+            format!("cannot read {}: {source}", echo(&path.to_string_lossy()))
+        }
+        _ => e.to_string(),
+    };
+    // SAFETY: the caller's contract.
+    unsafe { set_err(err_out, &msg) };
+    fail_sized(config_errno(e), &msg, config_bytes(e))
+}
+
+/// `lines` joined by newlines, as a string the caller frees with
+/// `ef_decoder_string_free`.
+fn join_lines(lines: &[String], what: &str) -> Result<*mut c_char, c_int> {
+    let need = lines
+        .iter()
+        .try_fold(lines.len().saturating_sub(1), |n, l| n.checked_add(l.len()))
+        .ok_or_else(|| fail_alloc(what, usize::MAX))?;
+    let mut joined = String::new();
+    if joined.try_reserve_exact(need).is_err() {
+        return Err(fail_alloc(what, need));
+    }
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(l);
+    }
+    alloc_c_string(&joined, what)
+}
+
+/// `msg` with each caller string in `echoes` cut to its [`echo`].
+fn bound_echoes<'a>(msg: &'a str, echoes: &[&str]) -> std::borrow::Cow<'a, str> {
+    let mut out = std::borrow::Cow::Borrowed(msg);
+    for s in echoes {
+        let cut = echo(s);
+        if cut.len() < s.len() && out.contains(s) {
+            out = std::borrow::Cow::Owned(out.replace(s, cut));
+        }
+    }
+    out
 }
 
 /// Read a NUL-terminated path; bytes as-is on Unix, UTF-8 elsewhere.
@@ -78,14 +139,15 @@ unsafe fn read_path(p: *const c_char) -> Option<PathBuf> {
 }
 
 /// New empty overrides.
+///
+/// @return the overrides, or `NULL` with `errno` set.
 #[no_mangle]
 pub extern "C" fn ef_model_overrides_new() -> *mut EfModelOverrides {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfModelOverrides {
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfModelOverrides {
             inner: ModelOverrides::new(),
-        }))
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free overrides. `NULL` is a no-op.
@@ -94,10 +156,12 @@ pub extern "C" fn ef_model_overrides_new() -> *mut EfModelOverrides {
 /// `o` must be `NULL` or have come from [`ef_model_overrides_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_overrides_free(o: *mut EfModelOverrides) {
-    if !o.is_null() {
-        // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(o) })));
-    }
+    shield_void(|| {
+        if !o.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(o) });
+        }
+    })
 }
 
 /// Set the override named `key` from its string form:
@@ -117,10 +181,13 @@ pub unsafe extern "C" fn ef_model_overrides_free(o: *mut EfModelOverrides) {
 /// end-to-end detections and class maps state none, so any number is
 /// accepted there and the caller checks it.
 ///
-/// @return 0, or `EINVAL` for a `NULL` argument, an unknown key or a value
-/// outside the key's grammar; `*err_out` (when `err_out` is not `NULL`)
-/// then receives a message listing the accepted forms, freed with
-/// `ef_decoder_string_free`. The overrides are unchanged on failure.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, an
+/// unknown key or a value outside the key's grammar, `*err_out` (when
+/// `err_out` is not `NULL`) then receiving a message listing the accepted
+/// forms, freed with `ef_decoder_string_free`; `ENOMEM` when an allocation
+/// fails. The overrides are unchanged on failure. A caught internal error
+/// leaves `*err_out` untouched and `ef_decoder_last_error_message()` reads
+/// `internal error`.
 ///
 /// # Safety
 /// `o` must be `NULL` or live; `key` and `value` `NULL` or NUL-terminated;
@@ -132,36 +199,44 @@ pub unsafe extern "C" fn ef_model_overrides_set(
     value: *const c_char,
     err_out: *mut *mut c_char,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_status(|| {
+        const WHAT: &str = "ef_model_overrides_set";
         // SAFETY: the caller's contract.
         let Some(o) = (unsafe { o.as_mut() }) else {
             unsafe { set_err(err_out, "null overrides handle") };
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: null overrides")));
         };
         // SAFETY: the caller's contract.
-        let (Some(key), Some(value)) = (unsafe { crate::decode::read_str(key, 0) }, unsafe {
-            crate::decode::read_str(value, 0)
-        }) else {
-            unsafe { set_err(err_out, "override key and value must be UTF-8 strings") };
-            return libc::EINVAL;
+        let (key, value) = match (unsafe { crate::decode::read_str(key, 0, WHAT) }, unsafe {
+            crate::decode::read_str(value, 0, WHAT)
+        }) {
+            (Ok(k), Ok(v)) => (k, v),
+            (Err(code), _) | (_, Err(code)) => {
+                let msg = if code == libc::ENOMEM {
+                    "cannot allocate memory for the override"
+                } else {
+                    "override key and value must be non-null UTF-8 strings"
+                };
+                unsafe { set_err(err_out, msg) };
+                return Err(code);
+            }
         };
+        // ABORT: clones the overrides, whose labels are sized by the caller's
+        // earlier calls; aborts when the clone cannot be allocated.
         let mut next = o.inner.clone();
         match next.set(&key, &value) {
             Ok(()) => {
                 o.inner = next;
-                0
+                Ok(())
             }
             Err(e) => {
+                let full = e.to_string();
+                let msg = bound_echoes(&full, &[&value, value.trim(), &key, key.trim()]);
                 // SAFETY: the caller's contract.
-                unsafe { set_err(err_out, &e.to_string()) };
-                libc::EINVAL
+                unsafe { set_err(err_out, &msg) };
+                Err(invalid(&format!("{WHAT}: {msg}")))
             }
         }
-    }))
-    .unwrap_or_else(|_| {
-        // SAFETY: the caller's contract.
-        unsafe { set_err(err_out, "internal error: panic while setting an override") };
-        libc::EINVAL
     })
 }
 
@@ -178,14 +253,16 @@ pub unsafe extern "C" fn ef_model_overrides_set(
 ///
 /// @return the configuration, or `NULL` with `errno` set and, when `err_out`
 /// is not `NULL`, a message in `*err_out` freed with `ef_decoder_string_free`
-/// (initialise it to `NULL`; it is untouched on success): `ENOENT` when the
+/// (initialise it to `NULL`; it is untouched on success): `ENOMEM` when an
+/// allocation fails, `ENOENT` when the
 /// file does not exist, `ENODATA` when nothing configures a required piece
 /// (the message names it and the override that supplies it), `EBADMSG` for a malformed
 /// container or configuration file, `ENOTSUP` for a configuration the
 /// library cannot run, `ERANGE` for a `labels` override that names a
 /// different number of classes than the model has, `EINVAL` for a `NULL`
 /// path or another override that does not apply, otherwise the errno of the
-/// failed read.
+/// failed read. A caught internal error leaves `*err_out` untouched and
+/// `ef_decoder_last_error_message()` reads `internal error`.
 ///
 /// # Safety
 /// `path` must be `NULL` or NUL-terminated; `signals` and `overrides` `NULL`
@@ -197,16 +274,15 @@ pub unsafe extern "C" fn ef_model_config_resolve(
     overrides: *const EfModelOverrides,
     err_out: *mut *mut c_char,
 ) -> *mut EfModelConfig {
-    let fail = |code: c_int, msg: &str| {
-        // SAFETY: the caller's contract.
-        unsafe { set_err(err_out, msg) };
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
+        let fail = |code: c_int, msg: &str| {
+            // SAFETY: the caller's contract.
+            unsafe { set_err(err_out, msg) };
+            fail_with(code, msg)
+        };
         // SAFETY: the caller's contract.
         let Some(path) = (unsafe { read_path(path) }) else {
-            return fail(libc::EINVAL, "null or non-UTF-8 model path");
+            return Err(fail(libc::EINVAL, "null or non-UTF-8 model path"));
         };
         // SAFETY: the caller's contract.
         let signals = unsafe { signals.as_ref() }.map(EfInferSignals::to_signals);
@@ -214,15 +290,10 @@ pub unsafe extern "C" fn ef_model_config_resolve(
         // SAFETY: the caller's contract.
         let overrides = unsafe { overrides.as_ref() }.map_or(&empty, |o| &o.inner);
         match resolve_model_config(&path, signals, overrides) {
-            Ok(inner) => Box::into_raw(Box::new(EfModelConfig { inner })),
-            Err(e) => fail(config_errno(&e), &e.to_string()),
+            Ok(inner) => Ok(Box::into_raw(Box::new(EfModelConfig { inner }))),
+            // SAFETY: the caller's contract.
+            Err(e) => Err(unsafe { config_fail(&e, err_out) }),
         }
-    }))
-    .unwrap_or_else(|_| {
-        fail(
-            libc::EINVAL,
-            "internal error: panic during model configuration",
-        )
     })
 }
 
@@ -232,25 +303,31 @@ pub unsafe extern "C" fn ef_model_config_resolve(
 /// `c` must be `NULL` or have come from [`ef_model_config_resolve`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_free(c: *mut EfModelConfig) {
-    if !c.is_null() {
-        // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(c) })));
-    }
+    shield_void(|| {
+        if !c.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(c) });
+        }
+    })
 }
 
-/// Render a string view of a live configuration, `NULL` for a `NULL` handle.
+/// Render a string view of a live configuration; `NULL` with `errno` `EINVAL`
+/// for a `NULL` handle.
 ///
 /// # Safety
 /// `c` must be `NULL` or live.
 unsafe fn string_view(
+    what: &str,
     c: *const EfModelConfig,
-    f: impl FnOnce(&ResolvedModelConfig) -> *mut c_char,
+    f: impl FnOnce(&ResolvedModelConfig) -> Result<*mut c_char, c_int>,
 ) -> *mut c_char {
-    // SAFETY: the caller's contract.
-    let Some(c) = (unsafe { c.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    catch_unwind(AssertUnwindSafe(|| f(&c.inner))).unwrap_or(std::ptr::null_mut())
+    shield_ptr(|| {
+        // SAFETY: the caller's contract.
+        let Some(c) = (unsafe { c.as_ref() }) else {
+            return Err(invalid(&format!("{what}: null configuration")));
+        };
+        f(&c.inner)
+    })
 }
 
 /// The output schema as `edgefirst.json` schema v2 JSON, ready for
@@ -258,11 +335,19 @@ unsafe fn string_view(
 /// the resolved values when the schema has an input. Freed with
 /// `ef_decoder_string_free`; `NULL` for a `NULL` handle.
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// handle; `EIO` when it cannot be serialized; `ENOMEM` when it cannot be
+/// allocated.
+///
 /// # Safety
 /// `c` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_schema_json(c: *const EfModelConfig) -> *mut c_char {
-    unsafe { string_view(c, |c| to_json_c_string(&c.schema)) }
+    unsafe {
+        string_view("ef_model_config_schema_json", c, |c| {
+            to_json_c_string(&c.schema, "ef_model_config_schema_json")
+        })
+    }
 }
 
 /// The class labels as a JSON array of strings in channel order, `[]` when
@@ -270,43 +355,72 @@ pub unsafe extern "C" fn ef_model_config_schema_json(c: *const EfModelConfig) ->
 /// every source, and a source with unusable names is ignored with a note.
 /// Freed with `ef_decoder_string_free`; `NULL` for a `NULL` handle.
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// handle; `EIO` when it cannot be serialized; `ENOMEM` when it cannot be
+/// allocated.
+///
 /// # Safety
 /// `c` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_labels_json(c: *const EfModelConfig) -> *mut c_char {
-    unsafe { string_view(c, |c| to_json_c_string(&c.labels)) }
+    unsafe {
+        string_view("ef_model_config_labels_json", c, |c| {
+            to_json_c_string(&c.labels, "ef_model_config_labels_json")
+        })
+    }
 }
 
 /// A one-line summary of the model. Freed with `ef_decoder_string_free`;
 /// `NULL` for a `NULL` handle.
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// handle; `ENOMEM` when it cannot be allocated.
+///
 /// # Safety
 /// `c` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_description(c: *const EfModelConfig) -> *mut c_char {
-    unsafe { string_view(c, |c| c_string(&c.description)) }
+    unsafe {
+        string_view("ef_model_config_description", c, |c| {
+            alloc_c_string(&c.description, "ef_model_config_description")
+        })
+    }
 }
 
 /// One line per resolved value with its source, newline-separated, for
 /// logging, e.g. `resize=stretch [preprocessor_config.json]`. Freed
 /// with `ef_decoder_string_free`; `NULL` for a `NULL` handle.
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// handle; `ENOMEM` when it cannot be allocated.
+///
 /// # Safety
 /// `c` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_describe(c: *const EfModelConfig) -> *mut c_char {
-    unsafe { string_view(c, |c| c_string(&c.describe().join("\n"))) }
+    unsafe {
+        string_view("ef_model_config_describe", c, |c| {
+            join_lines(&c.describe(), "ef_model_config_describe")
+        })
+    }
 }
 
 /// Deviations and skipped files worth logging, newline-separated; empty when
 /// there are none. Freed with `ef_decoder_string_free`; `NULL` for a `NULL`
 /// handle.
 ///
+/// @return the string, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// handle; `ENOMEM` when it cannot be allocated.
+///
 /// # Safety
 /// `c` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_notes(c: *const EfModelConfig) -> *mut c_char {
-    unsafe { string_view(c, |c| c_string(&c.notes.join("\n"))) }
+    unsafe {
+        string_view("ef_model_config_notes", c, |c| {
+            join_lines(&c.notes, "ef_model_config_notes")
+        })
+    }
 }
 
 /// Write a value read from a live configuration to `out`.
@@ -314,50 +428,56 @@ pub unsafe extern "C" fn ef_model_config_notes(c: *const EfModelConfig) -> *mut 
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or writable.
 unsafe fn code_view<T>(
+    what: &str,
     c: *const EfModelConfig,
     out: *mut T,
     f: impl FnOnce(&ResolvedModelConfig) -> Option<T>,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let (Some(c), false) = (unsafe { c.as_ref() }, out.is_null()) else {
-        return libc::EINVAL;
-    };
-    match f(&c.inner) {
-        Some(code) => {
-            // SAFETY: checked non-null; the caller's contract.
-            unsafe { *out = code };
-            0
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let (Some(c), false) = (unsafe { c.as_ref() }, out.is_null()) else {
+            return Err(invalid(&format!("{what}: null argument")));
+        };
+        match f(&c.inner) {
+            Some(code) => {
+                // SAFETY: checked non-null; the caller's contract.
+                unsafe { *out = code };
+                Ok(())
+            }
+            None => Err(fail_with(
+                libc::ENOENT,
+                &format!("{what}: the configuration has no value"),
+            )),
         }
-        None => libc::ENOENT,
-    }
+    })
 }
 
 /// The model family: an `EF_MODEL_FAMILY_*` code.
 ///
-/// @return 0, or `EINVAL` for a `NULL` argument.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_family(c: *const EfModelConfig, out: *mut u32) -> c_int {
-    unsafe { code_view(c, out, |c| Some(c.family.code())) }
+    unsafe { code_view("ef_model_config_family", c, out, |c| Some(c.family.code())) }
 }
 
 /// What the outputs decode to: an `EF_MODEL_TASK_*` code.
 ///
-/// @return 0, or `EINVAL` for a `NULL` argument.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_model_config_task(c: *const EfModelConfig, out: *mut u32) -> c_int {
-    unsafe { code_view(c, out, |c| Some(c.task.code())) }
+    unsafe { code_view("ef_model_config_task", c, out, |c| Some(c.task.code())) }
 }
 
 /// The semantic decode mode: an `EF_DECODE_MODE_*` code.
 ///
-/// @return 0, `ENOENT` for a model with no semantic output, or `EINVAL` for
-/// a `NULL` argument.
+/// @return 0, or -1 with `errno` set: `ENOENT` for a model with no semantic
+/// output; `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -366,7 +486,11 @@ pub unsafe extern "C" fn ef_model_config_decode_mode(
     c: *const EfModelConfig,
     out: *mut u32,
 ) -> c_int {
-    unsafe { code_view(c, out, |c| c.decode_mode.map(|m| m.code())) }
+    unsafe {
+        code_view("ef_model_config_decode_mode", c, out, |c| {
+            c.decode_mode.map(|m| m.code())
+        })
+    }
 }
 
 /// Where the value of `field` (an `EF_CONFIG_FIELD_*` code) came from:
@@ -375,8 +499,10 @@ pub unsafe extern "C" fn ef_model_config_decode_mode(
 /// from or the reason for a guess (freed with `ef_decoder_string_free`), or
 /// `NULL` when there is none. Neither is written on failure.
 ///
-/// @return 0, `ENOENT` for a field with no value (such as the decode mode of
-/// a detection model), or `EINVAL` for a `NULL` argument or unknown field.
+/// @return 0, or -1 with `errno` set: `ENOENT` for a field with no value
+/// (such as the decode mode of a detection model); `EINVAL` for a `NULL`
+/// argument or unknown field; `ENOMEM` when `*detail_out` cannot be
+/// allocated.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `source_out` `NULL` or writable; `detail_out`
@@ -388,35 +514,41 @@ pub unsafe extern "C" fn ef_model_config_source(
     source_out: *mut u32,
     detail_out: *mut *mut c_char,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_status(|| {
+        const WHAT: &str = "ef_model_config_source";
         // SAFETY: the caller's contract.
         let (Some(c), false) = (unsafe { c.as_ref() }, source_out.is_null()) else {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: null argument")));
         };
         let Some(field) = ConfigField::from_code(field) else {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: unknown field")));
         };
         let Some(p) = c.inner.source(field) else {
-            return libc::ENOENT;
+            return Err(fail_with(
+                libc::ENOENT,
+                &format!("{WHAT}: the field has no value"),
+            ));
+        };
+        let detail = match (detail_out.is_null(), p.detail.as_deref()) {
+            (false, Some(text)) => alloc_c_string(text, WHAT)?,
+            _ => std::ptr::null_mut(),
         };
         // SAFETY: checked non-null; the caller's contract.
         unsafe { *source_out = p.source.code() };
         if !detail_out.is_null() {
-            let detail = p.detail.as_deref().map_or(std::ptr::null_mut(), c_string);
             // SAFETY: checked non-null; the caller's contract.
             unsafe { *detail_out = detail };
         }
-        0
-    }))
-    .unwrap_or(libc::EINVAL)
+        Ok(())
+    })
 }
 
 /// Hugging Face `do_reduce_labels`: `*out` is 1 when the reference dataset
 /// drops its background class and shifts the rest down, else 0. Reported,
 /// not applied.
 ///
-/// @return 0, `ENOENT` when no source says, or `EINVAL` for a `NULL`
-/// argument.
+/// @return 0, or -1 with `errno` set: `ENOENT` when no source says; `EINVAL`
+/// for a `NULL` argument.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or writable.
@@ -425,7 +557,11 @@ pub unsafe extern "C" fn ef_model_config_reduce_labels(
     c: *const EfModelConfig,
     out: *mut c_int,
 ) -> c_int {
-    unsafe { code_view(c, out, |c| c.reduce_labels.map(c_int::from)) }
+    unsafe {
+        code_view("ef_model_config_reduce_labels", c, out, |c| {
+            c.reduce_labels.map(c_int::from)
+        })
+    }
 }
 
 /// The C layout of `spec`.
@@ -452,7 +588,7 @@ fn spec_to_c(spec: &PreprocessSpec) -> EfPreprocessSpec {
 /// image library runs bicubic and area as bilinear, and
 /// `ef_model_config_notes` says so.
 ///
-/// @return 0, or `EINVAL` for a `NULL` argument.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument.
 ///
 /// # Safety
 /// `c` must be `NULL` or live; `out` `NULL` or valid for writes.
@@ -461,7 +597,11 @@ pub unsafe extern "C" fn ef_model_config_preprocessing(
     c: *const EfModelConfig,
     out: *mut EfPreprocessSpec,
 ) -> c_int {
-    unsafe { code_view(c, out, |c| Some(spec_to_c(&c.preprocessing))) }
+    unsafe {
+        code_view("ef_model_config_preprocessing", c, out, |c| {
+            Some(spec_to_c(&c.preprocessing))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -476,8 +616,10 @@ mod tests {
         ef_infer_signals_add_input, ef_infer_signals_add_output, ef_infer_signals_free,
         ef_infer_signals_new,
     };
+    use crate::last_error::outcome;
     use crate::semantic::ef_decoder_semantic_classes;
     use edgefirst_decoder_abi::{EfFit, EfInterpolation, EfLetterboxPlacement, EfPadSpace};
+    use std::ffi::CString;
 
     /// A model file with SegFormer-B0 ADE20k Hugging Face configs beside it,
     /// in a directory of its own.
@@ -600,7 +742,12 @@ mod tests {
             assert_eq!(code, EfConfigSource::SidecarHf as u32);
             assert_eq!(take(detail), "preprocessor_config.json");
             assert_eq!(
-                ef_model_config_source(c, 99, &mut code, std::ptr::null_mut()),
+                outcome(ef_model_config_source(
+                    c,
+                    99,
+                    &mut code,
+                    std::ptr::null_mut()
+                )),
                 libc::EINVAL
             );
 
@@ -653,13 +800,13 @@ mod tests {
         assert_eq!(set("resize", "letterbox-topleft"), (0, None));
         assert_eq!(set("decode", "fast"), (0, None));
         let (rc, msg) = set("resize", "fill");
-        assert_eq!(rc, libc::EINVAL);
+        assert_eq!(outcome(rc), libc::EINVAL);
         assert!(
             msg.unwrap().contains("letterbox-topleft"),
             "lists the accepted forms"
         );
         let (rc, msg) = set("colour", "red");
-        assert_eq!(rc, libc::EINVAL);
+        assert_eq!(outcome(rc), libc::EINVAL);
         assert!(msg.unwrap().contains("unknown override"));
         let c = resolve(&side.model, signals, o).unwrap();
         unsafe {
@@ -684,6 +831,53 @@ mod tests {
             ef_model_overrides_free(std::ptr::null_mut());
             ef_infer_signals_free(signals);
         }
+    }
+
+    #[test]
+    fn joined_lines_are_allocated_fallibly() {
+        let lines = ["a".repeat(40_000), "b".repeat(40_000)];
+        let joined = take(join_lines(&lines, "join").unwrap());
+        assert_eq!(joined.len(), 80_001);
+        assert_eq!(joined.as_bytes()[40_000], b'\n');
+        assert_eq!(take(join_lines(&[], "join").unwrap()), "");
+
+        let refused = {
+            let _armed = crate::test_alloc::fail_from(64 * 1024);
+            join_lines(&lines, "join")
+        };
+        assert_eq!(refused, Err(libc::ENOMEM));
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            80_001
+        );
+    }
+
+    #[test]
+    fn a_caller_string_is_echoed_in_at_most_64_bytes() {
+        let bounded = |msg: &str, echoed: &str| {
+            assert!(msg.contains(&echoed[..64]), "{msg}");
+            assert!(!msg.contains(&echoed[..65]), "{msg}");
+        };
+        let o = ef_model_overrides_new();
+        let (long_value, long_key) = ("y".repeat(4096), "z".repeat(4096));
+        for (k, v, echoed) in [
+            ("resize", long_value.as_str(), long_value.as_str()),
+            (long_key.as_str(), "stretch", long_key.as_str()),
+        ] {
+            let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe { ef_model_overrides_set(o, k.as_ptr(), v.as_ptr(), &mut err) };
+            assert_eq!(outcome(rc), libc::EINVAL);
+            bounded(&take(err), echoed);
+            bounded(&crate::last_error::last_message(), echoed);
+        }
+        unsafe { ef_model_overrides_free(o) };
+
+        let path = format!("/nonexistent/{}", "p".repeat(4096));
+        let c_path = CString::new(path.as_str()).unwrap();
+        let (_, msg) = resolve(&c_path, std::ptr::null(), std::ptr::null()).unwrap_err();
+        bounded(&msg, &path);
+        bounded(&crate::last_error::last_message(), &path);
     }
 
     #[test]
@@ -722,7 +916,7 @@ mod tests {
             assert!(ef_model_config_schema_json(std::ptr::null()).is_null());
             let mut code = 0;
             assert_eq!(
-                ef_model_config_task(std::ptr::null(), &mut code),
+                outcome(ef_model_config_task(std::ptr::null(), &mut code)),
                 libc::EINVAL
             );
         }
@@ -736,11 +930,14 @@ mod tests {
         unsafe {
             ef_infer_signals_free(signals);
             assert_eq!(
-                ef_model_config_preprocessing(c, std::ptr::null_mut()),
+                outcome(ef_model_config_preprocessing(c, std::ptr::null_mut())),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_model_config_preprocessing(std::ptr::null(), &mut EfPreprocessSpec::default()),
+                outcome(ef_model_config_preprocessing(
+                    std::ptr::null(),
+                    &mut EfPreprocessSpec::default()
+                )),
                 libc::EINVAL
             );
             ef_model_config_free(c);
@@ -749,7 +946,7 @@ mod tests {
 
     #[test]
     fn a_nul_in_a_string_is_replaced() {
-        let s = c_string("a\0b");
+        let s = alloc_c_string("a\0b", "test").unwrap();
         assert_eq!(take(s), "a\u{FFFD}b");
     }
 
@@ -776,5 +973,57 @@ mod tests {
             source: std::io::ErrorKind::IsADirectory.into(),
         };
         assert_eq!(config_errno(&e), libc::EISDIR);
+    }
+
+    #[test]
+    fn a_nested_tensor_allocation_failure_is_enomem() {
+        let e = ModelConfigError::Schema(edgefirst_decoder::DecoderError::Tensor(
+            edgefirst_tensor::Error::AllocationFailed { bytes: 9 },
+        ));
+        assert_eq!(config_errno(&e), libc::ENOMEM);
+    }
+
+    #[test]
+    fn a_resolution_that_ran_out_of_memory_records_its_size() {
+        use edgefirst_decoder::DecoderError as D;
+        let schema = ModelConfigError::Schema(D::AllocationFailed { bytes: 77 });
+        let nested =
+            ModelConfigError::Schema(D::Tensor(edgefirst_tensor::Error::AllocationFailed {
+                bytes: 9,
+            }));
+        for (e, bytes) in [(schema, 77), (nested, 9)] {
+            assert_eq!(config_bytes(&e), bytes);
+            let code = unsafe { config_fail(&e, std::ptr::null_mut()) };
+            assert_eq!(code, libc::ENOMEM);
+            assert_eq!(
+                unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+                bytes
+            );
+        }
+
+        let path = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        let io = ModelConfigError::Io {
+            path,
+            source: std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+        };
+        assert_eq!(
+            unsafe { config_fail(&io, std::ptr::null_mut()) },
+            libc::ENOMEM
+        );
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            len
+        );
+
+        let other = ModelConfigError::Override("x".into());
+        assert_eq!(
+            unsafe { config_fail(&other, std::ptr::null_mut()) },
+            libc::EINVAL
+        );
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            0
+        );
     }
 }

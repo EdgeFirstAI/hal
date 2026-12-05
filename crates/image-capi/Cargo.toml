@@ -36,6 +36,9 @@ errno = "0.3"
 libc = "0.2.186"
 log = "0.4.33"
 
+[dev-dependencies]
+rayon = "1.12.0"
+
 [build-dependencies]
 cbindgen = "0.29"
 edgefirst-build-support = { path = "../build-support" }

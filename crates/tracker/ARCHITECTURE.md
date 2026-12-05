@@ -24,6 +24,7 @@ score and a class label.
 - [`TrackInfo`](https://docs.rs/edgefirst-tracker/latest/edgefirst_tracker/struct.TrackInfo.html) — per-track metadata returned by `update`: UUID, Kalman-smoothed location, age, timestamps.
 - [`ActiveTrackInfo<T>`](https://docs.rs/edgefirst-tracker/latest/edgefirst_tracker/struct.ActiveTrackInfo.html) — `TrackInfo` paired with the last raw detection box for inspection.
 - [`ByteTrack<T>`](https://docs.rs/edgefirst-tracker/latest/edgefirst_tracker/bytetrack/struct.ByteTrack.html) / [`ByteTrackBuilder`](https://docs.rs/edgefirst-tracker/latest/edgefirst_tracker/bytetrack/struct.ByteTrackBuilder.html) — concrete tracker plus a builder for tunable thresholds.
+- [`TrackerError`](https://docs.rs/edgefirst-tracker/latest/edgefirst_tracker/enum.TrackerError.html) — the error `update` and `get_active_tracks` return; `AllocationFailed { bytes }` is its one variant.
 
 ## Internal Architecture
 
@@ -95,6 +96,20 @@ trajectory more, higher values trust the new measurement more. See
 [`crates/tracker/src/kalman.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/kalman.rs)
 for the matrix definitions.
 
+### Allocation failure
+
+`Tracker::update` and `Tracker::get_active_tracks` return `Result<_, TrackerError>`. `TrackerError::AllocationFailed { bytes }` reports an allocation the frame needed and could not make, with `bytes` the size requested and `usize::MAX` for one that overflows. `ByteTrack::update` makes every allocation of the frame before it changes any state: the per-detection index and flag vectors, the cost matrix and the room for new tracklets. A failed update leaves the tracker as it was, and the same frame can be submitted again.
+
+`ByteTrack` keeps one buffer between frames: the cost matrix's storage. It grows to the largest `dims * dims` a frame has needed, where `dims` is the larger of the frame's detection count and the tracker's tracklet count, and never shrinks; a frame within that size allocates no cost matrix. To allocate it up front, run one update whose detection or tracklet count is the largest the application will see. The tracker has no buffer-statistics or release call: the buffer is freed when the tracker is dropped.
+
+`ConstantVelocityXYAHModel2::gating_distance` returns `Result<Vec<R>, TrackerError>`; the result vector is its only allocation.
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call.
+
+- `src/bytetrack.rs`, `lapjv::lapjv` in `update`, once per assignment pass (2 calls): allocates its working and result vectors, each as long as a side of the cost matrix, with the infallible allocator, and ends the process when one cannot be allocated.
+
 ## Performance Considerations
 
 - **No GPU code paths.** ByteTrack is a CPU-only, single-threaded
@@ -116,12 +131,12 @@ for the matrix definitions.
 All spans emitted by this crate. The catalogue exactly matches the `tracing::trace_span!`
 call sites in `crates/tracker/src/bytetrack.rs` (no spans are emitted in `kalman.rs`).
 
-| Span name | Source line | When it fires | Fields |
+| Span name | Source | When it fires | Fields |
 |-----------|-------------|---------------|--------|
-| `tracker.update` | [`bytetrack.rs:439`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs#L439) | Once per `Tracker::update` call, wraps the entire update pipeline | `n_detections` (input box count), `n_tracklets` (active tracklets at entry), `timestamp` |
-| `tracker.update.predict` | [`bytetrack.rs:463`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs#L463) | Kalman predict step — fires only when tracklets exist; skipped on empty tracker | (none) |
-| `tracker.update.match_high_conf` | [`bytetrack.rs:470`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs#L470) | First-pass LAPJV assignment (high-confidence detections vs all tracklets) — fires only when tracklets exist | (none) |
-| `tracker.update.match_low_conf` | [`bytetrack.rs:494`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs#L494) | Second-pass LAPJV assignment (remaining unmatched detections vs remaining unmatched tracklets) — fires only when tracklets exist | (none) |
+| `tracker.update` | [`bytetrack.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs), `Tracker::update` for `ByteTrack` | Once per `Tracker::update` call, wraps the entire update pipeline | `n_detections` (input box count), `n_tracklets` (active tracklets at entry), `timestamp` |
+| `tracker.update.predict` | [`bytetrack.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs), `Tracker::update` for `ByteTrack` | Kalman predict step — fires only when tracklets exist; skipped on empty tracker | (none) |
+| `tracker.update.match_high_conf` | [`bytetrack.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs), `Tracker::update` for `ByteTrack` | First-pass LAPJV assignment (high-confidence detections vs all tracklets) — fires only when tracklets exist | (none) |
+| `tracker.update.match_low_conf` | [`bytetrack.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/src/bytetrack.rs), `Tracker::update` for `ByteTrack` | Second-pass LAPJV assignment (remaining unmatched detections vs remaining unmatched tracklets) — fires only when tracklets exist | (none) |
 
 The three child spans are sequential and non-overlapping within `tracker.update`.
 In the Perfetto timeline they appear as adjacent slices inside the parent span.

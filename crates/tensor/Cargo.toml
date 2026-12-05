@@ -57,6 +57,8 @@ nix = { workspace = true }
 windows = { workspace = true }
 
 [dev-dependencies]
+# `tests/alloc_failure.rs` installs its failing global allocator.
+edgefirst-alloc-fault = { path = "../alloc-fault" }
 mutants = { workspace = true }
 ctor = { workspace = true }
 env_logger = { workspace = true }

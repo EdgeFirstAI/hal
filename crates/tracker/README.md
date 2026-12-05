@@ -48,7 +48,7 @@ let mut tracker: ByteTrack<MyDetection> = ByteTrackBuilder::new()
 let detections: Vec<MyDetection> = get_detections_from_model();
 let timestamp: u64 = frame_timestamp_ns;
 
-let tracks: Vec<Option<TrackInfo>> = tracker.update(&detections, timestamp);
+let tracks: Vec<Option<TrackInfo>> = tracker.update(&detections, timestamp)?;
 
 // Each detection gets associated track info (or None if untracked)
 for (det, track) in detections.iter().zip(tracks.iter()) {
@@ -60,7 +60,7 @@ for (det, track) in detections.iter().zip(tracks.iter()) {
 }
 
 // Query all currently active tracks
-for active in tracker.get_active_tracks() {
+for active in tracker.get_active_tracks()? {
     println!(
         "Active track {} — location {:?}, last raw box: {:?}",
         active.info.uuid, active.info.tracked_location, active.last_box
@@ -81,7 +81,7 @@ for active in tracker.get_active_tracks() {
 
 ## Track Information
 
-`Tracker::update()` returns `Vec<Option<TrackInfo>>`, one entry per input detection. Detections below the high-confidence threshold that do not match an existing track return `None`.
+`Tracker::update()` returns `Result<Vec<Option<TrackInfo>>, TrackerError>`, one entry per input detection. Detections below the high-confidence threshold that do not match an existing track return `None`.
 
 Each `TrackInfo` contains:
 
@@ -93,7 +93,7 @@ Each `TrackInfo` contains:
 | `created` | `u64` | Timestamp (ns) when the track was first created |
 | `last_updated` | `u64` | Timestamp (ns) of the last detection match |
 
-`Tracker::get_active_tracks()` returns `Vec<ActiveTrackInfo<T>>`, which bundles `TrackInfo` with the raw last matched detection box:
+`Tracker::get_active_tracks()` returns `Result<Vec<ActiveTrackInfo<T>>, TrackerError>`, which bundles `TrackInfo` with the raw last matched detection box:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -129,13 +129,15 @@ Both `ByteTrack<T>` and any custom tracker must implement:
 
 ```rust
 pub trait Tracker<T: DetectionBox> {
-    fn update(&mut self, boxes: &[T], timestamp: u64) -> Vec<Option<TrackInfo>>;
-    fn get_active_tracks(&self) -> Vec<ActiveTrackInfo<T>>;
+    fn update(&mut self, boxes: &[T], timestamp: u64)
+        -> Result<Vec<Option<TrackInfo>>, TrackerError>;
+    fn get_active_tracks(&self) -> Result<Vec<ActiveTrackInfo<T>>, TrackerError>;
 }
 ```
 
 - `timestamp` is expected in nanoseconds and is used for track expiry calculations.
 - The returned `Vec` from `update` is aligned 1-to-1 with the input `boxes` slice.
+- Both methods return `TrackerError::AllocationFailed` when their storage cannot be allocated. An `update` that fails leaves the tracker unchanged.
 
 ## Integration with edgefirst-decoder
 

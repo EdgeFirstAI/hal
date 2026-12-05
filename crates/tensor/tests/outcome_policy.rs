@@ -3,6 +3,7 @@
 
 //! The allocation policy every crate's tests share through `support/outcome.rs`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[path = "support/outcome.rs"]
 mod outcome;
 

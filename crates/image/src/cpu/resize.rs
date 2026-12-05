@@ -7,6 +7,212 @@ use ndarray::{ArrayView3, ArrayViewMut3, Axis};
 use rayon::iter::IndexedParallelIterator;
 
 use super::{tensor_row_stride, CPUProcessor};
+use edgefirst_tensor::scratch::{BufferCounters, ScratchVec};
+
+/// The reach of `filter`'s kernel in source pixels at unit scale, or `None`
+/// for a filter that is not modelled.
+fn filter_support(filter: fast_image_resize::FilterType) -> Option<f64> {
+    use fast_image_resize::FilterType;
+    Some(match filter {
+        FilterType::Box => 0.5,
+        FilterType::Bilinear | FilterType::Hamming => 1.0,
+        FilterType::CatmullRom | FilterType::Mitchell => 2.0,
+        FilterType::Gaussian | FilterType::Lanczos3 => 3.0,
+        FilterType::Custom(f) => f.support(),
+        _ => return None,
+    })
+}
+
+/// The extent of one resize, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResizeSpan {
+    /// Width of the source image the crop is taken from.
+    pub src_w: usize,
+    /// Left edge of the source region resampled.
+    pub left: usize,
+    /// Width and height of the source region resampled.
+    pub crop: (usize, usize),
+    /// Width and height of the destination region written.
+    pub dst: (usize, usize),
+    /// Bytes per pixel.
+    pub pixel: usize,
+}
+
+/// The span of source columns the resampler's bilinear interpolation reads
+/// for `dst_w` output pixels over the `crop_w` columns from `left` of a
+/// `src_w`-wide source: from the first output pixel's first tap of non-zero
+/// weight to the last output pixel's last.
+fn bilinear_columns(src_w: usize, left: usize, crop_w: usize, dst_w: usize) -> usize {
+    let scale = crop_w as f64 / dst_w as f64;
+    let taps = |out_x: usize| -> (usize, usize) {
+        let in_center = left as f64 + (out_x as f64 + 0.5) * scale;
+        let x_min = (in_center - 1.0).floor().max(0.0) as usize;
+        let x_max = (in_center + 1.0).ceil().min(src_w as f64) as usize;
+        let center = in_center - 0.5;
+        let zero = |x: usize| (x as f64 - center).abs() >= 1.0;
+        let mut start = x_min;
+        while start < x_max && zero(start) {
+            start += 1;
+        }
+        let mut end = x_max;
+        while end > start && zero(end - 1) {
+            end -= 1;
+        }
+        (start, end)
+    };
+    let (first, _) = taps(0);
+    let (_, last) = taps(dst_w - 1);
+    last.saturating_sub(first)
+}
+
+/// The bytes of intermediate image the resampler needs for `span` under
+/// `algorithm`: the bilinear interpolation's size, and zero for a resize
+/// along one axis or under any other algorithm.
+///
+/// # Errors
+///
+/// [`Error::AllocationFailed`] with `usize::MAX` bytes when the size overflows.
+pub(super) fn intermediate_bytes(
+    span: ResizeSpan,
+    algorithm: fast_image_resize::ResizeAlg,
+) -> Result<usize> {
+    use fast_image_resize::{FilterType, ResizeAlg};
+    let ResizeSpan {
+        src_w,
+        left,
+        crop: (crop_w, crop_h),
+        dst: (dst_w, dst_h),
+        pixel,
+    } = span;
+    if dst_w == crop_w || dst_h == crop_h || dst_w == 0 || dst_h == 0 {
+        return Ok(0);
+    }
+    let columns = match algorithm {
+        ResizeAlg::Interpolation(FilterType::Bilinear) => {
+            bilinear_columns(src_w, left, crop_w, dst_w)
+        }
+        _ => return Ok(0),
+    };
+    columns
+        .checked_mul(dst_h)
+        .and_then(|n| n.checked_mul(pixel))
+        .and_then(|n| n.checked_add(pixel))
+        .ok_or(Error::AllocationFailed { bytes: usize::MAX })
+}
+
+/// The largest coefficient tables the resampler has been reserved memory for.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ResizeEnvelope {
+    table_bytes: usize,
+}
+
+impl ResizeEnvelope {
+    /// Forgets the recorded envelope.
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Reserves, then frees, the memory the resampler is about to allocate
+    /// for `span` under `algorithm`, given the `held` bytes of intermediate
+    /// buffer it retains.
+    ///
+    /// When the intermediate image of a two-pass resize (see
+    /// [`intermediate_bytes`]) exceeds `held`, the reservation is the larger
+    /// of that image and twice `held`, which is how far the resampler grows
+    /// its buffer, plus the per-output-pixel tables of each resampled axis.
+    /// Otherwise it is the tables alone, and only when they exceed every
+    /// earlier reservation. A resize that copies the region reserves nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocationFailed`] when the reservation cannot be made or
+    /// overflows; the envelope is unchanged.
+    pub(super) fn reserve(
+        &mut self,
+        span: ResizeSpan,
+        held: usize,
+        algorithm: fast_image_resize::ResizeAlg,
+    ) -> Result<()> {
+        use fast_image_resize::ResizeAlg;
+        let overflow = || Error::AllocationFailed { bytes: usize::MAX };
+        let ResizeSpan {
+            crop: (crop_w, crop_h),
+            dst: (dst_w, dst_h),
+            ..
+        } = span;
+        let across = dst_w != crop_w;
+        let down = dst_h != crop_h;
+        if !across && !down {
+            return Ok(());
+        }
+
+        let tables = match algorithm {
+            ResizeAlg::Nearest => {
+                // Column lookup of `usize` and a pair of row slices per row.
+                let columns = dst_w.checked_mul(8).ok_or_else(overflow)?;
+                let rows = dst_h.checked_mul(32).ok_or_else(overflow)?;
+                columns.checked_add(rows).ok_or_else(overflow)?
+            }
+            ResizeAlg::Convolution(filter) | ResizeAlg::Interpolation(filter) => {
+                let adaptive = matches!(algorithm, ResizeAlg::Convolution(_));
+                let support = filter_support(filter).unwrap_or(3.0);
+                // Per output pixel: the window of `f64` weights, a bound, the
+                // 32-byte chunk and its `i16` weights, and a 24-byte chunk view.
+                let axis = |crop: usize, dst: usize, resampled: bool| -> Option<usize> {
+                    if !resampled {
+                        return Some(0);
+                    }
+                    let scale = if adaptive {
+                        (crop as f64 / dst.max(1) as f64).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let window = ((support * scale).ceil() as usize)
+                        .checked_mul(2)?
+                        .checked_add(1)?;
+                    dst.checked_mul(window.checked_mul(10)?.checked_add(64)?)
+                };
+                axis(crop_w, dst_w, across)
+                    .zip(axis(crop_h, dst_h, down))
+                    .and_then(|(x, y)| x.checked_add(y))
+                    .ok_or_else(overflow)?
+            }
+            _ => return Ok(()),
+        };
+        let temp = intermediate_bytes(span, algorithm)?;
+        let tables = tables.max(self.table_bytes);
+        let grows = temp > held;
+        let bytes = if grows {
+            temp.max(held.checked_mul(2).ok_or_else(overflow)?)
+                .checked_add(tables)
+                .ok_or_else(overflow)?
+        } else if tables > self.table_bytes {
+            tables
+        } else {
+            return Ok(());
+        };
+        let mut probe: Vec<u8> = Vec::new();
+        probe
+            .try_reserve_exact(bytes)
+            .map_err(|_| Error::AllocationFailed { bytes })?;
+        drop(probe);
+        self.table_bytes = tables;
+        Ok(())
+    }
+}
+
+/// The bytes of intermediate buffer the resampler retains, as last recorded.
+fn held_buffers(counters: &BufferCounters) -> usize {
+    counters.stats("").bytes
+}
+
+/// Records the resampler's retained buffers in `counters` when they changed.
+fn record_resizer_buffers(resizer: &fast_image_resize::Resizer, counters: &mut BufferCounters) {
+    let held = resizer.size_of_internal_buffers();
+    if held != counters.stats("").bytes {
+        counters.record_allocation(held);
+    }
+}
 
 impl CPUProcessor {
     /// Flip and rotate the tight `src_map` into `dst_map`, whose rows are
@@ -90,27 +296,16 @@ impl CPUProcessor {
     /// Returns `None` when the reach is not modelled (`SuperSampling`, or an
     /// unknown filter or algorithm).
     pub(super) fn filter_halo(&self, src_extent: usize, dst_extent: usize) -> Option<usize> {
-        use fast_image_resize::{FilterType, ResizeAlg};
+        use fast_image_resize::ResizeAlg;
 
         /// One spare pixel added to every modelled reach; the halo is never zero.
         const HALO_SLACK: usize = 1;
 
-        fn support(filter: FilterType) -> Option<f64> {
-            Some(match filter {
-                FilterType::Box => 0.5,
-                FilterType::Bilinear | FilterType::Hamming => 1.0,
-                FilterType::CatmullRom | FilterType::Mitchell => 2.0,
-                FilterType::Gaussian | FilterType::Lanczos3 => 3.0,
-                FilterType::Custom(f) => f.support(),
-                _ => return None,
-            })
-        }
-
         let (support, adaptive_kernel) = match self.options.algorithm {
             // Nearest samples one source pixel per output pixel: zero reach.
             ResizeAlg::Nearest => (0.0, false),
-            ResizeAlg::Convolution(f) => (support(f)?, true),
-            ResizeAlg::Interpolation(f) => (support(f)?, false),
+            ResizeAlg::Convolution(f) => (filter_support(f)?, true),
+            ResizeAlg::Interpolation(f) => (filter_support(f)?, false),
             _ => return None,
         };
         if src_extent == 0 || dst_extent == 0 {
@@ -162,24 +357,17 @@ impl CPUProcessor {
         // A source with a stride larger than the tight row is copied
         // row-by-row into a tight scratch. The source is mapped read-only.
         let src_map = src.map_read()?;
-        // `destrided` records whether the scratch was populated this call.
-        let destrided = actual_src_stride != tight_stride;
-        if destrided {
-            let need = src_h * tight_stride;
-            // Only grown.
-            if self.resize_destride_scratch.len() < need {
-                self.resize_destride_scratch.resize(need, 0u8);
-            }
+        let src_for_proc: &[u8] = if actual_src_stride != tight_stride {
+            let tight = self
+                .resize_destride_scratch
+                .get(super::alloc_len(&[src_h, tight_stride])?)?;
             let src_slice = src_map.as_slice();
             for row in 0..src_h {
                 let src_row =
                     &src_slice[row * actual_src_stride..row * actual_src_stride + tight_stride];
-                self.resize_destride_scratch[row * tight_stride..(row + 1) * tight_stride]
-                    .copy_from_slice(src_row);
+                tight[row * tight_stride..(row + 1) * tight_stride].copy_from_slice(src_row);
             }
-        }
-        let src_for_proc: &[u8] = if destrided {
-            &self.resize_destride_scratch[..src_h * tight_stride]
+            tight
         } else {
             src_map.as_slice()
         };
@@ -216,6 +404,15 @@ impl CPUProcessor {
         Self::adjust_dest_rect_for_rotate_flip_dims(&mut dst_rect, dst_w, dst_h, rotation, flip);
 
         let dst_rs = tensor_row_stride(dst);
+        let span = ResizeSpan {
+            src_w,
+            left: crop.src_rect.map_or(0, |r| r.left),
+            crop: crop
+                .src_rect
+                .map_or((src_w, src_h), |r| (r.width, r.height)),
+            dst: (dst_rect.width, dst_rect.height),
+            pixel: channels,
+        };
 
         let needs_resize = src_w != dst_w
             || src_h != dst_h
@@ -237,12 +434,16 @@ impl CPUProcessor {
                     // A padded destination (a pitch-aligned DMA tensor, a narrow `view()`) resizes through a tight scratch.
                     if dst_rs != tight_dst_stride {
                         Self::resize_into_padded_dst(
-                            &mut self.resizer,
+                            (
+                                &mut self.resizer,
+                                &mut self.resizer_counters,
+                                &mut self.resizer_envelope,
+                            ),
                             &mut self.resize_dst_destride_scratch,
                             &src_view,
                             &mut dst_map,
                             (dst_w, dst_h, dst_rs, channels),
-                            dst_rect,
+                            (dst_rect, span),
                             &options,
                             keeps_outside,
                         )?;
@@ -262,15 +463,27 @@ impl CPUProcessor {
                             dst_rect.height as u32,
                         )?;
 
+                        self.resizer_envelope.reserve(
+                            span,
+                            held_buffers(&self.resizer_counters),
+                            self.options.algorithm,
+                        )?;
+                        self.resizer_counters.record_use();
+                        // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
                         self.resizer.resize(&src_view, &mut dst_view, &options)?;
+                        record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     }
                 }
                 (Rotation::Clockwise90, _) | (Rotation::CounterClockwise90, _) => {
-                    let mut tmp = vec![0; dst_w * dst_h * channels];
+                    let tmp = Self::flip_rotate_buffer(
+                        &mut self.flip_rotate_scratch,
+                        (dst_h, dst_w, channels),
+                        dst_rect,
+                    )?;
                     let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
                         dst_h as u32,
                         dst_w as u32,
-                        &mut tmp,
+                        tmp,
                         src_type,
                     )?;
 
@@ -282,9 +495,17 @@ impl CPUProcessor {
                         dst_rect.height as u32,
                     )?;
 
+                    self.resizer_envelope.reserve(
+                        span,
+                        held_buffers(&self.resizer_counters),
+                        self.options.algorithm,
+                    )?;
+                    self.resizer_counters.record_use();
+                    // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
                     self.resizer.resize(&src_view, &mut tmp_view, &options)?;
+                    record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     Self::flip_rotate_ndarray_pf(
-                        &tmp,
+                        tmp,
                         &mut dst_map,
                         dst_w,
                         dst_h,
@@ -295,11 +516,15 @@ impl CPUProcessor {
                     )?;
                 }
                 (Rotation::None, _) | (Rotation::Rotate180, _) => {
-                    let mut tmp = vec![0; dst_w * dst_h * channels];
+                    let tmp = Self::flip_rotate_buffer(
+                        &mut self.flip_rotate_scratch,
+                        (dst_w, dst_h, channels),
+                        dst_rect,
+                    )?;
                     let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
                         dst_w as u32,
                         dst_h as u32,
-                        &mut tmp,
+                        tmp,
                         src_type,
                     )?;
 
@@ -311,9 +536,17 @@ impl CPUProcessor {
                         dst_rect.height as u32,
                     )?;
 
+                    self.resizer_envelope.reserve(
+                        span,
+                        held_buffers(&self.resizer_counters),
+                        self.options.algorithm,
+                    )?;
+                    self.resizer_counters.record_use();
+                    // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
                     self.resizer.resize(&src_view, &mut tmp_view, &options)?;
+                    record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     Self::flip_rotate_ndarray_pf(
-                        &tmp,
+                        tmp,
                         &mut dst_map,
                         dst_w,
                         dst_h,
@@ -350,23 +583,28 @@ impl CPUProcessor {
     /// scratch starts zeroed.
     #[allow(clippy::too_many_arguments)]
     fn resize_into_padded_dst(
-        resizer: &mut fast_image_resize::Resizer,
-        scratch: &mut Vec<u8>,
+        (resizer, counters, envelope): (
+            &mut fast_image_resize::Resizer,
+            &mut BufferCounters,
+            &mut ResizeEnvelope,
+        ),
+        scratch: &mut ScratchVec<u8>,
         src_view: &fast_image_resize::images::ImageRef<'_>,
         dst_map: &mut [u8],
         (dst_w, dst_h, dst_rs, channels): (usize, usize, usize, usize),
-        dst_rect: Rect,
+        (dst_rect, span): (Rect, ResizeSpan),
         options: &fast_image_resize::ResizeOptions,
         keep_outside: bool,
     ) -> Result<()> {
         let tight = dst_w * channels;
-        scratch.clear();
-        scratch.resize(dst_h * tight, 0u8);
+        let scratch = scratch.get(super::alloc_len(&[dst_h, tight])?)?;
         if keep_outside {
             for row in 0..dst_h {
                 scratch[row * tight..(row + 1) * tight]
                     .copy_from_slice(&dst_map[row * dst_rs..row * dst_rs + tight]);
             }
+        } else {
+            scratch.fill(0);
         }
         let mut image = fast_image_resize::images::Image::from_slice_u8(
             dst_w as u32,
@@ -381,12 +619,44 @@ impl CPUProcessor {
             dst_rect.width as u32,
             dst_rect.height as u32,
         )?;
+        envelope.reserve(span, held_buffers(counters), options.algorithm)?;
+        counters.record_use();
+        // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
         resizer.resize(src_view, &mut cropped, options)?;
+        record_resizer_buffers(resizer, counters);
         for row in 0..dst_h {
             dst_map[row * dst_rs..row * dst_rs + tight]
                 .copy_from_slice(&scratch[row * tight..(row + 1) * tight]);
         }
         Ok(())
+    }
+
+    /// The `width` x `height` image of `channels`-byte pixels a rotated or
+    /// flipped resize writes `rect` of, over `scratch`, with every byte
+    /// outside `rect` zero.
+    fn flip_rotate_buffer(
+        scratch: &mut ScratchVec<u8>,
+        (width, height, channels): (usize, usize, usize),
+        rect: Rect,
+    ) -> Result<&mut [u8]> {
+        let row = super::alloc_len(&[width, channels])?;
+        let buf = scratch.get(super::alloc_len(&[height, row])?)?;
+        if row == 0 {
+            return Ok(buf);
+        }
+        let left = rect.left.min(width) * channels;
+        let right = rect.left.saturating_add(rect.width).min(width) * channels;
+        let top = rect.top.min(height);
+        let bottom = rect.top.saturating_add(rect.height).min(height);
+        for (y, r) in buf.chunks_exact_mut(row).enumerate() {
+            if y < top || y >= bottom {
+                r.fill(0);
+            } else {
+                r[..left].fill(0);
+                r[right..].fill(0);
+            }
+        }
+        Ok(buf)
     }
 
     fn adjust_dest_rect_for_rotate_flip_dims(

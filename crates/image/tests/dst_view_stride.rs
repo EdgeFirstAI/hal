@@ -12,6 +12,7 @@
 //! Planar destinations are reached with a padded-stride tensor, and the GL and
 //! PBO readbacks with a declared row stride.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[cfg(all(
     any(
         target_os = "linux",

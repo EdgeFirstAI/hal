@@ -11,7 +11,8 @@ use crate::error::CodecError;
 use crate::error::UnsupportedFeature;
 use crate::options::ImageInfo;
 use crate::pixel::ImagePixel;
-use edgefirst_tensor::{DType, Tensor, TensorDyn};
+use edgefirst_tensor::scratch::ScratchVec;
+use edgefirst_tensor::{BufferStats, DType, Tensor, TensorDyn};
 use std::io::Read;
 
 /// IDCT selection for the software JPEG decoder.
@@ -78,19 +79,75 @@ pub struct ImageDecoder {
     /// Reusable JPEG decoder state (Huffman tables, MCU scratch buffers).
     pub(crate) jpeg_state: crate::jpeg::JpegDecoderState,
     /// Scratch buffer for PNG decode output.
-    pub(crate) scratch: Vec<u8>,
+    pub(crate) scratch: ScratchVec<u8>,
     /// Buffer for `Read` → `&[u8]` conversion.
-    pub(crate) input_buffer: Vec<u8>,
+    pub(crate) input_buffer: ScratchVec<u8>,
+    /// Length the input buffer is first requested at: the largest length
+    /// requested since creation or the last release.
+    input_len: usize,
 }
+
+/// Backend name of every entry of [`ImageDecoder::buffer_stats`].
+const BACKEND: &str = "codec";
+
+/// Smallest length the input buffer is requested at.
+const INPUT_MIN: usize = 8 * 1024;
 
 impl ImageDecoder {
     /// Create a new decoder with empty scratch buffers.
     pub fn new() -> Self {
         Self {
             jpeg_state: crate::jpeg::JpegDecoderState::new(),
-            scratch: Vec::new(),
-            input_buffer: Vec::new(),
+            scratch: ScratchVec::new("png_scratch"),
+            input_buffer: ScratchVec::new("input_buffer"),
+            input_len: 0,
         }
+    }
+
+    /// Usage of every internal buffer the decoder retains, each attributed to
+    /// the backend `"codec"`: its name, memory kind, the bytes it holds, and
+    /// its allocation and use counts.
+    ///
+    /// The entries are `png_scratch` (PNG pixels), `input_buffer` (the bytes
+    /// of a [`Read`] source), `mcu_scratch` (JPEG row bands), `huffman_cache`
+    /// (JPEG Huffman tables) and, once the V4L2 JPEG decoder is open,
+    /// `v4l2_output_buffer` (the driver buffer it reads the JPEG from) and
+    /// `v4l2_capture_scratch` (the DMA-BUF it decodes into when it cannot
+    /// decode into the destination).
+    ///
+    /// The buffers grow and are reused; they shrink only on
+    /// [`release_buffers`](Self::release_buffers). To allocate them up front,
+    /// decode before the steady state:
+    ///
+    /// - one JPEG of each chroma subsampling the application will see, at the
+    ///   largest width and height, with Huffman tables at least as large as
+    ///   those of later images;
+    /// - one PNG of each pixel format and bit depth it will see, at the
+    ///   largest width and height;
+    /// - when decoding from a [`Read`] source, the largest file.
+    ///
+    /// Later decodes of images no larger then allocate nothing in these
+    /// buffers.
+    pub fn buffer_stats(&self) -> Vec<BufferStats> {
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "two entries plus the JPEG state's, a fixed count"
+        )]
+        let mut stats = Vec::with_capacity(2 + crate::jpeg::JpegDecoderState::MAX_BUFFERS);
+        stats.push(self.scratch.stats(BACKEND));
+        stats.push(self.input_buffer.stats(BACKEND));
+        self.jpeg_state.buffer_stats(BACKEND, &mut stats);
+        stats
+    }
+
+    /// Frees every buffer [`Self::buffer_stats`] lists. Allocation and use
+    /// counts are kept, and the next decode allocates the buffers it needs
+    /// again.
+    pub fn release_buffers(&mut self) {
+        self.scratch.release();
+        self.input_buffer.release();
+        self.input_len = 0;
+        self.jpeg_state.release_buffers();
     }
 
     /// Request a fused decode output format instead of the source's native
@@ -197,36 +254,92 @@ impl ImageDecoder {
 
     /// Read all bytes from a `Read` source into the internal input buffer, then
     /// decode. The input buffer is reused across calls.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_into`](Self::decode_into), plus [`CodecError::Io`] when
+    /// reading fails and [`CodecError::AllocationFailed`] when the input
+    /// buffer cannot grow to hold the source.
     pub fn decode_from_reader<T: ImagePixel, R: Read>(
         &mut self,
-        mut reader: R,
+        reader: R,
         dst: &mut Tensor<T>,
     ) -> crate::Result<ImageInfo> {
-        self.input_buffer.clear();
-        reader.read_to_end(&mut self.input_buffer)?;
-        decode_into_inner(
-            &mut self.jpeg_state,
-            &mut self.scratch,
-            &self.input_buffer,
-            dst,
-        )
+        let Self {
+            jpeg_state,
+            scratch,
+            input_buffer,
+            input_len,
+        } = self;
+        read_all(input_buffer, input_len, reader, |data| {
+            decode_into_inner(jpeg_state, scratch, data, dst)
+        })
     }
 
     /// Read all bytes from a `Read` source, then decode into a type-erased
     /// tensor.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_into_dyn`](Self::decode_into_dyn), plus [`CodecError::Io`]
+    /// when reading fails and [`CodecError::AllocationFailed`] when the input
+    /// buffer cannot grow to hold the source.
     pub fn decode_from_reader_dyn<R: Read>(
         &mut self,
-        mut reader: R,
+        reader: R,
         dst: &mut TensorDyn,
     ) -> crate::Result<ImageInfo> {
-        self.input_buffer.clear();
-        reader.read_to_end(&mut self.input_buffer)?;
-        decode_into_inner_dyn(
-            &mut self.jpeg_state,
-            &mut self.scratch,
-            &self.input_buffer,
-            dst,
-        )
+        let Self {
+            jpeg_state,
+            scratch,
+            input_buffer,
+            input_len,
+        } = self;
+        read_all(input_buffer, input_len, reader, |data| {
+            decode_into_inner_dyn(jpeg_state, scratch, data, dst)
+        })
+    }
+}
+
+/// Reads `reader` to its end into `input` and passes the bytes read to
+/// `decode`. The buffer is first requested at `*len` bytes and doubled while
+/// the source is longer; `*len` becomes the largest length requested.
+fn read_all<R: Read, T>(
+    input: &mut ScratchVec<u8>,
+    len: &mut usize,
+    mut reader: R,
+    decode: impl FnOnce(&[u8]) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let mut want = (*len).max(INPUT_MIN);
+    let mut filled = 0;
+    let mut probe = [0u8; 64];
+    let mut probed = 0;
+    loop {
+        let buf = input.get(want)?;
+        *len = want;
+        buf[filled..filled + probed].copy_from_slice(&probe[..probed]);
+        filled += probed;
+        while filled < buf.len() {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => return decode(&buf[..filled]),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        probed = loop {
+            match reader.read(&mut probe) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if probed == 0 {
+            return decode(&buf[..filled]);
+        }
+        want = want
+            .checked_mul(2)
+            .ok_or(CodecError::AllocationFailed { bytes: usize::MAX })?;
     }
 }
 
@@ -234,7 +347,7 @@ impl ImageDecoder {
 /// fields.
 pub(crate) fn decode_into_inner<T: ImagePixel>(
     jpeg_state: &mut crate::jpeg::JpegDecoderState,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchVec<u8>,
     data: &[u8],
     dst: &mut Tensor<T>,
 ) -> crate::Result<ImageInfo> {
@@ -270,7 +383,7 @@ pub(crate) fn decode_into_inner<T: ImagePixel>(
 
 pub(crate) fn decode_into_inner_dyn(
     jpeg_state: &mut crate::jpeg::JpegDecoderState,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchVec<u8>,
     data: &[u8],
     dst: &mut TensorDyn,
 ) -> crate::Result<ImageInfo> {

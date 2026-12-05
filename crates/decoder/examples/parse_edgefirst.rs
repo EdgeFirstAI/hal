@@ -35,6 +35,7 @@
 //! [`DecoderBuilder::build`]: edgefirst_decoder::DecoderBuilder::build
 //! [`SchemaV2::parse_json`]: edgefirst_decoder::schema::SchemaV2::parse_json
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::schema::{LogicalType, SchemaV2};
 use edgefirst_decoder::DecoderBuilder;
 use std::env;

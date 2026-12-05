@@ -3,6 +3,7 @@
 
 //! Dump the fused native-4:2:0-\>RGB decode of a JPEG as a raw PPM (P6).
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{peek_info, ImageDecoder, ImageLoad};
 use edgefirst_tensor::{CpuAccess, PixelFormat, Tensor, TensorMemory, TensorTrait};
 

@@ -7,6 +7,7 @@
 //! is no encoder or decoder or no GPU buffer allocator; under
 //! `HAL_TEST_REQUIRE_DMA=1` a missing allocator fails instead.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -65,6 +66,7 @@ fn testdata(name: &str) -> Vec<u8> {
 /// Whether this machine has a hardware H.264 codec for `direction`.
 fn has_h264(direction: Direction) -> bool {
     capabilities()
+        .unwrap()
         .iter()
         .any(|c| c.codec == Codec::H264 && c.direction == direction && c.hardware)
 }

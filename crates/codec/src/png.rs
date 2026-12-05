@@ -12,10 +12,11 @@ use crate::error::CodecError;
 use crate::exif::read_exif_orientation;
 use crate::options::ImageInfo;
 use crate::pixel::ImagePixel;
+use edgefirst_tensor::scratch::ScratchVec;
 use edgefirst_tensor::{PixelFormat, Tensor};
+use zune_png::zune_core::bit_depth::{BitDepth, ByteEndian};
 use zune_png::zune_core::colorspace::ColorSpace;
 use zune_png::zune_core::options::DecoderOptions;
-use zune_png::zune_core::result::DecodingResult;
 use zune_png::PngDecoder;
 
 /// Map zune's [`ColorSpace`] to the native [`PixelFormat`] and whether LumaA
@@ -59,6 +60,8 @@ pub fn peek_png_info(data: &[u8]) -> crate::Result<ImageInfo> {
         zune_png::zune_core::bytestream::ZCursor::new(data),
         zune_options(),
     );
+    // ABORT: zune-png `decode_headers` copies the compressed image data into a
+    // buffer it grows to the data's size, and aborts when that allocation fails.
     decoder.decode_headers()?;
 
     let info = decoder
@@ -66,7 +69,10 @@ pub fn peek_png_info(data: &[u8]) -> crate::Result<ImageInfo> {
         .ok_or_else(|| CodecError::InvalidData("PNG: no header info".into()))?;
     let width = info.width;
     let height = info.height;
-    let exif_bytes = info.exif.clone();
+    let (rotation_degrees, flip_horizontal) = info
+        .exif
+        .as_deref()
+        .map_or((0, false), read_exif_orientation);
 
     let decoder_cs = decoder
         .colorspace()
@@ -74,11 +80,6 @@ pub fn peek_png_info(data: &[u8]) -> crate::Result<ImageInfo> {
     let (format, _strip) = colorspace_to_pixelfmt(decoder_cs).ok_or_else(|| {
         CodecError::InvalidData(format!("PNG: unsupported colorspace {decoder_cs:?}"))
     })?;
-
-    let (rotation_degrees, flip_horizontal) = exif_bytes
-        .as_deref()
-        .map(read_exif_orientation)
-        .unwrap_or((0, false));
 
     Ok(ImageInfo {
         width,
@@ -95,7 +96,7 @@ pub fn peek_png_info(data: &[u8]) -> crate::Result<ImageInfo> {
 pub(crate) fn decode_png_into<T: ImagePixel>(
     data: &[u8],
     dst: &mut Tensor<T>,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchVec<u8>,
 ) -> crate::Result<ImageInfo> {
     let _span = tracing::trace_span!(
         "codec.decode_png",
@@ -110,6 +111,8 @@ pub(crate) fn decode_png_into<T: ImagePixel>(
         zune_png::zune_core::bytestream::ZCursor::new(data),
         zune_options(),
     );
+    // ABORT: zune-png `decode_headers` copies the compressed image data into a
+    // buffer it grows to the data's size, and aborts when that allocation fails.
     decoder.decode_headers()?;
 
     let info = decoder
@@ -117,7 +120,10 @@ pub(crate) fn decode_png_into<T: ImagePixel>(
         .ok_or_else(|| CodecError::InvalidData("PNG: no header info".into()))?;
     let img_w = info.width;
     let img_h = info.height;
-    let exif_bytes = info.exif.clone();
+    let (rotation_degrees, flip_horizontal) = info
+        .exif
+        .as_deref()
+        .map_or((0, false), read_exif_orientation);
 
     let decoder_cs = decoder
         .colorspace()
@@ -125,11 +131,6 @@ pub(crate) fn decode_png_into<T: ImagePixel>(
     let (format, strip_luma_alpha) = colorspace_to_pixelfmt(decoder_cs).ok_or_else(|| {
         CodecError::InvalidData(format!("PNG: unsupported colorspace {decoder_cs:?}"))
     })?;
-
-    let (rotation_degrees, flip_horizontal) = exif_bytes
-        .as_deref()
-        .map(read_exif_orientation)
-        .unwrap_or((0, false));
 
     let cap = (dst.width().unwrap_or(0), dst.height().unwrap_or(0));
     dst.configure_image(img_w, img_h, format)
@@ -163,6 +164,7 @@ pub(crate) fn decode_png_into<T: ImagePixel>(
         decode_png_wide::<T>(
             decoder,
             dst,
+            scratch,
             format,
             strip_luma_alpha,
             img_w,
@@ -197,7 +199,7 @@ pub(crate) fn decode_png_into<T: ImagePixel>(
 fn decode_png_u8<T: ImagePixel>(
     mut decoder: PngDecoder<zune_png::zune_core::bytestream::ZCursor<&[u8]>>,
     dst: &mut Tensor<T>,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchVec<u8>,
     format: PixelFormat,
     strip_luma_alpha: bool,
     img_w: usize,
@@ -209,10 +211,15 @@ fn decode_png_u8<T: ImagePixel>(
     } else {
         format.channels()
     };
-    let decoded_size = img_w * img_h * decode_channels;
-    scratch.resize(decoded_size, 0);
+    let decoded_size = img_w
+        .checked_mul(img_h)
+        .and_then(|n| n.checked_mul(decode_channels))
+        .ok_or(CodecError::AllocationFailed { bytes: usize::MAX })?;
+    let scratch = scratch.get(decoded_size)?;
     {
         let _s = tracing::trace_span!("codec.decode_png.zune_decode", path = "u8").entered();
+        // ABORT: zune-png `decode_into` inflates the image into a buffer of its
+        // decoded size, and aborts when that allocation fails.
         decoder.decode_into(scratch)?;
     }
 
@@ -270,80 +277,55 @@ fn decode_png_u8<T: ImagePixel>(
     Ok(())
 }
 
-/// Native-bit-depth path for u16/i16/f32 targets.
+/// Native-bit-depth path for u16/i16/f32 targets: decode into `scratch` at
+/// the PNG's bit depth in native byte order, then widen each sample.
 #[allow(clippy::too_many_arguments)]
 fn decode_png_wide<T: ImagePixel>(
     mut decoder: PngDecoder<zune_png::zune_core::bytestream::ZCursor<&[u8]>>,
     dst: &mut Tensor<T>,
+    scratch: &mut ScratchVec<u8>,
     format: PixelFormat,
     strip_luma_alpha: bool,
     img_w: usize,
     img_h: usize,
     dst_stride: usize,
 ) -> crate::Result<()> {
-    let result = {
+    let native = if cfg!(target_endian = "little") {
+        ByteEndian::LE
+    } else {
+        ByteEndian::BE
+    };
+    decoder.set_options(zune_options().set_byte_endian(native));
+    let sixteen = decoder.depth() == Some(BitDepth::Sixteen);
+    let size = decoder
+        .output_buffer_size()
+        .ok_or(CodecError::AllocationFailed { bytes: usize::MAX })?;
+    let raw = scratch.get(size)?;
+    {
         let _s =
             tracing::trace_span!("codec.decode_png.zune_decode", path = "native_u16").entered();
-        decoder.decode()?
-    };
+        // ABORT: zune-png `decode_into` inflates the image into a buffer of its
+        // decoded size, and aborts when that allocation fails.
+        decoder.decode_into(raw)?;
+    }
     let channels = format.channels();
+    let decode_channels = if strip_luma_alpha { 2 } else { channels };
+    let step = decode_channels / channels;
     let src_stride = img_w * channels;
     let dse = dst_stride / elem_or_one::<T>();
 
     let mut map = crate::pixel::map_decode_dst(dst)?;
     let dst_elems: &mut [T] = &mut map;
-
-    match result {
-        DecodingResult::U16(raw) => {
-            let src: Vec<u16> = if strip_luma_alpha {
-                raw.iter().step_by(2).copied().collect()
+    for y in 0..img_h {
+        let s = y * img_w * decode_channels;
+        let o = y * dse;
+        for x in 0..src_stride {
+            let i = s + x * step;
+            dst_elems[o + x] = if sixteen {
+                T::from_u16(u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]]))
             } else {
-                raw
+                T::from_u8(raw[i])
             };
-            for y in 0..img_h {
-                let s = y * src_stride;
-                let o = y * dse;
-                for x in 0..src_stride {
-                    dst_elems[o + x] = T::from_u16(src[s + x]);
-                }
-            }
-        }
-        DecodingResult::U8(raw) => {
-            let src: Vec<u8> = if strip_luma_alpha {
-                raw.iter().step_by(2).copied().collect()
-            } else {
-                raw
-            };
-            for y in 0..img_h {
-                let s = y * src_stride;
-                let o = y * dse;
-                for x in 0..src_stride {
-                    dst_elems[o + x] = T::from_u8(src[s + x]);
-                }
-            }
-        }
-        DecodingResult::F32(raw) => {
-            let src: Vec<u16> = raw
-                .iter()
-                .map(|&v| (v.clamp(0.0, 1.0) * 65535.0) as u16)
-                .collect();
-            let src: Vec<u16> = if strip_luma_alpha {
-                src.iter().step_by(2).copied().collect()
-            } else {
-                src
-            };
-            for y in 0..img_h {
-                let s = y * src_stride;
-                let o = y * dse;
-                for x in 0..src_stride {
-                    dst_elems[o + x] = T::from_u16(src[s + x]);
-                }
-            }
-        }
-        _ => {
-            return Err(CodecError::InvalidData(
-                "PNG: unsupported decoded pixel format from zune".into(),
-            ));
         }
     }
     Ok(())

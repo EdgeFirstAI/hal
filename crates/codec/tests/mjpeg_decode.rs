@@ -5,6 +5,7 @@
 //! CPU JPEG decoder's. Tests skip (print `SKIPPED` and pass) where the
 //! platform has no MJPEG decoder.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::video::{DecodeEvent, DecodedFrame, DecoderConfig, VideoDecoder};
 use edgefirst_codec::{peek_info, Codec, CodecError, Engine, ImageDecoder};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};

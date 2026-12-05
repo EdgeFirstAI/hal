@@ -16,6 +16,7 @@
 //!   cargo run -p edgefirst-codec --example nvjpeg_decode -- image.jpg
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{nvjpeg_available, peek_info, ImageDecoder, ImageLoad};
 use edgefirst_image::{Crop, ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{DType, PixelFormat, TensorDyn, TensorMemory, TensorTrait};

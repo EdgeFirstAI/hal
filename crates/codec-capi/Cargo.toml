@@ -38,7 +38,6 @@ edgefirst-tensor = { version = "0.41.0", path = "../tensor", default-features = 
 edgefirst-tensor-abi = { path = "../tensor-abi" }
 edgefirst-tensor-ffi = { path = "../tensor-ffi" }
 errno = "0.3"
-jpeg-encoder = { version = "0.7.0", features = ["simd"] }
 libc = "0.2.186"
 log = "0.4.33"
 

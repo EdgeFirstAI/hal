@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 
 use super::ModelConfigError;
+use crate::DecoderError;
 
 /// `ModelProto.metadata_props` (repeated `StringStringEntryProto`).
 const METADATA_PROPS: u64 = 14;
@@ -70,7 +71,8 @@ pub(crate) fn metadata_props<R: Read + Seek>(
                 if field != METADATA_PROPS {
                     n
                 } else if let Some(size) = usize::try_from(n).ok().filter(|_| n <= MAX_ENTRY) {
-                    let mut buf = vec![0u8; size];
+                    let mut buf = edgefirst_tensor::alloc::try_vec_filled(size, 0u8)
+                        .map_err(DecoderError::from)?;
                     r.read_exact(&mut buf).map_err(|e| err(e.to_string()))?;
                     pos += n;
                     match string_entry(&buf)? {
@@ -119,7 +121,10 @@ fn string_entry(buf: &[u8]) -> Result<Option<(String, String)>, ModelConfigError
         let bytes = &buf[pos as usize..(pos + n) as usize];
         pos += n;
         r.set_position(pos);
-        let text = std::str::from_utf8(bytes).ok().map(str::to_owned);
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => Some(crate::alloc::try_string(text)?),
+            Err(_) => None,
+        };
         match tag >> 3 {
             1 => key = text,
             2 => value = text,

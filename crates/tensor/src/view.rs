@@ -64,6 +64,7 @@ where
     /// Re-view this mapping as raw bytes, type-erased. Keeps the same pin and
     /// the same writability; the shape becomes the byte count.
     #[cfg(not(edgefirst_tensor_dynamic))]
+    #[allow(clippy::disallowed_macros, reason = "one dimension")]
     pub(crate) fn into_bytes(self) -> HostView<'a, u8> {
         let elem = std::mem::size_of::<T>().max(1);
         let requested_bytes = match self.byte_size_override {

@@ -8,6 +8,7 @@
 //!
 //! The C declarations are in `edgefirst/detect.h`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 use std::ffi::c_int;
 
 /// A detection: a normalized box, a score, and a label index.

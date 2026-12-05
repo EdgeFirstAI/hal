@@ -131,6 +131,24 @@ The tensor core separates **address** from **coherency**: `pin_host()`
 yields a `HostPin` that borrows nothing and outlives any guard, and
 `sync_for_cpu` / `sync_for_device` bracket CPU access independently.
 
+## Errors and panics
+
+Every `#[pymethods]` block and `#[pyfunction]` carries `#[py_guard]` (the `edgefirst-py-guard` proc-macro) on the line directly above it; `make lint-py-guard` (`scripts/check-py-guard.sh`) fails on one that does not. The attribute runs each body under `catch_unwind`, so a panic raises `RuntimeError("internal error")` instead of PyO3's `PanicException`, and leaves the Python-visible signature unchanged. A body that releases the GIL does so inside the guarded closure. The getters PyO3 generates for a `#[pyclass(get_all)]` (`Capability`, `EncodedFrame`, `EncoderInfo`, `StreamInfo`, `ImageInfo` and `D3d11Layout`) have no `#[pymethods]` body and run outside the guard; each clones a field into a Python object.
+
+An allocation failure in the bindings or in a wrapped crate (`AllocationFailed`, nested ones included) raises `MemoryError("cannot allocate N bytes")`. The `alloc` module holds the fallible helpers for caller- or data-sized allocations, and `SeqArg<T>` takes the place of a `Vec<T>` argument so a sequence's length is reserved fallibly during extraction.
+
+The `test-hooks` feature adds `_test_panic()` to each extension module, `_PanicProbe` to `edgefirst.image` and `_mask_to_numpy()` to `edgefirst.decoder`, and installs `edgefirst-alloc-fault`'s `FailingAllocator` as the extension's global allocator, which `_mask_to_numpy()` arms. `make test-python` and the differential venvs build with it; release wheels do not.
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call. PyO3 also copies every `str` argument into a `String` with the infallible allocator during extraction, before the guard runs; those copies are not listed per site.
+
+- `src/infer.rs`, PyO3's extraction of the `metadata` dict into a `BTreeMap<String, String>`, in `model_signals_from_object` and in `infer_ultralytics_schema`'s argument (2 calls): allocates each map node and copied string with the infallible allocator, and ends the process when the allocator refuses one.
+
+## Buffer statistics
+
+`edgefirst.image.ImageProcessor.buffer_stats()` and `release_buffers()` wrap `ImageProcessor::buffer_stats` and `release_buffers`; the GL worker round trip runs with the GIL released. `edgefirst.codec.buffer_stats()` and `release_buffers()` are module functions acting on the calling thread's image decoder, the one `decode_into`, `decode_file_into` and `Tensor.decode_image` share; a thread that has not decoded lists the same entries, each with `bytes` 0. Both return `BufferStats` objects (`buffer_stats.rs`) with read-only `backend`, `name`, `memory`, `bytes`, `allocations` and `uses`. `memory` is one of `"heap"`, `"shm"`, `"dmabuf"`, `"gpu_texture"`, `"driver_mapped"` and `"other"`. Each wheel registers its own `BufferStats` type, whose `__module__` is `edgefirst.image` or `edgefirst.codec`.
+
 ## Process-shutdown safety
 
 The image crate's GL backend installs a defence-in-depth shutdown strategy

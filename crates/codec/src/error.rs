@@ -145,6 +145,12 @@ pub enum CodecError {
         /// Output buffers in the pool.
         pool: usize,
     },
+    /// An allocation of `bytes` bytes failed, or its size overflowed `usize`
+    /// (reported as `usize::MAX`).
+    AllocationFailed {
+        /// The requested size in bytes.
+        bytes: usize,
+    },
 }
 
 impl fmt::Display for CodecError {
@@ -174,6 +180,7 @@ impl fmt::Display for CodecError {
                 f,
                 "{held} of {pool} decoder output buffers are held by frames not yet dropped"
             ),
+            Self::AllocationFailed { bytes } => write!(f, "cannot allocate {bytes} bytes"),
         }
     }
 }
@@ -208,7 +215,10 @@ impl From<std::io::Error> for CodecError {
 
 impl From<edgefirst_tensor::Error> for CodecError {
     fn from(e: edgefirst_tensor::Error) -> Self {
-        Self::Tensor(e)
+        match e {
+            edgefirst_tensor::Error::AllocationFailed { bytes } => Self::AllocationFailed { bytes },
+            e => Self::Tensor(e),
+        }
     }
 }
 
@@ -216,5 +226,21 @@ impl From<edgefirst_tensor::Error> for CodecError {
 impl From<zune_png::error::PngDecodeErrors> for CodecError {
     fn from(e: zune_png::error::PngDecodeErrors) -> Self {
         Self::InvalidData(format!("PNG: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_allocation_failure_converts_to_allocation_failed() {
+        let e = CodecError::from(edgefirst_tensor::Error::AllocationFailed { bytes: 42 });
+        assert!(matches!(e, CodecError::AllocationFailed { bytes: 42 }));
+        let e = CodecError::from(edgefirst_tensor::Error::InvalidSize(3));
+        assert!(matches!(
+            e,
+            CodecError::Tensor(edgefirst_tensor::Error::InvalidSize(3))
+        ));
     }
 }

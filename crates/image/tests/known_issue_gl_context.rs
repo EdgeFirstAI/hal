@@ -13,6 +13,7 @@
 //!     --test-threads=1
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(
     feature = "opengl",
     any(target_os = "linux", target_os = "macos", target_os = "windows")

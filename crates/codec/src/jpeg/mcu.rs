@@ -14,56 +14,109 @@ use crate::jpeg::bitstream::BitStream;
 use crate::jpeg::huffman::{self, HuffmanTable};
 use crate::jpeg::idct;
 use crate::jpeg::markers::JpegHeaders;
-use edgefirst_tensor::PixelFormat;
+use edgefirst_tensor::scratch::BufferCounters;
+use edgefirst_tensor::{BufferMemory, BufferStats, PixelFormat};
 
-/// Scratch buffers reused across MCU decode iterations.
+/// Scratch buffers reused across MCU decode iterations. They grow to the
+/// largest image decoded and never shrink.
+#[derive(Debug)]
 pub struct McuScratch {
     /// Per-component IDCT output buffers for one MCU row band. Indexed by
     /// component, each `mcus_x * sampling.h * 8` wide × `sampling.v * 8` tall.
     component_bufs: Vec<Vec<u8>>,
     /// Full-width horizontally-upsampled Cb/Cr rows for the fused 4:2:0→RGB
-    /// write. Allocated to `img_w` by `new`; `ensure_capacity` grows them for a
-    /// wider image.
+    /// write, each at least `img_w` long.
     upsample_cb: Vec<u8>,
     upsample_cr: Vec<u8>,
+    counters: BufferCounters,
+}
+
+impl Default for McuScratch {
+    fn default() -> Self {
+        Self {
+            component_bufs: Vec::new(),
+            upsample_cb: Vec::new(),
+            upsample_cr: Vec::new(),
+            counters: BufferCounters::new("mcu_scratch", BufferMemory::Heap),
+        }
+    }
+}
+
+/// Grows `buf` to `len` bytes, reserving exactly; never shrinks it.
+fn grow_to(buf: &mut Vec<u8>, len: usize) -> crate::Result<()> {
+    if buf.len() < len {
+        buf.try_reserve_exact(len - buf.len())
+            .map_err(|_| CodecError::AllocationFailed { bytes: len })?;
+        edgefirst_tensor::alloc::try_resize(buf, len, 0)?;
+    }
+    Ok(())
 }
 
 impl McuScratch {
-    /// Allocate scratch buffers for the given image header.
-    pub fn new(headers: &JpegHeaders) -> Self {
-        let hdr = &headers.header;
-        let mut component_bufs = Vec::with_capacity(hdr.components.len());
-        for comp in &hdr.components {
-            let mcu_w = comp.sampling.h as usize * 8;
-            let mcu_h = comp.sampling.v as usize * 8;
-            let row_pixels = hdr.mcus_x() * mcu_w;
-            component_bufs.push(vec![0u8; row_pixels * mcu_h]);
-        }
-        let img_w = hdr.width as usize;
-        Self {
-            component_bufs,
-            upsample_cb: vec![0u8; img_w],
-            upsample_cr: vec![0u8; img_w],
-        }
+    /// Scratch sized for the image `headers` describe.
+    #[cfg(test)]
+    pub fn new(headers: &JpegHeaders) -> crate::Result<Self> {
+        let mut scratch = Self::default();
+        scratch.ensure_capacity(headers)?;
+        Ok(scratch)
     }
 
-    /// Grow the buffers for a larger image.
-    pub fn ensure_capacity(&mut self, headers: &JpegHeaders) {
+    /// Grows the buffers to hold the image `headers` describes and counts
+    /// one use.
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::AllocationFailed`] when a buffer cannot grow or its size
+    /// overflows `usize`. Buffers grown before the failure keep their size.
+    pub fn ensure_capacity(&mut self, headers: &JpegHeaders) -> crate::Result<()> {
+        let before = self.held_bytes();
+        let grown = self.grow(headers);
+        let after = self.held_bytes();
+        if after != before {
+            self.counters.record_allocation(after);
+        }
+        grown?;
+        self.counters.record_use();
+        Ok(())
+    }
+
+    fn grow(&mut self, headers: &JpegHeaders) -> crate::Result<()> {
         let hdr = &headers.header;
         for (i, comp) in hdr.components.iter().enumerate() {
-            let row_pixels = hdr.mcus_x() * comp.sampling.h as usize * 8;
-            let buf_size = row_pixels * comp.sampling.v as usize * 8;
-            if i >= self.component_bufs.len() {
-                self.component_bufs.push(vec![0u8; buf_size]);
-            } else if self.component_bufs[i].len() < buf_size {
-                self.component_bufs[i].resize(buf_size, 0);
+            let buf_size = hdr
+                .mcus_x()
+                .checked_mul(comp.sampling.h as usize * 8)
+                .and_then(|row| row.checked_mul(comp.sampling.v as usize * 8))
+                .ok_or(CodecError::AllocationFailed { bytes: usize::MAX })?;
+            if i == self.component_bufs.len() {
+                edgefirst_tensor::alloc::try_push(&mut self.component_bufs, Vec::new())?;
             }
+            grow_to(&mut self.component_bufs[i], buf_size)?;
         }
         let img_w = hdr.width as usize;
-        if self.upsample_cb.len() < img_w {
-            self.upsample_cb.resize(img_w, 0);
-            self.upsample_cr.resize(img_w, 0);
-        }
+        grow_to(&mut self.upsample_cb, img_w)?;
+        grow_to(&mut self.upsample_cr, img_w)
+    }
+
+    /// Bytes the buffers hold.
+    fn held_bytes(&self) -> usize {
+        self.component_bufs.capacity() * std::mem::size_of::<Vec<u8>>()
+            + self.component_bufs.iter().map(Vec::capacity).sum::<usize>()
+            + self.upsample_cb.capacity()
+            + self.upsample_cr.capacity()
+    }
+
+    /// Frees the buffers. Counts are kept.
+    pub fn release(&mut self) {
+        self.component_bufs = Vec::new();
+        self.upsample_cb = Vec::new();
+        self.upsample_cr = Vec::new();
+        self.counters.record_release();
+    }
+
+    /// A snapshot attributed to `backend`.
+    pub fn stats(&self, backend: &'static str) -> BufferStats {
+        self.counters.stats(backend)
     }
 }
 
@@ -1591,7 +1644,7 @@ mod tests {
 
         // Reference: a stride past the MCU-aligned width.
         let ref_stride = img_w.next_multiple_of(64);
-        let mut ref_scratch = McuScratch::new(&headers);
+        let mut ref_scratch = McuScratch::new(&headers).unwrap();
         let mut reference = vec![0u8; ref_stride * total_rows];
         decode_image(
             &jpeg,
@@ -1606,7 +1659,7 @@ mod tests {
 
         // Under test: the even-rounded logical stride.
         let stride = img_w.next_multiple_of(2);
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut dst = vec![0u8; stride * total_rows]; // exactly `needed`, no slack
         decode_image(&jpeg, &headers, &mut scratch, &mut dst, stride, fmt, false)
             .expect("an MCU-unaligned row stride must clip the padding, not panic or error");
@@ -1692,7 +1745,7 @@ mod tests {
         let img_w = headers.header.width as usize;
         let img_h = headers.header.height as usize;
         let stride = img_w.next_multiple_of(2);
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut out = vec![0u8; stride * img_h * 3];
 
         // Whole file decodes; the same file cut to its first MCUs does not.
@@ -1731,7 +1784,7 @@ mod tests {
             );
             let even_w = img_w.next_multiple_of(2);
 
-            let mut scratch = McuScratch::new(&headers);
+            let mut scratch = McuScratch::new(&headers).unwrap();
             let mut nv24 = vec![0u8; even_w * img_h * 3];
             decode_image(
                 &jpeg,
@@ -1788,7 +1841,7 @@ mod tests {
         let img_h = headers.header.height as usize;
         let even_w = img_w.next_multiple_of(2);
 
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut nv24 = vec![0u8; even_w * img_h * 3];
         decode_image(
             &jpeg,
@@ -1847,7 +1900,7 @@ mod tests {
         let img_w = headers.header.width as usize;
         let img_h = headers.header.height as usize;
         let even_w = img_w.next_multiple_of(2);
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut nv24 = vec![0u8; even_w * img_h * 3];
         decode_image(
             &jpeg,
@@ -1889,7 +1942,7 @@ mod tests {
         let headers = super::super::markers::parse_markers(&jpeg).unwrap();
         let img_w = headers.header.width as usize;
         let img_h = headers.header.height as usize;
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut rgb = vec![0u8; img_w * 3 * img_h];
         let err = decode_image(
             &jpeg,
@@ -2001,7 +2054,7 @@ mod tests {
         let img_h = headers.header.height as usize;
         let even_w = img_w.next_multiple_of(2);
 
-        let mut scratch = McuScratch::new(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
         let mut nv12 = vec![0u8; even_w * (img_h + img_h.div_ceil(2))];
         decode_image(
             &jpeg,
@@ -2069,8 +2122,8 @@ mod tests {
         let tight = even_w;
         let padded = even_w + 64; // physical pitch > natural width
 
-        let mut scratch = McuScratch::new(&headers);
-        scratch.ensure_capacity(&headers);
+        let mut scratch = McuScratch::new(&headers).unwrap();
+        scratch.ensure_capacity(&headers).unwrap();
         let mut buf_tight = vec![0u8; rows * tight];
         let mut buf_padded = vec![0u8; rows * padded];
 

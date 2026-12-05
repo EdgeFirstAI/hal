@@ -584,36 +584,36 @@ impl CPUProcessor {
     }
 
     pub(super) fn convert_yuyv_to_8bps(
+        &mut self,
         src: &Tensor<u8>,
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
-        let mut tmp = Tensor::<u8>::image(
+        let mut tmp = Self::scratch_image(
+            &mut self.packed_yuv_rgb,
             src_w,
             src_h,
             edgefirst_tensor::PixelFormat::Rgb,
-            Some(edgefirst_tensor::TensorMemory::Mem),
-            edgefirst_tensor::CpuAccess::ReadWrite,
         )?;
         Self::convert_yuyv_to_rgb(src, &mut tmp, cp)?;
         Self::convert_rgb_to_8bps(&tmp, dst)
     }
 
     pub(super) fn convert_yuyv_to_prgba(
+        &mut self,
         src: &Tensor<u8>,
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
-        let mut tmp = Tensor::<u8>::image(
+        let mut tmp = Self::scratch_image(
+            &mut self.packed_yuv_rgb,
             src_w,
             src_h,
             edgefirst_tensor::PixelFormat::Rgb,
-            Some(edgefirst_tensor::TensorMemory::Mem),
-            edgefirst_tensor::CpuAccess::ReadWrite,
         )?;
         Self::convert_yuyv_to_rgb(src, &mut tmp, cp)?;
         Self::convert_rgb_to_prgba(&tmp, dst)
@@ -792,36 +792,36 @@ impl CPUProcessor {
     }
 
     pub(super) fn convert_vyuy_to_8bps(
+        &mut self,
         src: &Tensor<u8>,
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
-        let mut tmp = Tensor::<u8>::image(
+        let mut tmp = Self::scratch_image(
+            &mut self.packed_yuv_rgb,
             src_w,
             src_h,
             edgefirst_tensor::PixelFormat::Rgb,
-            Some(edgefirst_tensor::TensorMemory::Mem),
-            edgefirst_tensor::CpuAccess::ReadWrite,
         )?;
         Self::convert_vyuy_to_rgb(src, &mut tmp, cp)?;
         Self::convert_rgb_to_8bps(&tmp, dst)
     }
 
     pub(super) fn convert_vyuy_to_prgba(
+        &mut self,
         src: &Tensor<u8>,
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
-        let mut tmp = Tensor::<u8>::image(
+        let mut tmp = Self::scratch_image(
+            &mut self.packed_yuv_rgb,
             src_w,
             src_h,
             edgefirst_tensor::PixelFormat::Rgb,
-            Some(edgefirst_tensor::TensorMemory::Mem),
-            edgefirst_tensor::CpuAccess::ReadWrite,
         )?;
         Self::convert_vyuy_to_rgb(src, &mut tmp, cp)?;
         Self::convert_rgb_to_prgba(&tmp, dst)
@@ -1878,11 +1878,9 @@ impl CPUProcessor {
         }
 
         // ---- strip loop: decode into the cached scratch, deinterleave out ----
-        let mut scratch = std::mem::take(&mut self.nv_strip_scratch);
-        let need = STRIP_ROWS.saturating_mul(out_w).saturating_mul(3);
-        if scratch.len() < need {
-            scratch.resize(need, 0);
-        }
+        let scratch = self
+            .nv_strip_scratch
+            .get(super::alloc_len(&[STRIP_ROWS, out_w, 3])?)?;
 
         // Chroma bytes per row for `out_w` luma columns: NV12/NV16 pack one
         // U+V byte pair per two luma columns, rounded up to an even count;
@@ -1901,20 +1899,18 @@ impl CPUProcessor {
         let needs_pack =
             region_left != 0 || (src_fmt == Nv12 && !out_h.is_multiple_of(2) && !flush_bottom);
 
-        let mut y_pack = std::mem::take(&mut self.nv_strip_y_pack);
-        let mut uv_pack = std::mem::take(&mut self.nv_strip_uv_pack);
-        if needs_pack {
-            let y_need = STRIP_ROWS.saturating_mul(out_w);
-            if y_pack.len() < y_need {
-                y_pack.resize(y_need, 0);
-            }
-            let uv_need = STRIP_ROWS
-                .div_ceil(chroma_div)
-                .saturating_mul(chroma_row_bytes);
-            if uv_pack.len() < uv_need {
-                uv_pack.resize(uv_need, 0);
-            }
-        }
+        let (y_pack, uv_pack): (&mut [u8], &mut [u8]) = if needs_pack {
+            (
+                self.nv_strip_y_pack
+                    .get(super::alloc_len(&[STRIP_ROWS, out_w])?)?,
+                self.nv_strip_uv_pack.get(super::alloc_len(&[
+                    STRIP_ROWS.div_ceil(chroma_div),
+                    chroma_row_bytes,
+                ])?)?,
+            )
+        } else {
+            (&mut [], &mut [])
+        };
 
         let mut r0 = 0usize;
         let mut result = Ok(());
@@ -2001,9 +1997,6 @@ impl CPUProcessor {
             }
             r0 += sh;
         }
-        self.nv_strip_scratch = scratch;
-        self.nv_strip_y_pack = y_pack;
-        self.nv_strip_uv_pack = uv_pack;
         result
     }
 

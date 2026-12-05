@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use half::f16;
 
 use super::rows::{for_each_row_block, RowBlockFn, STAGE};
+use crate::alloc::{try_collect, try_vec_with_capacity};
 use crate::error::{KernelError, Result};
 use crate::pool::Pool;
 use crate::prim::dequant as dq;
@@ -118,10 +119,8 @@ impl AnchorGrid {
                 .checked_add(l.anchors)
                 .ok_or(KernelError::InvalidArgument("level anchors overflow"))?;
         }
-        let too_large = |_| KernelError::InvalidArgument("anchor grid too large");
-        let (mut gx, mut gy) = (Vec::new(), Vec::new());
-        gx.try_reserve_exact(total).map_err(too_large)?;
-        gy.try_reserve_exact(total).map_err(too_large)?;
+        let mut gx = try_vec_with_capacity(total)?;
+        let mut gy = try_vec_with_capacity(total)?;
         for l in levels {
             for i in 0..l.anchors {
                 gx.push((i % l.grid_w) as f32 + 0.5);
@@ -131,8 +130,8 @@ impl AnchorGrid {
         Ok(Self {
             gx: gx.into_boxed_slice(),
             gy: gy.into_boxed_slice(),
-            lens: levels.iter().map(|l| l.anchors).collect(),
-            strides: levels.iter().map(|l| l.stride).collect(),
+            lens: try_collect(levels.iter().map(|l| l.anchors))?.into_boxed_slice(),
+            strides: try_collect(levels.iter().map(|l| l.stride))?.into_boxed_slice(),
             total,
         })
     }
@@ -440,6 +439,19 @@ mod tests {
     use crate::quant::DType;
 
     #[test]
+    fn grid_too_large_to_allocate_is_allocation_failed() {
+        let levels = [Level {
+            anchors: usize::MAX / 2,
+            grid_w: 1,
+            stride: 8.0,
+        }];
+        assert!(matches!(
+            AnchorGrid::new(&levels),
+            Err(KernelError::AllocationFailed { .. })
+        ));
+    }
+
+    #[test]
     fn grid_matches_make_anchor_grid_per_level() {
         let levels = [
             Level {
@@ -461,8 +473,8 @@ mod tests {
         let g = AnchorGrid::new(&levels).unwrap();
         assert_eq!(g.total(), 26);
         assert_eq!(g.lens(), &[6, 0, 20]);
-        let (x0, y0) = make_anchor_grid(2, 3);
-        let (x2, y2) = make_anchor_grid(4, 5);
+        let (x0, y0) = make_anchor_grid(2, 3).unwrap();
+        let (x2, y2) = make_anchor_grid(4, 5).unwrap();
         let s = g.span(0, 0, 6).unwrap();
         assert_eq!((s.gx, s.gy, s.stride), (&x0[..], &y0[..], 8.0));
         let s = g.span(2, 6, 20).unwrap();

@@ -30,14 +30,12 @@
 //! another thread.
 
 use std::ffi::c_int;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::Quantization;
 use edgefirst_tensor_abi::EfQuantizationInfo;
 
 use crate::handle::{imp_mut, tensor_of, EfTensor};
-use crate::last_error::set_last_error;
-use crate::map::errno_for;
+use crate::last_error::{fail, set_last_error, shield_int};
 
 /// Report whether a live handle carries quantization metadata, and how many
 /// `scale`/`zero_point` entries it has.
@@ -46,7 +44,9 @@ use crate::map::errno_for;
 ///
 /// @retval 0 success (`out` is always fully written, whether or not
 ///         quantization is present).
-/// @retval EINVAL `t` or `out` is `NULL`.
+/// @retval -1 with `errno` set: `EINVAL` when `t` or `out` is `NULL`, `EIO`
+///         on an internal error, or another errno translated from the
+///         backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_info(
     out: *mut EfQuantizationInfo,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_int(|| {
             if t.is_null() || out.is_null() {
                 set_last_error("quantization_info: null tensor or out");
                 return libc::EINVAL;
@@ -66,7 +66,13 @@ pub unsafe extern "C" fn ef_tensor_quantization_info(
                 set_last_error("quantization_info: could not resolve handle");
                 return libc::EINVAL;
             };
-            *out = match inner.quantization() {
+            let quant = match inner.quantization() {
+                Ok(q) => q,
+                Err(e) => {
+                    return fail("quantization_info", &e);
+                }
+            };
+            *out = match quant {
                 Some(q) => EfQuantizationInfo {
                     axis: q.axis().map(|a| a as i32).unwrap_or(-1),
                     count: q.scale().len() as u32,
@@ -75,8 +81,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_info(
                 None => EfQuantizationInfo::default(),
             };
             0
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
@@ -86,8 +91,10 @@ pub unsafe extern "C" fn ef_tensor_quantization_info(
 ///
 /// @retval 0 success; `scales[0..n]` is filled, and `zps[0..n]` too when
 ///         `zps` is non-`NULL` (zero-filled for a symmetric quantization).
-/// @retval EINVAL `t` or `scales` is `NULL`, this tensor has no quantization
-///         attached, or `n` does not match its actual entry count.
+/// @retval -1 with `errno` set: `EINVAL` when `t` or `scales` is `NULL`,
+///         this tensor has no quantization attached, or `n` does not match
+///         its actual entry count; `EIO` on an internal error; or another
+///         errno translated from the backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `scales` must point to `n` writable
@@ -100,7 +107,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_get(
     n: u32,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_int(|| {
             if t.is_null() || scales.is_null() {
                 set_last_error("quantization_get: null tensor or scales buffer");
                 return libc::EINVAL;
@@ -109,9 +116,15 @@ pub unsafe extern "C" fn ef_tensor_quantization_get(
                 set_last_error("quantization_get: could not resolve handle");
                 return libc::EINVAL;
             };
-            let Some(q) = inner.quantization() else {
-                set_last_error("quantization_get: this tensor has no quantization attached");
-                return libc::EINVAL;
+            let q = match inner.quantization() {
+                Ok(Some(q)) => q,
+                Ok(None) => {
+                    set_last_error("quantization_get: this tensor has no quantization attached");
+                    return libc::EINVAL;
+                }
+                Err(e) => {
+                    return fail("quantization_get", &e);
+                }
             };
             let scale = q.scale();
             if scale.len() != n as usize {
@@ -133,8 +146,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_get(
                 }
             }
             0
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
@@ -145,10 +157,11 @@ pub unsafe extern "C" fn ef_tensor_quantization_get(
 /// A float tensor is refused.
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` or `scales` is `NULL`, `n == 0`, `axis` is `< -1`,
-///         `axis == -1` with `n != 1`, or the backend rejects the resulting
-///         `Quantization` (dtype not integer, or `axis`/`n` incompatible
-///         with the tensor's shape).
+/// @retval -1 with `errno` set: `EINVAL` when `t` or `scales` is `NULL`,
+///         `n == 0`, `axis` is `< -1`, `axis == -1` with `n != 1`, or the
+///         backend rejects the resulting `Quantization` (dtype not integer,
+///         or `axis`/`n` incompatible with the tensor's shape); `ENOMEM`
+///         when the arrays cannot be copied; `EIO` on an internal error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -165,7 +178,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_set(
     n: u32,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_int(|| {
             if t.is_null() || scales.is_null() || n == 0 {
                 set_last_error("quantization_set: null tensor/scales, or n == 0");
                 return libc::EINVAL;
@@ -180,26 +193,35 @@ pub unsafe extern "C" fn ef_tensor_quantization_set(
                 );
                 return libc::EINVAL;
             }
-            let scale_vec = std::slice::from_raw_parts(scales, n as usize).to_vec();
-            let zp_vec =
-                (!zps.is_null()).then(|| std::slice::from_raw_parts(zps, n as usize).to_vec());
+            let scale_vec = match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                scales, n as usize,
+            )) {
+                Ok(v) => v,
+                Err(e) => return fail("quantization_set", &e),
+            };
+            let zp_vec = if zps.is_null() {
+                None
+            } else {
+                match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                    zps, n as usize,
+                )) {
+                    Ok(v) => Some(v),
+                    Err(e) => return fail("quantization_set", &e),
+                }
+            };
             let q = match (axis, zp_vec) {
                 (-1, None) => Quantization::per_tensor_symmetric(scale_vec[0]),
                 (-1, Some(z)) => Quantization::per_tensor(scale_vec[0], z[0]),
                 (a, None) => match Quantization::per_channel_symmetric(scale_vec, a as usize) {
                     Ok(q) => q,
                     Err(e) => {
-                        let errno = errno_for(&e);
-                        set_last_error(&format!("quantization_set: {e}"));
-                        return errno;
+                        return fail("quantization_set", &e);
                     }
                 },
                 (a, Some(z)) => match Quantization::per_channel(scale_vec, z, a as usize) {
                     Ok(q) => q,
                     Err(e) => {
-                        let errno = errno_for(&e);
-                        set_last_error(&format!("quantization_set: {e}"));
-                        return errno;
+                        return fail("quantization_set", &e);
                     }
                 },
             };
@@ -209,14 +231,9 @@ pub unsafe extern "C" fn ef_tensor_quantization_set(
             };
             match imp.inner.set_quantization(q) {
                 Ok(()) => 0,
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("quantization_set: {e}"));
-                    errno
-                }
+                Err(e) => fail("quantization_set", &e),
             }
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
@@ -224,7 +241,8 @@ pub unsafe extern "C" fn ef_tensor_quantization_set(
 /// attached.
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` is `NULL`.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `EIO` on an
+///         internal error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -234,7 +252,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_set(
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_quantization_clear(t: *mut EfTensor) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_int(|| {
             if t.is_null() {
                 set_last_error("quantization_clear: null tensor");
                 return libc::EINVAL;
@@ -245,8 +263,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_clear(t: *mut EfTensor) -> c_int
             };
             imp.inner.clear_quantization();
             0
-        }))
-        .unwrap_or(libc::EINVAL)
+        })
     }
 }
 
@@ -254,6 +271,7 @@ pub unsafe extern "C" fn ef_tensor_quantization_clear(t: *mut EfTensor) -> c_int
 mod tests {
     use super::*;
     use crate::handle::{ef_tensor_free, ef_tensor_new};
+    use crate::last_error::outcome;
 
     fn t() -> *mut EfTensor {
         let dims = [4u64, 4];
@@ -344,7 +362,9 @@ mod tests {
         unsafe { ef_tensor_quantization_set(h, -1, scales.as_ptr(), std::ptr::null(), 1) };
         let mut out = [0f32; 2];
         assert_eq!(
-            unsafe { ef_tensor_quantization_get(h, out.as_mut_ptr(), std::ptr::null_mut(), 2) },
+            outcome(unsafe {
+                ef_tensor_quantization_get(h, out.as_mut_ptr(), std::ptr::null_mut(), 2)
+            }),
             libc::EINVAL
         );
         unsafe { ef_tensor_free(h) };
@@ -355,7 +375,9 @@ mod tests {
         let h = t();
         let mut out = [0f32; 1];
         assert_eq!(
-            unsafe { ef_tensor_quantization_get(h, out.as_mut_ptr(), std::ptr::null_mut(), 1) },
+            outcome(unsafe {
+                ef_tensor_quantization_get(h, out.as_mut_ptr(), std::ptr::null_mut(), 1)
+            }),
             libc::EINVAL
         );
         unsafe { ef_tensor_free(h) };
@@ -368,7 +390,9 @@ mod tests {
             unsafe { ef_tensor_new(edgefirst_tensor_abi::EfDtype::F32 as u32, dims.as_ptr(), 2) };
         let scales = [1.0f32];
         assert_eq!(
-            unsafe { ef_tensor_quantization_set(h, -1, scales.as_ptr(), std::ptr::null(), 1) },
+            outcome(unsafe {
+                ef_tensor_quantization_set(h, -1, scales.as_ptr(), std::ptr::null(), 1)
+            }),
             libc::EINVAL
         );
         unsafe { ef_tensor_free(h) };
@@ -380,22 +404,22 @@ mod tests {
         let scales = [1.0f32];
         let mut out = [0f32; 1];
         assert_eq!(
-            unsafe { ef_tensor_quantization_info(std::ptr::null(), &mut info) },
+            outcome(unsafe { ef_tensor_quantization_info(std::ptr::null(), &mut info) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe {
+            outcome(unsafe {
                 ef_tensor_quantization_get(
                     std::ptr::null(),
                     out.as_mut_ptr(),
                     std::ptr::null_mut(),
                     1,
                 )
-            },
+            }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe {
+            outcome(unsafe {
                 ef_tensor_quantization_set(
                     std::ptr::null_mut(),
                     -1,
@@ -403,11 +427,11 @@ mod tests {
                     std::ptr::null(),
                     1,
                 )
-            },
+            }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_quantization_clear(std::ptr::null_mut()) },
+            outcome(unsafe { ef_tensor_quantization_clear(std::ptr::null_mut()) }),
             libc::EINVAL
         );
     }

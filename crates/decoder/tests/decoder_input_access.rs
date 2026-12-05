@@ -4,6 +4,7 @@
 //! Input handling of the legacy decode path: model outputs are mapped
 //! read-only, and a padded row pitch is honoured.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{configs, ConfigOutput, DecoderBuilder, DetectBox, Nms};
 use edgefirst_tensor::{
     CpuAccess, PixelFormat, Region, Tensor, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,

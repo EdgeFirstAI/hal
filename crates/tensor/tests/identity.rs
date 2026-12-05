@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{BufferIdentity, IdentityKind};
 
 #[cfg(target_os = "linux")]

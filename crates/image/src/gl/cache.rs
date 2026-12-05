@@ -226,6 +226,17 @@ impl<I> ImportCache<I> {
         self.access_counter
     }
 
+    /// Drops every import of the buffer whose identity is `id`.
+    pub(super) fn forget_buffer(&mut self, id: u64) {
+        self.entries.retain(|key, entry| {
+            let keep = key.luma_id != id && key.chroma_id != Some(id);
+            if let (false, Some(rbo)) = (keep, entry.renderbuffer) {
+                unsafe { edgefirst_gl::gl::DeleteRenderbuffers(1, &rbo) };
+            }
+            keep
+        });
+    }
+
     /// Evict the least recently used entry. Returns `true` if an entry was evicted.
     pub(super) fn evict_lru(&mut self) -> bool {
         if let Some((&evict_id, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used) {

@@ -94,6 +94,7 @@ int main(void) {
     failures++;
   } else {
     void *fence = NULL;
+    errno = 0;
     int rc = ef_image_processor_convert_fence_handle(p, fsrc, fdst, NULL,
                                                       &fence);
 #ifdef _WIN32
@@ -112,10 +113,11 @@ int main(void) {
       CloseHandle(fence);
     }
 #else
-    if (rc != ENOTSUP) {
+    if (rc != -1 || errno != ENOTSUP) {
       fprintf(stderr,
-              "convert_fence_handle: expected ENOTSUP off Windows, got %d\n",
-              rc);
+              "convert_fence_handle: expected -1 with ENOTSUP off Windows, "
+              "got %d errno %d\n",
+              rc, errno);
       failures++;
     }
 #endif
@@ -184,7 +186,7 @@ int main(void) {
 
     // Copies row 0 of the destination: 64 rgb8 pixels are 192 bytes.
     uint8_t row[192];
-    uintptr_t dst_len = 0;
+    size_t dst_len = 0;
     int have_row = 0;
     ef_tensor_view dv;
     if (ef_tensor_map(bdst, EF_CPU_ACCESS_READ, &dv) != 0) {
@@ -203,7 +205,7 @@ int main(void) {
       ef_tensor_unmap(bdst);
     }
     if (have_row) {
-      uintptr_t i;
+      size_t i;
       int blank = 1;
       for (i = 0; i < sizeof row; i++) {
         if (row[i] != 0) {
@@ -218,13 +220,13 @@ int main(void) {
     }
 
     uint8_t blob[4096];
-    uintptr_t blob_len = 0;
-    uintptr_t fds_len = 0;
+    size_t blob_len = 0;
+    size_t fds_len = 0;
     int rc = ef_tensor_export(bdst, blob, sizeof blob, &blob_len, NULL, 0,
                               &fds_len);
     if (rc != 0) {
-      fprintf(stderr, "export: expected 0, got %d (blob needs %zu bytes)\n", rc,
-              blob_len);
+      fprintf(stderr, "export: expected 0, got %d errno %d (blob needs %zu bytes)\n",
+              rc, errno, blob_len);
       failures++;
     } else if (fds_len != 0) {
       fprintf(stderr, "export: a Windows blob carries no fds, got %zu\n",

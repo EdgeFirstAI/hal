@@ -537,10 +537,8 @@ with `idct/scalar.rs`.
 2. Map the colorspace to the native `PixelFormat` (Luma/LumaA → `Grey`, RGB →
    `Rgb`, RGBA → `Rgba`) and reconfigure the tensor via `configure_image()`.
 3. Choose a decode strategy based on the target type and source bit depth:
-   - **u8/i8 targets**: `decode_into(&mut [u8])` — fast u8 path with optional
-     XOR for i8 and LumaA→Grey alpha stripping.
-   - **u16/i16/f32 targets**: `decode()` → `DecodingResult`, preserving native
-     16-bit data from 16-bit PNGs.
+   - **u8/i8 targets**: `decode_into` the decoder's `png_scratch` — fast u8 path with optional XOR for i8 and LumaA→Grey alpha stripping.
+   - **u16/i16/f32 targets**: `decode_into` `png_scratch` at the PNG's bit depth in native byte order, preserving native 16-bit data from 16-bit PNGs.
 4. Row-copy from decoded data → tensor buffer at stride offsets, with pixel-type
    conversion via `from_u8()` / `from_u16()` per source depth.
 5. Return `ImageInfo` with decoded dimensions and reported EXIF orientation.
@@ -1037,34 +1035,45 @@ exactly (257 = 0x0101).
 
 ## Scratch Buffer Strategy
 
-### JPEG (`JpegDecoderState`)
+`ImageDecoder` keeps the buffers a decode needs between decodes, under the contract in [the tensor crate's retained buffers](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/ARCHITECTURE.md#retained-buffers): each grows to the largest size a decode has requested and is reused; none shrinks or is freed inside a decode. `buffer_stats()` lists them, each attributed to the backend `"codec"`, and `release_buffers()` frees them, keeping the counts. In C they are `ef_image_decoder_buffer_stats` and `ef_image_decoder_release_buffers`. In Python they are the module functions `edgefirst.codec.buffer_stats()` and `release_buffers()`, which act on the calling thread's decoder, the one `decode_into`, `decode_file_into` and `Tensor.decode_image` use.
 
-The custom JPEG decoder uses `JpegDecoderState`, which persists across frames:
+| Name | Memory | Holds |
+|---|---|---|
+| `png_scratch` | `Heap` | The pixels zune-png decodes into, at the PNG's bit depth |
+| `input_buffer` | `Heap` | The bytes of a `Read` source |
+| `mcu_scratch` | `Heap` | The per-component IDCT output for one MCU row band, and the upsample rows |
+| `huffman_cache` | `Heap` | The eight DHT slots: Huffman tables and their payload copies, reused while a DHT is unchanged |
+| `v4l2_output_buffer` | `DriverMapped` | The V4L2 JPEG decoder's OUTPUT buffer, which the driver allocates and maps; listed once the V4L2 decoder is open |
+| `v4l2_capture_scratch` | `DmaBuf` | The DMA-BUF the V4L2 JPEG decoder decodes into when it cannot decode into the destination; listed once the V4L2 decoder is open |
 
-- `mcu_scratch` (`McuScratch`): per-component IDCT output for one MCU row band,
-  grown to the high-water mark and reused. After the first decode at a given
-  resolution, subsequent CPU JPEG decodes perform **zero heap allocations**.
-- `v4l2` (Linux + feature): the lazily-probed hardware backend, holding the
-  persistent streaming session (mapped OUTPUT buffer) and the CAPTURE DMA
-  scratch across frames.
+The nvJPEG library's state and a GL PBO destination are owned by the library or the caller and are not listed.
 
-There is no EXIF rotation scratch — the codec reads the orientation tag and
-reports it without allocating a rotation workspace.
+**Warm-up.** To allocate up front, decode before the steady state one JPEG of each chroma subsampling the application will see, at the largest width and height and with Huffman tables at least as large as those of later images; one PNG of each pixel format and bit depth, at the largest width and height; and, when decoding from a `Read` source, the largest file. Later decodes of images no larger allocate nothing in these buffers.
 
-### PNG (`zune-png`)
-
-PNG decoding uses `zune-png`, which allocates internal decoder state on each
-call. The edgefirst-codec PNG layer reuses `ImageDecoder.input_buffer` for
-`Read`-based input, but the zune-png library itself allocates per-frame.
+**Allocation failure.** Every allocation sized by an image, a file, a marker or a driver's list is fallible and returns `CodecError::AllocationFailed { bytes }`; a tensor allocation failure converts to it with its size. EXIF orientation is read in place from the APP1 segment, with no copy. `capabilities()` returns `Result<Vec<Capability>>`.
 
 ### Allocation Sources by Layer
 
 | Layer                    | After Warmup     | Notes                        |
 |--------------------------|------------------|------------------------------|
 | JPEG `McuScratch`        | No allocations   | Grows to high-water mark     |
-| JPEG Huffman/quant tables| No allocations   | LUTs reused when DHT unchanged; otherwise rebuilt from marker data |
+| JPEG Huffman/quant tables| No allocations   | Tables reused while the DHT is unchanged; otherwise rebuilt in place |
 | JPEG IDCT workspace      | No allocations   | Stack-allocated (`[i32; 64]` scalar/SSE; NEON keeps it in registers) |
 | JPEG native row write    | No allocations   | Strided into pre-allocated tensor |
 | V4L2 streaming session   | No allocations   | OUTPUT buffer + DMA scratch persist; geometry changes are ioctl-only |
-| zune-png `decode()`      | 1 `Vec` / call   | Returns owned `Vec<u16/u8>`  |
-| zune-png `decode_into()` | ~3 `brk` / call  | Internal filter state        |
+| PNG pixels               | No allocations   | Decoded into `png_scratch` |
+| zune-png `decode_headers()` | 1 buffer / call | Copies the compressed image data |
+| zune-png `decode_into()` | 1 buffer / call  | Inflates the image          |
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call.
+
+- `src/png.rs`, zune-png `decode_headers` in `peek_png_info` and `decode_png_into` (2 calls): copies the compressed image data into a buffer it grows to the data's size, and ends the process when that allocation fails.
+- `src/png.rs`, zune-png `decode_into` in `decode_png_u8` and `decode_png_wide` (2 calls): inflates the image into a buffer of its decoded size, and ends the process when that allocation fails.
+- `src/encoder.rs`, jpeg-encoder `encode` and `encode_image` in `encode_jpeg_cpu` (1 call): allocates a buffer per component of up to 16 image rows, and ends the process when that allocation fails.
+- `src/video/v4l2/mod.rs`, edgefirst-v4l2 `Device::open` in `try_open`, `Device::formats` in `lists` and `device::enumerate` in `candidates` (3 calls): copy the path and the driver's capability strings, collect the formats the driver lists, and list `/dev/video*`, and end the process when one of those allocations fails.
+- `src/video/v4l2/decoder.rs`, edgefirst-v4l2 `controls::query_all` in `open`, `Queue::request` in `start`, `import_allocated`, `import_provided` and `export`, `Queue::map` in `start`, and `events::drain` in `handle_events` (7 calls): collect the driver's controls and their menus, a flag per buffer the driver grants, a mapping per plane, and up to `MAX_EVENTS` events, and end the process when one of those allocations fails.
+- `src/video/v4l2/encoder.rs`, edgefirst-v4l2 `controls::query_all` in `configure`, and `Queue::request` and `Queue::map` in `start` (3 calls): as in the video decoder.
+- `src/jpeg/v4l2/device.rs`, edgefirst-v4l2 `device::enumerate` in `candidate_nodes`, and `Device::open` and `Device::formats` in `probe_node` (3 calls): as in the video backend's discovery.
+- `src/jpeg/v4l2/mod.rs`, edgefirst-v4l2 `events::drain` in `await_source_change`, `Queue::request` in `rebuild_stream` and `start_capture`, and `Queue::map` in `rebuild_stream` (4 calls): as in the video decoder.

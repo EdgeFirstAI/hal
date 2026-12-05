@@ -13,6 +13,10 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use edgefirst_tensor::alloc::{try_collect, try_vec_filled};
+
+use crate::CodecError;
+
 const MEDIA_ENT_F_PROC_VIDEO_ENCODER: u32 = 0x4007;
 const MEDIA_ENT_F_PROC_VIDEO_DECODER: u32 = 0x4008;
 const MEDIA_LNK_FL_LINK_TYPE: u32 = 0xf << 28;
@@ -153,37 +157,42 @@ impl Graph {
 }
 
 /// Reads the graph of the media device at `path`.
-fn read_graph(path: &Path) -> std::io::Result<Graph> {
+///
+/// # Errors
+///
+/// [`CodecError::Io`] when the device cannot be opened or queried, and
+/// [`CodecError::AllocationFailed`] when the graph cannot be allocated.
+fn read_graph(path: &Path) -> crate::Result<Graph> {
     let file = File::open(path)?;
     let fd = file.as_raw_fd();
     let mut topo = Topology::default();
     // SAFETY: `topo` is a valid media_v2_topology with null arrays, which
     // asks only for the counts.
     if unsafe { libc::ioctl(fd, MEDIA_IOC_G_TOPOLOGY as _, &mut topo) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(std::io::Error::last_os_error().into());
     }
-    let mut entities = vec![
+    let mut entities = try_vec_filled(
+        topo.num_entities as usize,
         RawEntity {
             id: 0,
             name: [0; 64],
             function: 0,
             flags: 0,
             reserved: [0; 5],
-        };
-        topo.num_entities as usize
-    ];
-    let mut interfaces = vec![
+        },
+    )?;
+    let mut interfaces = try_vec_filled(
+        topo.num_interfaces as usize,
         RawInterface {
             id: 0,
             intf_type: 0,
             flags: 0,
             reserved: [0; 9],
             devnode: [0; 16],
-        };
-        topo.num_interfaces as usize
-    ];
-    let mut pads = vec![RawPad::default(); topo.num_pads as usize];
-    let mut links = vec![RawLink::default(); topo.num_links as usize];
+        },
+    )?;
+    let mut pads = try_vec_filled(topo.num_pads as usize, RawPad::default())?;
+    let mut links = try_vec_filled(topo.num_links as usize, RawLink::default())?;
     topo.ptr_entities = entities.as_mut_ptr() as u64;
     topo.ptr_interfaces = interfaces.as_mut_ptr() as u64;
     topo.ptr_pads = pads.as_mut_ptr() as u64;
@@ -191,26 +200,30 @@ fn read_graph(path: &Path) -> std::io::Result<Graph> {
     // SAFETY: each array holds the count the kernel reported and outlives
     // the call; the kernel writes at most that many elements.
     if unsafe { libc::ioctl(fd, MEDIA_IOC_G_TOPOLOGY as _, &mut topo) } < 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(std::io::Error::last_os_error().into());
     }
     let n = |count: u32, len: usize| (count as usize).min(len);
     Ok(Graph {
-        entities: entities[..n(topo.num_entities, entities.len())]
-            .iter()
-            .map(|e| (e.id, e.function))
-            .collect(),
-        interfaces: interfaces[..n(topo.num_interfaces, interfaces.len())]
-            .iter()
-            .map(|i| (i.id, (i.devnode[0], i.devnode[1])))
-            .collect(),
-        pads: pads[..n(topo.num_pads, pads.len())]
-            .iter()
-            .map(|p| (p.id, p.entity_id))
-            .collect(),
-        links: links[..n(topo.num_links, links.len())]
-            .iter()
-            .map(|l| (l.source_id, l.sink_id, l.flags))
-            .collect(),
+        entities: try_collect(
+            entities[..n(topo.num_entities, entities.len())]
+                .iter()
+                .map(|e| (e.id, e.function)),
+        )?,
+        interfaces: try_collect(
+            interfaces[..n(topo.num_interfaces, interfaces.len())]
+                .iter()
+                .map(|i| (i.id, (i.devnode[0], i.devnode[1]))),
+        )?,
+        pads: try_collect(
+            pads[..n(topo.num_pads, pads.len())]
+                .iter()
+                .map(|p| (p.id, p.entity_id)),
+        )?,
+        links: try_collect(
+            links[..n(topo.num_links, links.len())]
+                .iter()
+                .map(|l| (l.source_id, l.sink_id, l.flags)),
+        )?,
     })
 }
 
@@ -223,28 +236,36 @@ fn parse_devnode(text: &str) -> Option<(u32, u32)> {
 /// Whether the video node `path` (`/dev/videoN`) is a codec, as the media
 /// controller of its device describes it. `false` when its device has no
 /// media controller or the graph cannot be read.
-pub(crate) fn is_codec_node(path: &Path) -> bool {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`] when a graph cannot be allocated.
+pub(crate) fn is_codec_node(path: &Path) -> crate::Result<bool> {
     is_codec_node_in(Path::new("/sys"), Path::new("/dev"), path)
 }
 
-fn is_codec_node_in(sys: &Path, dev: &Path, path: &Path) -> bool {
+fn is_codec_node_in(sys: &Path, dev: &Path, path: &Path) -> crate::Result<bool> {
     let Some(name) = path.file_name() else {
-        return false;
+        return Ok(false);
     };
     let node = sys.join("class/video4linux").join(name);
     let Some(devnode) = std::fs::read_to_string(node.join("dev"))
         .ok()
         .and_then(|t| parse_devnode(&t))
     else {
-        return false;
+        return Ok(false);
     };
     let Ok(device) = std::fs::canonicalize(node.join("device")) else {
-        return false;
+        return Ok(false);
     };
-    media_devices(sys, &device)
-        .into_iter()
-        .filter_map(|media| read_graph(&dev.join(media)).ok())
-        .any(|graph| graph.is_codec(devnode))
+    for media in media_devices(sys, &device) {
+        match read_graph(&dev.join(media)) {
+            Ok(graph) if graph.is_codec(devnode) => return Ok(true),
+            Err(e @ CodecError::AllocationFailed { .. }) => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The names (`mediaN`) of the media devices registered on `device`.
@@ -383,8 +404,8 @@ mod tests {
         std::fs::write(node.join("dev"), "81:3\n").unwrap();
         std::os::unix::fs::symlink(&device, node.join("device")).unwrap();
         assert!(media_devices(&dir, &std::fs::canonicalize(&device).unwrap()).is_empty());
-        assert!(!is_codec_node_in(&dir, &dir, Path::new("/dev/video3")));
-        assert!(!is_codec_node_in(&dir, &dir, Path::new("/dev/video4")));
+        assert!(!is_codec_node_in(&dir, &dir, Path::new("/dev/video3")).unwrap());
+        assert!(!is_codec_node_in(&dir, &dir, Path::new("/dev/video4")).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

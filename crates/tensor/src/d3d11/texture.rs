@@ -149,20 +149,23 @@ unsafe impl Sync for HostBuffer {}
 unsafe impl Send for HostBuffer {}
 
 impl HostBuffer {
-    fn new(row_pitch: usize, rows: usize) -> Self {
-        let len = row_pitch * rows;
-        let mut bytes = vec![0u8; len + HOST_PIN_ALIGN - 1].into_boxed_slice();
+    fn new(row_pitch: usize, rows: usize) -> Result<Self> {
+        let len = crate::alloc::shape_len(&[row_pitch, rows])?;
+        let padded = len
+            .checked_add(HOST_PIN_ALIGN - 1)
+            .ok_or(Error::AllocationFailed { bytes: usize::MAX })?;
+        let mut bytes = crate::alloc::try_vec_filled(padded, 0u8)?.into_boxed_slice();
         let start = bytes.as_mut_ptr();
         // SAFETY: the offset is at most `HOST_PIN_ALIGN - 1`, the slack
         // allocated.
         let base = unsafe { start.add(start.align_offset(HOST_PIN_ALIGN)) };
-        HostBuffer {
+        Ok(HostBuffer {
             _bytes: UnsafeCell::new(bytes),
             base,
             len,
             row_pitch,
             state: Mutex::new(MapState::default()),
-        }
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, MapState> {
@@ -719,7 +722,7 @@ where
             height,
             format,
             dtype,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             name: name.unwrap_or("d3d11_tensor").to_owned(),
             access,
             staging,
@@ -797,9 +800,12 @@ where
 
     /// The persistent host buffer, allocated on first use and shared by every
     /// view of this tensor.
-    fn host_buffer(&self) -> &HostBuffer {
-        self.host
-            .get_or_init(|| HostBuffer::new(self.backing_pitch(), self.layout.mapped_rows()))
+    fn host_buffer(&self) -> Result<&HostBuffer> {
+        if let Some(buffer) = self.host.get() {
+            return Ok(buffer);
+        }
+        let buffer = HostBuffer::new(self.backing_pitch(), self.layout.mapped_rows())?;
+        Ok(self.host.get_or_init(|| buffer))
     }
 
     /// Orders the reads queued after this call behind the GPU write
@@ -978,7 +984,7 @@ where
         if access.writes() {
             self.wrote_host.store(true, Ordering::Release);
         }
-        let (base, len) = self.host_buffer().span();
+        let (base, len) = self.host_buffer()?.span();
         // SAFETY: `check_view_offset` above bounds `view_offset` by
         // `backing_bytes()`, which is the length this buffer was allocated at.
         let at = unsafe { base.add(self.view_offset) };
@@ -1194,7 +1200,7 @@ where
         } else {
             None
         };
-        let buffer = self.host_buffer();
+        let buffer = self.host_buffer()?;
         buffer.state().claim(access.writes())?;
         let (base, len) = buffer.span();
         let guard = HostBufferGuard {
@@ -1571,14 +1577,14 @@ where
     }
 
     fn reshape(&mut self, shape: &[usize]) -> Result<()> {
-        let new_elems: usize = shape.iter().product();
-        let cur_elems: usize = self.shape.iter().product();
-        if new_elems != cur_elems {
+        let new_bytes = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
+        let cur_bytes = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(&self.shape)?;
+        if new_bytes != cur_bytes {
             return Err(Error::InvalidShape(format!(
-                "reshape: element count mismatch ({cur_elems} -> {new_elems})"
+                "reshape: byte footprint mismatch ({cur_bytes} -> {new_bytes})"
             )));
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -1613,7 +1619,7 @@ where
             return Err(Error::InvalidSize(0));
         }
         // Measured against the image's unpadded size.
-        let needed = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let needed = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let capacity = self.tight_bytes();
         if needed > capacity {
             return Err(Error::InsufficientCapacity { needed, capacity });
@@ -1634,7 +1640,7 @@ where
                 )));
             }
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -1663,7 +1669,7 @@ where
                 capacity,
             });
         }
-        let logical = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let logical = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let needed = abs_offset
             .checked_add(logical)
             .ok_or(Error::InvalidSize(logical))?;
@@ -1679,7 +1685,7 @@ where
             height: self.height,
             format: self.format,
             dtype: self.dtype,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             name: self.name.clone(),
             access: self.access,
             staging: self.staging.clone(),

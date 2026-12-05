@@ -3,6 +3,7 @@
 //
 // The builder as a C caller uses it: chained, with a single check at the end.
 
+#include <errno.h>
 #include <stdio.h>
 
 #include "edgefirst/tensor.h"
@@ -36,6 +37,24 @@ int main(void) {
     ef_tensor_builder_storage(b, 0);
     if (ef_tensor_builder_error(b) == 0) {
       fprintf(stderr, "a mid-chain fault was lost\n");
+      failures++;
+    }
+    ef_tensor_builder_free(b);
+  }
+
+  // A refused setter returns -1 and sets errno; the terminal call reports
+  // the same errno with NULL.
+  {
+    ef_tensor_builder *b = ef_tensor_builder_new();
+    errno = 0;
+    int rc = ef_tensor_builder_dtype(b, 9999);
+    if (!(rc == -1 && errno == EINVAL)) {
+      fprintf(stderr, "a refused setter returned %d with errno %d\n", rc, errno);
+      failures++;
+    }
+    errno = 0;
+    if (ef_tensor_builder_alloc(b) != NULL || errno != EINVAL) {
+      fprintf(stderr, "alloc on a failed builder set errno %d\n", errno);
       failures++;
     }
     ef_tensor_builder_free(b);

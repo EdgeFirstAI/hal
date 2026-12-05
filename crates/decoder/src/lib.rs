@@ -63,6 +63,7 @@ which can be used if the model type and output formats are known in advance.
 
 
 */
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use ndarray::{Array, Array2, ArrayView, ArrayView1, ArrayView3, Dimension};
@@ -84,6 +85,7 @@ pub use infer::{
     infer_ultralytics_schema, InferError, InferredSchema, ModelSignals, ModelSource, TensorInfo,
 };
 
+mod alloc;
 mod decoder;
 mod instance_mask;
 mod neon_dispatch;
@@ -109,7 +111,12 @@ use crate::{
 fn mask_to_tensor(mask: ndarray::ArrayView3<'_, u8>) -> DecoderResult<edgefirst_tensor::TensorDyn> {
     edgefirst_tensor::Tensor::from_arrayview3(mask)
         .map(edgefirst_tensor::TensorDyn::from)
-        .map_err(|e| DecoderError::Internal(format!("mask -> TensorDyn: {e}")))
+        .map_err(|e| match e {
+            edgefirst_tensor::Error::AllocationFailed { bytes } => {
+                DecoderError::AllocationFailed { bytes }
+            }
+            e => DecoderError::Internal(format!("mask -> TensorDyn: {e}")),
+        })
 }
 
 /// Float-epsilon comparison for `DetectBox`, as a test-only extension trait.
@@ -400,13 +407,17 @@ pub struct DetectBoxQuantized<SCORE: PrimInt + AsPrimitive<f32>> {
 /// let quant = Quantization::new(0.1, -128);
 /// let input: Vec<i8> = vec![0, 127, -128, 64];
 /// let input_array = ndarray::Array1::from(input);
-/// let output_array: ndarray::Array1<f32> = dequantize_ndarray(input_array.view(), quant);
+/// let output_array: ndarray::Array1<f32> = dequantize_ndarray(input_array.view(), quant).unwrap();
 /// assert_eq!(output_array, ndarray::array![12.8, 25.5, 0.0, 19.2]);
 /// ```
+///
+/// # Errors
+///
+/// [`DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn dequantize_ndarray<T: AsPrimitive<F>, D: Dimension, F: Float + 'static>(
     input: ArrayView<T, D>,
     quant: Quantization,
-) -> Array<F, D>
+) -> DecoderResult<Array<F, D>>
 where
     i32: num_traits::AsPrimitive<F>,
     f32: num_traits::AsPrimitive<F>,
@@ -419,7 +430,7 @@ pub(crate) fn dequantize_ndarray_on<T: AsPrimitive<F>, D: Dimension, F: Float + 
     isa: neon_dispatch::Isa,
     input: ArrayView<T, D>,
     quant: Quantization,
-) -> Array<F, D>
+) -> DecoderResult<Array<F, D>>
 where
     i32: num_traits::AsPrimitive<F>,
     f32: num_traits::AsPrimitive<F>,
@@ -427,12 +438,12 @@ where
     let zero_point = quant.zero_point.as_();
     let scale = quant.scale.as_();
     let bias = (zero_point != F::zero()).then(|| -zero_point * scale);
-    if let Some(out) = neon_dispatch::scale_bias_array(isa, &input, scale, bias) {
-        return out;
+    if let Some(out) = neon_dispatch::scale_bias_array(isa, &input, scale, bias)? {
+        return Ok(out);
     }
     match bias {
-        Some(scaled_zero) => input.mapv(|d| d.as_() * scale + scaled_zero),
-        None => input.mapv(|d| d.as_() * scale),
+        Some(scaled_zero) => alloc::mapv(&input, |d| d.as_() * scale + scaled_zero),
+        None => alloc::mapv(&input, |d| d.as_() * scale),
     }
 }
 
@@ -574,7 +585,8 @@ pub fn dequantize_cpu_chunked<T: AsPrimitive<F>, F: Float + 'static>(
 /// # Errors
 ///
 /// Returns `DecoderError::InvalidShape` if the segmentation tensor has an
-/// invalid shape.
+/// invalid shape, or `DecoderError::AllocationFailed` when the mask cannot be
+/// allocated.
 ///
 /// # Examples
 /// ```
@@ -596,7 +608,7 @@ pub fn segmentation_to_mask(segmentation: ArrayView3<u8>) -> Result<Array2<u8>, 
     if segmentation.shape()[2] == 1 {
         yolo_segmentation_to_mask(segmentation, 128)
     } else {
-        Ok(modelpack_segmentation_to_mask(segmentation))
+        modelpack_segmentation_to_mask(segmentation)
     }
 }
 
@@ -806,8 +818,8 @@ mod decoder_tests {
         let mut output_boxes_float = Vec::with_capacity(50);
         let mut output_masks_float = Vec::with_capacity(50);
 
-        let boxes = dequantize_ndarray(boxes.view(), quant_boxes);
-        let scores = dequantize_ndarray(scores.view(), quant_scores);
+        let boxes = dequantize_ndarray(boxes.view(), quant_boxes).unwrap();
+        let scores = dequantize_ndarray(scores.view(), quant_scores).unwrap();
 
         decoder
             .decode_float::<f32>(
@@ -931,8 +943,8 @@ mod decoder_tests {
         let mut output_boxes1_f32: Vec<_> = Vec::with_capacity(10);
         let mut output_masks1_f32: Vec<_> = Vec::with_capacity(10);
 
-        let detect0 = dequantize_ndarray(detect0.view(), quant0);
-        let detect1 = dequantize_ndarray(detect1.view(), quant1);
+        let detect0 = dequantize_ndarray(detect0.view(), quant0).unwrap();
+        let detect1 = dequantize_ndarray(detect1.view(), quant1).unwrap();
         decoder
             .decode_float::<f32>(
                 &[detect0.view().into_dyn(), detect1.view().into_dyn()],
@@ -1035,6 +1047,7 @@ mod decoder_tests {
         decoder
             .decode_float::<f32>(
                 &[dequantize_ndarray(out.view(), quant.into())
+                    .unwrap()
                     .view()
                     .into_dyn()],
                 &mut output_boxes,
@@ -1235,9 +1248,9 @@ mod decoder_tests {
         }];
         compare_outputs((&correct_boxes, &output_boxes), (&mask, &output_masks));
 
-        let scores = dequantize_ndarray(scores.view(), quant_scores.into());
-        let boxes = dequantize_ndarray(boxes.view(), quant_boxes.into());
-        let seg = dequantize_ndarray(seg.view(), quant_seg.into());
+        let scores = dequantize_ndarray(scores.view(), quant_scores.into()).unwrap();
+        let boxes = dequantize_ndarray(boxes.view(), quant_boxes.into()).unwrap();
+        let seg = dequantize_ndarray(seg.view(), quant_seg.into()).unwrap();
         decoder
             .decode_float::<f32>(
                 &[
@@ -1371,9 +1384,9 @@ mod decoder_tests {
         println!("Output Boxes: {:?}", output_boxes);
         compare_outputs((&correct_boxes, &output_boxes), (&mask, &output_masks));
 
-        let detect0 = dequantize_ndarray(detect0.view(), quant0.into());
-        let detect1 = dequantize_ndarray(detect1.view(), quant1.into());
-        let seg = dequantize_ndarray(seg.view(), quant_seg.into());
+        let detect0 = dequantize_ndarray(detect0.view(), quant0.into()).unwrap();
+        let detect1 = dequantize_ndarray(detect1.view(), quant1.into()).unwrap();
+        let seg = dequantize_ndarray(seg.view(), quant_seg.into()).unwrap();
         decoder
             .decode_float::<f32>(
                 &[
@@ -1550,7 +1563,7 @@ mod decoder_tests {
             .decode_quantized(&[out.view().into()], &mut output_boxes1, &mut output_masks1)
             .unwrap();
 
-        let out = dequantize_ndarray(out.view(), quant.into());
+        let out = dequantize_ndarray(out.view(), quant.into()).unwrap();
         let mut output_boxes_f32: Vec<_> = Vec::with_capacity(50);
         let mut output_masks_f32: Vec<_> = Vec::with_capacity(50);
         decoder
@@ -1574,8 +1587,8 @@ mod decoder_tests {
 
         let protos = load_yolov8_protos();
         let quant_protos = Quantization::new(0.02491161972284317, -117);
-        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos);
-        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes);
+        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos).unwrap();
+        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes).unwrap();
         let mut output_boxes: Vec<_> = Vec::with_capacity(10);
         let mut output_masks: Vec<_> = Vec::with_capacity(10);
         decode_yolo_segdet_float(
@@ -1655,10 +1668,11 @@ mod decoder_tests {
         // Load protos as HWC [160, 160, 32] (file layout) then dequantize
         let protos_hwc = load_yolov8_protos().slice_move(s![0, .., .., ..]);
         let quant_protos = Quantization::new(0.02491161972284317, -117);
-        let protos_f32_hwc = dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos);
+        let protos_f32_hwc =
+            dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos).unwrap();
 
         // ---- Reference: direct call with HWC protos ----
-        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes);
+        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes).unwrap();
         let mut ref_boxes: Vec<_> = Vec::with_capacity(10);
         let mut ref_masks: Vec<_> = Vec::with_capacity(10);
         decode_yolo_segdet_float(
@@ -1820,8 +1834,8 @@ mod decoder_tests {
             )
             .unwrap();
 
-        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos);
-        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes);
+        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos).unwrap();
+        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes).unwrap();
 
         let mut output_boxes_f32: Vec<_> = Vec::with_capacity(500);
         let mut output_masks_f32: Vec<_> = Vec::with_capacity(500);
@@ -1916,7 +1930,7 @@ mod decoder_tests {
             )
             .unwrap();
 
-        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes);
+        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes).unwrap();
         let mut output_boxes_f32: Vec<_> = Vec::with_capacity(500);
         decode_yolo_det_float(
             seg.slice(s![0, ..84, ..]),
@@ -1982,8 +1996,8 @@ mod decoder_tests {
             )
             .unwrap();
 
-        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos.into());
-        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes.into());
+        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos.into()).unwrap();
+        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes.into()).unwrap();
         let mut output_boxes_f32: Vec<_> = Vec::with_capacity(500);
         let mut output_masks_f32: Vec<_> = Vec::with_capacity(500);
         decode_yolo_segdet_float(
@@ -2127,8 +2141,8 @@ mod decoder_tests {
             )
             .unwrap();
 
-        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos.into());
-        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes.into());
+        let protos = dequantize_ndarray::<_, _, f32>(protos.view(), quant_protos.into()).unwrap();
+        let seg = dequantize_ndarray::<_, _, f32>(boxes.view(), quant_boxes.into()).unwrap();
         let mut output_boxes_f32: Vec<_> = Vec::with_capacity(500);
         let mut output_masks_f32: Vec<Segmentation> = Vec::with_capacity(500);
         decode_yolo_segdet_float(
@@ -2413,7 +2427,7 @@ mod decoder_tests {
 
         // Class-aware NMS keeps both boxes (different classes, IoU ~0.47 >
         // threshold 0.3)
-        let result = nms_class_aware_float(0.3, None, boxes.clone());
+        let result = nms_class_aware_float(0.3, None, boxes.clone()).unwrap();
         assert_eq!(
             result.len(),
             2,
@@ -2444,7 +2458,7 @@ mod decoder_tests {
             },
         ];
 
-        let result = nms_class_aware_float(0.3, None, same_class_boxes);
+        let result = nms_class_aware_float(0.3, None, same_class_boxes).unwrap();
         assert_eq!(
             result.len(),
             1,
@@ -2483,7 +2497,7 @@ mod decoder_tests {
         ];
 
         // Class-agnostic suppresses one (IoU ~0.47 > threshold 0.3)
-        let agnostic_result = nms_float(0.3, None, boxes.clone());
+        let agnostic_result = nms_float(0.3, None, boxes.clone()).unwrap();
         assert_eq!(
             agnostic_result.len(),
             1,
@@ -2491,7 +2505,7 @@ mod decoder_tests {
         );
 
         // Class-aware keeps both (different classes)
-        let aware_result = nms_class_aware_float(0.3, None, boxes);
+        let aware_result = nms_class_aware_float(0.3, None, boxes).unwrap();
         assert_eq!(
             aware_result.len(),
             2,
@@ -2528,7 +2542,7 @@ mod decoder_tests {
         ];
 
         // Keeps both (different classes)
-        let result = nms_class_aware_int(0.5, None, boxes);
+        let result = nms_class_aware_int(0.5, None, boxes).unwrap();
         assert_eq!(
             result.len(),
             2,
@@ -2794,7 +2808,7 @@ mod decoder_tests {
                 let boxes_i8 =
                     ndarray::Array3::from_shape_vec((1, 116, 8400), raw_boxes.to_vec()).unwrap();
                 let boxes_f32: Array3<f32> =
-                    dequantize_ndarray(boxes_i8.view(), quant_boxes.into());
+                    dequantize_ndarray(boxes_i8.view(), quant_boxes.into()).unwrap();
 
                 let raw_protos = edgefirst_bench::testdata::read("yolov8_protos_160x160x32.bin");
                 let raw_protos = unsafe {
@@ -2804,7 +2818,7 @@ mod decoder_tests {
                     ndarray::Array4::from_shape_vec((1, 160, 160, 32), raw_protos.to_vec())
                         .unwrap();
                 let protos_f32: Array4<f32> =
-                    dequantize_ndarray(protos_i8.view(), quant_protos.into());
+                    dequantize_ndarray(protos_i8.view(), quant_protos.into()).unwrap();
 
                 // Pre-split from dequantized data
                 let mask_split = boxes_f32.slice(s![.., 84.., ..]).to_owned();
@@ -3593,11 +3607,12 @@ outputs:
         // Load HWC protos and dequantize to f32.
         let protos_hwc = load_yolov8_protos().slice_move(s![0, .., .., ..]);
         let quant_protos = Quantization::new(0.02491161972284317, -117);
-        let protos_f32_hwc = dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos);
+        let protos_f32_hwc =
+            dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos).unwrap();
 
         let boxes_2d = load_yolov8_boxes().slice_move(s![0, .., ..]);
         let quant_boxes = Quantization::new(0.021287761628627777, 31);
-        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes);
+        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes).unwrap();
 
         // Reference: direct call with canonical HWC protos.
         let mut ref_boxes: Vec<_> = Vec::with_capacity(10);
@@ -3938,11 +3953,12 @@ outputs:
 
         let protos_hwc = load_yolov8_protos().slice_move(s![0, .., .., ..]);
         let quant_protos = Quantization::new(0.02491161972284317, -117);
-        let protos_f32_hwc = dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos);
+        let protos_f32_hwc =
+            dequantize_ndarray::<_, _, f32>(protos_hwc.view(), quant_protos).unwrap();
 
         let boxes_2d = load_yolov8_boxes().slice_move(s![0, .., ..]);
         let quant_boxes = Quantization::new(0.021287761628627777, 31);
-        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes);
+        let seg = dequantize_ndarray::<_, _, f32>(boxes_2d.view(), quant_boxes).unwrap();
 
         let protos_nhwc = protos_f32_hwc.clone().insert_axis(Axis(0));
         let seg_3d = seg.insert_axis(Axis(0));
@@ -4574,7 +4590,7 @@ mod decoder_tracked_tests {
                 };
                 let boxes_i8 =
                     ndarray::Array3::from_shape_vec((1, 116, 8400), raw_boxes.to_vec()).unwrap();
-                let boxes_f32 = dequantize_ndarray(boxes_i8.view(), quant_boxes.into());
+                let boxes_f32 = dequantize_ndarray(boxes_i8.view(), quant_boxes.into()).unwrap();
 
                 let raw_protos = edgefirst_bench::testdata::read("yolov8_protos_160x160x32.bin");
                 let raw_protos = unsafe {
@@ -4583,7 +4599,7 @@ mod decoder_tracked_tests {
                 let protos_i8 =
                     ndarray::Array4::from_shape_vec((1, 160, 160, 32), raw_protos.to_vec())
                         .unwrap();
-                let protos_f32 = dequantize_ndarray(protos_i8.view(), quant_protos.into());
+                let protos_f32 = dequantize_ndarray(protos_i8.view(), quant_protos.into()).unwrap();
 
                 // Pre-split from dequantized data
                 let mask_split = boxes_f32.slice(s![.., 84.., ..]).to_owned();
@@ -5995,7 +6011,7 @@ outputs:
 
             assert_eq!(output_boxes.len(), 2);
         }
-        let tracks = tracker.get_active_tracks();
+        let tracks = tracker.get_active_tracks().unwrap();
         let predicted_boxes: Vec<_> = tracks
             .iter()
             .map(|track| {

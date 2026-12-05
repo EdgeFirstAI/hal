@@ -37,7 +37,7 @@
 //! full-frame downscaled pass as one extra tile in the accumulator.
 
 use crate::float::{box_area, intersection_area, ios_value, iou_value};
-use crate::{BoundingBox, DetectBox};
+use crate::{alloc, BoundingBox, DecoderResult, DetectBox};
 // `TilePlacement` is part of this module's public surface.
 pub use edgefirst_decoder_abi::TilePlacement;
 use edgefirst_tensor::unletter_norm;
@@ -213,42 +213,58 @@ fn metric_value_with_areas(
 ///
 /// // IOS matches the fragment; keep-best (the default) suppresses it and
 /// // leaves A's box unchanged…
-/// let ios = merge_tiled_detections(vec![a, b], &MergeConfig::default());
+/// let ios = merge_tiled_detections(vec![a, b], &MergeConfig::default())?;
 /// assert_eq!(ios.len(), 1);
 /// assert_eq!(ios[0].bbox, a.bbox);
 /// assert_eq!(ios[0].score, 0.9);
 ///
 /// // …while IOU leaves the two separate.
 /// let cfg = MergeConfig { metric: MatchMetric::Iou, ..MergeConfig::default() };
-/// assert_eq!(merge_tiled_detections(vec![a, b], &cfg).len(), 2);
+/// assert_eq!(merge_tiled_detections(vec![a, b], &cfg)?.len(), 2);
 ///
 /// // A box that extends past A at IoS 0.5: keep-best returns A as is, and
 /// // union mode grows A to the group's enclosing union.
 /// let c = DetectBox { bbox: BoundingBox::new(350.0, 100.0, 450.0, 300.0), score: 0.7, label: 0 };
-/// let keep = merge_tiled_detections(vec![a, c], &MergeConfig::default());
+/// let keep = merge_tiled_detections(vec![a, c], &MergeConfig::default())?;
 /// assert_eq!(keep[0].bbox, a.bbox);
 /// let union = MergeConfig { mode: MergeMode::Union, ..MergeConfig::default() };
-/// let grown = merge_tiled_detections(vec![a, c], &union);
+/// let grown = merge_tiled_detections(vec![a, c], &union)?;
 /// assert_eq!(grown.len(), 1);
 /// assert_eq!(grown[0].bbox, BoundingBox::new(100.0, 100.0, 450.0, 300.0));
+/// # Ok::<(), edgefirst_decoder::DecoderError>(())
 /// ```
-#[must_use]
-pub fn merge_tiled_detections(dets: Vec<DetectBox>, cfg: &MergeConfig) -> Vec<DetectBox> {
+///
+/// # Errors
+///
+/// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the working buffers or the output
+/// cannot be allocated.
+pub fn merge_tiled_detections(
+    dets: Vec<DetectBox>,
+    cfg: &MergeConfig,
+) -> DecoderResult<Vec<DetectBox>> {
     if dets.is_empty() {
-        return dets;
+        return Ok(dets);
+    }
+    merge_slice(&dets, cfg)
+}
+
+/// [`merge_tiled_detections`] over a borrowed slice.
+fn merge_slice(dets: &[DetectBox], cfg: &MergeConfig) -> DecoderResult<Vec<DetectBox>> {
+    if dets.is_empty() {
+        return Ok(Vec::new());
     }
 
     // Descending score, ties by ascending original index.
-    let mut order: Vec<usize> = (0..dets.len()).collect();
-    order.sort_by(|&i, &j| dets[j].score.total_cmp(&dets[i].score).then(i.cmp(&j)));
+    let mut order: Vec<usize> = alloc::try_collect(0..dets.len())?;
+    order.sort_unstable_by(|&i, &j| dets[j].score.total_cmp(&dets[i].score).then(i.cmp(&j)));
 
     // Canonicalize each box and precompute its area.
-    let boxes: Vec<BoundingBox> = dets.iter().map(|d| d.bbox.to_canonical()).collect();
-    let areas: Vec<f32> = boxes.iter().map(box_area).collect();
+    let boxes: Vec<BoundingBox> = alloc::try_collect(dets.iter().map(|d| d.bbox.to_canonical()))?;
+    let areas: Vec<f32> = alloc::try_collect(boxes.iter().map(box_area))?;
 
     let n = dets.len();
-    let mut used = vec![false; n];
-    let mut out: Vec<DetectBox> = Vec::with_capacity(n);
+    let mut used = alloc::try_vec_filled(n, false)?;
+    let mut out: Vec<DetectBox> = alloc::try_vec_with_capacity(n)?;
 
     for oi in 0..n {
         let i = order[oi];
@@ -302,7 +318,7 @@ pub fn merge_tiled_detections(dets: Vec<DetectBox>, cfg: &MergeConfig) -> Vec<De
         out.retain(|d| d.score >= cfg.score_threshold);
     }
     out.truncate(cfg.max_det);
-    out
+    Ok(out)
 }
 
 /// Streaming collector for one frame's tiled detections. A pipelined runtime
@@ -328,24 +344,30 @@ impl TiledFrameAccumulator {
     /// # Examples
     /// ```
     /// use edgefirst_decoder::tiling::{MergeConfig, TiledFrameAccumulator};
-    /// let acc = TiledFrameAccumulator::new((1920.0, 1080.0), 12, MergeConfig::default(), 16);
+    /// let acc = TiledFrameAccumulator::new((1920.0, 1080.0), 12, MergeConfig::default(), 16)?;
     /// assert_eq!(acc.remaining(), 12);
     /// assert!(!acc.is_complete());
+    /// # Ok::<(), edgefirst_decoder::DecoderError>(())
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the arrival flags or the
+    /// pre-reserved detection buffer cannot be allocated.
     pub fn new(
         frame_dims: (f32, f32),
         tiles_total: usize,
         cfg: MergeConfig,
         est_per_tile: usize,
-    ) -> Self {
-        Self {
+    ) -> DecoderResult<Self> {
+        Ok(Self {
             frame_dims,
             tiles_total,
-            seen: vec![false; tiles_total],
+            seen: alloc::try_vec_filled(tiles_total, false)?,
             received: 0,
-            dets: Vec::with_capacity(tiles_total.saturating_mul(est_per_tile)),
+            dets: alloc::try_vec_with_capacity(alloc::mul(tiles_total, est_per_tile)?)?,
             cfg,
-        }
+        })
     }
 
     /// Lift one tile's per-tile-decoded boxes to full-frame pixels and append
@@ -354,17 +376,26 @@ impl TiledFrameAccumulator {
     /// `tiles_total`, i.e. from a different plan/frame) is ignored and its boxes
     /// dropped. Returns `true` if the tile was newly accepted, `false`
     /// otherwise.
-    pub fn push_tile(&mut self, tile_boxes: Vec<DetectBox>, placement: &TilePlacement) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the detection buffer cannot
+    /// grow to hold the tile's boxes; the tile is then not accepted.
+    pub fn push_tile(
+        &mut self,
+        tile_boxes: Vec<DetectBox>,
+        placement: &TilePlacement,
+    ) -> DecoderResult<bool> {
         let idx = placement.index;
         // Reject placements from a different plan, out-of-range indices and
         // duplicates.
         if placement.count != self.tiles_total || idx >= self.tiles_total || self.seen[idx] {
-            return false;
+            return Ok(false);
         }
+        alloc::try_extend(&mut self.dets, lift_tile_boxes(tile_boxes, placement))?;
         self.seen[idx] = true;
-        self.dets.extend(lift_tile_boxes(tile_boxes, placement));
         self.received += 1;
-        true
+        Ok(true)
     }
 
     /// True once every tile of the frame has been pushed (by distinct index).
@@ -380,8 +411,32 @@ impl TiledFrameAccumulator {
     }
 
     /// Merge all accumulated detections into full-frame **pixel** boxes.
-    #[must_use]
-    pub fn finalize(self) -> Vec<DetectBox> {
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the merge cannot allocate.
+    pub fn finalize(self) -> DecoderResult<Vec<DetectBox>> {
+        self.merge()
+    }
+
+    /// Merge then renormalize to `[0,1]` by `frame_dims`.
+    ///
+    /// Returns an empty list when `frame_dims` are non-finite or non-positive.
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the merge cannot allocate.
+    pub fn finalize_normalized(self) -> DecoderResult<Vec<DetectBox>> {
+        self.merge_normalized()
+    }
+
+    /// [`Self::finalize`] without consuming the accumulator: the pushed tiles
+    /// are kept whether the merge succeeds or fails.
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the merge cannot allocate.
+    pub fn merge(&self) -> DecoderResult<Vec<DetectBox>> {
         let span = tracing::trace_span!(
             "decoder.tiled.merge",
             tiles = self.tiles_total,
@@ -389,41 +444,32 @@ impl TiledFrameAccumulator {
             boxes_out = tracing::field::Empty,
         );
         let _s = span.enter();
-        let out = merge_tiled_detections(self.dets, &self.cfg);
+        let out = merge_slice(&self.dets, &self.cfg)?;
         span.record("boxes_out", out.len());
-        out
+        Ok(out)
     }
 
-    /// Merge then renormalize to `[0,1]` by `frame_dims`.
+    /// [`Self::finalize_normalized`] without consuming the accumulator: the
+    /// pushed tiles are kept whether the merge succeeds or fails.
     ///
-    /// Returns an empty list when `frame_dims` are non-finite or non-positive.
-    #[must_use]
-    pub fn finalize_normalized(self) -> Vec<DetectBox> {
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed) when the merge cannot allocate.
+    pub fn merge_normalized(&self) -> DecoderResult<Vec<DetectBox>> {
         let (fw, fh) = self.frame_dims;
         if !(fw.is_finite() && fh.is_finite() && fw > 0.0 && fh > 0.0) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let inv_w = 1.0 / fw;
         let inv_h = 1.0 / fh;
-        let mut merged = {
-            let span = tracing::trace_span!(
-                "decoder.tiled.merge",
-                tiles = self.tiles_total,
-                boxes_in = self.dets.len(),
-                boxes_out = tracing::field::Empty,
-            );
-            let _s = span.enter();
-            let out = merge_tiled_detections(self.dets, &self.cfg);
-            span.record("boxes_out", out.len());
-            out
-        };
+        let mut merged = self.merge()?;
         for d in &mut merged {
             d.bbox.xmin *= inv_w;
             d.bbox.xmax *= inv_w;
             d.bbox.ymin *= inv_h;
             d.bbox.ymax *= inv_h;
         }
-        merged
+        Ok(merged)
     }
 }
 
@@ -566,7 +612,8 @@ mod tests {
                 threshold: 0.5,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(ios.len(), 1);
         assert_eq!(ios[0].bbox, BoundingBox::new(100.0, 100.0, 400.0, 300.0));
         assert_eq!(ios[0].score, 0.9);
@@ -578,7 +625,8 @@ mod tests {
                 threshold: 0.5,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(iou.len(), 2);
     }
 
@@ -587,7 +635,7 @@ mod tests {
         let a = det([100.0, 100.0, 400.0, 300.0], 0.9, 0);
         let b = det([350.0, 100.0, 400.0, 300.0], 0.7, 1); // different class
 
-        let aware = merge_tiled_detections(vec![a, b], &MergeConfig::default());
+        let aware = merge_tiled_detections(vec![a, b], &MergeConfig::default()).unwrap();
         assert_eq!(aware.len(), 2);
 
         let agnostic = merge_tiled_detections(
@@ -596,7 +644,8 @@ mod tests {
                 class_agnostic: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(agnostic.len(), 1);
         // Merged box keeps the base (highest-score) label.
         assert_eq!(agnostic[0].label, 0);
@@ -620,7 +669,8 @@ mod tests {
                 mode: MergeMode::Union,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].bbox, BoundingBox::new(0.0, 0.0, 150.0, 100.0));
         assert_eq!(merged[0].score, 0.9);
@@ -641,14 +691,15 @@ mod tests {
                 mode: MergeMode::KeepBest,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].bbox, a.bbox);
         assert_eq!(merged[0].score, a.score);
         assert_eq!(merged[0].label, a.label);
 
         // The default config is keep-best.
-        let by_default = merge_tiled_detections(vec![a, b], &MergeConfig::default());
+        let by_default = merge_tiled_detections(vec![a, b], &MergeConfig::default()).unwrap();
         assert_eq!(by_default.len(), 1);
         assert_eq!(by_default[0].bbox, a.bbox);
         assert_eq!(by_default[0].score, a.score);
@@ -663,7 +714,8 @@ mod tests {
         let inside = det([10.0, 10.0, 40.0, 40.0], 0.7, 0); // fully inside base
         let far = det([140.0, 0.0, 200.0, 100.0], 0.6, 0); // IoS 1/6 with base
         let merged =
-            merge_tiled_detections(vec![base, right, inside, far], &MergeConfig::default());
+            merge_tiled_detections(vec![base, right, inside, far], &MergeConfig::default())
+                .unwrap();
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].bbox, base.bbox);
         assert_eq!(merged[0].score, 0.9);
@@ -681,13 +733,15 @@ mod tests {
     fn merge_disjoint_boxes_pass_through() {
         let a = det([0.0, 0.0, 10.0, 10.0], 0.9, 0);
         let b = det([100.0, 100.0, 110.0, 110.0], 0.8, 0);
-        let merged = merge_tiled_detections(vec![a, b], &MergeConfig::default());
+        let merged = merge_tiled_detections(vec![a, b], &MergeConfig::default()).unwrap();
         assert_eq!(merged.len(), 2);
     }
 
     #[test]
     fn merge_empty_is_empty() {
-        assert!(merge_tiled_detections(vec![], &MergeConfig::default()).is_empty());
+        assert!(merge_tiled_detections(vec![], &MergeConfig::default())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -702,7 +756,8 @@ mod tests {
                 threshold: 0.5,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 1);
     }
 
@@ -716,7 +771,8 @@ mod tests {
                 score_threshold: 0.5,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].score, 0.8);
     }
@@ -738,7 +794,8 @@ mod tests {
                 max_det: 3,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 3);
         assert!(merged[0].score >= merged[1].score);
         assert!(merged[1].score >= merged[2].score);
@@ -766,6 +823,7 @@ mod tests {
                     ..Default::default()
                 }
             )
+            .unwrap()
             .len(),
             5
         );
@@ -777,6 +835,7 @@ mod tests {
                     ..Default::default()
                 }
             )
+            .unwrap()
             .len(),
             4
         );
@@ -792,7 +851,8 @@ mod tests {
                 score_threshold: 0.5,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         assert_eq!(merged.len(), 1);
     }
 
@@ -811,31 +871,33 @@ mod tests {
 
     #[test]
     fn accumulator_fan_in_fence() {
-        let mut acc = TiledFrameAccumulator::new((640.0, 640.0), 3, MergeConfig::default(), 8);
+        let mut acc =
+            TiledFrameAccumulator::new((640.0, 640.0), 3, MergeConfig::default(), 8).unwrap();
         assert!(!acc.is_complete());
         assert_eq!(acc.remaining(), 3);
-        assert!(acc.push_tile(vec![], &empty_placement(0, 3)));
-        assert!(acc.push_tile(vec![], &empty_placement(1, 3)));
+        assert!(acc.push_tile(vec![], &empty_placement(0, 3)).unwrap());
+        assert!(acc.push_tile(vec![], &empty_placement(1, 3)).unwrap());
         assert!(!acc.is_complete());
         assert_eq!(acc.remaining(), 1);
-        assert!(acc.push_tile(vec![], &empty_placement(2, 3)));
+        assert!(acc.push_tile(vec![], &empty_placement(2, 3)).unwrap());
         assert!(acc.is_complete());
         assert_eq!(acc.remaining(), 0);
-        assert!(acc.finalize().is_empty());
+        assert!(acc.finalize().unwrap().is_empty());
     }
 
     #[test]
     fn accumulator_dedups_and_ignores_overpush() {
-        let mut acc = TiledFrameAccumulator::new((640.0, 640.0), 2, MergeConfig::default(), 8);
-        assert!(acc.push_tile(vec![], &empty_placement(0, 2)));
+        let mut acc =
+            TiledFrameAccumulator::new((640.0, 640.0), 2, MergeConfig::default(), 8).unwrap();
+        assert!(acc.push_tile(vec![], &empty_placement(0, 2)).unwrap());
         // Duplicate index 0 is ignored.
-        assert!(!acc.push_tile(vec![], &empty_placement(0, 2)));
+        assert!(!acc.push_tile(vec![], &empty_placement(0, 2)).unwrap());
         assert_eq!(acc.remaining(), 1);
         assert!(!acc.is_complete());
-        assert!(acc.push_tile(vec![], &empty_placement(1, 2)));
+        assert!(acc.push_tile(vec![], &empty_placement(1, 2)).unwrap());
         assert!(acc.is_complete());
         // Out-of-range index is ignored.
-        assert!(!acc.push_tile(vec![], &empty_placement(2, 2)));
+        assert!(!acc.push_tile(vec![], &empty_placement(2, 2)).unwrap());
         assert_eq!(acc.remaining(), 0);
     }
 
@@ -843,12 +905,13 @@ mod tests {
     fn accumulator_rejects_foreign_plan_count() {
         // A placement from a different plan (count != tiles_total) is
         // rejected.
-        let mut acc = TiledFrameAccumulator::new((640.0, 640.0), 3, MergeConfig::default(), 8);
-        assert!(!acc.push_tile(vec![], &empty_placement(0, 4)));
+        let mut acc =
+            TiledFrameAccumulator::new((640.0, 640.0), 3, MergeConfig::default(), 8).unwrap();
+        assert!(!acc.push_tile(vec![], &empty_placement(0, 4)).unwrap());
         assert_eq!(acc.remaining(), 3);
         assert!(!acc.is_complete());
         // The same index from the matching plan is accepted.
-        assert!(acc.push_tile(vec![], &empty_placement(0, 3)));
+        assert!(acc.push_tile(vec![], &empty_placement(0, 3)).unwrap());
         assert_eq!(acc.remaining(), 2);
     }
 
@@ -876,15 +939,15 @@ mod tests {
         let t0 = vec![det([0.9, 0.4, 1.0, 0.6], 0.8, 0)];
         let t1 = vec![det([0.0, 0.4, 0.1, 0.6], 0.9, 0)];
 
-        let mut a = TiledFrameAccumulator::new(frame, 2, cfg, 8);
-        a.push_tile(t0.clone(), &p0);
-        a.push_tile(t1.clone(), &p1);
-        let in_order = a.finalize();
+        let mut a = TiledFrameAccumulator::new(frame, 2, cfg, 8).unwrap();
+        a.push_tile(t0.clone(), &p0).unwrap();
+        a.push_tile(t1.clone(), &p1).unwrap();
+        let in_order = a.finalize().unwrap();
 
-        let mut b = TiledFrameAccumulator::new(frame, 2, cfg, 8);
-        b.push_tile(t1, &p1);
-        b.push_tile(t0, &p0);
-        let out_order = b.finalize();
+        let mut b = TiledFrameAccumulator::new(frame, 2, cfg, 8).unwrap();
+        b.push_tile(t1, &p1).unwrap();
+        b.push_tile(t0, &p0).unwrap();
+        let out_order = b.finalize().unwrap();
 
         assert_eq!(in_order.len(), out_order.len());
         for (x, y) in in_order.iter().zip(out_order.iter()) {
@@ -907,13 +970,13 @@ mod tests {
         };
         let boxes = vec![det([0.1, 0.1, 0.4, 0.4], 0.9, 0)];
 
-        let mut a = TiledFrameAccumulator::new(frame, 1, cfg, 8);
-        a.push_tile(boxes.clone(), &p);
-        let px = a.finalize();
+        let mut a = TiledFrameAccumulator::new(frame, 1, cfg, 8).unwrap();
+        a.push_tile(boxes.clone(), &p).unwrap();
+        let px = a.finalize().unwrap();
 
-        let mut b = TiledFrameAccumulator::new(frame, 1, cfg, 8);
-        b.push_tile(boxes, &p);
-        let norm = b.finalize_normalized();
+        let mut b = TiledFrameAccumulator::new(frame, 1, cfg, 8).unwrap();
+        b.push_tile(boxes, &p).unwrap();
+        let norm = b.finalize_normalized().unwrap();
 
         assert_eq!(px.len(), norm.len());
         let (fw, fh) = frame;
@@ -943,10 +1006,10 @@ mod tests {
                 content_region: None,
                 frame_dims: frame,
             };
-            let mut acc = TiledFrameAccumulator::new(frame, 1, cfg, 8);
-            acc.push_tile(boxes.clone(), &p);
+            let mut acc = TiledFrameAccumulator::new(frame, 1, cfg, 8).unwrap();
+            acc.push_tile(boxes.clone(), &p).unwrap();
             assert!(
-                acc.finalize_normalized().is_empty(),
+                acc.finalize_normalized().unwrap().is_empty(),
                 "expected empty for frame_dims={frame:?}"
             );
         }
@@ -991,13 +1054,13 @@ mod tests {
                 threshold: 0.5,
                 ..Default::default()
             };
-            let mut acc = TiledFrameAccumulator::new((640.0, 640.0), 2, cfg, 4);
-            acc.push_tile(vec![full], &p0);
-            acc.push_tile(vec![frag], &p1);
-            let merged = acc.finalize_normalized();
+            let mut acc = TiledFrameAccumulator::new((640.0, 640.0), 2, cfg, 4).unwrap();
+            acc.push_tile(vec![full], &p0).unwrap();
+            acc.push_tile(vec![frag], &p1).unwrap();
+            let merged = acc.finalize_normalized().unwrap();
             let mut tracker = ByteTrackBuilder::new().build::<DetectBox>();
-            let _ = tracker.update(&merged, 1_000);
-            (merged.len(), tracker.get_active_tracks().len())
+            tracker.update(&merged, 1_000).unwrap();
+            (merged.len(), tracker.get_active_tracks().unwrap().len())
         };
 
         let (ios_merged, ios_tracks) = run(MatchMetric::Ios);

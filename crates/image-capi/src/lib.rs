@@ -13,6 +13,7 @@
 //! This crate links `libedgefirst_tensor.so` dynamically and uses the
 //! declarations in `edgefirst-tensor-ffi` to create and read tensors.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #[cfg(not(edgefirst_tensor_dynamic))]
 compile_error!(
     "edgefirst-image-capi links libedgefirst_tensor and must be built with the dynamic tensor backend: \
@@ -21,14 +22,25 @@ compile_error!(
 
 pub mod codes;
 pub mod draw;
+pub mod last_error;
 pub mod processor;
+pub mod stats;
 pub mod tiling;
 
 /// ABI version of this library's C surface.
+///
+/// Incremented when the C ABI breaks; adding an exported function does not
+/// change it.
+///
+/// @return the version; this call cannot fail.
 #[no_mangle]
 pub extern "C" fn ef_image_abi_version() -> u32 {
-    5
+    last_error::shield_value(6, || Ok(6))
 }
+
+#[cfg(test)]
+#[path = "../../tensor-capi/tests/support/refusing_alloc.rs"]
+mod test_alloc;
 
 // Test-support modules shared with the tensor leaf.
 #[cfg(test)]
@@ -414,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_abi_probe_reports_the_current_version() {
-        assert_eq!(super::ef_image_abi_version(), 5);
+        assert_eq!(super::ef_image_abi_version(), 6);
     }
 
     #[test]

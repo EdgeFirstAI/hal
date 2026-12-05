@@ -34,7 +34,7 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#310 Adreno: native BG24 import reads past the end of the buffer](https://github.com/EdgeFirstAI/hal/issues/310) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#311 Adreno: DMA-BUF imports at unaligned plane offsets are misread or misplaced](https://github.com/EdgeFirstAI/hal/issues/311) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#312 Adreno: a two-buffer NV12 source imports only the first buffer](https://github.com/EdgeFirstAI/hal/issues/312) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
-| [#313 Adreno: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/313) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#313 Adreno: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/313) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#341 Adreno: idle CPU cores add 1-3 ms to every GL operation's completion](https://github.com/EdgeFirstAI/hal/issues/341) | Adreno KGSL, Dragonwing IQ-9075 | `README.md`, `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/cpu_latency.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/threaded.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
 
 ## V3D
@@ -44,6 +44,12 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#314 V3D: concurrent EGL display initialization fails with EGL_NOT_INITIALIZED](https://github.com/EdgeFirstAI/hal/issues/314) | V3D (Mesa), Raspberry Pi 5 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/context.rs`, `crates/image/src/gl/threaded.rs`, `crates/image/tests/known_issue_gl_context.rs` |
 | [#342 V3D: PBO upload of YUYV and NV sources is slower than the CPU converter](https://github.com/EdgeFirstAI/hal/issues/342) | V3D (Mesa), Raspberry Pi 5 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
 | [#343 V3D: GL planar RGB output from YUYV at 4K is slower than the CPU](https://github.com/EdgeFirstAI/hal/issues/343) | V3D (Mesa), Raspberry Pi 5 | `BENCHMARKS.md`, `crates/image/tests/known_issue_gl_perf.rs` |
+
+## Mesa llvmpipe
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#365 Mesa llvmpipe: imported DMA-BUF render targets fault at a row pitch not a multiple of 16 or a height not a multiple of 4](https://github.com/EdgeFirstAI/hal/issues/365) | llvmpipe (Mesa 26.0.8, LLVM 21.1.8), x86_64 Linux | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 
 ## macOS
 

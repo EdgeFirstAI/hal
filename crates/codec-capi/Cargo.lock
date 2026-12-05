@@ -161,7 +161,6 @@ dependencies = [
  "edgefirst-tensor",
  "edgefirst-v4l2",
  "jpeg-encoder",
- "kamadak-exif",
  "libc",
  "libloading",
  "log",
@@ -182,7 +181,6 @@ dependencies = [
  "edgefirst-tensor-abi",
  "edgefirst-tensor-ffi",
  "errno",
- "jpeg-encoder",
  "libc",
  "log",
 ]
@@ -350,15 +348,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kamadak-exif"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8772c92c0f41c4a672cbdee6728253e5ae8fcc1c5eb5c6c676579565684bbf68"
-dependencies = [
- "mutate_once",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -403,12 +392,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "mutate_once"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13d2233c9842d08cfe13f9eac96e207ca6a2ea10b80259ebe8ad0268be27d2af"
 
 [[package]]
 name = "nix"

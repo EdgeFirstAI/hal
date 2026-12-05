@@ -371,10 +371,7 @@ where
     T: Num + Clone + fmt::Debug + Send + Sync,
 {
     fn new(shape: &[usize], name: Option<&str>) -> Result<Self> {
-        let byte_size = shape
-            .iter()
-            .product::<usize>()
-            .saturating_mul(std::mem::size_of::<T>());
+        let byte_size = crate::alloc::shape_bytes::<T>(shape)?;
         Self::new_with_byte_size(shape, byte_size, name)
     }
 
@@ -403,14 +400,14 @@ where
     }
 
     fn reshape(&mut self, shape: &[usize]) -> Result<()> {
-        let new_elems: usize = shape.iter().product();
-        let cur_elems: usize = self.shape.iter().product();
-        if new_elems != cur_elems {
+        let new_bytes = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
+        let cur_bytes = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(&self.shape)?;
+        if new_bytes != cur_bytes {
             return Err(Error::InvalidShape(format!(
-                "reshape: element count mismatch ({cur_elems} → {new_elems})",
+                "reshape: byte footprint mismatch ({cur_bytes} → {new_bytes})",
             )));
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         self.view_offset = 0;
         Ok(())
     }
@@ -435,14 +432,14 @@ where
         if shape.is_empty() {
             return Err(Error::InvalidSize(0));
         }
-        let needed = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let needed = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if needed > self.buf_size {
             return Err(Error::InsufficientCapacity {
                 needed,
                 capacity: self.buf_size,
             });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -465,7 +462,7 @@ where
             .view_offset
             .checked_add(offset_bytes)
             .ok_or(Error::InvalidSize(offset_bytes))?;
-        let logical = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let logical = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let needed = abs_offset
             .checked_add(logical)
             .ok_or(Error::InvalidSize(logical))?;
@@ -478,7 +475,7 @@ where
         Ok(Self {
             name: self.name.clone(),
             surface: self.surface.clone(),
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             identity: self.identity.clone(),
             buf_size: self.buf_size,
@@ -527,7 +524,7 @@ where
         Ok(Self {
             name,
             surface,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             identity,
             buf_size: alloc,
@@ -642,7 +639,7 @@ where
         Ok(Self {
             name,
             surface,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             _marker: PhantomData,
             identity,
             buf_size: alloc,
@@ -685,12 +682,7 @@ where
             };
 
             let elem_size = std::mem::size_of::<T>();
-            let elems: usize = shape.iter().product();
-            let requested = elems.checked_mul(elem_size).ok_or_else(|| {
-            Error::InvalidShape(format!(
-                "from_surface: shape footprint overflows usize (shape={shape:?}, sizeof T={elem_size})",
-            ))
-        })?;
+            let requested = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
             if requested > alloc {
                 return Err(Error::InvalidShape(format!(
                     "from_surface: shape requires {requested} bytes but IOSurface only \
@@ -705,7 +697,7 @@ where
             Ok(Self {
                 name,
                 surface,
-                shape: shape.to_vec(),
+                shape: crate::alloc::try_to_vec(shape)?,
                 _marker: PhantomData,
                 identity,
                 buf_size: alloc,
