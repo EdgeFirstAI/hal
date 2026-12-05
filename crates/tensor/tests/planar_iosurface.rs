@@ -3,6 +3,7 @@
 
 //! Wrapping CoreVideo IOSurfaces as image tensors.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "macos")]
 
 use edgefirst_tensor::{Error, PixelFormat, Tensor, TensorDyn, TensorMapTrait, TensorTrait};

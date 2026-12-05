@@ -4,6 +4,11 @@
 //! `edgefirst.codec`: engines and capabilities, still-image encoding, and
 //! H.264 and MJPEG video, with tensors as the pictures.
 
+use crate::alloc::{
+    memory_error, py_bytes, try_collect_results, try_to_vec, try_vec_with_capacity,
+    AllocationFailure,
+};
+use edgefirst_py_guard::py_guard;
 use std::sync::{Arc, Mutex, Weak};
 
 use edgefirst_codec::video::{
@@ -72,6 +77,9 @@ create_exception!(
 
 /// The Python exception for a codec error.
 pub(crate) fn to_pyerr(e: RsCodecError) -> PyErr {
+    if let Some(bytes) = e.allocation_bytes() {
+        return memory_error(bytes);
+    }
     if e.cpu_access_denied().is_some() {
         return pyo3::exceptions::PyPermissionError::new_err(e.to_string());
     }
@@ -157,6 +165,7 @@ impl TryFrom<Codec> for PyCodec {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyCodec {
     /// The codec's name, for example ``"H.264"``.
@@ -217,6 +226,7 @@ impl TryFrom<Engine> for PyEngine {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyEngine {
     /// The engine's name, as ``EDGEFIRST_CODEC_ENGINE`` spells it, for
@@ -439,6 +449,7 @@ pub struct PyCapability {
     transfer: PyTransfer,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyCapability {
     fn __repr__(&self) -> String {
@@ -454,9 +465,11 @@ impl PyCapability {
 ///
 /// Probing opens device nodes and enumerates (on Windows, activates)
 /// transforms; it opens no stream.
+#[py_guard]
 #[pyfunction]
 pub fn capabilities(py: Python<'_>) -> PyResult<Vec<PyCapability>> {
     py.detach(edgefirst_codec::capabilities)
+        .map_err(to_pyerr)?
         .into_iter()
         // A capability this version of the bindings cannot name is skipped.
         .filter_map(|c| {
@@ -513,6 +526,7 @@ struct ImageEncoderState {
     out: Vec<u8>,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyImageEncoder {
     /// Args:
@@ -580,10 +594,10 @@ impl PyImageEncoder {
             encoder.encode_into(t, out).map(|()| std::mem::take(out))
         })?
         .map_err(to_pyerr)?;
-        let bytes = PyBytes::new(py, &file);
+        let bytes = py_bytes(py, &file);
         // The buffer goes back for the next encode to reuse.
         locked(inner).out = file;
-        Ok(bytes)
+        bytes
     }
 
     fn __repr__(&self) -> String {
@@ -614,15 +628,16 @@ pub struct PyEncodedFrame {
 }
 
 impl PyEncodedFrame {
-    fn new(py: Python<'_>, f: video::EncodedFrame) -> Self {
-        Self {
-            data: PyBytes::new(py, &f.data).unbind(),
+    fn new(py: Python<'_>, f: video::EncodedFrame) -> PyResult<Self> {
+        Ok(Self {
+            data: py_bytes(py, &f.data)?.unbind(),
             keyframe: f.keyframe,
             pts: f.pts,
-        }
+        })
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyEncodedFrame {
     fn __len__(&self, py: Python<'_>) -> usize {
@@ -658,6 +673,7 @@ pub struct PyEncoderInfo {
     transfer: PyTransfer,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyEncoderInfo {
     fn __repr__(&self) -> String {
@@ -684,6 +700,7 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[py_guard]
 #[pymethods]
 impl PyVideoEncoder {
     /// Opens an encoder.
@@ -778,17 +795,14 @@ impl PyVideoEncoder {
         };
         let inner = &self.inner;
         let frame = with_source(py, src, |t| locked(inner).encode(t, &opts))?.map_err(to_pyerr)?;
-        Ok(frame.map(|f| PyEncodedFrame::new(py, f)))
+        frame.map(|f| PyEncodedFrame::new(py, f)).transpose()
     }
 
     /// Ends the stream and returns the access units still held.
     fn flush(&self, py: Python<'_>) -> PyResult<Vec<PyEncodedFrame>> {
         let inner = &self.inner;
         let frames = py.detach(|| locked(inner).flush()).map_err(to_pyerr)?;
-        Ok(frames
-            .into_iter()
-            .map(|f| PyEncodedFrame::new(py, f))
-            .collect())
+        try_collect_results(frames.into_iter().map(|f| PyEncodedFrame::new(py, f)))
     }
 
     /// Allocates a source image of the configured size and format in the
@@ -893,6 +907,7 @@ impl PyStreamInfo {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyStreamInfo {
     fn __repr__(&self) -> String {
@@ -976,6 +991,7 @@ impl PyFrame {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyFrame {
     /// The ``pts`` passed with the access unit of this picture.
@@ -1141,18 +1157,16 @@ impl PyVideoDecoder {
         drop(std::mem::take(&mut *locked(&self.returned)));
         let inner = &self.inner;
         let events = py.detach(|| body(&mut locked(inner))).map_err(to_pyerr)?;
-        events
-            .into_iter()
-            .map(|event| match event {
-                DecodeEvent::Frame(frame) => PyFrame::into_py(py, frame, &self.returned),
-                DecodeEvent::Reconfigured(info) => {
-                    Ok(Py::new(py, PyStreamInfo::new(&info)?)?.into_any())
-                }
-            })
-            .collect()
+        try_collect_results(events.into_iter().map(|event| match event {
+            DecodeEvent::Frame(frame) => PyFrame::into_py(py, frame, &self.returned),
+            DecodeEvent::Reconfigured(info) => {
+                Ok(Py::new(py, PyStreamInfo::new(&info)?)?.into_any())
+            }
+        }))
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyVideoDecoder {
     /// Opens a decoder.
@@ -1188,7 +1202,7 @@ impl PyVideoDecoder {
             Some(p) => match p.extract::<usize>() {
                 Ok(count) => OutputPool::Allocate { count },
                 Err(_) => {
-                    let items = p.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+                    let items = try_collect_results(p.try_iter()?)?;
                     // The same object given twice is refused here; distinct objects
                     // over one buffer are refused by the decoder.
                     for (i, item) in items.iter().enumerate() {
@@ -1198,7 +1212,8 @@ impl PyVideoDecoder {
                             )));
                         }
                     }
-                    let mut tensors = Vec::new();
+                    let mut tensors = try_vec_with_capacity(items.len())?;
+                    keepalive = try_vec_with_capacity(items.len())?;
                     for item in items {
                         let raw = TensorArg::extract_mut(&item, None)?.into_raw_access()?;
                         let (tensor, keep) = raw.into_owned();
@@ -1235,7 +1250,7 @@ impl PyVideoDecoder {
     ///         decode the same access unit again.
     ///     InvalidDataError: data the decoder cannot parse.
     fn decode(&self, py: Python<'_>, data: &[u8], pts: u64) -> PyResult<Vec<Py<PyAny>>> {
-        let data = data.to_vec();
+        let data = try_to_vec(data)?;
         self.run(py, move |d| d.decode(&data, pts))
     }
 
@@ -1274,11 +1289,10 @@ impl PyVideoDecoder {
 /// Splits an H.264 Annex B byte stream into access units, each ready for
 /// :meth:`VideoDecoder.decode`. Bytes before the first start code are
 /// skipped.
+#[py_guard]
 #[pyfunction]
-pub fn access_units<'py>(py: Python<'py>, stream: &[u8]) -> Vec<Bound<'py, PyBytes>> {
-    video::access_units(stream)
-        .map(|unit| PyBytes::new(py, unit))
-        .collect()
+pub fn access_units<'py>(py: Python<'py>, stream: &[u8]) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+    try_collect_results(video::access_units(stream).map(|unit| py_bytes(py, unit)))
 }
 
 /// Adds the codec classes, functions and exceptions to `m`.

@@ -64,7 +64,7 @@ use crate::error::{CodecError, UnsupportedFeature};
 use crate::exif::read_exif_orientation;
 use crate::options::ImageInfo;
 use crate::pixel::ImagePixel;
-use edgefirst_tensor::{PixelFormat, Tensor};
+use edgefirst_tensor::{BufferStats, PixelFormat, Tensor};
 
 /// The engines this build has that decode JPEG, in the order
 /// [`Engine::Auto`] tries them. nvJPEG is listed only when it is enabled.
@@ -83,6 +83,7 @@ fn decode_engines() -> Vec<Engine> {
 }
 
 /// Adds the JPEG decoders present here to `out`.
+#[allow(clippy::disallowed_macros, reason = "one entry per pixel format")]
 pub(crate) fn capabilities(out: &mut Vec<Capability>) {
     let jpeg = |engine, device: String, hardware, formats: Vec<PixelFormat>| Capability {
         engine,
@@ -131,7 +132,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
 /// decode calls.
 pub struct JpegDecoderState {
     /// MCU scratch buffers (per-component IDCT output for one MCU row band).
-    mcu_scratch: Option<mcu::McuScratch>,
+    mcu_scratch: mcu::McuScratch,
     /// Huffman LUTs reused across frames when the DHT payload is unchanged.
     /// Tables are moved into [`markers::JpegHeaders`] for the decode and
     /// restored afterwards.
@@ -166,7 +167,7 @@ impl JpegDecoderState {
 
     pub fn new() -> Self {
         Self {
-            mcu_scratch: None,
+            mcu_scratch: mcu::McuScratch::default(),
             huffman_cache: huffman::HuffmanCache::default(),
             preferred_format: None,
             chroma_upsample: crate::decoder::ChromaUpsample::default(),
@@ -179,6 +180,34 @@ impl JpegDecoderState {
             #[cfg(all(target_os = "linux", feature = "nvjpeg"))]
             nvjpeg: nvjpeg::NvJpegProbe::default(),
         }
+    }
+}
+
+/// The most entries the V4L2 decoder adds to the buffer stats.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+const V4L2_BUFFERS: usize = v4l2::V4l2Probe::MAX_BUFFERS;
+#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+const V4L2_BUFFERS: usize = 0;
+
+impl JpegDecoderState {
+    /// Appends the usage of every buffer the state retains to `out`: at most
+    /// [`Self::MAX_BUFFERS`] entries.
+    pub(crate) fn buffer_stats(&self, backend: &'static str, out: &mut Vec<BufferStats>) {
+        out.push(self.mcu_scratch.stats(backend));
+        out.push(self.huffman_cache.stats(backend));
+        #[cfg(all(target_os = "linux", feature = "v4l2"))]
+        self.v4l2.buffer_stats(backend, out);
+    }
+
+    /// The most entries [`Self::buffer_stats`] appends.
+    pub(crate) const MAX_BUFFERS: usize = 2 + V4L2_BUFFERS;
+
+    /// Frees every buffer [`Self::buffer_stats`] lists. Counts are kept.
+    pub(crate) fn release_buffers(&mut self) {
+        self.mcu_scratch.release();
+        self.huffman_cache.release();
+        #[cfg(all(target_os = "linux", feature = "v4l2"))]
+        self.v4l2.release_buffers();
     }
 }
 
@@ -277,10 +306,9 @@ pub fn peek_jpeg_info(data: &[u8]) -> crate::Result<ImageInfo> {
     let img_h = headers.header.height as usize;
     let format = native_format(&headers)?;
     let (rotation_degrees, flip_horizontal) = headers
-        .exif_data
-        .as_deref()
-        .map(read_exif_orientation)
-        .unwrap_or((0, false));
+        .exif
+        .clone()
+        .map_or((0, false), |range| read_exif_orientation(&data[range]));
     Ok(ImageInfo {
         width: img_w,
         height: img_h,
@@ -429,10 +457,9 @@ fn decode_jpeg_into_parsed<T: ImagePixel>(
 
     // EXIF orientation is reported, never applied.
     let (rotation_degrees, flip_horizontal) = headers
-        .exif_data
-        .as_deref()
-        .map(read_exif_orientation)
-        .unwrap_or((0, false));
+        .exif
+        .clone()
+        .map_or((0, false), |range| read_exif_orientation(&data[range]));
 
     // Configure the destination tensor to the decoded image (or error if its
     // allocation is too small).
@@ -494,11 +521,8 @@ fn decode_jpeg_into_parsed<T: ImagePixel>(
     // CPU decode: the MCU loop writes u8 pixels into the tensor.
     dst.cpu_access()
         .require(edgefirst_tensor::CpuAccess::Write)?;
-    match &mut state.mcu_scratch {
-        Some(scratch) => scratch.ensure_capacity(headers),
-        None => state.mcu_scratch = Some(mcu::McuScratch::new(headers)),
-    }
-    let mcu_scratch = state.mcu_scratch.as_mut().unwrap();
+    state.mcu_scratch.ensure_capacity(headers)?;
+    let mcu_scratch = &mut state.mcu_scratch;
 
     {
         let mut map = crate::pixel::map_decode_dst(dst)?;

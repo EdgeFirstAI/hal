@@ -4,33 +4,28 @@
 //! C API for Ultralytics schema inference from raw model I/O signals.
 
 use std::collections::BTreeMap;
-use std::ffi::{c_char, c_int, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{c_char, c_int};
 
 use edgefirst_decoder::schema::{DType, Quantization};
 use edgefirst_decoder::{
     infer_ultralytics_schema, InferredSchema, ModelSignals, ModelSource, TensorInfo,
 };
+use edgefirst_tensor::alloc::{try_push, try_to_vec};
 
-use crate::decode::read_str;
+use crate::decode::{alloc_c_string, read_str, tf};
+use crate::last_error::{fail_with, invalid, shield_ptr, shield_status, shield_void};
 
 /// Raw model I/O signals, accumulated field by field.
 pub struct EfInferSignals {
-    source: ModelSource,
-    inputs: Vec<TensorInfo>,
-    outputs: Vec<TensorInfo>,
-    metadata: BTreeMap<String, String>,
+    signals: ModelSignals,
 }
 
 impl EfInferSignals {
-    /// The accumulated signals as the decoder takes them.
+    /// The accumulated signals as the decoder takes them by value.
     pub(crate) fn to_signals(&self) -> ModelSignals {
-        ModelSignals {
-            source: self.source,
-            inputs: self.inputs.clone(),
-            outputs: self.outputs.clone(),
-            metadata: self.metadata.clone(),
-        }
+        // ABORT: clones the signals' tensors and metadata, sized by the
+        // caller's earlier calls; aborts when the clone cannot be allocated.
+        self.signals.clone()
     }
 }
 
@@ -47,22 +42,25 @@ pub(crate) fn dtype_from(code: u32) -> Option<DType> {
 }
 
 /// Create empty signals for a model read from `source`, an
-/// `EF_MODEL_SOURCE_*` code. `NULL` for an unrecognized source or
-/// allocation failure.
+/// `EF_MODEL_SOURCE_*` code.
+///
+/// @return the signals, or `NULL` with `errno` set: `EINVAL` for an
+///         unrecognized source; `ENOMEM` when an allocation fails.
 #[no_mangle]
 pub extern "C" fn ef_infer_signals_new(source: u32) -> *mut EfInferSignals {
-    let Some(source) = ModelSource::from_code(source) else {
-        return std::ptr::null_mut();
-    };
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfInferSignals {
-            source,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            metadata: BTreeMap::new(),
-        }))
+    shield_ptr(|| {
+        let Some(source) = ModelSource::from_code(source) else {
+            return Err(invalid("ef_infer_signals_new: unknown model source"));
+        };
+        Ok(Box::into_raw(Box::new(EfInferSignals {
+            signals: ModelSignals {
+                source,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                metadata: BTreeMap::new(),
+            },
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free signals. Freeing `NULL` is a no-op.
@@ -72,26 +70,26 @@ pub extern "C" fn ef_infer_signals_new(source: u32) -> *mut EfInferSignals {
 #[no_mangle]
 pub unsafe extern "C" fn ef_infer_signals_free(s: *mut EfInferSignals) {
     unsafe {
-        if s.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(s))));
+        shield_void(|| {
+            if !s.is_null() {
+                drop(Box::from_raw(s));
+            }
+        })
     }
 }
 
 /// Run a setter, rejecting a null handle.
-unsafe fn with_signals<F>(s: *mut EfInferSignals, body: F) -> c_int
+unsafe fn with_signals<F>(what: &'static str, s: *mut EfInferSignals, body: F) -> c_int
 where
-    F: FnOnce(&mut EfInferSignals) -> c_int,
+    F: FnOnce(&mut EfInferSignals) -> Result<(), c_int>,
 {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if s.is_null() {
-                return libc::EINVAL;
-            }
-            body(&mut *s)
-        }))
-        .unwrap_or(libc::EINVAL)
+        shield_status(|| {
+            let Some(s) = s.as_mut() else {
+                return Err(invalid(&format!("{what}: null signals")));
+            };
+            body(s)
+        })
     }
 }
 
@@ -99,7 +97,8 @@ where
 /// `edgefirst/tensor.h` (`EF_INFER_DTYPE_*` are aliases of them); `u64`,
 /// `f64` and unknown codes are `EINVAL`.
 ///
-/// @return 0 on success, `EINVAL` for a null/invalid argument.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a null or
+///         invalid argument; `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `name` must be NUL-terminated; `shape` must point to `rank` sizes.
@@ -111,25 +110,27 @@ pub unsafe extern "C" fn ef_infer_signals_add_input(
     rank: usize,
     dtype: u32,
 ) -> c_int {
+    const WHAT: &str = "ef_infer_signals_add_input";
     unsafe {
-        with_signals(s, |s| {
+        with_signals(WHAT, s, |s| {
             if shape.is_null() || rank == 0 {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: null shape or zero rank")));
             }
-            let Some(name) = read_str(name, 0) else {
-                return libc::EINVAL;
-            };
+            let name = read_str(name, 0, WHAT)?;
             let Some(dtype) = dtype_from(dtype) else {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: unsupported dtype {dtype}")));
             };
-            let shape = std::slice::from_raw_parts(shape, rank).to_vec();
-            s.inputs.push(TensorInfo {
-                name,
-                shape,
-                dtype,
-                quantization: None,
-            });
-            0
+            let shape = try_to_vec(std::slice::from_raw_parts(shape, rank)).map_err(tf(WHAT))?;
+            try_push(
+                &mut s.signals.inputs,
+                TensorInfo {
+                    name,
+                    shape,
+                    dtype,
+                    quantization: None,
+                },
+            )
+            .map_err(tf(WHAT))
         })
     }
 }
@@ -145,8 +146,9 @@ pub unsafe extern "C" fn ef_infer_signals_add_input(
 /// setter accepts and [`ef_infer_ultralytics_schema`] then refuses with a
 /// message naming the tensor.
 ///
-/// @return 0 on success, `EINVAL` for a null/invalid argument (including a
-///         nonzero `quant_len` with a `NULL` `scale`).
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a null or
+///         invalid argument (including a nonzero `quant_len` with a `NULL`
+///         `scale`); `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `name` must be NUL-terminated; `shape` must point to `rank` sizes;
@@ -162,31 +164,31 @@ pub unsafe extern "C" fn ef_infer_signals_add_output(
     zero_point: *const i32,
     quant_len: usize,
 ) -> c_int {
+    const WHAT: &str = "ef_infer_signals_add_output";
     unsafe {
-        if s.is_null() {
-            return libc::EINVAL;
-        }
-        if quant_len > 0 && scale.is_null() {
-            return libc::EINVAL;
-        }
-        with_signals(s, |s| {
-            if shape.is_null() || rank == 0 {
-                return libc::EINVAL;
+        with_signals(WHAT, s, |s| {
+            if quant_len > 0 && scale.is_null() {
+                return Err(invalid(&format!("{WHAT}: quantization without a scale")));
             }
-            let Some(name) = read_str(name, 0) else {
-                return libc::EINVAL;
-            };
+            if shape.is_null() || rank == 0 {
+                return Err(invalid(&format!("{WHAT}: null shape or zero rank")));
+            }
+            let name = read_str(name, 0, WHAT)?;
             let Some(dtype) = dtype_from(dtype) else {
-                return libc::EINVAL;
+                return Err(invalid(&format!("{WHAT}: unsupported dtype {dtype}")));
             };
             let quantization = if quant_len == 0 {
                 None
             } else {
-                let scale = std::slice::from_raw_parts(scale, quant_len).to_vec();
+                let scale =
+                    try_to_vec(std::slice::from_raw_parts(scale, quant_len)).map_err(tf(WHAT))?;
                 let zero_point = if zero_point.is_null() {
                     None
                 } else {
-                    Some(std::slice::from_raw_parts(zero_point, quant_len).to_vec())
+                    Some(
+                        try_to_vec(std::slice::from_raw_parts(zero_point, quant_len))
+                            .map_err(tf(WHAT))?,
+                    )
                 };
                 Some(Quantization {
                     scale,
@@ -195,14 +197,17 @@ pub unsafe extern "C" fn ef_infer_signals_add_output(
                     dtype: Some(dtype),
                 })
             };
-            let shape = std::slice::from_raw_parts(shape, rank).to_vec();
-            s.outputs.push(TensorInfo {
-                name,
-                shape,
-                dtype,
-                quantization,
-            });
-            0
+            let shape = try_to_vec(std::slice::from_raw_parts(shape, rank)).map_err(tf(WHAT))?;
+            try_push(
+                &mut s.signals.outputs,
+                TensorInfo {
+                    name,
+                    shape,
+                    dtype,
+                    quantization,
+                },
+            )
+            .map_err(tf(WHAT))
         })
     }
 }
@@ -211,7 +216,8 @@ pub unsafe extern "C" fn ef_infer_signals_add_output(
 /// container format (ONNX `metadata_props`, TFLite `metadata.json`,
 /// CoreML's own metadata alongside Ultralytics' props).
 ///
-/// @return 0 on success, `EINVAL` for a null handle or unreadable string.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a null handle
+///         or unreadable string; `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `key` and `value` must be NUL-terminated.
@@ -221,23 +227,20 @@ pub unsafe extern "C" fn ef_infer_signals_add_metadata(
     key: *const c_char,
     value: *const c_char,
 ) -> c_int {
+    const WHAT: &str = "ef_infer_signals_add_metadata";
     unsafe {
-        with_signals(s, |s| {
-            let Some(key) = read_str(key, 0) else {
-                return libc::EINVAL;
-            };
-            let Some(value) = read_str(value, 0) else {
-                return libc::EINVAL;
-            };
-            s.metadata.insert(key, value);
-            0
+        with_signals(WHAT, s, |s| {
+            let key = read_str(key, 0, WHAT)?;
+            let value = read_str(value, 0, WHAT)?;
+            s.signals.metadata.insert(key, value);
+            Ok(())
         })
     }
 }
 
 /// Writes `msg` into `*err_out` when `err_out` is non-NULL, freed by the
-/// caller with [`crate::decode::ef_decoder_string_free`]. A message with an
-/// embedded NUL leaves `*err_out` untouched.
+/// caller with [`crate::decode::ef_decoder_string_free`]. A message that
+/// cannot be allocated leaves `*err_out` untouched.
 ///
 /// # Safety
 /// `err_out` must be `NULL` or writable.
@@ -246,16 +249,20 @@ pub(crate) unsafe fn set_err(err_out: *mut *mut c_char, msg: &str) {
         if err_out.is_null() {
             return;
         }
-        if let Ok(c) = CString::new(msg) {
-            *err_out = c.into_raw();
+        if let Ok(c) = alloc_c_string(msg, "error message") {
+            *err_out = c;
         }
     }
 }
 
 /// Infer an Ultralytics schema from accumulated signals.
 ///
-/// `NULL` on failure. When `err_out` is non-NULL, `*err_out` is set to a
-/// message the caller frees with `ef_decoder_string_free`.
+/// @return the schema, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle; `EBADMSG` for metadata that cannot be interpreted. When
+///         `err_out` is non-NULL, `*err_out` is set to a message the caller
+///         frees with `ef_decoder_string_free`. A caught internal error
+///         leaves `*err_out` untouched and `ef_decoder_last_error_message()`
+///         reads `internal error`.
 ///
 /// Initialize the `char *` to `NULL` before calling: `*err_out` is left
 /// untouched on success and when the message cannot be written. Detect
@@ -280,90 +287,159 @@ pub unsafe extern "C" fn ef_infer_ultralytics_schema(
     err_out: *mut *mut c_char,
 ) -> *mut EfInferredSchema {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if s.is_null() {
+        shield_ptr(|| {
+            let Some(s) = s.as_ref() else {
+                let code = invalid("ef_infer_ultralytics_schema: null signals");
                 set_err(err_out, "null signals handle");
-                return std::ptr::null_mut();
-            }
-            match infer_ultralytics_schema(&(*s).to_signals()) {
-                Ok(inner) => Box::into_raw(Box::new(EfInferredSchema { inner })),
+                return Err(code);
+            };
+            match infer_ultralytics_schema(&s.signals) {
+                Ok(inner) => Ok(Box::into_raw(Box::new(EfInferredSchema { inner }))),
                 Err(e) => {
-                    set_err(err_out, &e.to_string());
-                    std::ptr::null_mut()
+                    let msg = e.to_string();
+                    set_err(err_out, &msg);
+                    Err(fail_with(libc::EBADMSG, &msg))
                 }
             }
-        }))
-        .unwrap_or_else(|_| {
-            set_err(err_out, "internal error: panic during schema inference");
-            std::ptr::null_mut()
         })
     }
 }
 
-/// Serializes `v` to a NUL-terminated JSON string, or `NULL` on failure.
-pub(crate) fn to_json_c_string<T: serde::Serialize>(v: &T) -> *mut c_char {
-    let Ok(json) = serde_json::to_string(v) else {
-        return std::ptr::null_mut();
-    };
-    match CString::new(json) {
-        Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+/// Grows `v` by `extra` bytes, reporting a refusal as
+/// `io::ErrorKind::OutOfMemory`.
+fn grow(v: &mut Vec<u8>, extra: usize) -> std::io::Result<()> {
+    v.try_reserve(extra)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+}
+
+/// An `io::Write` over a `Vec<u8>` that grows fallibly and remembers the
+/// size of a refused growth.
+#[derive(Default)]
+struct TryVecWriter {
+    buf: Vec<u8>,
+    refused: usize,
+}
+
+impl std::io::Write for TryVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Err(e) = grow(&mut self.buf, data.len()) {
+            self.refused = self.buf.len().saturating_add(data.len());
+            return Err(e);
+        }
+        self.buf.extend(data.iter().copied());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-/// The inferred schema as `edgefirst.json` schema v2 JSON. The caller frees
-/// the result with `ef_decoder_string_free`. `NULL` for a `NULL` handle or
-/// on serialization failure.
+/// Record a failed serialization and return its `errno`: `ENOMEM` with
+/// `refused` bytes when the writer ran out of memory, `EIO` otherwise.
+fn json_failure(what: &str, e: &serde_json::Error, refused: usize) -> c_int {
+    if e.is_io() && e.io_error_kind() == Some(std::io::ErrorKind::OutOfMemory) {
+        return crate::last_error::fail_alloc(what, refused);
+    }
+    fail_with(libc::EIO, &format!("{what}: cannot serialize: {e}"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`copy_capacity`] request an impossible capacity.
+    static REFUSE_JSON_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The capacity to request for a copy of `len` bytes.
+fn copy_capacity(len: usize) -> usize {
+    #[cfg(test)]
+    if REFUSE_JSON_COPY.with(std::cell::Cell::get) {
+        return usize::MAX;
+    }
+    len
+}
+
+/// Serializes `v` to a NUL-terminated JSON string the caller frees with
+/// `ef_decoder_string_free`.
+pub(crate) fn to_json_c_string<T: serde::Serialize>(
+    v: &T,
+    what: &str,
+) -> Result<*mut c_char, c_int> {
+    let mut w = TryVecWriter::default();
+    serde_json::to_writer(&mut w, v).map_err(|e| json_failure(what, &e, w.refused))?;
+    let need = w.buf.len().saturating_add(1);
+    let mut exact: Vec<u8> = Vec::new();
+    if exact.try_reserve_exact(copy_capacity(need)).is_err() {
+        return Err(crate::last_error::fail_alloc(what, need));
+    }
+    exact.extend(w.buf.iter().copied());
+    exact.push(0);
+    match std::ffi::CString::from_vec_with_nul(exact) {
+        Ok(c) => Ok(c.into_raw()),
+        Err(_) => Err(fail_with(libc::EIO, &format!("{what}: invalid string"))),
+    }
+}
+
+/// The inferred schema as `edgefirst.json` schema v2 JSON.
+///
+/// @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+///         `errno` set: `EINVAL` for a `NULL` handle; `EIO` when it cannot
+///         be serialized; `ENOMEM` when it cannot be allocated.
 ///
 /// # Safety
 /// `r` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_inferred_schema_json(r: *const EfInferredSchema) -> *mut c_char {
     unsafe {
-        if r.is_null() {
-            return std::ptr::null_mut();
-        }
-        catch_unwind(AssertUnwindSafe(|| to_json_c_string(&(*r).inner.schema)))
-            .unwrap_or(std::ptr::null_mut())
+        shield_ptr(|| {
+            const WHAT: &str = "ef_inferred_schema_json";
+            let Some(r) = r.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null schema")));
+            };
+            to_json_c_string(&r.inner.schema, WHAT)
+        })
     }
 }
 
 /// The inferred class labels as a JSON array of strings, in index order.
-/// The caller frees the result with `ef_decoder_string_free`. `NULL` for a
-/// `NULL` handle or on serialization failure.
+///
+/// @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+///         `errno` set: `EINVAL` for a `NULL` handle; `EIO` when it cannot
+///         be serialized; `ENOMEM` when it cannot be allocated.
 ///
 /// # Safety
 /// `r` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_inferred_schema_labels_json(r: *const EfInferredSchema) -> *mut c_char {
     unsafe {
-        if r.is_null() {
-            return std::ptr::null_mut();
-        }
-        catch_unwind(AssertUnwindSafe(|| to_json_c_string(&(*r).inner.labels)))
-            .unwrap_or(std::ptr::null_mut())
+        shield_ptr(|| {
+            const WHAT: &str = "ef_inferred_schema_labels_json";
+            let Some(r) = r.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null schema")));
+            };
+            to_json_c_string(&r.inner.labels, WHAT)
+        })
     }
 }
 
 /// A human-readable summary, e.g. "Ultralytics YOLO26 segment, 80 classes".
-/// The caller frees the result with `ef_decoder_string_free`. `NULL` for a
-/// `NULL` handle.
+///
+/// @return the string, freed with `ef_decoder_string_free`, or `NULL` with
+///         `errno` set: `EINVAL` for a `NULL` handle; `ENOMEM` when it
+///         cannot be allocated.
 ///
 /// # Safety
 /// `r` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_inferred_schema_description(r: *const EfInferredSchema) -> *mut c_char {
     unsafe {
-        if r.is_null() {
-            return std::ptr::null_mut();
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            match CString::new((*r).inner.description.clone()) {
-                Ok(c) => c.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
+        shield_ptr(|| {
+            const WHAT: &str = "ef_inferred_schema_description";
+            let Some(r) = r.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: null schema")));
+            };
+            alloc_c_string(&r.inner.description, WHAT)
+        })
     }
 }
 
@@ -374,19 +450,21 @@ pub unsafe extern "C" fn ef_inferred_schema_description(r: *const EfInferredSche
 #[no_mangle]
 pub unsafe extern "C" fn ef_inferred_schema_free(r: *mut EfInferredSchema) {
     unsafe {
-        if r.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(r))));
+        shield_void(|| {
+            if !r.is_null() {
+                drop(Box::from_raw(r));
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, CString};
 
     use super::*;
     use crate::codes::EfModelSource;
+    use crate::last_error::outcome;
 
     /// Builds a synthetic Ultralytics `names` dict-repr string with `nc`
     /// classes.
@@ -545,11 +623,17 @@ mod tests {
             let name = CString::new("x").unwrap();
             let shape: [usize; 1] = [1];
             assert_eq!(
-                ef_infer_signals_add_input(n, name.as_ptr(), shape.as_ptr(), 1, 0),
+                outcome(ef_infer_signals_add_input(
+                    n,
+                    name.as_ptr(),
+                    shape.as_ptr(),
+                    1,
+                    0
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_infer_signals_add_output(
+                outcome(ef_infer_signals_add_output(
                     n,
                     name.as_ptr(),
                     shape.as_ptr(),
@@ -558,11 +642,15 @@ mod tests {
                     std::ptr::null(),
                     std::ptr::null(),
                     0
-                ),
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_infer_signals_add_metadata(n, name.as_ptr(), name.as_ptr()),
+                outcome(ef_infer_signals_add_metadata(
+                    n,
+                    name.as_ptr(),
+                    name.as_ptr()
+                )),
                 libc::EINVAL
             );
         }
@@ -575,7 +663,13 @@ mod tests {
             let name = CString::new("x").unwrap();
             let shape: [usize; 1] = [1];
             assert_eq!(
-                ef_infer_signals_add_input(s, name.as_ptr(), shape.as_ptr(), 1, 99),
+                outcome(ef_infer_signals_add_input(
+                    s,
+                    name.as_ptr(),
+                    shape.as_ptr(),
+                    1,
+                    99
+                )),
                 libc::EINVAL
             );
             ef_infer_signals_free(s);
@@ -593,7 +687,7 @@ mod tests {
                 assert_eq!(dtype_from(t.code()), want, "{t:?}");
                 let rc = ef_infer_signals_add_input(s, name.as_ptr(), shape.as_ptr(), 1, t.code());
                 let expected = if want.is_some() { 0 } else { libc::EINVAL };
-                assert_eq!(rc, expected, "EF_DTYPE code {} ({t:?})", t.code());
+                assert_eq!(outcome(rc), expected, "EF_DTYPE code {} ({t:?})", t.code());
             }
             ef_infer_signals_free(s);
         }
@@ -645,7 +739,7 @@ mod tests {
             let name = CString::new("x").unwrap();
             let shape: [usize; 1] = [1];
             assert_eq!(
-                ef_infer_signals_add_output(
+                outcome(ef_infer_signals_add_output(
                     s,
                     name.as_ptr(),
                     shape.as_ptr(),
@@ -654,7 +748,7 @@ mod tests {
                     std::ptr::null(), // scale is NULL
                     std::ptr::null(),
                     1, // but quant_len says per-tensor
-                ),
+                )),
                 libc::EINVAL
             );
             ef_infer_signals_free(s);
@@ -667,5 +761,70 @@ mod tests {
             ef_infer_signals_free(std::ptr::null_mut());
             ef_inferred_schema_free(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn the_json_writer_grows_fallibly_and_reports_a_refusal() {
+        let mut v = Vec::new();
+        assert!(grow(&mut v, 8).is_ok());
+        let e = grow(&mut v, usize::MAX).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+
+        use std::io::Write;
+        let mut w = TryVecWriter::default();
+        assert_eq!(w.write(b"abc").unwrap(), 3);
+        assert_eq!(w.buf, b"abc");
+    }
+
+    #[test]
+    fn a_serialization_that_runs_out_of_memory_is_enomem_with_its_size() {
+        struct Refuse;
+        impl std::io::Write for Refuse {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::OutOfMemory.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let e = serde_json::to_writer(Refuse, &["a"]).unwrap_err();
+        assert_eq!(json_failure("json", &e, 4096), libc::ENOMEM);
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            4096
+        );
+
+        struct Bad;
+        impl serde::Serialize for Bad {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("bad"))
+            }
+        }
+        let e = serde_json::to_writer(Vec::new(), &Bad).unwrap_err();
+        assert_eq!(json_failure("json", &e, 0), libc::EIO);
+    }
+
+    #[test]
+    fn a_json_view_is_a_nul_terminated_c_string() {
+        let p = to_json_c_string(&vec!["a\u{0}b", "c"], "json").unwrap();
+        let s = unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+        assert_eq!(s, r#"["a\u0000b","c"]"#);
+        unsafe { crate::decode::ef_decoder_string_free(p) };
+    }
+
+    #[test]
+    fn a_json_view_that_cannot_be_copied_is_enomem_with_its_size() {
+        let v = vec!["a", "b"];
+        let need = serde_json::to_string(&v).unwrap().len() + 1;
+        REFUSE_JSON_COPY.with(|r| r.set(true));
+        let refused = to_json_c_string(&v, "json");
+        REFUSE_JSON_COPY.with(|r| r.set(false));
+        assert_eq!(refused.unwrap_err(), libc::ENOMEM);
+        assert_eq!(
+            unsafe { crate::last_error::ef_decoder_last_error_bytes() },
+            need
+        );
+        let p = to_json_c_string(&v, "json").unwrap();
+        unsafe { crate::decode::ef_decoder_string_free(p) };
     }
 }

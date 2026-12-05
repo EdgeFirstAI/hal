@@ -6,7 +6,9 @@
 //! and `byte.rs`.
 
 use super::Isa;
-use crate::BoundingBox;
+use crate::alloc;
+use crate::{BoundingBox, DecoderResult};
+use std::cmp::Reverse;
 
 /// Boxes below which NMS runs the scalar loop on every tier.
 pub(crate) const NMS_MIN_BOXES: usize = 16;
@@ -31,40 +33,81 @@ const SMALL_NMS_BOXES: usize = 64;
 const PAR_SORT_MIN_BOXES: usize = 1 << 14;
 
 /// Sort `boxes` by descending `score` in IEEE total order, equal scores keeping their order.
-pub(crate) fn sort_by_score_desc<T>(boxes: &mut Vec<T>, score: impl Fn(&T) -> f32) {
-    use rayon::slice::ParallelSliceMut;
+/// `boxes` is unchanged on error.
+pub(crate) fn sort_by_score_desc<T>(
+    boxes: &mut Vec<T>,
+    score: impl Fn(&T) -> f32,
+) -> DecoderResult<()> {
     let n = boxes.len();
     if n < 2 {
-        return;
+        return Ok(());
     }
-    if n <= SMALL_NMS_BOXES || u32::try_from(n).is_err() {
+    if n <= SMALL_NMS_BOXES {
         boxes.sort_by(|a, b| score(b).total_cmp(&score(a)));
-        return;
+        return Ok(());
+    }
+    if u32::try_from(n).is_err() {
+        return Err(alloc::OVERFLOW);
     }
     // Keys: descending score in the high half, the position in the low half.
-    let mut keys: Vec<u64> = boxes
-        .iter()
-        .enumerate()
-        .map(|(k, b)| {
-            let bits = score(b).to_bits();
-            let ascending = if bits >> 31 == 0 {
-                bits | 0x8000_0000
-            } else {
-                !bits
-            };
-            (u64::from(!ascending) << 32) | k as u64
-        })
-        .collect();
-    if n >= PAR_SORT_MIN_BOXES {
+    let mut keys: Vec<u64> = alloc::try_collect(boxes.iter().enumerate().map(|(k, b)| {
+        let bits = score(b).to_bits();
+        let ascending = if bits >> 31 == 0 {
+            bits | 0x8000_0000
+        } else {
+            !bits
+        };
+        (u64::from(!ascending) << 32) | k as u64
+    }))?;
+    permute_by_sorted_keys(boxes, &mut keys, |&key| (key & 0xFFFF_FFFF) as usize)
+}
+
+/// Sort `boxes` by descending integer `score`, equal scores keeping their order.
+/// `boxes` is unchanged on error.
+pub(crate) fn sort_by_int_score_desc<T, S: Ord + Copy + Send>(
+    boxes: &mut Vec<T>,
+    score: impl Fn(&T) -> S,
+) -> DecoderResult<()> {
+    let n = boxes.len();
+    if n < 2 {
+        return Ok(());
+    }
+    if n <= SMALL_NMS_BOXES {
+        boxes.sort_by_key(|b| Reverse(score(b)));
+        return Ok(());
+    }
+    if u32::try_from(n).is_err() {
+        return Err(alloc::OVERFLOW);
+    }
+    let mut keys: Vec<(Reverse<S>, u32)> = alloc::try_collect(
+        boxes
+            .iter()
+            .enumerate()
+            .map(|(k, b)| (Reverse(score(b)), k as u32)),
+    )?;
+    permute_by_sorted_keys(boxes, &mut keys, |key| key.1 as usize)
+}
+
+/// Sorts `keys` ascending and reorders `boxes` to match, `position` giving the index in `boxes`
+/// each key was made from. `boxes` is unchanged on error.
+fn permute_by_sorted_keys<T, K: Ord + Send>(
+    boxes: &mut Vec<T>,
+    keys: &mut [K],
+    position: impl Fn(&K) -> usize,
+) -> DecoderResult<()> {
+    use rayon::slice::ParallelSliceMut;
+    let mut slots: Vec<Option<T>> = alloc::try_vec_with_capacity(boxes.len())?;
+    if keys.len() >= PAR_SORT_MIN_BOXES {
         keys.par_sort_unstable();
     } else {
         keys.sort_unstable();
     }
-    let mut slots: Vec<Option<T>> = boxes.drain(..).map(Some).collect();
+    slots.extend(boxes.drain(..).map(Some));
     boxes.extend(
         keys.iter()
-            .filter_map(|&key| slots.get_mut((key & 0xFFFF_FFFF) as usize)?.take()),
+            .filter_map(|key| slots.get_mut(position(key))?.take()),
     );
+    Ok(())
 }
 
 /// A class-aware NMS groups with a counting sort when its largest label is at most four times
@@ -75,20 +118,23 @@ const COUNTING_SORT_SPARE_LABELS: usize = 1024;
 /// Box indices grouped by label, each group in ascending index order, and the end of each
 /// group in that list.
 #[cfg(target_arch = "aarch64")]
-fn group_by_label<T>(boxes: &[T], label: impl Fn(&T) -> usize) -> (Vec<u32>, Vec<u32>) {
+fn group_by_label<T>(
+    boxes: &[T],
+    label: impl Fn(&T) -> usize,
+) -> DecoderResult<(Vec<u32>, Vec<u32>)> {
     let n = boxes.len();
     let max = boxes.iter().map(&label).max().unwrap_or(0);
-    let mut order = vec![0u32; n];
+    let mut order = alloc::try_vec_filled(n, 0u32)?;
     let mut ends = Vec::new();
     if max <= 4 * n + COUNTING_SORT_SPARE_LABELS {
-        let mut next = vec![0u32; max + 2];
+        let mut next = alloc::try_vec_filled(max + 2, 0u32)?;
         for b in boxes {
             next[label(b) + 1] += 1;
         }
         for l in 0..=max {
             next[l + 1] += next[l];
             if next[l + 1] != next[l] {
-                ends.push(next[l + 1]);
+                alloc::try_push(&mut ends, next[l + 1])?;
             }
         }
         for (k, b) in boxes.iter().enumerate() {
@@ -97,20 +143,17 @@ fn group_by_label<T>(boxes: &[T], label: impl Fn(&T) -> usize) -> (Vec<u32>, Vec
             *slot += 1;
         }
     } else {
-        let mut keyed: Vec<(usize, u32)> = boxes
-            .iter()
-            .enumerate()
-            .map(|(k, b)| (label(b), k as u32))
-            .collect();
+        let mut keyed: Vec<(usize, u32)> =
+            alloc::try_collect(boxes.iter().enumerate().map(|(k, b)| (label(b), k as u32)))?;
         keyed.sort_unstable();
         for (k, pair) in keyed.iter().enumerate() {
             order[k] = pair.1;
             if keyed.get(k + 1).is_none_or(|next| next.0 != pair.0) {
-                ends.push(k as u32 + 1);
+                alloc::try_push(&mut ends, k as u32 + 1)?;
             }
         }
     }
-    (order, ends)
+    Ok((order, ends))
 }
 
 /// The power of two that brings coordinates of magnitude up to `max` into `(32, 64]`; `None` for
@@ -161,7 +204,7 @@ impl Gathered {
         bbox: &impl Fn(&T) -> &BoundingBox,
         dead: &mut [bool],
         overlap: Overlap,
-    ) -> bool {
+    ) -> DecoderResult<bool> {
         use edgefirst_kernels::prim::neon_convert::narrow_f32_to_f16_neon;
         use edgefirst_kernels::prim::neon_nms::{
             nms_greedy_neon, nms_greedy_neon_fp16, LANES, LANES_FP16,
@@ -177,14 +220,14 @@ impl Gathered {
         if let Some(scale) = f16_scale {
             let np = m.next_multiple_of(LANES_FP16);
             self.coords.clear();
-            self.coords.resize(4 * np, 0.0);
+            alloc::try_resize(&mut self.coords, alloc::mul(4, np)?, 0.0)?;
             let (cx, rest) = self.coords.split_at_mut(np);
             let (cy, rest) = rest.split_at_mut(np);
             let (w, h) = rest.split_at_mut(np);
             fp16 = true;
             for (k, i) in group.clone().enumerate() {
                 let Some(r) = boxes.get(i).map(bbox) else {
-                    return false;
+                    return Ok(false);
                 };
                 cx[k] = (r.xmin + r.xmax) * (0.5 * scale);
                 cy[k] = (r.ymin + r.ymax) * (0.5 * scale);
@@ -194,10 +237,10 @@ impl Gathered {
             }
             if fp16 {
                 self.half.clear();
-                self.half.resize(7 * np, half::f16::ZERO);
+                alloc::try_resize(&mut self.half, alloc::mul(7, np)?, half::f16::ZERO)?;
                 let (fields, scratch) = self.half.split_at_mut(4 * np);
                 self.half_flags.clear();
-                self.half_flags.resize(np, !0);
+                alloc::try_resize(&mut self.half_flags, np, !0)?;
                 for (k, i) in group.clone().enumerate() {
                     self.half_flags[k] = if is_dead(k, i) { !0 } else { 0 };
                 }
@@ -212,32 +255,32 @@ impl Gathered {
                     nms_greedy_neon_fp16([cx, cy, w, h], scratch, iou, cap, &mut self.half_flags)
                 };
                 if !ran {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
         if !fp16 {
             let np = m.next_multiple_of(LANES);
             self.coords.clear();
-            self.coords.resize(4 * np, 0.0);
+            alloc::try_resize(&mut self.coords, alloc::mul(4, np)?, 0.0)?;
             let (xmin, rest) = self.coords.split_at_mut(np);
             let (ymin, rest) = rest.split_at_mut(np);
             let (xmax, ymax) = rest.split_at_mut(np);
             for (k, i) in group.clone().enumerate() {
                 let Some(r) = boxes.get(i).map(bbox) else {
-                    return false;
+                    return Ok(false);
                 };
                 (xmin[k], ymin[k], xmax[k], ymax[k]) = (r.xmin, r.ymin, r.xmax, r.ymax);
             }
             self.flags.clear();
-            self.flags.resize(np, !0);
+            alloc::try_resize(&mut self.flags, np, !0)?;
             for (k, i) in group.clone().enumerate() {
                 self.flags[k] = if is_dead(k, i) { !0 } else { 0 };
             }
             let coords = [&*xmin, &*ymin, &*xmax, &*ymax];
             // SAFETY: NEON is part of the aarch64 baseline.
             if !unsafe { nms_greedy_neon(coords, None, iou, cap, &mut self.flags) } {
-                return false;
+                return Ok(false);
             }
         }
         for (k, i) in group.enumerate() {
@@ -250,7 +293,7 @@ impl Gathered {
                 *d = flagged;
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -265,7 +308,7 @@ fn single_pass_dead<T>(
     dead: impl Fn(&T) -> bool,
     iou: f32,
     cap: usize,
-) -> Option<Vec<bool>> {
+) -> DecoderResult<Option<Vec<bool>>> {
     use edgefirst_kernels::prim::neon_nms::{nms_greedy_neon, LANES};
     let n = boxes.len();
     let np = n.next_multiple_of(LANES);
@@ -275,8 +318,8 @@ fn single_pass_dead<T>(
     let (coords, words) = if np <= SMALL_NMS_BOXES {
         (&mut stack_coords[..4 * np], &mut stack_words[..2 * np])
     } else {
-        heap_coords = vec![0f32; 4 * np];
-        heap_words = vec![0u32; 2 * np];
+        heap_coords = alloc::try_vec_filled(alloc::mul(4, np)?, 0f32)?;
+        heap_words = alloc::try_vec_filled(alloc::mul(2, np)?, 0u32)?;
         (&mut heap_coords[..], &mut heap_words[..])
     };
     let (xmin, rest) = coords.split_at_mut(np);
@@ -289,14 +332,22 @@ fn single_pass_dead<T>(
         (xmin[k], ymin[k], xmax[k], ymax[k]) = (r.xmin, r.ymin, r.xmax, r.ymax);
         flags[k] = if dead(b) { !0 } else { 0 };
         if class_aware {
-            labels[k] = u32::try_from(label(b)).ok()?;
+            let Ok(l) = u32::try_from(label(b)) else {
+                return Ok(None);
+            };
+            labels[k] = l;
         }
     }
     let labels = class_aware.then_some(&*labels);
     let coords = [&*xmin, &*ymin, &*xmax, &*ymax];
     // SAFETY: NEON is part of the aarch64 baseline.
     let ran = unsafe { nms_greedy_neon(coords, labels, iou, cap, flags) };
-    ran.then(|| flags.iter().take(n).map(|&f| f != 0).collect())
+    if !ran {
+        return Ok(None);
+    }
+    Ok(Some(alloc::try_collect(
+        flags.iter().take(n).map(|&f| f != 0),
+    )?))
 }
 
 /// The suppression flags of a greedy NMS over `boxes`, sorted by descending score, on `isa`.
@@ -326,9 +377,9 @@ pub(crate) fn nms_dead<T>(
     kept: impl Fn(&T) -> bool,
     iou: f32,
     cap: usize,
-) -> Option<Vec<bool>> {
+) -> DecoderResult<Option<Vec<bool>>> {
     if isa.is_scalar() || boxes.len() < NMS_MIN_BOXES || u32::try_from(boxes.len()).is_err() {
-        return None;
+        return Ok(None);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -360,11 +411,11 @@ pub(crate) fn nms_dead<T>(
                 // Without an FP16 scale the tests run as the one f32 pass.
                 return single_pass_dead(boxes, bbox, false, label, dead, iou, cap);
             }
-            let mut flags: Vec<bool> = boxes.iter().map(&dead).collect();
-            let ran = Gathered::default().suppress(boxes, 0..n, &bbox, &mut flags, overlap);
-            return ran.then_some(flags);
+            let mut flags: Vec<bool> = alloc::try_collect(boxes.iter().map(&dead))?;
+            let ran = Gathered::default().suppress(boxes, 0..n, &bbox, &mut flags, overlap)?;
+            return Ok(ran.then_some(flags));
         }
-        let (order, ends) = group_by_label(boxes, label);
+        let (order, ends) = group_by_label(boxes, label)?;
         let mut largest = 0u32;
         let mut start = 0u32;
         for &end in &ends {
@@ -373,10 +424,10 @@ pub(crate) fn nms_dead<T>(
         }
         let fp16 = isa.f16_nms() && largest as usize > SMALL_NMS_BOXES;
         let f16_scale = fp16.then(f16_scale).flatten();
-        let mut flags: Vec<bool> = boxes.iter().map(&dead).collect();
+        let mut flags: Vec<bool> = alloc::try_collect(boxes.iter().map(&dead))?;
         let mut gathered = Gathered::default();
         let mut start = 0usize;
-        let ran = ends.iter().all(|&end| {
+        for &end in &ends {
             let group = order.get(start..end as usize).unwrap_or(&[]);
             start = end as usize;
             // A group of at most `SMALL_NMS_BOXES` boxes takes the f32 tests.
@@ -385,21 +436,24 @@ pub(crate) fn nms_dead<T>(
                 cap,
                 f16_scale: f16_scale.filter(|_| group.len() > SMALL_NMS_BOXES),
             };
-            group.len() < 2
-                || gathered.suppress(
+            if group.len() >= 2
+                && !gathered.suppress(
                     boxes,
                     group.iter().map(|&i| i as usize),
                     &bbox,
                     &mut flags,
                     overlap,
-                )
-        });
-        ran.then_some(flags)
+                )?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(flags))
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (boxes, bbox, class_aware, label, dead, kept, iou, cap);
-        None
+        Ok(None)
     }
 }
 
@@ -450,18 +504,19 @@ pub(crate) mod jaccard4_ran {
 
 /// The boxes of `boxes` not flagged in `dead` that `keep` accepts, in order, at most `cap`.
 pub(crate) fn keep_unflagged<T>(
-    boxes: Vec<T>,
+    mut boxes: Vec<T>,
     dead: Vec<bool>,
     keep: impl Fn(&T) -> bool,
     cap: usize,
 ) -> Vec<T> {
+    let mut dead = dead.into_iter();
+    let mut taken = 0;
+    boxes.retain(|b| {
+        let alive = dead.next().is_some_and(|d| !d) && taken < cap && keep(b);
+        taken += usize::from(alive);
+        alive
+    });
     boxes
-        .into_iter()
-        .zip(dead)
-        .filter(|(b, d)| !d && keep(b))
-        .map(|(b, _)| b)
-        .take(cap)
-        .collect()
 }
 
 #[cfg(test)]

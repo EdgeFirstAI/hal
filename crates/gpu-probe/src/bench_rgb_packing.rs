@@ -50,7 +50,7 @@ void main() {
 
 /// Strategy 2: Packed RGB → RGBA8 output.
 /// Output is (W*3/4) x H, GL_RGBA8. Each RGBA output pixel packs data from
-/// the interleaved pattern [R₀G₀B₀R₁] [G₁B₁R₂G₂] [B₂R₃G₃B₃].
+/// the interleaved pattern `[R₀G₀B₀R₁] [G₁B₁R₂G₂] [B₂R₃G₃B₃]`.
 const FRAG_PACKED_RGBA8: &str = "\
 #version 300 es
 precision highp float;

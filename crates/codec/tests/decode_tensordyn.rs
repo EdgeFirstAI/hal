@@ -7,6 +7,7 @@
 //! with [`CodecError::UnsupportedDtype`]. PNG supports the wide types, so the
 //! wide-dtype decode coverage uses a PNG fixture.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{CodecError, Engine, ImageDecoder, ImageLoad};
 use edgefirst_tensor::{DType, PixelFormat, TensorDyn, TensorMemory};
 

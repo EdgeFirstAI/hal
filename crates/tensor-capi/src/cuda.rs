@@ -4,17 +4,15 @@
 //! Zero-copy CUDA mapping of a tensor.
 
 use std::ffi::{c_int, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{client_state_cuda_ops, CudaHandle, TensorDyn};
 use edgefirst_tensor_abi::{
     EfClientState, EfCudaMapFnNullable, EfCudaUnmapFnNullable, EfCudaUnregisterFnNullable,
-    EfErrorClass,
 };
 
-use crate::handle::{ef_tensor_free, ef_tensor_retain, imp_mut, tensor_of, EfTensor};
+use crate::handle::{ef_tensor_free, ef_tensor_retain, imp_mut, tensor_arg, EfTensor};
 use crate::last_error::{
-    class_of, ensure_hook_installed, set_errno, set_last_error_classified, shield_int,
+    fail, invalid, set_last_error, shield_int, shield_ptr, shield_value, shield_void,
 };
 
 /// Heap object behind the opaque `void *` returned by [`ef_tensor_cuda_map`].
@@ -35,42 +33,33 @@ struct CudaMapHandle {
 unsafe fn boxed_map(
     t: *const EfTensor,
     mk: fn(&TensorDyn) -> Option<edgefirst_tensor::CudaMap<'_>>,
+    what: &str,
 ) -> *mut c_void {
-    // SAFETY: `t` is NULL or a live handle by this function's contract.
-    ensure_hook_installed();
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            let Some(inner) = tensor_of(t) else {
-                return std::ptr::null_mut();
-            };
-            match mk(inner) {
-                Some(m) => {
-                    let t_mut = t.cast_mut();
-                    if ef_tensor_retain(t_mut) != 0 {
-                        return std::ptr::null_mut();
-                    }
-                    // SAFETY: the retain above keeps the tensor allocation
-                    // alive until `ef_tensor_cuda_unmap` drops this handle
-                    // and calls `ef_tensor_free`.
-                    let m_static: edgefirst_tensor::CudaMap<'static> = std::mem::transmute(m);
-                    Box::into_raw(Box::new(CudaMapHandle {
-                        map: m_static,
-                        tensor: t_mut,
-                    })) as *mut c_void
-                }
-                None => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or_else(|_| {
-            set_errno(libc::EINVAL);
-            std::ptr::null_mut()
-        })
-    }
+    shield_ptr(|| {
+        let inner = tensor_arg(t, what)?;
+        let Some(m) = mk(inner) else {
+            set_last_error(&format!("{what}: CUDA is unavailable for this tensor"));
+            return Err(libc::ENOTSUP);
+        };
+        let t_mut = t.cast_mut();
+        // SAFETY: `t` is a live handle by this function's contract.
+        if unsafe { ef_tensor_retain(t_mut) } != 0 {
+            return Err(errno::errno().0);
+        }
+        // SAFETY: the retain above keeps the tensor allocation alive until
+        // `ef_tensor_cuda_unmap` drops this handle and calls
+        // `ef_tensor_free`.
+        let m_static: edgefirst_tensor::CudaMap<'static> = unsafe { std::mem::transmute(m) };
+        Ok(Box::into_raw(Box::new(CudaMapHandle {
+            map: m_static,
+            tensor: t_mut,
+        })) as *mut c_void)
+    })
 }
 
 /// Platforms: any host with a CUDA driver.
 ///
-/// Map `t` for CUDA use. Returns an opaque map, or NULL if CUDA is unavailable.
+/// Map `t` for CUDA use.
 ///
 /// The map retains `t`. The caller may `ef_tensor_free` their own handle
 /// while the map is outstanding; [`ef_tensor_cuda_unmap`] releases that
@@ -86,12 +75,16 @@ unsafe fn boxed_map(
 /// `ef_tensor_row_stride` times the combined height, and striding by
 /// `ef_tensor_row_stride` is correct.
 ///
+/// @return an opaque map, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle, `ENOTSUP` when CUDA is unavailable or cannot map this
+///         tensor, `EIO` on an internal error.
+///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_cuda_map(t: *const EfTensor) -> *mut c_void {
     // SAFETY: `t` carries this function's own contract into the shared body.
-    unsafe { boxed_map(t, TensorDyn::cuda_map) }
+    unsafe { boxed_map(t, TensorDyn::cuda_map, "cuda_map") }
 }
 
 /// Platforms: any host with a CUDA driver.
@@ -109,15 +102,17 @@ pub unsafe extern "C" fn ef_tensor_cuda_map(t: *const EfTensor) -> *mut c_void {
 /// `ef_tensor_row_stride` times the combined height, and striding by
 /// `ef_tensor_row_stride` is correct.
 ///
-/// Retains `t` and returns NULL when CUDA is unavailable, as
-/// [`ef_tensor_cuda_map`] does.
+/// Retains `t`, as [`ef_tensor_cuda_map`] does.
+///
+/// @return an opaque map, or `NULL` with `errno` set to the values
+///         [`ef_tensor_cuda_map`] sets.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_cuda_map_mut(t: *const EfTensor) -> *mut c_void {
     // SAFETY: `t` carries this function's own contract into the shared body.
-    unsafe { boxed_map(t, TensorDyn::cuda_map_mut) }
+    unsafe { boxed_map(t, TensorDyn::cuda_map_mut, "cuda_map_mut") }
 }
 
 /// Platforms: any host with a CUDA driver.
@@ -127,10 +122,14 @@ pub unsafe extern "C" fn ef_tensor_cuda_map_mut(t: *const EfTensor) -> *mut c_vo
 ///
 /// `*out_size` is the mapping's length in bytes. On Windows that is the
 /// D3D11 texture's tight rows of `width * bytes_per_texel` summed over the
-/// rows, not `ef_tensor_row_stride` times the row count.
+/// rows, not `ef_tensor_row_stride` times the row count. It is set to 0 on
+/// failure.
 ///
 /// For a semi-planar texture (NV12, NV16, NV24) the mapping is
 /// `ef_tensor_row_stride` times the combined height.
+///
+/// @return the device pointer, or `NULL` with `errno` set: `EINVAL` for a
+///         `NULL` `map`, `EIO` on an internal error.
 ///
 /// # Safety
 /// `map` must be `NULL` or a live map. `out_size` may be NULL.
@@ -139,26 +138,23 @@ pub unsafe extern "C" fn ef_tensor_cuda_device_ptr(
     map: *const c_void,
     out_size: *mut usize,
 ) -> *mut c_void {
-    ensure_hook_installed();
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if map.is_null() {
-                if !out_size.is_null() {
-                    *out_size = 0;
-                }
-                return std::ptr::null_mut();
-            }
-            let h = &*(map as *const CudaMapHandle);
-            if !out_size.is_null() {
-                *out_size = h.map.len();
-            }
-            h.map.device_ptr()
-        }))
-        .unwrap_or_else(|_| {
-            set_errno(libc::EINVAL);
-            std::ptr::null_mut()
-        })
-    }
+    shield_ptr(|| {
+        if !out_size.is_null() {
+            // SAFETY: `out_size` is non-null and writable by this
+            // function's contract.
+            unsafe { *out_size = 0 };
+        }
+        if map.is_null() {
+            return Err(invalid("cuda_device_ptr: null map"));
+        }
+        // SAFETY: `map` is a live map by this function's contract.
+        let h = unsafe { &*(map as *const CudaMapHandle) };
+        if !out_size.is_null() {
+            // SAFETY: as above.
+            unsafe { *out_size = h.map.len() };
+        }
+        Ok(h.map.device_ptr())
+    })
 }
 
 /// Platforms: any host with a CUDA driver.
@@ -170,21 +166,24 @@ pub unsafe extern "C" fn ef_tensor_cuda_device_ptr(
 /// a writable map, the device buffer is copied into the tensor and the copy
 /// is synchronized before this returns.
 ///
+/// Returns nothing. An internal error leaves the last error
+/// `"internal error"` and `errno` `EIO`.
+///
 /// # Safety
 /// `map` must be `NULL` or have come from [`ef_tensor_cuda_map`] or
 /// [`ef_tensor_cuda_map_mut`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_cuda_unmap(map: *mut c_void) {
-    unsafe {
-        if map.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let CudaMapHandle { map, tensor } = *Box::from_raw(map as *mut CudaMapHandle);
-            drop(map);
-            ef_tensor_free(tensor);
-        }));
+    if map.is_null() {
+        return;
     }
+    shield_void(|| {
+        // SAFETY: `map` came from `boxed_map` by this function's contract.
+        let CudaMapHandle { map, tensor } = *unsafe { Box::from_raw(map as *mut CudaMapHandle) };
+        drop(map);
+        // SAFETY: releases the reference `boxed_map` took.
+        unsafe { ef_tensor_free(tensor) };
+    });
 }
 
 /// Attach a GL-buffer CUDA registration to an existing tensor.
@@ -198,14 +197,16 @@ pub unsafe extern "C" fn ef_tensor_cuda_unmap(map: *mut c_void) {
 /// success, the CUDA graphics registration for that buffer is consumed by
 /// the library tensor and torn down through `unregister_fn` when the tensor
 /// is freed: do not call `cudaGraphicsUnregisterResource` on that
-/// registration after success. On failure (`EINVAL`), nothing is stored and
-/// the registration remains caller-owned.
+/// registration after success. On failure, nothing is stored and the
+/// registration remains caller-owned.
 ///
 /// `map_fn` / `unmap_fn` / `unregister_fn` must be non-NULL. They run on
 /// the caller's thread (typically the GL worker).
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` is NULL, the channel is incomplete, or an op is NULL.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is NULL, the channel is
+///         incomplete, or an op is NULL; `EIO` on an internal error; or
+///         another errno translated from the backend's error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread, or while a live map from
@@ -224,64 +225,48 @@ pub unsafe extern "C" fn ef_tensor_cuda_attach(
     unmap_fn: EfCudaUnmapFnNullable,
     unregister_fn: EfCudaUnregisterFnNullable,
 ) -> c_int {
-    unsafe {
-        shield_int(|| {
-            let Some(imp) = imp_mut(t) else {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    "cuda_attach: null or invalid tensor",
-                );
-                return libc::EINVAL;
-            };
-            if state.ctx.is_null() || state.retain.is_none() || state.release.is_none() {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    "cuda_attach: client state must carry a non-NULL ctx, retain and release",
-                );
-                return libc::EINVAL;
+    shield_int(|| {
+        // SAFETY: `t` is `NULL` or a live handle by this function's
+        // contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            return invalid("cuda_attach: null or invalid tensor");
+        };
+        if state.ctx.is_null() || state.retain.is_none() || state.release.is_none() {
+            return invalid(
+                "cuda_attach: client state must carry a non-NULL ctx, retain and release",
+            );
+        }
+        let (Some(map_fn), Some(unmap_fn), Some(unregister_fn)) = (map_fn, unmap_fn, unregister_fn)
+        else {
+            return invalid("cuda_attach: map_fn, unmap_fn and unregister_fn must all be non-NULL");
+        };
+        // SAFETY: this function's own contract.
+        match unsafe { client_state_cuda_ops(state, map_fn, unmap_fn, unregister_fn) } {
+            Ok(ops) => {
+                imp.inner
+                    .set_cuda_handle(CudaHandle::new_gl(resource, size, ops));
+                0
             }
-            let (Some(map_fn), Some(unmap_fn), Some(unregister_fn)) =
-                (map_fn, unmap_fn, unregister_fn)
-            else {
-                set_errno(libc::EINVAL);
-                set_last_error_classified(
-                    EfErrorClass::InvalidArgument,
-                    "cuda_attach: map_fn, unmap_fn and unregister_fn must all be non-NULL",
-                );
-                return libc::EINVAL;
-            };
-            match client_state_cuda_ops(state, map_fn, unmap_fn, unregister_fn) {
-                Ok(ops) => {
-                    imp.inner
-                        .set_cuda_handle(CudaHandle::new_gl(resource, size, ops));
-                    0
-                }
-                Err(e) => {
-                    set_errno(libc::EINVAL);
-                    set_last_error_classified(class_of(&e), &format!("cuda_attach: {e}"));
-                    libc::EINVAL
-                }
-            }
-        })
-    }
+            Err(e) => fail("cuda_attach", &e),
+        }
+    })
 }
 
 /// Whether `t` carries a CUDA registration (GL attach or D3D11 import).
 ///
 /// @retval 1 attached.
-/// @retval 0 `t` is NULL or has no registration.
+/// @retval 0 `t` has no registration.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is NULL, `EIO` on an
+///         internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_cuda_attached(t: *const EfTensor) -> c_int {
-    crate::last_error::ensure_hook_installed();
-    catch_unwind(AssertUnwindSafe(|| {
-        tensor_of(t).is_some_and(|inner| inner.is_cuda_attached()) as c_int
-    }))
-    .unwrap_or(0)
+    shield_value(-1, || {
+        let inner = tensor_arg(t, "cuda_attached")?;
+        Ok(c_int::from(inner.is_cuda_attached()))
+    })
 }
 
 #[cfg(test)]

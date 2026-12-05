@@ -239,7 +239,7 @@ impl GlPlatform for LinuxEgl {
     }
 
     fn lists_packed_rgb_import(display: &GlContext) -> bool {
-        dma_buf_import_formats(display).contains(&(drm_fourcc::DrmFourcc::Bgr888 as u32))
+        dma_buf_import_lists(display, drm_fourcc::DrmFourcc::Bgr888 as u32)
     }
 
     fn import_buffer_nv_r8(
@@ -295,12 +295,12 @@ impl GlPlatform for LinuxEgl {
     }
 }
 
-/// The DRM fourccs `eglQueryDmaBufFormatsEXT` lists for this display; empty
-/// where the entry point (`EGL_EXT_image_dma_buf_import_modifiers`) is absent
-/// or the query fails.
-fn dma_buf_import_formats(display: &GlContext) -> Vec<u32> {
+/// Whether `eglQueryDmaBufFormatsEXT` lists `fourcc` for this display;
+/// `false` where the entry point (`EGL_EXT_image_dma_buf_import_modifiers`)
+/// is absent, the query fails, or its list cannot be allocated.
+fn dma_buf_import_lists(display: &GlContext, fourcc: u32) -> bool {
     let Some(f) = display.egl.get_proc_address("eglQueryDmaBufFormatsEXT") else {
-        return Vec::new();
+        return false;
     };
     type QueryFormats = unsafe extern "system" fn(
         dpy: *mut std::ffi::c_void,
@@ -316,15 +316,21 @@ fn dma_buf_import_formats(display: &GlContext) -> Vec<u32> {
     let mut n: egl::Int = 0;
     // SAFETY: a size query (max 0, null list) on a live display.
     if unsafe { query(dpy, 0, std::ptr::null_mut(), &mut n) } == 0 || n <= 0 {
-        return Vec::new();
+        return false;
     }
-    let mut formats = vec![0 as egl::Int; n as usize];
+    let mut formats = match edgefirst_tensor::alloc::try_vec_filled(n as usize, 0 as egl::Int) {
+        Ok(formats) => formats,
+        Err(e) => {
+            log::warn!("the DMA-BUF import format list is not read: {e}");
+            return false;
+        }
+    };
     // SAFETY: `formats` holds `n` elements, the most the call writes.
     if unsafe { query(dpy, n, formats.as_mut_ptr(), &mut n) } == 0 {
-        return Vec::new();
+        return false;
     }
     formats.truncate(n.max(0) as usize);
-    formats.into_iter().map(|f| f as u32).collect()
+    formats.iter().any(|&f| f as u32 == fourcc)
 }
 
 /// Create an owned EGLImage from raw EGL import attributes. Every EGLImage

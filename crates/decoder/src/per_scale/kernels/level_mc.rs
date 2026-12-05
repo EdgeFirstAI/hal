@@ -188,7 +188,7 @@ mod tests {
     fn mc_level_i8_dequant_round_trip() {
         let q = Quantization::new(0.5, -10);
         let nm = 2;
-        let (gx, gy) = make_anchor_grid(2, 2);
+        let (gx, gy) = make_anchor_grid(2, 2).unwrap();
         let lvl = LevelPlan {
             stride: 8.0,
             h: 2,

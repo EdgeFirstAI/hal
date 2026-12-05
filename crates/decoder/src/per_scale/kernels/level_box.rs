@@ -621,7 +621,7 @@ mod tests {
     use edgefirst_kernels::prim::grids::make_anchor_grid;
 
     fn level_1x1(reg_max: usize, stride: f32, box_channels: usize) -> LevelPlan {
-        let (gx, gy) = make_anchor_grid(1, 1);
+        let (gx, gy) = make_anchor_grid(1, 1).unwrap();
         LevelPlan {
             stride,
             h: 1,
@@ -680,7 +680,7 @@ mod tests {
         // 2x2 grid, stride=4. For anchor (0.5, 0.5):
         //   xc = (0.5 + 0)*4 = 2, w = (1.5+1.5)*4 = 12
         let logits = [1.0_f32; 2 * 2 * 4 * 4]; // (h=2, w=2, 4 sides * 4 bins)
-        let (gx, gy) = make_anchor_grid(2, 2);
+        let (gx, gy) = make_anchor_grid(2, 2).unwrap();
         let lvl = LevelPlan {
             stride: 4.0,
             h: 2,

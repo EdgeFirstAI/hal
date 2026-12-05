@@ -53,6 +53,12 @@ pub enum Error {
     NoConverter,
     NotAnImage,
     UnsupportedFormat(String),
+    /// An allocation of `bytes` bytes failed, or its size overflowed `usize`
+    /// (reported as `usize::MAX`).
+    AllocationFailed {
+        /// The requested size in bytes.
+        bytes: usize,
+    },
 }
 
 impl From<std::io::Error> for Error {
@@ -76,7 +82,13 @@ impl From<jpeg_encoder::EncodingError> for Error {
 #[cfg(feature = "codec")]
 impl From<edgefirst_codec::CodecError> for Error {
     fn from(err: edgefirst_codec::CodecError) -> Self {
-        Error::Codec(err)
+        match err {
+            edgefirst_codec::CodecError::AllocationFailed { bytes }
+            | edgefirst_codec::CodecError::Tensor(edgefirst_tensor::Error::AllocationFailed {
+                bytes,
+            }) => Error::AllocationFailed { bytes },
+            err => Error::Codec(err),
+        }
     }
 }
 
@@ -107,7 +119,12 @@ impl From<g2d_sys::Error> for Error {
 
 impl From<edgefirst_tensor::Error> for Error {
     fn from(err: edgefirst_tensor::Error) -> Self {
-        Error::Tensor(err)
+        match err {
+            edgefirst_tensor::Error::AllocationFailed { bytes } => {
+                Error::AllocationFailed { bytes }
+            }
+            err => Error::Tensor(err),
+        }
     }
 }
 
@@ -195,6 +212,34 @@ impl std::error::Error for Error {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_allocation_failure_converts_to_allocation_failed() {
+        let e = Error::from(edgefirst_tensor::Error::AllocationFailed { bytes: 42 });
+        assert!(matches!(e, Error::AllocationFailed { bytes: 42 }));
+        let e = Error::from(edgefirst_tensor::Error::InvalidSize(3));
+        assert!(matches!(
+            e,
+            Error::Tensor(edgefirst_tensor::Error::InvalidSize(3))
+        ));
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn codec_allocation_failure_converts_to_allocation_failed() {
+        use edgefirst_codec::CodecError;
+        let e = Error::from(CodecError::AllocationFailed { bytes: 42 });
+        assert!(matches!(e, Error::AllocationFailed { bytes: 42 }));
+        let e = Error::from(CodecError::Tensor(
+            edgefirst_tensor::Error::AllocationFailed { bytes: 43 },
+        ));
+        assert!(matches!(e, Error::AllocationFailed { bytes: 43 }));
+        let e = Error::from(CodecError::Tensor(edgefirst_tensor::Error::InvalidSize(3)));
+        assert!(matches!(
+            e,
+            Error::Codec(CodecError::Tensor(edgefirst_tensor::Error::InvalidSize(3)))
+        ));
+    }
 
     #[test]
     fn test_image_error_display() {

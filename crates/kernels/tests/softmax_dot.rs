@@ -4,6 +4,7 @@
 //! The fused DFL softmax-then-dot against the TFLite `SOFTMAX` → `CONV_2D` fixture and its
 //! float definition, and the plan contract.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::Graph;

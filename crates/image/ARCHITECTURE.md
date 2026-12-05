@@ -361,6 +361,9 @@ destination to the mapped-texture readback. And a two-buffer semi-planar source
 (chroma in its own DMA-BUF) imports only the first buffer, so it is declined and
 uploaded; a single-buffer NV12 stays zero-copy.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/365 -->
+Mesa llvmpipe, a software rasterizer the GL backend runs on only with `EDGEFIRST_ALLOW_SOFTWARE_GL=1`, writes an imported render target as it writes its own textures: in aligned 16-byte stores, and in whole groups of 4 rows, loading up to 3 rows past the last one. An imported **destination** whose row pitch is not a multiple of 16 bytes, or whose buffer ends before its rows rounded up to a multiple of 4, faults in the rasterizer with no GL error first. On a software renderer `convert_via_engine` therefore checks every plane the zero-copy plan would import (`software_raster_faults`): packed formats and `Grey` at the tensor's pitch over `height` rows, a packed `Rgb` destination reinterpreted as RGBA8 over `height` rows, a planar destination over `channels * height` rows, a single-plane NV12 destination over `height + height / 2` rows, and a two-plane one per plane, each against the DMA-BUF's size from the plane's offset. A destination that fails lowers to the mapped-texture readback, and an NV12 destination, which renders only zero-copy, returns `NotSupported`. The zero-copy float route applies the same check (`software_raster_faults_on_float`) to the float destination's own import, at its plane offset and row stride over the rows of its packed surface; it has no readback to lower to, so a destination that fails returns `NotSupported` and the CPU converts it. Images the HAL allocates have a 64-byte pitch, so only a caller's pitch or an allocation whose page rounding leaves fewer than 3 spare rows (a 601x399 `Rgba` image) pays the readback.
+
 NV is the format that matters among the ones the rebase never covers: the
 combined-plane R8 import's pitch **is** its width (`tex_width`), so widening it
 would overlap every row with the next, and the alternative of a uniform shift
@@ -1440,6 +1443,54 @@ render call.
 On aarch64 the CPU materialize kernels take their dot products from `edgefirst_kernels::prim::neon_mask`, shared with the decoder's materialized masks, one proto-crop row at a time. `i8` coefficients with `i8` NHWC protos (per-tensor zero points) get the exact i32 logit `Σ (c − zp_c)(p − zp_p)`, `sdot` on CPUs with FEAT_DotProd (detected at run time) and `smull` + `sadalp` otherwise, with no per-frame proto-sum pass, so every mask value is the exact sign of the integer logit; zero points outside i8 or more than 32767 channels take the scalar i32 loop, exact only while the logit and its partial terms fit in i32. `f32` and `f16` protos (and `i8` protos with float coefficients) get an f32 FMA dot product, `f16` widened with `FCVTL`; a mask value can then differ from the x86 build's sequential sum only where the exact logit is within `(3K + 12)·2⁻²⁴·Σ|c·p|` of the threshold. `i16` coefficients with `i8` NHWC protos and a coefficient zero point take the shared exact wide kernel (`mask_dot_wide_nhwc_neon`, i64) at proto resolution, and sum each pixel's protos inside the image's own NEON dot product when scaled, so neither path sums every proto pixel per call; symmetric `i16` coefficients and NCHW protos keep their own NEON and channel-major kernels.
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/316 -->
+## Retained Buffers
+
+`ImageProcessor` keeps the intermediate buffers its convert and draw paths need between calls, under the contract in [the tensor crate's retained buffers](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/ARCHITECTURE.md#retained-buffers): a buffer grows to the largest width and the largest height a path has requested of it and is reused for any request within both. The exceptions are in the OpenGL table: render targets are reallocated at the requested size when the format changes, and source upload, prototype and segmentation textures are reallocated when their dimensions change. No other buffer is freed inside a convert. `buffer_stats()` lists every buffer the processor holds, the CPU backend's entries first and then the OpenGL backend's; G2D keeps none, and a backend that was not created lists nothing. `release_buffers()` frees them on every backend, releases the others when one fails, and returns the first error; the counts are kept, and the next convert allocates what it needs again. In C they are `ef_image_processor_buffer_stats` and `ef_image_processor_release_buffers`, and in Python `ImageProcessor.buffer_stats()` and `release_buffers()`.
+
+**Warm-up.** To allocate up front, run each convert path the application uses at its largest destination size with the full `W`×`H` frame, the crop (1, 1, `W`−1, `H`−1), a near-full strict sub-region crop such as (8, 8, `W`−16, `H`−16), a full-width band such as (0, 8, `W`, `H`−16) and a full-height column such as (8, 0, `W`−16, `H`), and once with a destination the size of the source; for a 1920×1080 frame the crops are (1, 1, 1919, 1079), (8, 8, 1904, 1064), (0, 8, 1920, 1064) and (8, 0, 1904, 1080). Later converts of that frame size and smaller crops grow none of the buffers below and reserve nothing; the CPU resampler still builds its coefficient tables on each call.
+
+**CPU backend (`"cpu"`).** Every entry is `Heap` memory unless noted.
+
+| Name | Holds |
+|---|---|
+| `resizer` | `fast_image_resize`'s retained intermediate image and coefficient tables. `bytes` is the retained intermediate. |
+| `widen_scratch` | The `u8` image in the destination's format and size for the `u8` to float widen path |
+| `resize_destride_scratch` | A tight copy of a padded resize source |
+| `resize_dst_destride_scratch` | The tight resize output for a padded destination, copied out at the destination's stride |
+| `flip_rotate` | The resize output of a rotated or flipped resize, before the rotation or flip |
+| `nv_strip_scratch` | One row strip of packed RGB for the fused NV to planar path |
+| `nv_strip_y_pack`, `nv_strip_uv_pack` | Tight copies of the strip's luma and chroma rows for a fused NV to planar crop |
+| `normalize_row_scratch` | One `f32` row for the normalized `F16` output path |
+| `convert_tmp`, `convert_tmp2` | The format-converted and the resized intermediates of the multi-step convert |
+| `convert_src_sub` | A crop-sized copy of an NV source in its own format |
+| `bgra_src_scratch`, `bgra_rgba` | RGBA copies of a BGRA source |
+| `packed_yuv_rgb` | The RGB intermediate of a packed YUV source converted to a planar destination |
+
+The resampler allocates its intermediate image and coefficient tables itself, with the infallible allocator. Before a resize whose intermediate image exceeds the retained one, the CPU backend reserves and frees that much memory and returns `AllocationFailed` when the reservation is refused, before the resampler runs. For bilinear interpolation the intermediate image's size is computed as follows, verified against `fast_image_resize` 6.1.0 and 6.2.0: the source columns from the first output pixel's first non-zero tap to the last output pixel's last, by the destination region's height, by the pixel size, plus one pixel. Nearest-neighbour resizes have none. A unit test compares that size with the resampler's retained bytes over random geometries. The reservation is the larger of the intermediate image and twice the retained one, plus the per-output-pixel tables of each resampled axis. A resize whose intermediate image fits the retained one reserves only coefficient tables larger than every earlier reservation, so crops of any position within the warmed-up sizes, such as tiles or a moving region of interest, reserve nothing.
+
+**OpenGL backend (`"opengl"`).** Every entry is `GpuTexture` memory except `readback_scratch` (`Heap`) and `yuyv_stage`, whose memory is that of its image.
+
+| Name | Holds | Growth |
+|---|---|---|
+| `yuyv_stage` | The RGBA image a magnified YUYV DMA-BUF region is converted into before it is resampled | Largest width and height |
+| `packed_rgb_intermediate` | The intermediate texture of the two-pass packed RGB routes | Largest width and height |
+| `render_texture` | The render target of a destination in host memory or a PBO | Largest width and height per format; reallocated at the requested size when the format changes |
+| `float_render_texture` | The render target of a float destination | As `render_texture` |
+| `readback_scratch` | The RGBA staging buffer of an indirect readback | Largest size |
+| `source_texture`, `nv_luma_texture`, `nv_chroma_texture` | Source uploads | Reallocated when the dimensions change; on Adreno the NV textures are recreated for every upload |
+| `proto_texture`, `proto_dequant_texture`, `proto_ssbo` | Mask prototypes, their dequantized copy, and the compute path's prototype buffer | Reallocated when the dimensions change |
+| `segmentation_texture` | Segmentation masks | Reallocated when the dimensions change; recreated when a ModelPack mask follows an instance mask or the reverse |
+
+A GL allocation that fails with `GL_OUT_OF_MEMORY` when a texture or buffer grows is `AllocationFailed { bytes }`; the texture is recreated empty and the processor stays usable. The fallback chain treats it as any other backend error. `release_buffers` on the GL worker first completes the work already issued, then frees every listed texture and buffer and recreates the framebuffers and the textures that render into or sample imported buffers; afterwards no GL object keeps a freed buffer alive.
+
+**Allocation failure.** Every allocation sized by a frame, a crop, a mask count or a caller's array is fallible and returns `Error::AllocationFailed { bytes }`; a tensor allocation failure converts to it with its size. `tile_grid` returns `Result<Vec<TileSpec>>`.
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call.
+
+- `src/cpu/resize.rs`, `fast_image_resize::Resizer::resize` in `resize_flip_rotate_pf` and `resize_into_padded_dst` (4 calls): the resampler's coefficient tables, reserved ahead only when they exceed every earlier reservation, and its per-chunk allocations end the process when they fail.
+
 ## Process-Shutdown Resource Cleanup
 
 The OpenGL headless renderer

@@ -17,11 +17,11 @@
 //! example.
 
 use crate::{
-    kalman::ConstantVelocityXYAHModel2, ActiveTrackInfo, DetectionBox, TrackInfo, Tracker,
+    alloc, kalman::ConstantVelocityXYAHModel2, ActiveTrackInfo, DetectionBox, TrackInfo, Tracker,
+    TrackerError,
 };
 use lapjv::{lapjv, Matrix};
 use log::trace;
-use nalgebra::{Dyn, OMatrix, U4};
 use uuid::Uuid;
 
 /// Builder for [`ByteTrack`] with fluent setter methods.
@@ -69,7 +69,7 @@ impl ByteTrackBuilder {
     /// assert_eq!(tracker.track_update, 0.25);
     /// assert_eq!(tracker.track_extra_lifespan, 500_000_000);
     /// # let boxes = Vec::<MockDetection>::new();
-    /// # tracker.update(&boxes, 0);
+    /// # tracker.update(&boxes, 0).unwrap();
     /// ```
     pub fn new() -> Self {
         Self {
@@ -119,7 +119,7 @@ impl ByteTrackBuilder {
     /// assert_eq!(tracker.track_update, 0.2);
     /// assert_eq!(tracker.track_extra_lifespan, 1_000_000_000);
     /// # let boxes = Vec::<MockDetection>::new();
-    /// # tracker.update(&boxes, 0);
+    /// # tracker.update(&boxes, 0).unwrap();
     /// ```
     pub fn build<T: DetectionBox>(self) -> ByteTrack<T> {
         ByteTrack {
@@ -129,6 +129,7 @@ impl ByteTrackBuilder {
             track_update: self.track_update,
             tracklets: Vec::new(),
             frame_count: 0,
+            cost_buffer: Vec::new(),
         }
     }
 }
@@ -185,6 +186,9 @@ pub struct ByteTrack<T: DetectionBox> {
     /// Running count of frames processed since the tracker was created.
     /// Incremented on every [`Tracker::update`] call, including empty frames.
     pub frame_count: i32,
+
+    /// Storage of the cost matrix, grown to the largest matrix so far.
+    cost_buffer: Vec<f32>,
 }
 
 /// Internal state for one tracked object.
@@ -301,40 +305,73 @@ fn box_cost<T: DetectionBox>(
 }
 
 impl<T: DetectionBox> ByteTrack<T> {
-    fn compute_costs(
-        &mut self,
+    /// The cost of assigning detection `x` to tracklet `y`; `0.0` outside the
+    /// detections or tracklets of the square cost matrix.
+    fn cost(
+        &self,
         boxes: &[T],
+        (x, y): (usize, usize),
         score_threshold: f32,
         iou_threshold: f32,
         box_filter: &[bool],
         track_filter: &[bool],
-    ) -> Matrix<f32> {
-        // The cost matrix is square.
-        let dims = boxes.len().max(self.tracklets.len());
-        let mut measurements = OMatrix::<f32, Dyn, U4>::from_element(boxes.len(), 0.0);
-        for (i, mut row) in measurements.row_iter_mut().enumerate() {
-            row.copy_from_slice(&xyxy_to_xyah(&boxes[i].bbox()));
-        }
-
-        // TODO: compute the IoU matrix with matrix math and store it in `distances`.
-
-        Matrix::from_shape_fn((dims, dims), |(x, y)| {
-            if x < boxes.len() && y < self.tracklets.len() {
-                if box_filter[x] || track_filter[y] {
-                    INVALID_MATCH
-                } else {
-                    box_cost(
-                        &self.tracklets[y],
-                        &boxes[x],
-                        0.0,
-                        score_threshold,
-                        iou_threshold,
-                    )
-                }
+    ) -> f32 {
+        if x < boxes.len() && y < self.tracklets.len() {
+            if box_filter[x] || track_filter[y] {
+                INVALID_MATCH
             } else {
-                0.0
+                box_cost(
+                    &self.tracklets[y],
+                    &boxes[x],
+                    0.0,
+                    score_threshold,
+                    iou_threshold,
+                )
             }
-        })
+        } else {
+            0.0
+        }
+    }
+
+    /// A `dims` × `dims` cost matrix over the cost buffer, which grows when it
+    /// holds fewer than `dims * dims` elements and stays empty until
+    /// [`Self::restore_costs`] returns it. The buffer is unchanged when its
+    /// growth fails.
+    fn take_costs(&mut self, dims: usize) -> Result<Matrix<f32>, TrackerError> {
+        let len = dims
+            .checked_mul(dims)
+            .ok_or(TrackerError::AllocationFailed { bytes: usize::MAX })?;
+        let mut data = std::mem::take(&mut self.cost_buffer);
+        if data.len() < len {
+            if data.try_reserve(len - data.len()).is_err() {
+                self.cost_buffer = data;
+                return Err(alloc::failed::<f32>(len));
+            }
+            #[allow(clippy::disallowed_methods, reason = "capacity reserved above")]
+            data.resize(len, 0.0);
+        } else {
+            data.truncate(len);
+        }
+        Matrix::from_shape_vec((dims, dims), data).map_err(|_| alloc::failed::<f32>(len))
+    }
+
+    /// Returns the storage of `costs` to the cost buffer.
+    fn restore_costs(&mut self, costs: Matrix<f32>) {
+        self.cost_buffer = costs.into_raw_vec_and_offset().0;
+    }
+
+    /// Writes into `costs` the cost of every detection–tracklet pair.
+    fn fill_costs(
+        &self,
+        costs: &mut Matrix<f32>,
+        boxes: &[T],
+        score_threshold: f32,
+        matched: &[bool],
+        tracked: &[bool],
+    ) {
+        for (xy, c) in costs.indexed_iter_mut() {
+            *c = self.cost(boxes, xy, score_threshold, self.track_iou, matched, tracked);
+        }
     }
 
     /// Process assignments from linear assignment and update tracking state.
@@ -440,7 +477,11 @@ impl<T> Tracker<T> for ByteTrack<T>
 where
     T: DetectionBox,
 {
-    fn update(&mut self, boxes: &[T], timestamp: u64) -> Vec<Option<TrackInfo>> {
+    fn update(
+        &mut self,
+        boxes: &[T],
+        timestamp: u64,
+    ) -> Result<Vec<Option<TrackInfo>>, TrackerError> {
         let span = tracing::trace_span!(
             "tracker.update",
             n_detections = boxes.len(),
@@ -449,60 +490,76 @@ where
         );
         let _enter = span.enter();
 
+        // Identify high-confidence detections
+        let high_conf_ind: Vec<usize> = alloc::try_collect(
+            boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.score() >= self.track_high_conf)
+                .map(|(x, _)| x),
+        )?;
+
+        let mut matched = alloc::try_vec_filled(boxes.len(), false)?;
+        let mut tracked = alloc::try_vec_filled(self.tracklets.len(), false)?;
+        let mut matched_info = alloc::try_vec_filled(boxes.len(), None)?;
+
+        // The cost matrix is square.
+        let mut costs = if self.tracklets.is_empty() {
+            None
+        } else {
+            Some(self.take_costs(boxes.len().max(self.tracklets.len()))?)
+        };
+        if self.tracklets.try_reserve(high_conf_ind.len()).is_err() {
+            if let Some(costs) = costs {
+                self.restore_costs(costs);
+            }
+            return Err(alloc::failed::<Tracklet<T>>(
+                self.tracklets.len().saturating_add(high_conf_ind.len()),
+            ));
+        }
+
         self.frame_count += 1;
 
-        // Identify high-confidence detections
-        let high_conf_ind: Vec<usize> = boxes
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.score() >= self.track_high_conf)
-            .map(|(x, _)| x)
-            .collect();
-
-        let mut matched = vec![false; boxes.len()];
-        let mut tracked = vec![false; self.tracklets.len()];
-        let mut matched_info = vec![None; boxes.len()];
-
-        // First pass: match high-confidence detections
-        if !self.tracklets.is_empty() {
-            let _s = tracing::trace_span!("tracker.update.predict").entered();
-            for track in &mut self.tracklets {
-                track.filter.predict();
+        if let Some(costs) = &mut costs {
+            {
+                let _s = tracing::trace_span!("tracker.update.predict").entered();
+                for track in &mut self.tracklets {
+                    track.filter.predict();
+                }
             }
-        }
 
-        if !self.tracklets.is_empty() {
-            let _s = tracing::trace_span!("tracker.update.match_high_conf").entered();
-            let costs = self.compute_costs(
-                boxes,
-                self.track_high_conf,
-                self.track_iou,
-                &matched,
-                &tracked,
-            );
-            if let Ok(ans) = lapjv(&costs) {
-                self.process_assignments(
-                    &ans.0,
-                    boxes,
-                    &costs,
-                    &mut matched,
-                    &mut tracked,
-                    &mut matched_info,
-                    timestamp,
-                    false,
-                );
+            // First pass: match high-confidence detections
+            {
+                let _s = tracing::trace_span!("tracker.update.match_high_conf").entered();
+                self.fill_costs(costs, boxes, self.track_high_conf, &matched, &tracked);
+                // ABORT: lapjv::lapjv allocates its working and result vectors,
+                // each as long as a side of `costs`, with the infallible
+                // allocator; the process aborts when one cannot be allocated.
+                if let Ok(ans) = lapjv(costs) {
+                    self.process_assignments(
+                        &ans.0,
+                        boxes,
+                        costs,
+                        &mut matched,
+                        &mut tracked,
+                        &mut matched_info,
+                        timestamp,
+                        false,
+                    );
+                }
             }
-        }
 
-        // Second pass: match remaining tracklets to low-confidence detections
-        if !self.tracklets.is_empty() {
+            // Second pass: match remaining tracklets to low-confidence detections
             let _s = tracing::trace_span!("tracker.update.match_low_conf").entered();
-            let costs = self.compute_costs(boxes, 0.0, self.track_iou, &matched, &tracked);
-            if let Ok(ans) = lapjv(&costs) {
+            self.fill_costs(costs, boxes, 0.0, &matched, &tracked);
+            // ABORT: lapjv::lapjv allocates its working and result vectors,
+            // each as long as a side of `costs`, with the infallible
+            // allocator; the process aborts when one cannot be allocated.
+            if let Ok(ans) = lapjv(costs) {
                 self.process_assignments(
                     &ans.0,
                     boxes,
-                    &costs,
+                    costs,
                     &mut matched,
                     &mut tracked,
                     &mut matched_info,
@@ -510,6 +567,9 @@ where
                     true,
                 );
             }
+        }
+        if let Some(costs) = costs {
+            self.restore_costs(costs);
         }
 
         self.remove_expired_tracklets(timestamp);
@@ -522,23 +582,20 @@ where
             timestamp,
         );
 
-        matched_info
+        Ok(matched_info)
     }
 
-    fn get_active_tracks(&self) -> Vec<ActiveTrackInfo<T>> {
-        self.tracklets
-            .iter()
-            .map(|t| ActiveTrackInfo {
-                info: TrackInfo {
-                    uuid: t.id,
-                    tracked_location: t.get_predicted_location(),
-                    count: t.count,
-                    created: t.created,
-                    last_updated: t.last_updated,
-                },
-                last_box: t.last_box.clone(),
-            })
-            .collect()
+    fn get_active_tracks(&self) -> Result<Vec<ActiveTrackInfo<T>>, TrackerError> {
+        alloc::try_collect(self.tracklets.iter().map(|t| ActiveTrackInfo {
+            info: TrackInfo {
+                uuid: t.id,
+                tracked_location: t.get_predicted_location(),
+                count: t.count,
+                created: t.created,
+                last_updated: t.last_updated,
+            },
+            last_box: t.last_box.clone(),
+        }))
     }
 }
 
@@ -600,7 +657,7 @@ mod tests {
         let mut tracker = ByteTrackBuilder::new().build();
         let detections = vec![MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.9, 0)];
 
-        let results = tracker.update(&detections, 1000);
+        let results = tracker.update(&detections, 1000).unwrap();
 
         assert_eq!(results.len(), 1);
         assert!(
@@ -617,7 +674,7 @@ mod tests {
         // Score below track_high_conf (0.7)
         let detections = vec![MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.5, 0)];
 
-        let results = tracker.update(&detections, 1000);
+        let results = tracker.update(&detections, 1000).unwrap();
 
         assert_eq!(results.len(), 1);
         assert!(
@@ -633,7 +690,7 @@ mod tests {
 
         // Frame 1: create a tracklet.
         let det1 = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
-        let res1 = tracker.update(&det1, 1000);
+        let res1 = tracker.update(&det1, 1000).unwrap();
         assert!(res1[0].is_some());
         let uuid1 = res1[0].unwrap().uuid;
         assert_eq!(tracker.tracklets.len(), 1);
@@ -641,7 +698,7 @@ mod tests {
 
         // Frame 2: same location.
         let det2 = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
-        let res2 = tracker.update(&det2, 2000);
+        let res2 = tracker.update(&det2, 2000).unwrap();
         assert!(res2[0].is_some());
         let info2 = res2[0].unwrap();
 
@@ -660,7 +717,7 @@ mod tests {
             MockDetection::new([0.8, 0.8, 0.9, 0.9], 0.95, 0),
         ];
 
-        let results = tracker.update(&detections, 1000);
+        let results = tracker.update(&detections, 1000).unwrap();
 
         assert_eq!(results.len(), 3);
         assert!(results.iter().all(|r| r.is_some()));
@@ -674,14 +731,45 @@ mod tests {
 
         // Create tracklet
         let det1 = vec![MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.9, 0)];
-        tracker.update(&det1, 1000);
+        tracker.update(&det1, 1000).unwrap();
         assert_eq!(tracker.tracklets.len(), 1);
 
         // Update with no detections after the lifespan.
         let empty: Vec<MockDetection> = vec![];
-        tracker.update(&empty, 3000);
+        tracker.update(&empty, 3000).unwrap();
 
         assert!(tracker.tracklets.is_empty(), "Tracklet should have expired");
+    }
+
+    /// `n` disjoint boxes of score 0.9 on a row, each moved by `shift`.
+    fn row_of_boxes(n: usize, shift: f32) -> Vec<MockDetection> {
+        (0..n)
+            .map(|i| {
+                let x = i as f32 + shift;
+                MockDetection::new([x, shift, x + 0.8, shift + 0.8], 0.9, 0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reused_cost_buffer_tracks_as_a_fresh_one() {
+        let mut reused = ByteTrackBuilder::new().build();
+        let mut fresh = ByteTrackBuilder::new().build();
+        let frames = [(12, 0.0), (3, 0.02), (20, 0.04), (7, 0.06), (20, 0.08)];
+        for (ts, &(n, shift)) in (1u64..).zip(&frames) {
+            let boxes = row_of_boxes(n, shift);
+            fresh.cost_buffer = Vec::new();
+            let got = reused.update(&boxes, ts).unwrap();
+            let want = fresh.update(&boxes, ts).unwrap();
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(
+                    g.map(|g| (g.tracked_location, g.count, g.created)),
+                    w.map(|w| (w.tracked_location, w.count, w.created))
+                );
+            }
+        }
+        assert!(reused.cost_buffer.capacity() >= 20 * 20);
     }
 
     #[test]
@@ -692,9 +780,9 @@ mod tests {
             MockDetection::new([0.1, 0.1, 0.2, 0.2], 0.9, 0),
             MockDetection::new([0.5, 0.5, 0.6, 0.6], 0.85, 0),
         ];
-        tracker.update(&detections, 1000);
+        tracker.update(&detections, 1000).unwrap();
 
-        let active = tracker.get_active_tracks();
+        let active = tracker.get_active_tracks().unwrap();
         assert_eq!(active.len(), 2);
         assert!(active.iter().all(|t| t.info.count == 1));
         assert!(active.iter().all(|t| t.info.created == 1000));
@@ -705,7 +793,7 @@ mod tests {
         let mut tracker = ByteTrackBuilder::new().build();
         let empty: Vec<MockDetection> = vec![];
 
-        let results = tracker.update(&empty, 1000);
+        let results = tracker.update(&empty, 1000).unwrap();
 
         assert!(results.is_empty());
         assert!(tracker.tracklets.is_empty());
@@ -718,14 +806,14 @@ mod tests {
 
         // Frame 1: high-confidence detection creates a tracklet
         let det1 = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
-        let res1 = tracker.update(&det1, 1_000_000);
+        let res1 = tracker.update(&det1, 1_000_000).unwrap();
         assert!(res1[0].is_some());
         let uuid1 = res1[0].unwrap().uuid;
         assert_eq!(tracker.tracklets.len(), 1);
 
         // Frame 2: same location, low confidence (0.3, below `track_high_conf`).
         let det2 = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.3, 0)];
-        let res2 = tracker.update(&det2, 2_000_000);
+        let res2 = tracker.update(&det2, 2_000_000).unwrap();
         assert!(
             res2[0].is_some(),
             "Low-conf detection should match existing tracklet via second stage"
@@ -762,16 +850,16 @@ mod tests {
         let ts_start = 1_000_000_000u64; // 1 second
         let det = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
 
-        tracker_default.update(&det, ts_start);
-        tracker_extended.update(&det, ts_start);
+        tracker_default.update(&det, ts_start).unwrap();
+        tracker_extended.update(&det, ts_start).unwrap();
         assert_eq!(tracker_default.tracklets.len(), 1);
         assert_eq!(tracker_extended.tracklets.len(), 1);
 
         // Advance 1 s with no detections.
         let ts_after = ts_start + 1_000_000_000;
         let empty: Vec<MockDetection> = vec![];
-        tracker_default.update(&empty, ts_after);
-        tracker_extended.update(&empty, ts_after);
+        tracker_default.update(&empty, ts_after).unwrap();
+        tracker_extended.update(&empty, ts_after).unwrap();
 
         assert!(
             tracker_default.tracklets.is_empty(),
@@ -792,7 +880,7 @@ mod tests {
 
         // Detection with score 0.8 is below the 0.9 threshold
         let det_low = vec![MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.8, 0)];
-        let res = tracker.update(&det_low, 1000);
+        let res = tracker.update(&det_low, 1000).unwrap();
         assert!(
             res[0].is_none(),
             "Score 0.8 should not create a tracklet with threshold 0.9"
@@ -801,7 +889,7 @@ mod tests {
 
         // Detection with score 0.95 is above the 0.9 threshold
         let det_high = vec![MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.95, 0)];
-        let res = tracker.update(&det_high, 2000);
+        let res = tracker.update(&det_high, 2000).unwrap();
         assert!(
             res[0].is_some(),
             "Score 0.95 should create a tracklet with threshold 0.9"
@@ -818,7 +906,7 @@ mod tests {
             MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.9, 0),
             MockDetection::new([0.5, 0.5, 0.7, 0.7], 0.9, 0),
         ];
-        tracker.update(&det1, 1000);
+        tracker.update(&det1, 1000).unwrap();
         assert_eq!(tracker.tracklets.len(), 2);
 
         // Frame 2: the first detection is shifted slightly.
@@ -826,7 +914,7 @@ mod tests {
             MockDetection::new([0.15, 0.15, 0.35, 0.35], 0.9, 0),
             MockDetection::new([0.5, 0.5, 0.7, 0.7], 0.9, 0),
         ];
-        let res2 = tracker.update(&det2, 2000);
+        let res2 = tracker.update(&det2, 2000).unwrap();
         assert_eq!(res2.len(), 2);
 
         assert!(
@@ -843,7 +931,7 @@ mod tests {
             MockDetection::new([0.5, 0.1, 0.5, 0.3], 0.9, 0), // zero width
             MockDetection::new([0.1, 0.1, 0.3, 0.3], 0.9, 0), // normal box
         ];
-        let results = tracker.update(&det, 1000);
+        let results = tracker.update(&det, 1000).unwrap();
         assert_eq!(results.len(), 2);
 
         let zero_box = [0.5, 0.1, 0.5, 0.3];
@@ -861,14 +949,14 @@ mod tests {
 
         // Frame 1: detection at top-left
         let det1 = vec![MockDetection::new([0.1, 0.1, 0.2, 0.2], 0.9, 0)];
-        let res1 = tracker.update(&det1, 1_000_000);
+        let res1 = tracker.update(&det1, 1_000_000).unwrap();
         assert!(res1[0].is_some());
         let uuid1 = res1[0].unwrap().uuid;
         assert_eq!(tracker.tracklets.len(), 1);
 
         // Frame 2: detection at bottom-right (huge displacement)
         let det2 = vec![MockDetection::new([0.8, 0.8, 0.9, 0.9], 0.9, 0)];
-        let res2 = tracker.update(&det2, 2_000_000);
+        let res2 = tracker.update(&det2, 2_000_000).unwrap();
         assert!(res2[0].is_some());
 
         assert_eq!(
@@ -896,7 +984,7 @@ mod tests {
             })
             .collect();
 
-        let results = tracker.update(&detections, 1000);
+        let results = tracker.update(&detections, 1000).unwrap();
         assert_eq!(results.len(), 100);
         assert!(
             results.iter().all(|r| r.is_some()),
@@ -915,7 +1003,7 @@ mod tests {
         let det = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
 
         for frame in 1..=5 {
-            tracker.update(&det, frame * 1000);
+            tracker.update(&det, frame * 1000).unwrap();
         }
 
         assert_eq!(tracker.tracklets.len(), 1);
@@ -930,11 +1018,11 @@ mod tests {
         let mut tracker = ByteTrackBuilder::new().build();
         let det = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
 
-        tracker.update(&det, 1000);
-        tracker.update(&det, 2000);
-        tracker.update(&det, 3000);
+        tracker.update(&det, 1000).unwrap();
+        tracker.update(&det, 2000).unwrap();
+        tracker.update(&det, 3000).unwrap();
 
-        let active = tracker.get_active_tracks();
+        let active = tracker.get_active_tracks().unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(
             active[0].info.created, 1000,
@@ -957,7 +1045,7 @@ mod tests {
             MockDetection::new([0.7, 0.7, 0.8, 0.8], 0.1, 0), // low
         ];
 
-        let results = tracker.update(&det, 1000);
+        let results = tracker.update(&det, 1000).unwrap();
         assert_eq!(results.len(), 4);
 
         assert!(
@@ -1010,7 +1098,7 @@ mod tests {
         let empty: Vec<MockDetection> = vec![];
 
         for _ in 0..10 {
-            tracker.update(&empty, 0);
+            tracker.update(&empty, 0).unwrap();
         }
 
         assert_eq!(
@@ -1023,7 +1111,7 @@ mod tests {
     fn test_tracklet_predicted_location_near_detection() {
         let mut tracker = ByteTrackBuilder::new().build();
         let det = vec![MockDetection::new([0.2, 0.2, 0.4, 0.4], 0.9, 0)];
-        tracker.update(&det, 1000);
+        tracker.update(&det, 1000).unwrap();
 
         let pred = tracker.tracklets[0].get_predicted_location();
         assert!(

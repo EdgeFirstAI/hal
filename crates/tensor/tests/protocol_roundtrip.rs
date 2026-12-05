@@ -5,6 +5,7 @@
 //! Every roundtrip test writes through the producer handle and reads back
 //! through the imported one.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{
     Colorimetry, CpuAccess, Error, PixelFormat, Tensor, TensorDyn, TensorMapTrait, TensorMemory,
     TensorTrait,

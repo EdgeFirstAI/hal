@@ -5,6 +5,7 @@
 //! decoder's own `max_det` regardless of the caller's `Vec::capacity()`:
 //! capacity is purely an allocation hint.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{
     configs::{self, DecoderType, DimName, QuantTuple},
     ConfigOutput, DecoderBuilder, DetectBox,

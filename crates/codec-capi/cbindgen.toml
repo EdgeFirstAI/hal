@@ -12,6 +12,7 @@ autogen_warning = "/* WARNING: The generated portion of this file is produced by
 include_version = true
 documentation = true
 documentation_style = "doxy"
+usize_is_size_t = true
 documentation_length = "full"
 
 header = """
@@ -40,10 +41,18 @@ header = """
  * There is no software video codec: where no engine runs a codec, opening
  * it fails with ENOTSUP or ENODEV.
  *
- * Calls return 0 or an errno. Functions that create an object return NULL
- * and set errno (on Windows, the thread's last-error code, read with
- * GetLastError). ef_codec_last_error says why the calling thread's last
- * call failed. Each object is used from one thread at a time.
+ * A call that returns int returns 0 on success and -1 with errno set on
+ * failure; a call that returns a pointer returns NULL with errno set on
+ * failure. A call that returns a count, flag or other value documents how
+ * it reports failure. On Windows errno is also the thread's last-error code,
+ * read with GetLastError. EINVAL is an invalid argument, ENOMEM an
+ * allocation failure and EIO an internal error; ef_codec_last_error_message
+ * says why the calling thread's last failing call failed, and
+ * ef_codec_last_error_bytes the size of an allocation it could not make.
+ * Each object is used from one thread at a time.
+ *
+ * ef_image_decoder_buffer_stats fills ef_buffer_stats entries, a type and
+ * ef_buffer_memory codes declared in edgefirst/tensor.h.
  *
  * Platform-specific entry points are declared on every platform and fail at
  * run time where no engine runs them; a "Platforms:" line says where:
@@ -81,7 +90,15 @@ trailer = """
 prefix = ""
 # EfTensor/EfTensorImpl/EfTensorPlane are declared in edgefirst/tensor.h,
 # which this header includes.
-exclude = ["EfTensor", "EfTensorImpl", "EfTensorPlane", "EfImageDecoder"]
+exclude = [
+    "EfTensor",
+    "EfTensorImpl",
+    "EfTensorPlane",
+    "EfImageDecoder",
+    # Declared in tensor.h.
+    "EfBufferMemory",
+    "EfBufferStats",
+]
 # Enums no entry point references by type; listed to emit their constants.
 include = [
     "EfCodec",
@@ -115,6 +132,8 @@ include = [
 "EfVideoDecoder" = "ef_video_decoder"
 "EfVideoStreamInfo" = "ef_video_stream_info"
 "EfVideoFrame" = "ef_video_frame"
+"EfBufferMemory" = "ef_buffer_memory"
+"EfBufferStats" = "ef_buffer_stats"
 
 [enum]
 rename_variants = "ScreamingSnakeCase"

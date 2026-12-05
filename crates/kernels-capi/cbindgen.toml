@@ -31,8 +31,16 @@ header = """
  * ef_<op>_plan_run() any number of times, concurrently if needed. A plan_new
  * that fails with ENOTSUP means the operation is valid but not handled.
  *
- * Every function returns 0, or -1 with errno set (EINVAL, ENOTSUP or ENOMEM)
- * and a message available from ef_kernels_last_error(). A plan_new failure
+ * Unless documented otherwise, every function returns 0, or -1 with errno set
+ * (EINVAL, ENOTSUP, ENOMEM or EIO) and a message available from
+ * ef_kernels_last_error_message(). A caught panic is EIO with the message
+ * "internal error", and its payload is logged at error level through the Rust
+ * `log` facade. A successful call leaves
+ * errno and the last error unchanged. The void *_free functions report a
+ * failure through errno and the last error alone. ef_kernels_last_error_message()
+ * returns "" when nothing has failed and ef_kernels_last_error_bytes() the size
+ * of an allocation the last failing call could not make, or 0; neither sets
+ * errno. A plan_new failure
  * always leaves *out NULL. A plan_run rejects with EINVAL a view whose data is
  * not aligned to its element type, and an input and output whose memory spans
  * overlap, interleaved views of one buffer included.

@@ -13,6 +13,7 @@
 //!
 //! Fixtures are regenerated with `scripts/decoder_generate_semantic_fixture.py`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use std::collections::HashMap;

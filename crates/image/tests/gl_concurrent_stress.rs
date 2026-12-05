@@ -20,6 +20,7 @@
 //! Where `ImageProcessor` has no GL backend the converts fall back to CPU; the
 //! test reports the fallback count.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_image::{ImageProcessor, ImageProcessorTrait, TilingConfig};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorMapTrait, TensorMemory, TensorTrait};
 use std::sync::{Arc, Barrier};

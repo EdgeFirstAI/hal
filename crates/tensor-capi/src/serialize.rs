@@ -8,11 +8,11 @@
 //! socket, or `pidfd_getfd`).
 
 use std::ffi::c_int;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{blob, TensorMemory};
 
-use crate::handle::EfTensor;
+use crate::handle::{tensor_arg, EfTensor};
+use crate::last_error::{fail, invalid, set_last_error, shield_int, shield_ptr};
 
 /// Serialize a tensor into a caller-provided blob buffer and handle table.
 ///
@@ -31,11 +31,12 @@ use crate::handle::EfTensor;
 /// shareable handle is exported by reference, and one without (`mem`, `pbo`)
 /// is inlined.
 ///
-/// @return 0 on success; `ENOSPC` when a buffer is too small (with the
-///         required lengths written), including a `NULL` `fds_out` on an
-///         export that produced handles; `EINVAL` on a null tensor, a null
-///         `blob_len` or a null `fds_len`; `EIO` if the tensor cannot be
-///         serialized.
+/// @return 0 on success, or -1 with `errno` set: `ENOSPC` when a buffer is
+///         too small (with the required lengths written), including a
+///         `NULL` `fds_out` on an export that produced handles; `EINVAL` on
+///         a null tensor, a null `blob_len` or a null `fds_len`; `ENOMEM`
+///         when the blob cannot be allocated; `EIO` if the tensor cannot be
+///         serialized or on an internal error.
 ///
 /// # Safety
 /// `blob` must be writable for `blob_cap` bytes and `fds` for `fds_cap` ints.
@@ -49,41 +50,54 @@ pub unsafe extern "C" fn ef_tensor_export(
     fds_cap: usize,
     fds_len: *mut usize,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() || blob_len.is_null() || fds_len.is_null() {
-                return libc::EINVAL;
+    shield_int(|| {
+        if blob_len.is_null() || fds_len.is_null() {
+            return invalid("export: null blob_len or fds_len");
+        }
+        let inner = match tensor_arg(t, "export") {
+            Ok(inner) => inner,
+            Err(rc) => return rc,
+        };
+        // `mem` and `pbo` are inlined; every other storage is exported by
+        // reference.
+        let mode = match inner.memory() {
+            TensorMemory::Mem | TensorMemory::Pbo => blob::TransportMode::Inline,
+            _ => blob::TransportMode::Reference,
+        };
+        let (bytes, fds) = match blob::export(inner, mode) {
+            Ok(v) => v,
+            Err(e @ edgefirst_tensor::Error::AllocationFailed { .. }) => {
+                return fail("export", &e);
             }
-            let Some(inner) = crate::handle::tensor_of(t) else {
-                return libc::EINVAL;
-            };
-            // `mem` and `pbo` are inlined; every other storage is exported by
-            // reference.
-            let mode = match inner.memory() {
-                TensorMemory::Mem | TensorMemory::Pbo => blob::TransportMode::Inline,
-                _ => blob::TransportMode::Reference,
-            };
-            let Ok((bytes, fds)) = blob::export(inner, mode) else {
+            Err(e) => {
+                set_last_error(&format!("export: {e}"));
                 return libc::EIO;
-            };
+            }
+        };
 
-            // Written before the capacity check.
+        // SAFETY: both are non-null and writable by this function's
+        // contract. Written before the capacity check.
+        unsafe {
             *blob_len = bytes.len();
             *fds_len = fds.len();
+        }
 
-            // A null handle table is zero capacity.
-            let fds_cap = if fds_out.is_null() { 0 } else { fds_cap };
-            if blob_out.is_null() || blob_cap < bytes.len() || fds_cap < fds.len() {
-                return libc::ENOSPC;
-            }
+        // A null handle table is zero capacity.
+        let fds_cap = if fds_out.is_null() { 0 } else { fds_cap };
+        if blob_out.is_null() || blob_cap < bytes.len() || fds_cap < fds.len() {
+            set_last_error("export: a buffer is too small");
+            return libc::ENOSPC;
+        }
+        // SAFETY: `blob_out` is writable for `blob_cap >= bytes.len()` bytes
+        // and `fds_out` for `fds_cap >= fds.len()` ints.
+        unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), blob_out, bytes.len());
             for (i, fd) in fds.iter().enumerate() {
                 *fds_out.add(i) = *fd as c_int;
             }
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+        }
+        0
+    })
 }
 
 /// Reconstruct a tensor from a blob and its handle table.
@@ -94,7 +108,11 @@ pub unsafe extern "C" fn ef_tensor_export(
 /// Every length and index inside `blob` is validated against the buffer and
 /// against `fds_len` before use.
 ///
-/// @return a new tensor the caller must free with `ef_tensor_free`, or `NULL`.
+/// @return a new tensor the caller must free with `ef_tensor_free`, or
+///         `NULL` with `errno` set: `EINVAL` for a `NULL` or empty blob, a
+///         `NULL` `fds_in` with a nonzero `fds_len`, or a blob that does not
+///         decode; `ENOMEM` when an allocation fails; `EIO` on an internal
+///         error; or another errno translated from the backend's error.
 ///
 /// # Safety
 /// `blob` must be readable for `blob_len` bytes and `fds` for `fds_len` ints.
@@ -105,32 +123,31 @@ pub unsafe extern "C" fn ef_tensor_import(
     fds_in: *const c_int,
     fds_len: usize,
 ) -> *mut EfTensor {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if blob_in.is_null() || blob_len == 0 {
-                return std::ptr::null_mut();
-            }
-            if fds_in.is_null() && fds_len != 0 {
-                return std::ptr::null_mut();
-            }
-            let bytes = std::slice::from_raw_parts(blob_in, blob_len);
-            let fds: &[i32] = if fds_len == 0 {
-                &[]
-            } else {
-                std::slice::from_raw_parts(fds_in, fds_len)
-            };
-            match blob::import(bytes, fds) {
-                Ok(t) => crate::handle::into_handle(t),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    shield_ptr(|| {
+        if blob_in.is_null() || blob_len == 0 {
+            return Err(invalid("import: null or empty blob"));
+        }
+        if fds_in.is_null() && fds_len != 0 {
+            return Err(invalid("import: null fds with a nonzero fds_len"));
+        }
+        // SAFETY: readable for `blob_len` bytes by this function's contract.
+        let bytes = unsafe { std::slice::from_raw_parts(blob_in, blob_len) };
+        let fds: &[i32] = if fds_len == 0 {
+            &[]
+        } else {
+            // SAFETY: readable for `fds_len` ints by this function's
+            // contract.
+            unsafe { std::slice::from_raw_parts(fds_in, fds_len) }
+        };
+        let t = blob::import(bytes, fds).map_err(|e| fail("import", &e))?;
+        crate::handle::into_handle(t)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
 
     fn mem_tensor() -> *mut EfTensor {
         let dims = [3u64, 8];
@@ -154,7 +171,7 @@ mod tests {
                 &mut fl,
             )
         };
-        assert_eq!(rc, libc::ENOSPC);
+        assert_eq!(outcome(rc), libc::ENOSPC);
         assert!(
             bl > 0,
             "the caller must learn the blob size from a failed call"
@@ -257,7 +274,7 @@ mod tests {
                 &mut fl,
             );
             assert_eq!(
-                rc,
+                outcome(rc),
                 libc::ENOSPC,
                 "a short buffer must not be partially filled"
             );
@@ -270,7 +287,7 @@ mod tests {
         let (mut bl, mut fl) = (0usize, 0usize);
         unsafe {
             assert_eq!(
-                ef_tensor_export(
+                outcome(ef_tensor_export(
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     0,
@@ -278,12 +295,12 @@ mod tests {
                     std::ptr::null_mut(),
                     0,
                     &mut fl
-                ),
+                )),
                 libc::EINVAL
             );
             let t = mem_tensor();
             assert_eq!(
-                ef_tensor_export(
+                outcome(ef_tensor_export(
                     t,
                     std::ptr::null_mut(),
                     0,
@@ -291,7 +308,7 @@ mod tests {
                     std::ptr::null_mut(),
                     0,
                     &mut fl
-                ),
+                )),
                 libc::EINVAL,
                 "a null out-length has nowhere to report the requirement"
             );

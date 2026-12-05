@@ -7,6 +7,28 @@ use edgefirst_tensor::DetectBox;
 use edgefirst_tensor::{Segmentation, TensorMapTrait, TensorTrait};
 use rayon::prelude::*;
 
+/// Collects the results of an indexed parallel iterator in order.
+trait TryCollectOrdered<T>: IndexedParallelIterator<Item = Result<T>> {
+    /// The items in iteration order, or the error of the first failed item.
+    ///
+    /// # Errors
+    ///
+    /// The first item error by index, or
+    /// [`Error::AllocationFailed`](crate::Error::AllocationFailed) when the
+    /// output cannot be allocated.
+    fn try_collect_ordered(self) -> Result<Vec<T>> {
+        let mut results = edgefirst_tensor::alloc::try_vec_with_capacity(self.len())?;
+        self.collect_into_vec(&mut results);
+        let mut items = edgefirst_tensor::alloc::try_vec_with_capacity(results.len())?;
+        for result in results {
+            edgefirst_tensor::alloc::try_push(&mut items, result?)?;
+        }
+        Ok(items)
+    }
+}
+
+impl<T: Send, I: IndexedParallelIterator<Item = Result<T>>> TryCollectOrdered<T> for I {}
+
 impl CPUProcessor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_modelpack_segmentation(
@@ -52,7 +74,7 @@ impl CPUProcessor {
         })?;
         let seg_map = seg_u8.map_read()?;
         let seg_flat = seg_map.as_slice();
-        let mut argmax = vec![0u16; seg_height * seg_width];
+        let mut argmax = super::filled(&[seg_height, seg_width], 0u16)?;
         for (px, out) in argmax.iter_mut().enumerate() {
             let row = &seg_flat[px * seg_classes..(px + 1) * seg_classes];
             let mut best = 0usize;
@@ -344,14 +366,14 @@ impl CPUProcessor {
                 .as_typed::<i8>()
                 .expect("I8 coefficients");
             let coeff_m = coeff_t.map_read()?;
-            let coeff_quant = coeff_t.quantization().ok_or_else(|| {
+            let coeff_quant = coeff_t.quantization()?.ok_or_else(|| {
                 crate::Error::InvalidShape(
                     "I8 mask_coefficients require quantization metadata".into(),
                 )
             })?;
             let proto_t = proto_data.protos.as_typed::<i8>().expect("I8 protos");
             let proto_m = proto_t.map_read()?;
-            let proto_quant = proto_t.quantization().ok_or_else(|| {
+            let proto_quant = proto_t.quantization()?.ok_or_else(|| {
                 crate::Error::InvalidShape("I8 protos require quantization metadata".into())
             })?;
             match proto_segmentations_i8_i8(
@@ -388,10 +410,10 @@ impl CPUProcessor {
             let coeff_m = coeff_t.map_read()?;
             // The integer path needs coefficient quantization; without it the
             // f32 path below widens raw i16.
-            if let Some(coeff_quant) = coeff_t.quantization() {
+            if let Some(coeff_quant) = coeff_t.quantization()? {
                 let proto_t = proto_data.protos.as_typed::<i8>().expect("I8 protos");
                 let proto_m = proto_t.map_read()?;
-                let proto_quant = proto_t.quantization().ok_or_else(|| {
+                let proto_quant = proto_t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 match proto_segmentations_i16_i8(
@@ -436,7 +458,7 @@ impl CPUProcessor {
                     .as_typed::<f32>()
                     .expect("dtype matched F32");
                 let m = t.map_read()?;
-                coeff_f32_storage = m.as_slice().to_vec();
+                coeff_f32_storage = edgefirst_tensor::alloc::try_to_vec(m.as_slice())?;
                 &coeff_f32_storage[..]
             }
             DType::F16 => {
@@ -445,7 +467,8 @@ impl CPUProcessor {
                     .as_typed::<half::f16>()
                     .expect("dtype matched F16");
                 let m = t.map_read()?;
-                coeff_f32_storage = m.as_slice().iter().map(|v| v.to_f32()).collect();
+                coeff_f32_storage =
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|v| v.to_f32()))?;
                 &coeff_f32_storage[..]
             }
             DType::I8 => {
@@ -454,7 +477,7 @@ impl CPUProcessor {
                     .as_typed::<i8>()
                     .expect("dtype matched I8");
                 let m = t.map_read()?;
-                coeff_f32_storage = if let Some(q) = t.quantization() {
+                coeff_f32_storage = if let Some(q) = t.quantization()? {
                     use edgefirst_tensor::QuantMode;
                     let (scale, zp) = match q.mode() {
                         QuantMode::PerTensor { scale, zero_point } => (scale, zero_point as f32),
@@ -465,12 +488,11 @@ impl CPUProcessor {
                             )));
                         }
                     };
-                    m.as_slice()
-                        .iter()
-                        .map(|&v| (v as f32 - zp) * scale)
-                        .collect()
+                    edgefirst_tensor::alloc::try_collect(
+                        m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                    )?
                 } else {
-                    m.as_slice().iter().map(|&v| v as f32).collect()
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|&v| v as f32))?
                 };
                 &coeff_f32_storage[..]
             }
@@ -480,7 +502,7 @@ impl CPUProcessor {
                     .as_typed::<i16>()
                     .expect("dtype matched I16");
                 let m = t.map_read()?;
-                coeff_f32_storage = if let Some(q) = t.quantization() {
+                coeff_f32_storage = if let Some(q) = t.quantization()? {
                     use edgefirst_tensor::QuantMode;
                     let (scale, zp) = match q.mode() {
                         QuantMode::PerTensor { scale, zero_point } => (scale, zero_point as f32),
@@ -491,12 +513,11 @@ impl CPUProcessor {
                             )));
                         }
                     };
-                    m.as_slice()
-                        .iter()
-                        .map(|&v| (v as f32 - zp) * scale)
-                        .collect()
+                    edgefirst_tensor::alloc::try_collect(
+                        m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                    )?
                 } else {
-                    m.as_slice().iter().map(|&v| v as f32).collect()
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|&v| v as f32))?
                 };
                 &coeff_f32_storage[..]
             }
@@ -515,7 +536,7 @@ impl CPUProcessor {
                     .protos
                     .as_typed::<i8>()
                     .expect("dtype matched I8");
-                let quant = t.quantization().ok_or_else(|| {
+                let quant = t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 let m = t.map_read()?;
@@ -540,7 +561,7 @@ impl CPUProcessor {
                             src_slice.len()
                         )));
                     }
-                    let mut nhwc = vec![0i8; need];
+                    let mut nhwc = super::filled(&[need], 0i8)?;
                     for c in 0..num_protos {
                         let plane = &src_slice[c * hw..(c + 1) * hw];
                         for px in 0..hw {
@@ -575,7 +596,7 @@ impl CPUProcessor {
                             mask, x0, y0, x1, y1, proto_w, proto_h, lx0, inv_lw, ly0, inv_lh,
                         )
                     })
-                    .collect()
+                    .try_collect_ordered()
             }
             DType::F32 => {
                 let t = proto_data
@@ -601,12 +622,12 @@ impl CPUProcessor {
                             roi_h,
                             roi_w,
                             num_protos,
-                        );
+                        )?;
                         seg_from_roi(
                             mask, x0, y0, x1, y1, proto_w, proto_h, lx0, inv_lw, ly0, inv_lh,
                         )
                     })
-                    .collect()
+                    .try_collect_ordered()
             }
             DType::F16 => {
                 let t = proto_data
@@ -632,12 +653,12 @@ impl CPUProcessor {
                             roi_h,
                             roi_w,
                             num_protos,
-                        );
+                        )?;
                         seg_from_roi(
                             mask, x0, y0, x1, y1, proto_w, proto_h, lx0, inv_lw, ly0, inv_lh,
                         )
                     })
-                    .collect()
+                    .try_collect_ordered()
             }
             other => Err(crate::Error::InvalidShape(format!(
                 "proto tensor dtype {other:?} not supported"
@@ -724,14 +745,14 @@ impl CPUProcessor {
                 .as_typed::<i8>()
                 .expect("I8 coefficients");
             let coeff_m = coeff_t.map_read()?;
-            let coeff_quant = coeff_t.quantization().ok_or_else(|| {
+            let coeff_quant = coeff_t.quantization()?.ok_or_else(|| {
                 crate::Error::InvalidShape(
                     "I8 mask_coefficients require quantization metadata".into(),
                 )
             })?;
             let proto_t = proto_data.protos.as_typed::<i8>().expect("I8 protos");
             let proto_m = proto_t.map_read()?;
-            let proto_quant = proto_t.quantization().ok_or_else(|| {
+            let proto_quant = proto_t.quantization()?.ok_or_else(|| {
                 crate::Error::InvalidShape("I8 protos require quantization metadata".into())
             })?;
             match scaled_segmentations_i8_i8(
@@ -767,10 +788,10 @@ impl CPUProcessor {
             let coeff_m = coeff_t.map_read()?;
             // The integer path needs coefficient quantization; without it the
             // f32 path below widens raw i16.
-            if let Some(coeff_quant) = coeff_t.quantization() {
+            if let Some(coeff_quant) = coeff_t.quantization()? {
                 let proto_t = proto_data.protos.as_typed::<i8>().expect("I8 protos");
                 let proto_m = proto_t.map_read()?;
-                let proto_quant = proto_t.quantization().ok_or_else(|| {
+                let proto_quant = proto_t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 match scaled_segmentations_i16_i8(
@@ -807,7 +828,7 @@ impl CPUProcessor {
             DType::F32 => {
                 let t = proto_data.mask_coefficients.as_typed::<f32>().expect("F32");
                 let m = t.map_read()?;
-                m.as_slice().to_vec()
+                edgefirst_tensor::alloc::try_to_vec(m.as_slice())?
             }
             DType::F16 => {
                 let t = proto_data
@@ -815,13 +836,13 @@ impl CPUProcessor {
                     .as_typed::<half::f16>()
                     .expect("F16");
                 let m = t.map_read()?;
-                m.as_slice().iter().map(|v| v.to_f32()).collect()
+                edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|v| v.to_f32()))?
             }
             DType::I8 => {
                 // Dequantize I8 coefficients to f32 for the float proto path.
                 let t = proto_data.mask_coefficients.as_typed::<i8>().expect("I8");
                 let m = t.map_read()?;
-                let q = t.quantization().ok_or_else(|| {
+                let q = t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape(
                         "I8 mask_coefficients require quantization metadata".into(),
                     )
@@ -836,15 +857,14 @@ impl CPUProcessor {
                         ))
                     }
                 };
-                m.as_slice()
-                    .iter()
-                    .map(|&v| (v as f32 - zp) * scale)
-                    .collect()
+                edgefirst_tensor::alloc::try_collect(
+                    m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                )?
             }
             DType::I16 => {
                 let t = proto_data.mask_coefficients.as_typed::<i16>().expect("I16");
                 let m = t.map_read()?;
-                if let Some(q) = t.quantization() {
+                if let Some(q) = t.quantization()? {
                     use edgefirst_tensor::QuantMode;
                     let (scale, zp) = match q.mode() {
                         QuantMode::PerTensor { scale, zero_point } => (scale, zero_point as f32),
@@ -855,12 +875,11 @@ impl CPUProcessor {
                             )))
                         }
                     };
-                    m.as_slice()
-                        .iter()
-                        .map(|&v| (v as f32 - zp) * scale)
-                        .collect()
+                    edgefirst_tensor::alloc::try_collect(
+                        m.as_slice().iter().map(|&v| (v as f32 - zp) * scale),
+                    )?
                 } else {
-                    m.as_slice().iter().map(|&v| v as f32).collect()
+                    edgefirst_tensor::alloc::try_collect(m.as_slice().iter().map(|&v| v as f32))?
                 }
             }
             other => {
@@ -904,7 +923,7 @@ impl CPUProcessor {
             DType::I8 => {
                 let t = proto_data.protos.as_typed::<i8>().expect("I8");
                 let m = t.map_read()?;
-                let quant = t.quantization().ok_or_else(|| {
+                let quant = t.quantization()?.ok_or_else(|| {
                     crate::Error::InvalidShape("I8 protos require quantization metadata".into())
                 })?;
                 let src_slice = m.as_slice();
@@ -928,7 +947,7 @@ impl CPUProcessor {
                             src_slice.len()
                         )));
                     }
-                    let mut nhwc = vec![0i8; need];
+                    let mut nhwc = super::filled(&[need], 0i8)?;
                     for c in 0..num_protos {
                         let plane = &src_slice[c * hw..(c + 1) * hw];
                         for px in 0..hw {
@@ -1079,7 +1098,7 @@ mod shared {
         true
     }
 
-    /// [`sign_rows`] of `Σ c·p > bias` over an NHWC crop of `protos`; `None` when the crop
+    /// [`sign_rows`] of `Σ c·p > bias` over an NHWC crop of `protos`; `Ok(None)` when the crop
     /// leaves `protos`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sign_f32<P: nm::MaskFloatIn>(
@@ -1092,15 +1111,17 @@ mod shared {
         roi_h: usize,
         roi_w: usize,
         k: usize,
-    ) -> Option<ndarray::Array3<u8>> {
-        let mut out = vec![0u8; roi_h * roi_w];
+    ) -> crate::Result<Option<ndarray::Array3<u8>>> {
+        let mut out = super::super::filled(&[roi_h, roi_w], 0u8)?;
         let ok = sign_rows(&mut out, roi_w, bias, |y, x, d: &mut [f32]| {
             let base = ((y0 + y) * proto_w + x0 + x) * k;
             protos
                 .get(base..base + d.len() * k)
                 .is_some_and(|p| dot_f32(coeff, p, d))
         });
-        ok.then(|| ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), out).ok())?
+        Ok(ok
+            .then(|| ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), out).ok())
+            .flatten())
     }
 }
 
@@ -1222,17 +1243,17 @@ fn proto_segmentations_i8_i8(
     // Precompute per-pixel proto sums for zero-point correction.
     let proto_sums: Vec<i32> = if zp_c != 0 && !use_shared {
         match layout {
-            edgefirst_tensor::ProtoLayout::Nhwc => (0..hw)
-                .map(|px_idx| {
+            edgefirst_tensor::ProtoLayout::Nhwc => {
+                edgefirst_tensor::alloc::try_collect((0..hw).map(|px_idx| {
                     let base = px_idx * num_protos;
                     protos[base..base + num_protos]
                         .iter()
                         .map(|&v| v as i32)
                         .sum()
-                })
-                .collect(),
+                }))?
+            }
             edgefirst_tensor::ProtoLayout::Nchw => {
-                let mut sums = vec![0i32; hw];
+                let mut sums = super::filled(&[hw], 0i32)?;
                 for c in 0..num_protos {
                     let plane = &protos[c * hw..];
                     for (px, s) in sums.iter_mut().enumerate() {
@@ -1258,7 +1279,7 @@ fn proto_segmentations_i8_i8(
         let coeff_sum: i32 = coeff.iter().map(|&c| c as i32).sum();
         let bias = zp_p * coeff_sum - (num_protos as i32) * zp_c * zp_p;
 
-        let mut mask_buf = vec![0u8; roi_h * roi_w];
+        let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
 
         match layout {
             edgefirst_tensor::ProtoLayout::Nhwc => {
@@ -1282,7 +1303,11 @@ fn proto_segmentations_i8_i8(
                     }
                 } else {
                     logits.clear();
-                    logits.resize(roi_h * roi_w, 0);
+                    edgefirst_tensor::alloc::try_resize(
+                        logits,
+                        super::alloc_len(&[roi_h, roi_w])?,
+                        0,
+                    )?;
                     let crop = NhwcCrop {
                         proto_w,
                         num_protos,
@@ -1301,7 +1326,7 @@ fn proto_segmentations_i8_i8(
             edgefirst_tensor::ProtoLayout::Nchw => {
                 // Channel-major accumulation: for each channel, accumulate
                 // coeff[c] * proto[c, py, px] across the ROI.
-                let mut accum = vec![0i32; roi_h * roi_w];
+                let mut accum = super::filled(&[roi_h, roi_w], 0i32)?;
                 for c in 0..num_protos {
                     let plane = &protos[c * hw..];
                     let coeff_c = coeff[c] as i32;
@@ -1341,9 +1366,11 @@ fn proto_segmentations_i8_i8(
     };
     let detections = detect.par_iter().enumerate();
     if use_shared {
-        detections.map(|d| segment(&mut Vec::new(), d)).collect()
+        detections
+            .map(|d| segment(&mut Vec::new(), d))
+            .try_collect_ordered()
     } else {
-        detections.map_init(Vec::new, segment).collect()
+        detections.map_init(Vec::new, segment).try_collect_ordered()
     }
 }
 
@@ -1400,17 +1427,17 @@ fn proto_segmentations_i16_i8(
     // Precompute per-pixel proto sums for zero-point correction.
     let proto_sums: Vec<i32> = if zp_c != 0 && !use_shared {
         match layout {
-            edgefirst_tensor::ProtoLayout::Nhwc => (0..hw)
-                .map(|px_idx| {
+            edgefirst_tensor::ProtoLayout::Nhwc => {
+                edgefirst_tensor::alloc::try_collect((0..hw).map(|px_idx| {
                     let base = px_idx * num_protos;
                     protos[base..base + num_protos]
                         .iter()
                         .map(|&v| v as i32)
                         .sum()
-                })
-                .collect(),
+                }))?
+            }
             edgefirst_tensor::ProtoLayout::Nchw => {
-                let mut sums = vec![0i32; hw];
+                let mut sums = super::filled(&[hw], 0i32)?;
                 for c in 0..num_protos {
                     let plane = &protos[c * hw..];
                     for (px, s) in sums.iter_mut().enumerate() {
@@ -1435,7 +1462,7 @@ fn proto_segmentations_i16_i8(
             let coeff_sum: i32 = coeff.iter().map(|&c| c as i32).sum();
             let bias = zp_p * coeff_sum - (num_protos as i32) * zp_c * zp_p;
 
-            let mut mask_buf = vec![0u8; roi_h * roi_w];
+            let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
 
             match layout {
                 edgefirst_tensor::ProtoLayout::Nhwc if use_shared => {
@@ -1504,7 +1531,7 @@ fn proto_segmentations_i16_i8(
                 edgefirst_tensor::ProtoLayout::Nchw => {
                     // Channel-major accumulation: for each channel, accumulate
                     // coeff[c] * proto[c, py, px] across the ROI.
-                    let mut accum = vec![0i32; roi_h * roi_w];
+                    let mut accum = super::filled(&[roi_h, roi_w], 0i32)?;
                     for c in 0..num_protos {
                         let plane = &protos[c * hw..];
                         let coeff_c = coeff[c] as i32;
@@ -1542,7 +1569,7 @@ fn proto_segmentations_i16_i8(
                 mask, x0, y0, x1, y1, proto_w, proto_h, lx0, inv_lw, ly0, inv_lh,
             )
         })
-        .collect()
+        .try_collect_ordered()
 }
 
 // =============================================================================
@@ -1563,15 +1590,15 @@ fn fused_dot_sign_f32_slice(
     roi_h: usize,
     roi_w: usize,
     num_protos: usize,
-) -> ndarray::Array3<u8> {
+) -> crate::Result<ndarray::Array3<u8>> {
     #[cfg(target_arch = "aarch64")]
     if let Some(mask) = shared::sign_f32(
         protos, coeff, 0.0, proto_w, y0, x0, roi_h, roi_w, num_protos,
-    ) {
-        return mask;
+    )? {
+        return Ok(mask);
     }
     let stride_y = proto_w * num_protos;
-    let mut mask_buf = vec![0u8; roi_h * roi_w];
+    let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
     for y in 0..roi_h {
         let row_base = (y0 + y) * stride_y + x0 * num_protos;
         let out_row = &mut mask_buf[y * roi_w..(y + 1) * roi_w];
@@ -1596,8 +1623,8 @@ fn fused_dot_sign_f32_slice(
             }
         }
     }
-    ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
-        .expect("mask_buf length matches roi_h * roi_w")
+    Ok(ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
+        .expect("mask_buf length matches roi_h * roi_w"))
 }
 
 /// f16 protos × f32 coefficients → sign threshold → binary {0, 255}.
@@ -1619,7 +1646,7 @@ fn fused_dot_sign_f16_slice(
     roi_h: usize,
     roi_w: usize,
     num_protos: usize,
-) -> ndarray::Array3<u8> {
+) -> crate::Result<ndarray::Array3<u8>> {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "f16c",
@@ -1640,8 +1667,8 @@ fn fused_dot_sign_f16_slice(
         #[cfg(target_arch = "aarch64")]
         if let Some(mask) = shared::sign_f32(
             protos, coeff, 0.0, proto_w, y0, x0, roi_h, roi_w, num_protos,
-        ) {
-            return mask;
+        )? {
+            return Ok(mask);
         }
         fused_dot_sign_f16_slice_scalar(protos, coeff, proto_w, y0, x0, roi_h, roi_w, num_protos)
     }
@@ -1658,9 +1685,9 @@ fn fused_dot_sign_f16_slice_scalar(
     roi_h: usize,
     roi_w: usize,
     num_protos: usize,
-) -> ndarray::Array3<u8> {
+) -> crate::Result<ndarray::Array3<u8>> {
     let stride_y = proto_w * num_protos;
-    let mut mask_buf = vec![0u8; roi_h * roi_w];
+    let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
     for y in 0..roi_h {
         let row_base = (y0 + y) * stride_y + x0 * num_protos;
         let out_row = &mut mask_buf[y * roi_w..(y + 1) * roi_w];
@@ -1685,8 +1712,8 @@ fn fused_dot_sign_f16_slice_scalar(
             }
         }
     }
-    ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
-        .expect("mask_buf length matches roi_h * roi_w")
+    Ok(ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
+        .expect("mask_buf length matches roi_h * roi_w"))
 }
 
 /// x86_64 F16C + FMA intrinsic kernel for f16 sign-threshold.
@@ -1714,7 +1741,7 @@ unsafe fn fused_dot_sign_f16_slice_f16c(
     roi_h: usize,
     roi_w: usize,
     num_protos: usize,
-) -> ndarray::Array3<u8> {
+) -> crate::Result<ndarray::Array3<u8>> {
     unsafe {
         use core::arch::x86_64::{
             _mm256_castps256_ps128, _mm256_cvtph_ps, _mm256_extractf128_ps, _mm256_fmadd_ps,
@@ -1724,7 +1751,7 @@ unsafe fn fused_dot_sign_f16_slice_f16c(
 
         let stride_y = proto_w * num_protos;
         let chunks8 = num_protos / 8;
-        let mut mask_buf = vec![0u8; roi_h * roi_w];
+        let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
 
         for y in 0..roi_h {
             let row_base = (y0 + y) * stride_y + x0 * num_protos;
@@ -1763,8 +1790,8 @@ unsafe fn fused_dot_sign_f16_slice_f16c(
                 }
             }
         }
-        ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
-            .expect("mask_buf length matches roi_h * roi_w")
+        Ok(ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
+            .expect("mask_buf length matches roi_h * roi_w"))
     }
 }
 
@@ -1792,7 +1819,7 @@ fn fused_dequant_dot_sign_i8_slice(
     let scaled_coeff: &mut [f32] = if num_protos <= stack_scratch.len() {
         &mut stack_scratch[..num_protos]
     } else {
-        heap_scratch = vec![0.0_f32; num_protos];
+        heap_scratch = super::filled(&[num_protos], 0.0_f32)?;
         heap_scratch.as_mut_slice()
     };
     let zp_offset: f32 = match quant.mode() {
@@ -1851,10 +1878,10 @@ fn fused_dequant_dot_sign_i8_slice(
         roi_h,
         roi_w,
         num_protos,
-    ) {
+    )? {
         return Ok(mask);
     }
-    let mut mask_buf = vec![0u8; roi_h * roi_w];
+    let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
     for y in 0..roi_h {
         let row_base = (y0 + y) * stride_y + (x0) * num_protos;
         let out_row = &mut mask_buf[y * roi_w..(y + 1) * roi_w];
@@ -2250,18 +2277,18 @@ fn scaled_segmentations_i8_i8(
     // Precompute proto_sum for the entire proto tensor (zero-point correction).
     let proto_sums: Vec<i32> = if zp_c != 0 && !use_shared {
         match layout {
-            edgefirst_tensor::ProtoLayout::Nhwc => (0..hw)
-                .map(|px_idx| {
+            edgefirst_tensor::ProtoLayout::Nhwc => {
+                edgefirst_tensor::alloc::try_collect((0..hw).map(|px_idx| {
                     let base = px_idx * num_protos;
                     let mut s: i32 = 0;
                     for k in 0..num_protos {
                         s += protos[base + k] as i32;
                     }
                     s
-                })
-                .collect(),
+                }))?
+            }
             edgefirst_tensor::ProtoLayout::Nchw => {
-                let mut sums = vec![0i32; hw];
+                let mut sums = super::filled(&[hw], 0i32)?;
                 for c in 0..num_protos {
                     let plane = &protos[c * hw..];
                     for (px, s) in sums.iter_mut().enumerate() {
@@ -2325,7 +2352,7 @@ fn scaled_segmentations_i8_i8(
             let bias = zp_p * coeff_sum - (num_protos as i32) * zp_c * zp_p;
 
             // Step 2: Compute i32 logits at each proto-ROI pixel.
-            let mut logits = vec![0_i32; roi_h * roi_w];
+            let mut logits = super::filled(&[roi_h, roi_w], 0_i32)?;
             match layout {
                 edgefirst_tensor::ProtoLayout::Nhwc => {
                     let crop = NhwcCrop {
@@ -2400,18 +2427,17 @@ fn scaled_segmentations_i8_i8(
             // X-coordinate LUT with fixed-point fraction (scale 1024).
             const FRAC_BITS: i32 = 10;
             const FRAC_SCALE: i32 = 1 << FRAC_BITS; // 1024
-            let x_coords: Vec<(usize, usize, i32)> = (0..bbox_w)
-                .map(|xi| {
+            let x_coords: Vec<(usize, usize, i32)> =
+                edgefirst_tensor::alloc::try_collect((0..bbox_w).map(|xi| {
                     let sample_x = sample_x_at((px0 + xi) as f32) - proto_x0 as f32;
                     let x_floor = sample_x.floor();
                     let x_lo = (x_floor as isize).max(0).min(roi_last_x as isize) as usize;
                     let x_hi = (x_lo + 1).min(roi_w - 1);
                     let x_frac = ((sample_x - x_floor).clamp(0.0, 1.0) * FRAC_SCALE as f32) as i32;
                     (x_lo, x_hi, x_frac)
-                })
-                .collect();
+                }))?;
 
-            let mut tile_buf = vec![0u8; bbox_h * bbox_w];
+            let mut tile_buf = super::filled(&[bbox_h, bbox_w], 0u8)?;
             for yi in 0..bbox_h {
                 let sample_y = sample_y_at((py0 + yi) as f32) - proto_y0 as f32;
                 let y_floor = sample_y.floor();
@@ -2460,7 +2486,7 @@ fn scaled_segmentations_i8_i8(
                 segmentation: crate::cpu::masks::mask_to_tensor(tile.view())?,
             })
         })
-        .collect()
+        .try_collect_ordered()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2530,18 +2556,18 @@ fn scaled_segmentations_i16_i8(
     // Precompute proto_sum for the entire proto tensor (zero-point correction).
     let proto_sums: Vec<i32> = if zp_c != 0 && !fused_sums {
         match layout {
-            edgefirst_tensor::ProtoLayout::Nhwc => (0..hw)
-                .map(|px_idx| {
+            edgefirst_tensor::ProtoLayout::Nhwc => {
+                edgefirst_tensor::alloc::try_collect((0..hw).map(|px_idx| {
                     let base = px_idx * num_protos;
                     let mut s: i32 = 0;
                     for k in 0..num_protos {
                         s += protos[base + k] as i32;
                     }
                     s
-                })
-                .collect(),
+                }))?
+            }
             edgefirst_tensor::ProtoLayout::Nchw => {
-                let mut sums = vec![0i32; hw];
+                let mut sums = super::filled(&[hw], 0i32)?;
                 for c in 0..num_protos {
                     let plane = &protos[c * hw..];
                     for (px, s) in sums.iter_mut().enumerate() {
@@ -2604,7 +2630,7 @@ fn scaled_segmentations_i16_i8(
             let bias = zp_p * coeff_sum - (num_protos as i32) * zp_c * zp_p;
 
             // Step 2: Compute i32 logits at each proto-ROI pixel.
-            let mut logits = vec![0_i32; roi_h * roi_w];
+            let mut logits = super::filled(&[roi_h, roi_w], 0_i32)?;
             match layout {
                 edgefirst_tensor::ProtoLayout::Nhwc => {
                     #[cfg(target_arch = "aarch64")]
@@ -2687,18 +2713,17 @@ fn scaled_segmentations_i16_i8(
             // X-coordinate LUT with fixed-point fraction (scale 1024).
             const FRAC_BITS: i32 = 10;
             const FRAC_SCALE: i32 = 1 << FRAC_BITS; // 1024
-            let x_coords: Vec<(usize, usize, i32)> = (0..bbox_w)
-                .map(|xi| {
+            let x_coords: Vec<(usize, usize, i32)> =
+                edgefirst_tensor::alloc::try_collect((0..bbox_w).map(|xi| {
                     let sample_x = sample_x_at((px0 + xi) as f32) - proto_x0 as f32;
                     let x_floor = sample_x.floor();
                     let x_lo = (x_floor as isize).max(0).min(roi_last_x as isize) as usize;
                     let x_hi = (x_lo + 1).min(roi_w - 1);
                     let x_frac = ((sample_x - x_floor).clamp(0.0, 1.0) * FRAC_SCALE as f32) as i32;
                     (x_lo, x_hi, x_frac)
-                })
-                .collect();
+                }))?;
 
-            let mut tile_buf = vec![0u8; bbox_h * bbox_w];
+            let mut tile_buf = super::filled(&[bbox_h, bbox_w], 0u8)?;
             for yi in 0..bbox_h {
                 let sample_y = sample_y_at((py0 + yi) as f32) - proto_y0 as f32;
                 let y_floor = sample_y.floor();
@@ -2747,7 +2772,7 @@ fn scaled_segmentations_i16_i8(
                 segmentation: crate::cpu::masks::mask_to_tensor(tile.view())?,
             })
         })
-        .collect()
+        .try_collect_ordered()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2843,7 +2868,7 @@ fn scaled_run<P: Copy + Sync>(
                 )));
             }
             let _ = acc_scale;
-            let mut logits = vec![0.0_f32; roi_h * roi_w];
+            let mut logits = super::filled(&[roi_h, roi_w], 0.0_f32)?;
             for ly_idx in 0..roi_h {
                 let py = proto_y0 + ly_idx;
                 let row_base = py * stride_y + proto_x0 * num_protos;
@@ -2880,7 +2905,7 @@ fn scaled_run<P: Copy + Sync>(
             let roi_last_y = roi_h.saturating_sub(1);
 
             // X-coordinate LUT (shared across all rows).
-            let x_coords: Vec<(u32, u32, f32)> = (0..bbox_w)
+            let x_coords: Vec<(u32, u32, f32)> = edgefirst_tensor::alloc::try_collect((0..bbox_w)
                 .map(|xi| {
                     let sample_x = sample_x_at((px0 + xi) as f32) - proto_x0 as f32;
                     let x_floor = sample_x.floor();
@@ -2888,11 +2913,10 @@ fn scaled_run<P: Copy + Sync>(
                     let x_hi = (x_lo as usize + 1).min(roi_w - 1) as u32;
                     let x_frac = (sample_x - x_floor).clamp(0.0, 1.0);
                     (x_lo, x_hi, x_frac)
-                })
-                .collect();
+                }))?;
 
             // Writes the output tile through a contiguous slice.
-            let mut tile_buf = vec![0u8; bbox_h * bbox_w];
+            let mut tile_buf = super::filled(&[bbox_h, bbox_w], 0u8)?;
             for yi in 0..bbox_h {
                 let sample_y = sample_y_at((py0 + yi) as f32) - proto_y0 as f32;
                 let y_floor = sample_y.floor();
@@ -2921,7 +2945,7 @@ fn scaled_run<P: Copy + Sync>(
                 segmentation: crate::cpu::masks::mask_to_tensor(tile.view())?,
             })
         })
-        .collect()
+        .try_collect_ordered()
 }
 
 #[cfg(test)]
@@ -3522,10 +3546,13 @@ mod tests {
                     row[k - 1] = (-s / f64::from(c_last)) as f32;
                 }
                 let ph: Vec<half::f16> = pf.iter().map(|&v| half::f16::from_f32(v)).collect();
-                let new_f32 = super::fused_dot_sign_f32_slice(&pf, &coeff, 1, px, 0, 0, 1, px, k);
-                let new_f16 = super::fused_dot_sign_f16_slice(&ph, &coeff, 1, px, 0, 0, 1, px, k);
+                let new_f32 =
+                    super::fused_dot_sign_f32_slice(&pf, &coeff, 1, px, 0, 0, 1, px, k).unwrap();
+                let new_f16 =
+                    super::fused_dot_sign_f16_slice(&ph, &coeff, 1, px, 0, 0, 1, px, k).unwrap();
                 let old_f16 =
-                    super::fused_dot_sign_f16_slice_scalar(&ph, &coeff, px, 0, 0, 1, px, k);
+                    super::fused_dot_sign_f16_slice_scalar(&ph, &coeff, px, 0, 0, 1, px, k)
+                        .unwrap();
                 let mut scaled = vec![0f32; px];
                 let scaled_ok = super::row_dot_f32(&coeff, &pf, &mut scaled);
                 for j in 0..px {

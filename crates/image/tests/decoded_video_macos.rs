@@ -7,6 +7,7 @@
 //!
 //! Skips (prints `SKIPPED`) without GPU buffers, a decoder or GL.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "macos", feature = "opengl", feature = "codec"))]
 
 use edgefirst_codec::video::{

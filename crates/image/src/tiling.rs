@@ -112,35 +112,47 @@ impl TilingConfig {
 /// `frame - tile`, and the realized step is
 /// `<= floor(tile * (1 - overlap))` (realized overlap `>=` requested).
 /// Returns `[0]` when the frame is no larger than the tile.
-fn axis_origins(frame: usize, tile: usize, overlap: f64) -> Vec<usize> {
+///
+/// # Errors
+///
+/// `AllocationFailed` when the origins cannot be allocated.
+fn axis_origins(frame: usize, tile: usize, overlap: f64) -> Result<Vec<usize>> {
     if frame <= tile {
-        return vec![0];
+        return Ok(edgefirst_tensor::alloc::try_vec_filled(1, 0)?);
     }
     let last = frame - tile;
     // The largest step is floor(tile * (1 - overlap)), at least 1.
     let max_step = ((1.0 - overlap) * tile as f64).floor().max(1.0) as usize;
     let total = last.div_ceil(max_step);
-    (0..=total)
-        .map(|i| (i as f32 * last as f32 / total as f32).round() as usize)
-        .collect()
+    Ok(edgefirst_tensor::alloc::try_collect((0..=total).map(
+        |i| (i as f32 * last as f32 / total as f32).round() as usize,
+    ))?)
 }
 
 /// Uniform overlapping EvenDist tile grid covering a `frame_h`×`frame_w` frame.
 /// Row-major (all columns of row 0, then row 1, …). Every tile is full-size
 /// (`tile_w`×`tile_h`) unless the frame is smaller than the tile on an axis, in
 /// which case that axis yields a single whole-frame crop.
+///
+/// # Errors
+///
+/// [`Error::AllocationFailed`] when the grid cannot be allocated.
 pub fn tile_grid(
     frame_h: usize,
     frame_w: usize,
     tile_h: usize,
     tile_w: usize,
     overlap_ratio: f32,
-) -> Vec<TileSpec> {
+) -> Result<Vec<TileSpec>> {
     let cw = tile_w.min(frame_w);
     let ch = tile_h.min(frame_h);
-    let xs = axis_origins(frame_w, tile_w, overlap_ratio as f64);
-    let ys = axis_origins(frame_h, tile_h, overlap_ratio as f64);
-    let mut tiles = Vec::with_capacity(xs.len() * ys.len());
+    let xs = axis_origins(frame_w, tile_w, overlap_ratio as f64)?;
+    let ys = axis_origins(frame_h, tile_h, overlap_ratio as f64)?;
+    let mut tiles = edgefirst_tensor::alloc::try_vec_with_capacity(
+        xs.len()
+            .checked_mul(ys.len())
+            .ok_or(Error::AllocationFailed { bytes: usize::MAX })?,
+    )?;
     let mut index = 0;
     for (row, &oy) in ys.iter().enumerate() {
         for (col, &ox) in xs.iter().enumerate() {
@@ -157,7 +169,7 @@ pub fn tile_grid(
             index += 1;
         }
     }
-    tiles
+    Ok(tiles)
 }
 
 impl ImageProcessor {
@@ -223,25 +235,23 @@ impl ImageProcessor {
         );
         let _s = span.enter();
         cfg.validate()?;
-        let grid = tile_grid(src_h, src_w, cfg.tile_h, cfg.tile_w, cfg.overlap_ratio);
+        let grid = tile_grid(src_h, src_w, cfg.tile_h, cfg.tile_w, cfg.overlap_ratio)?;
         let count = grid.len();
         span.record("tiles", count);
-        grid.iter()
-            .map(|t| {
-                let region = cfg
-                    .options
-                    .source(Some(t.source))
-                    .content_region(src_w, src_h, cfg.tile_w, cfg.tile_h)?;
-                Ok(TilePlacement {
-                    index: t.index,
-                    count,
-                    origin: (t.source.x as f32, t.source.y as f32),
-                    crop_size: (t.source.width as f32, t.source.height as f32),
-                    content_region: region.letterboxed(),
-                    frame_dims: (src_w as f32, src_h as f32),
-                })
+        crate::try_collect_results(grid.iter().map(|t| {
+            let region = cfg
+                .options
+                .source(Some(t.source))
+                .content_region(src_w, src_h, cfg.tile_w, cfg.tile_h)?;
+            Ok(TilePlacement {
+                index: t.index,
+                count,
+                origin: (t.source.x as f32, t.source.y as f32),
+                crop_size: (t.source.width as f32, t.source.height as f32),
+                content_region: region.letterboxed(),
+                frame_dims: (src_w as f32, src_h as f32),
             })
-            .collect()
+        }))
     }
 
     /// Render every tile of `src` into `dst_batched` (a tall packed parent from
@@ -407,19 +417,13 @@ impl ImageProcessor {
             )));
         }
 
-        let items = placements
-            .iter()
-            .map(|p| {
-                let options = cfg.options.source(Some(placement_to_source_region(p)?));
-                let band = dst_batched.view(Region::new(
-                    0,
-                    p.index * cfg.tile_h,
-                    cfg.tile_w,
-                    cfg.tile_h,
-                ))?;
-                Ok((band, options))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let items = placements.iter().map(|p| {
+            let options = cfg.options.source(Some(placement_to_source_region(p)?));
+            let band =
+                dst_batched.view(Region::new(0, p.index * cfg.tile_h, cfg.tile_w, cfg.tile_h))?;
+            Ok((band, options))
+        });
+        let items = crate::try_collect_results(items)?;
         Ok((placements, items))
     }
 
@@ -533,16 +537,19 @@ mod tests {
 
     #[test]
     fn axis_origins_matches_adis_worked_example() {
-        assert_eq!(axis_origins(1920, 640, 0.1), vec![0, 427, 853, 1280]);
+        assert_eq!(
+            axis_origins(1920, 640, 0.1).unwrap(),
+            vec![0, 427, 853, 1280]
+        );
     }
 
     #[test]
     fn axis_origins_4k_axes() {
         // 3840 / 640 / 0.2 => 8 full tiles, last at frame-tile.
-        let xs = axis_origins(3840, 640, 0.2);
+        let xs = axis_origins(3840, 640, 0.2).unwrap();
         assert_eq!(xs, vec![0, 457, 914, 1371, 1829, 2286, 2743, 3200]);
         // 2160 / 640 / 0.2 => 4 tiles.
-        let ys = axis_origins(2160, 640, 0.2);
+        let ys = axis_origins(2160, 640, 0.2).unwrap();
         assert_eq!(ys, vec![0, 507, 1013, 1520]);
         assert_eq!(*xs.last().unwrap(), 3840 - 640);
         assert_eq!(*ys.last().unwrap(), 2160 - 640);
@@ -551,26 +558,26 @@ mod tests {
 
     #[test]
     fn axis_origins_frame_le_tile_single() {
-        assert_eq!(axis_origins(640, 640, 0.2), vec![0]); // == tile
-        assert_eq!(axis_origins(400, 640, 0.2), vec![0]); // < tile
+        assert_eq!(axis_origins(640, 640, 0.2).unwrap(), vec![0]); // == tile
+        assert_eq!(axis_origins(400, 640, 0.2).unwrap(), vec![0]); // < tile
     }
 
     #[test]
     fn axis_origins_frame_tile_plus_one() {
         // Smallest 2-tile grid; div_ceil boundary.
-        assert_eq!(axis_origins(641, 640, 0.2), vec![0, 1]);
+        assert_eq!(axis_origins(641, 640, 0.2).unwrap(), vec![0, 1]);
     }
 
     #[test]
     fn axis_origins_overlap_zero_is_exact_tiling() {
         // overlap 0 => step == tile, no overlap.
-        assert_eq!(axis_origins(1920, 640, 0.0), vec![0, 640, 1280]);
+        assert_eq!(axis_origins(1920, 640, 0.0).unwrap(), vec![0, 640, 1280]);
     }
 
     #[test]
     fn axis_origins_overlap_near_one_no_panic() {
         // overlap 0.99: max_step clamps to 1.
-        let xs = axis_origins(1920, 640, 0.99);
+        let xs = axis_origins(1920, 640, 0.99).unwrap();
         assert_eq!(xs[0], 0);
         assert_eq!(*xs.last().unwrap(), 1280);
         // monotone non-decreasing
@@ -581,7 +588,7 @@ mod tests {
     #[test]
     fn axis_origins_8k_no_overflow() {
         // Large frame.
-        let xs = axis_origins(7680, 640, 0.2);
+        let xs = axis_origins(7680, 640, 0.2).unwrap();
         assert_eq!(xs[0], 0);
         assert_eq!(*xs.last().unwrap(), 7680 - 640);
         assert!(xs.windows(2).all(|w| w[0] <= w[1]));
@@ -589,7 +596,7 @@ mod tests {
 
     #[test]
     fn tile_grid_4k_all_full_size_and_in_bounds() {
-        let grid = tile_grid(2160, 3840, 640, 640, 0.2);
+        let grid = tile_grid(2160, 3840, 640, 640, 0.2).unwrap();
         assert_eq!(grid.len(), 8 * 4); // 32 tiles
         for t in &grid {
             assert_eq!(t.source.width, 640);
@@ -604,7 +611,7 @@ mod tests {
 
     #[test]
     fn tile_grid_realized_overlap_at_least_requested() {
-        let grid = tile_grid(2160, 3840, 640, 640, 0.2);
+        let grid = tile_grid(2160, 3840, 640, 640, 0.2).unwrap();
         // realized step between first two columns
         let step = grid[1].source.x - grid[0].source.x;
         let realized_overlap = 1.0 - (step as f64 / 640.0);
@@ -616,7 +623,7 @@ mod tests {
 
     #[test]
     fn tile_grid_frame_smaller_than_tile_single_whole_frame() {
-        let grid = tile_grid(400, 500, 640, 640, 0.2);
+        let grid = tile_grid(400, 500, 640, 640, 0.2).unwrap();
         assert_eq!(grid.len(), 1);
         assert_eq!(grid[0].source, Region::new(0, 0, 500, 400));
     }
@@ -624,7 +631,7 @@ mod tests {
     #[test]
     fn rounding_uses_f32_path() {
         // overlap 0.333 on a large frame: max_step is 426.
-        let xs = axis_origins(4000, 640, 0.333);
+        let xs = axis_origins(4000, 640, 0.333).unwrap();
         assert_eq!(xs[0], 0);
         assert_eq!(*xs.last().unwrap(), 4000 - 640);
         assert!(xs.windows(2).all(|w| w[0] <= w[1]));

@@ -17,6 +17,12 @@ pub enum KernelError {
         tier: &'static str,
         missing_feature: &'static str,
     },
+    /// An allocation of `bytes` bytes failed, or its size overflowed `usize`
+    /// (reported as `usize::MAX`).
+    AllocationFailed {
+        /// The requested size in bytes.
+        bytes: usize,
+    },
 }
 
 /// Result alias using [`KernelError`].
@@ -34,6 +40,7 @@ impl fmt::Display for KernelError {
                 f,
                 "forced kernel tier '{tier}' unavailable: CPU lacks {missing_feature}"
             ),
+            Self::AllocationFailed { bytes } => write!(f, "cannot allocate {bytes} bytes"),
         }
     }
 }

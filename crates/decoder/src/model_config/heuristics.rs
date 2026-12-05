@@ -94,6 +94,7 @@ pub(crate) fn semantic_schema(signals: &ModelSignals) -> Result<SemanticExport, 
             output.shape
         ))
     })?;
+    #[allow(clippy::disallowed_macros, reason = "four named axes")]
     let dshape = if nchw {
         vec![
             (DimName::Batch, 1),

@@ -48,6 +48,7 @@ Every operator is a plan type with a params struct: `SoftmaxI8Plan::new(SoftmaxI
 - **Shape limits are checked, not exported.** `MatMulI8Plan::check_depth` and `AttentionI8Plan::check_shape` say whether the kernels' fixed stack buffers take a shape, so a delegate can decide before it claims a node.
 - **Plans are `Send + Sync`** and `run(&self)` may be called on one plan from several threads at once.
 - **Library code never panics.** Bad inputs are `KernelError`s; assertions in the `prim` primitives are unreachable from the plan API because the plans validate first.
+- **Allocation failure is an error.** Every allocation sized by the parameters (anchor grids, level tables, per-channel scales, the attention scratch) is fallible; a refusal, or a size that overflows, is `KernelError::AllocationFailed { bytes }`, with `bytes` the size requested and `usize::MAX` for an overflow. In C it is `ENOMEM` with the size in `ef_kernels_last_error_bytes()`, and in Python `MemoryError`. The NEON semantic primitives decline when their scratch tile cannot be allocated, and the caller runs the scalar path, which gives the same result.
 - **One tracing span per `run`**, `kernels.<op>` with field `tier`, never per row or block (see [Tracing Spans](#tracing-spans)).
 
 ## Views, strides and overlap
@@ -186,7 +187,7 @@ The softmax over each side's bins and the 1×1 projection onto the bin indices, 
 
 Every plan has the same shape in all three languages, with typed per-operator symbols and no string-keyed registry.
 
-- **C** ([`../kernels-capi/ARCHITECTURE.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/kernels-capi/ARCHITECTURE.md)): `ef_<op>_params`, `ef_<op>_plan_new(params, &plan)`, `ef_<op>_plan_run(plan, &in, &out, pool)`, `ef_<op>_plan_free(plan)`. Tensors are `ef_kernel_view { data, dtype, ndim, shape, strides }` with element strides (`NULL` is contiguous), levels a pointer plus a count, pools `ef_kernel_pool { ctx, run }` or `NULL`. Calls return 0, or −1 with `errno` `EINVAL` / `ENOTSUP` and a thread-local `ef_kernels_last_error()` message; every entry point catches panics.
+- **C** ([`../kernels-capi/ARCHITECTURE.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/kernels-capi/ARCHITECTURE.md)): `ef_<op>_params`, `ef_<op>_plan_new(params, &plan)`, `ef_<op>_plan_run(plan, &in, &out, pool)`, `ef_<op>_plan_free(plan)`. Tensors are `ef_kernel_view { data, dtype, ndim, shape, strides }` with element strides (`NULL` is contiguous), levels a pointer plus a count, pools `ef_kernel_pool { ctx, run }` or `NULL`. Calls return 0, or −1 with `errno` `EINVAL` / `ENOTSUP` / `ENOMEM` / `EIO` and a thread-local `ef_kernels_last_error_message()` message; every entry point catches panics.
 - **Python** ([`../python-kernels/README.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/python-kernels/README.md)): one class per plan (`SoftmaxI8Plan(...)`), `run(input, output, *, threads=None)` over NumPy arrays of any non-negative strides, writing into the caller's array with the GIL released; `ValueError` for bad arguments, `NotImplementedError` for `Unsupported`.
 
 Operators with two inputs take both views; the output may not overlap either, the inputs may overlap each other. Attention's scratch is an `ef_attention_scratch` handle built from a plan in C, and cached per shape inside the Python class.

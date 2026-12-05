@@ -55,6 +55,7 @@
 //! ```
 //! Page faults during the hot loop indicate allocations.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{ImageDecoder, ImageLoad};
 use edgefirst_image::{Crop, ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{DType, PixelFormat, TensorDyn, TensorMemory};

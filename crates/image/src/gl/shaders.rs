@@ -33,17 +33,22 @@ pub(super) fn compile_shader_from_str(
                 edgefirst_gl::gl::INFO_LOG_LENGTH,
                 &raw mut max_length,
             );
-            let mut error_log: Vec<u8> = vec![0; max_length as usize];
-            edgefirst_gl::gl::GetShaderInfoLog(
-                shader,
-                max_length,
-                &raw mut max_length,
-                error_log.as_mut_ptr() as *mut c_char,
-            );
-            let msg = CString::from_vec_with_nul(error_log)
-                .ok()
-                .and_then(|c| c.into_string().ok())
-                .unwrap_or_else(|| "<non-UTF8 shader log>".to_string());
+            let msg = match edgefirst_tensor::alloc::try_vec_filled(max_length.max(0) as usize, 0u8)
+            {
+                Ok(mut error_log) => {
+                    edgefirst_gl::gl::GetShaderInfoLog(
+                        shader,
+                        max_length,
+                        &raw mut max_length,
+                        error_log.as_mut_ptr() as *mut c_char,
+                    );
+                    CString::from_vec_with_nul(error_log)
+                        .ok()
+                        .and_then(|c| c.into_string().ok())
+                        .unwrap_or_else(|| "<non-UTF8 shader log>".to_string())
+                }
+                Err(e) => format!("<shader log not read: {e}>"),
+            };
             error!("Shader '{}' failed: {:?}\n", shader_name, msg);
             edgefirst_gl::gl::DeleteShader(shader);
             return Err(());
@@ -94,6 +99,27 @@ pub(super) fn check_gl_error(name: &str, line: u32) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The result of the texture or buffer storage call just issued for `bytes`
+/// bytes: `AllocationFailed { bytes }` when GL reports `GL_OUT_OF_MEMORY`,
+/// `OpenGl` for any other GL error.
+pub(super) fn check_gl_storage(bytes: usize, name: &str, line: u32) -> Result<(), Error> {
+    let err = unsafe { edgefirst_gl::gl::GetError() };
+    match err {
+        edgefirst_gl::gl::NO_ERROR => Ok(()),
+        edgefirst_gl::gl::OUT_OF_MEMORY => {
+            log::log!(
+                gl_error_level(),
+                "GL Error: {name}:{line}: out of memory for {bytes} bytes"
+            );
+            Err(Error::AllocationFailed { bytes })
+        }
+        _ => {
+            log::log!(gl_error_level(), "GL Error: {name}:{line}: {err:#X}");
+            Err(Error::OpenGl(format!("{err:#X}")))
+        }
+    }
 }
 
 pub(super) fn generate_vertex_shader() -> &'static str {
@@ -295,7 +321,7 @@ pub(super) fn generate_planar_rgb_shader_2d() -> &'static str {
 precision mediump float;
 uniform sampler2D tex;
 in vec3 fragPos;
-in vec2 tc;
+in highp vec2 tc;
 
 out vec4 color;
 
@@ -314,7 +340,7 @@ pub(super) fn generate_planar_rgb_int8_shader_2d() -> &'static str {
 precision highp float;
 uniform sampler2D tex;
 in vec3 fragPos;
-in vec2 tc;
+in highp vec2 tc;
 
 out vec4 color;
 

@@ -6,6 +6,7 @@
 //! The probe calls `yuv::rgb_to_rgba` directly at widths that are not
 //! multiples of 16 and counts the output pixels whose alpha is not 255.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::known_issue::probe;
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/362

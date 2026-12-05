@@ -21,8 +21,8 @@ pub struct JpegHeaders {
     pub dc_tables: [Option<HuffmanTable>; 4],
     pub ac_tables: [Option<HuffmanTable>; 4],
     pub restart_interval: u16,
-    /// Raw EXIF data (APP1 payload) if present.
-    pub exif_data: Option<Vec<u8>>,
+    /// Where the EXIF APP1 payload is in the parsed data, if present.
+    pub exif: Option<std::ops::Range<usize>>,
     /// Byte offset of the entropy-coded data (after SOS).
     pub scan_data_offset: usize,
 }
@@ -43,6 +43,46 @@ pub(crate) fn parse_markers_with_cache(
     data: &[u8],
     mut cache: Option<&mut HuffmanCache>,
 ) -> crate::Result<JpegHeaders> {
+    let mut dc_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
+    if let Some(c) = cache.as_deref_mut() {
+        c.record_use();
+    }
+    let parsed = parse_segments(data, cache.as_deref_mut(), &mut dc_tables, &mut ac_tables);
+    if parsed.is_err() {
+        if let Some(c) = cache {
+            c.restore(&mut dc_tables, &mut ac_tables);
+        }
+    }
+    let (header, quant_tables, restart_interval, exif, scan_data_offset) = parsed?;
+    Ok(JpegHeaders {
+        header,
+        quant_tables,
+        dc_tables,
+        ac_tables,
+        restart_interval,
+        exif,
+        scan_data_offset,
+    })
+}
+
+/// The segments [`parse_markers_with_cache`] parses: header, quantisation
+/// tables, restart interval, EXIF payload range and scan offset. Huffman tables are
+/// written to `dc_tables` and `ac_tables`.
+type Segments = (
+    ImageHeader,
+    [QuantTable; 4],
+    u16,
+    Option<std::ops::Range<usize>>,
+    usize,
+);
+
+fn parse_segments(
+    data: &[u8],
+    mut cache: Option<&mut HuffmanCache>,
+    dc_tables: &mut [Option<HuffmanTable>; 4],
+    ac_tables: &mut [Option<HuffmanTable>; 4],
+) -> crate::Result<Segments> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != marker::SOI {
         return Err(CodecError::InvalidData("not a JPEG (missing SOI)".into()));
     }
@@ -55,10 +95,8 @@ pub(crate) fn parse_markers_with_cache(
         QuantTable::default(),
         QuantTable::default(),
     ];
-    let mut dc_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
-    let mut ac_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
     let mut restart_interval: u16 = 0;
-    let mut exif_data: Option<Vec<u8>> = None;
+    let mut exif: Option<std::ops::Range<usize>> = None;
     let mut scan_found = false;
     let mut scan_data_offset = 0usize;
 
@@ -146,7 +184,8 @@ pub(crate) fn parse_markers_with_cache(
                     ));
                 }
 
-                let mut components = Vec::with_capacity(num_components);
+                let mut components =
+                    edgefirst_tensor::alloc::try_vec_with_capacity(num_components)?;
                 let mut max_h = 1u8;
                 let mut max_v = 1u8;
                 for i in 0..num_components {
@@ -267,16 +306,20 @@ pub(crate) fn parse_markers_with_cache(
                     let values = &data[off..off + total];
                     off += total;
 
+                    let tables = if table_class == 0 {
+                        &mut *dc_tables
+                    } else {
+                        &mut *ac_tables
+                    };
                     let table = if let Some(ref mut c) = cache {
+                        if let Some(earlier) = tables[table_id].take() {
+                            c.put_back(table_class, table_id, earlier);
+                        }
                         c.intern(table_class, table_id, &counts, values)?
                     } else {
                         HuffmanTable::build(&counts, values, table_class != 0)?
                     };
-                    if table_class == 0 {
-                        dc_tables[table_id] = Some(table);
-                    } else {
-                        ac_tables[table_id] = Some(table);
-                    }
+                    tables[table_id] = Some(table);
                 }
                 pos += seg_len;
             }
@@ -304,7 +347,6 @@ pub(crate) fn parse_markers_with_cache(
                     return Err(CodecError::InvalidData("SOS too short".into()));
                 }
 
-                let mut component_indices = Vec::with_capacity(num_scan_components);
                 for i in 0..num_scan_components {
                     let base = pos + 3 + i * 2;
                     let cs = data[base]; // Component selector
@@ -324,10 +366,7 @@ pub(crate) fn parse_markers_with_cache(
                         })?;
                     hdr.components[idx].dc_table_id = dc_id;
                     hdr.components[idx].ac_table_id = ac_id;
-                    component_indices.push(idx);
                 }
-
-                let _ = component_indices; // Consumed by component table updates above
 
                 scan_found = true;
                 scan_data_offset = pos + seg_len;
@@ -341,7 +380,7 @@ pub(crate) fn parse_markers_with_cache(
                 }
                 // Check for EXIF header "Exif\0\0"
                 if seg_len > 8 && &data[pos + 2..pos + 8] == b"Exif\0\0" {
-                    exif_data = Some(data[pos + 2..pos + seg_len].to_vec());
+                    exif = Some(pos + 2..pos + seg_len);
                 }
                 pos += seg_len;
             }
@@ -370,15 +409,13 @@ pub(crate) fn parse_markers_with_cache(
         return Err(CodecError::InvalidData("no SOS marker found".into()));
     }
 
-    Ok(JpegHeaders {
+    Ok((
         header,
         quant_tables,
-        dc_tables,
-        ac_tables,
         restart_interval,
-        exif_data,
+        exif,
         scan_data_offset,
-    })
+    ))
 }
 
 #[cfg(test)]

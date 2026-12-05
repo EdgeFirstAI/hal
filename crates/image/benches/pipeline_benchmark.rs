@@ -20,6 +20,7 @@
 //! ./pipeline_benchmark --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{get_test_data, run_bench, BenchConfig, BenchSuite};

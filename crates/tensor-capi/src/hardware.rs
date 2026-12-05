@@ -4,23 +4,30 @@
 //! AHardwareBuffer and IOSurface accessors.
 
 use std::ffi::{c_char, c_int, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
-#[cfg(target_os = "android")]
-use crate::handle::into_handle;
 #[cfg(any(target_os = "android", target_os = "macos", target_os = "ios"))]
-use crate::handle::tensor_of;
+use crate::handle::tensor_arg;
+#[cfg(target_os = "android")]
+use crate::handle::{into_handle, read_dims};
+#[cfg(target_os = "android")]
+use crate::last_error::{fail, invalid};
 #[cfg(target_os = "android")]
 use edgefirst_tensor::{DType, TensorDyn};
 #[cfg(target_os = "android")]
 use std::ffi::CStr;
 
 use crate::handle::EfTensor;
-use crate::last_error::set_errno;
+use crate::last_error::{set_last_error, shield_int, shield_ptr};
 
 /// Platforms: Android.
 ///
-/// Wrap an AHardwareBuffer. `NULL` / `ENOTSUP` off Android.
+/// Wrap an AHardwareBuffer.
+///
+/// @return a new tensor the caller must free with `ef_tensor_free`, or
+///         `NULL` with `errno` set: `EINVAL` for a `NULL` `buffer`/`dims`,
+///         `ndim` of 0 or above 8, or an unknown `dtype`; `ENOTSUP` off
+///         Android; `ENOMEM` when an allocation fails; `EIO` on an internal
+///         error; or another errno translated from the backend's error.
 ///
 /// # Safety
 /// `buffer` and `dims` must be valid when non-NULL.
@@ -32,80 +39,79 @@ pub unsafe extern "C" fn ef_tensor_from_hardware_buffer(
     ndim: u32,
     name: *const c_char,
 ) -> *mut EfTensor {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(not(target_os = "android"))]
         {
             let _ = (dtype, buffer, dims, ndim, name);
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            set_last_error("from_hardware_buffer: AHardwareBuffer is Android only");
+            Err(libc::ENOTSUP)
         }
         #[cfg(target_os = "android")]
-        unsafe {
-            if buffer.is_null() || dims.is_null() || ndim == 0 || ndim > 8 {
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
+        {
+            if buffer.is_null() || ndim > 8 {
+                return Err(invalid(
+                    "from_hardware_buffer: null buffer or more than 8 dimensions",
+                ));
             }
+            // SAFETY: this function's own contract.
+            let shape = unsafe { read_dims(dims, ndim, "from_hardware_buffer") }?;
             let Some(dt) = DType::from_code(dtype) else {
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
+                return Err(invalid(&format!(
+                    "from_hardware_buffer: unknown dtype code {dtype}"
+                )));
             };
-            let shape: Vec<usize> = std::slice::from_raw_parts(dims, ndim as usize)
-                .iter()
-                .map(|&d| d as usize)
-                .collect();
             let name_opt = if name.is_null() {
                 None
             } else {
-                CStr::from_ptr(name).to_str().ok()
+                // SAFETY: `name` is non-null and NUL-terminated by this
+                // function's contract.
+                unsafe { CStr::from_ptr(name) }.to_str().ok()
             };
-            match TensorDyn::from_hardware_buffer(buffer, &shape, dt, name_opt) {
-                Ok(t) => into_handle(t),
-                Err(_) => {
-                    set_errno(libc::EIO);
-                    std::ptr::null_mut()
-                }
-            }
+            // SAFETY: this function's own contract.
+            let t = unsafe { TensorDyn::from_hardware_buffer(buffer, &shape, dt, name_opt) }
+                .map_err(|e| fail("from_hardware_buffer", &e))?;
+            into_handle(t)
         }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Platforms: Android.
 ///
-/// Borrowed AHardwareBuffer pointer, or NULL / `ENOTSUP`.
+/// Borrowed AHardwareBuffer pointer.
+///
+/// @return the pointer, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle, `ENOTSUP` for a tensor with no AHardwareBuffer and off
+///         Android, `EIO` on an internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_hardware_buffer_ptr(t: *const EfTensor) -> *mut c_void {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(not(target_os = "android"))]
         {
             let _ = t;
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            set_last_error("hardware_buffer_ptr: AHardwareBuffer is Android only");
+            Err(libc::ENOTSUP)
         }
         #[cfg(target_os = "android")]
         {
-            let Some(inner) = tensor_of(t) else {
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
-            };
-            match inner.hardware_buffer_ptr() {
-                Some(p) => p,
-                None => {
-                    set_errno(libc::ENOTSUP);
-                    std::ptr::null_mut()
-                }
-            }
+            let inner = tensor_arg(t, "hardware_buffer_ptr")?;
+            inner.hardware_buffer_ptr().ok_or_else(|| {
+                set_last_error("hardware_buffer_ptr: not an AHardwareBuffer tensor");
+                libc::ENOTSUP
+            })
         }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Platforms: Android.
 ///
 /// Physical AHardwareBuffer dimensions in texels.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         handle, `width` or `height`; `ENOTSUP` for a tensor with no
+///         AHardwareBuffer and off Android; `EIO` on an internal error.
 ///
 /// # Safety
 /// `width` and `height` must be writable when non-NULL.
@@ -115,68 +121,67 @@ pub unsafe extern "C" fn ef_tensor_hardware_buffer_physical_dims(
     width: *mut usize,
     height: *mut usize,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_int(|| {
         #[cfg(not(target_os = "android"))]
         {
             let _ = (t, width, height);
-            set_errno(libc::ENOTSUP);
+            set_last_error("hardware_buffer_physical_dims: AHardwareBuffer is Android only");
             libc::ENOTSUP
         }
         #[cfg(target_os = "android")]
-        unsafe {
+        {
             if width.is_null() || height.is_null() {
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+                return invalid("hardware_buffer_physical_dims: null width or height");
             }
-            let Some(inner) = tensor_of(t) else {
-                set_errno(libc::EINVAL);
-                return libc::EINVAL;
+            let inner = match tensor_arg(t, "hardware_buffer_physical_dims") {
+                Ok(inner) => inner,
+                Err(rc) => return rc,
             };
             match inner.hardware_buffer_physical_dims() {
                 Some((w, h)) => {
-                    *width = w;
-                    *height = h;
+                    // SAFETY: both are non-null and writable by this
+                    // function's contract.
+                    unsafe {
+                        *width = w;
+                        *height = h;
+                    }
                     0
                 }
                 None => {
-                    set_errno(libc::ENOTSUP);
+                    set_last_error("hardware_buffer_physical_dims: not an AHardwareBuffer tensor");
                     libc::ENOTSUP
                 }
             }
         }
-    }))
-    .unwrap_or(libc::EINVAL)
+    })
 }
 
 /// Platforms: macOS, iOS.
 ///
-/// Borrowed IOSurfaceRef, or NULL / `ENOTSUP` off Apple.
+/// Borrowed IOSurfaceRef.
+///
+/// @return the reference, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+///         handle, `ENOTSUP` for a tensor with no IOSurface and off Apple
+///         platforms, `EIO` on an internal error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_iosurface_ref(t: *const EfTensor) -> *mut c_void {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             let _ = t;
-            set_errno(libc::ENOTSUP);
-            std::ptr::null_mut()
+            set_last_error("iosurface_ref: IOSurface is Apple-platform only");
+            Err(libc::ENOTSUP)
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let Some(inner) = tensor_of(t) else {
-                set_errno(libc::EINVAL);
-                return std::ptr::null_mut();
-            };
-            match inner.iosurface_ref() {
-                Some(p) => p,
-                None => {
-                    set_errno(libc::ENOTSUP);
-                    std::ptr::null_mut()
-                }
-            }
+            let inner = tensor_arg(t, "iosurface_ref")?;
+            inner.iosurface_ref().ok_or_else(|| {
+                set_last_error("iosurface_ref: not an IOSurface tensor");
+                libc::ENOTSUP
+            })
         }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    })
 }

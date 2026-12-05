@@ -173,8 +173,7 @@ impl TensorDyn {
     ///
     /// Dispatches to each typed tensor's
     /// [`TensorTrait::map_with`](crate::TensorTrait::map_with) and re-views the
-    /// result as bytes with
-    /// [`HostView::into_bytes`](crate::view::HostView::into_bytes).
+    /// result as bytes with `HostView::into_bytes`.
     ///
     /// # Errors
     /// Same as `map_with`: `Error::InvalidArgument` for `CpuAccess::None`,
@@ -609,10 +608,14 @@ impl TensorDyn {
         dispatch!(self, is_cuda_attached)
     }
 
-    /// Quantization metadata. Returns `None` for float variants (F16, F32,
-    /// F64); otherwise delegates to the typed `Tensor<T>::quantization()`
-    /// accessor.
-    pub fn quantization(&self) -> Option<&crate::Quantization> {
+    /// Quantization metadata: `Ok(None)` for float variants (F16, F32, F64)
+    /// and for a tensor that carries none; otherwise delegates to the typed
+    /// `Tensor<T>::quantization()` accessor.
+    ///
+    /// # Errors
+    ///
+    /// None with this tensor backend.
+    pub fn quantization(&self) -> crate::Result<Option<&crate::Quantization>> {
         match self {
             Self::U8(t) => t.quantization(),
             Self::I8(t) => t.quantization(),
@@ -622,7 +625,7 @@ impl TensorDyn {
             Self::I32(t) => t.quantization(),
             Self::U64(t) => t.quantization(),
             Self::I64(t) => t.quantization(),
-            Self::F16(_) | Self::F32(_) | Self::F64(_) => None,
+            Self::F16(_) | Self::F32(_) | Self::F64(_) => Ok(None),
         }
     }
 

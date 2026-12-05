@@ -1,16 +1,21 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::alloc::{memory_error_or, try_collect, try_push, try_vec_with_capacity, SeqArg};
+use edgefirst_py_guard::py_guard;
 use std::{
     fmt,
     sync::{Arc, Mutex},
 };
 
 use edgefirst_tracker::{
-    ActiveTrackInfo, ByteTrack, ByteTrackBuilder, DetectionBox, TrackInfo, Tracker,
+    ActiveTrackInfo, ByteTrack, ByteTrackBuilder, DetectionBox, TrackInfo, Tracker, TrackerError,
 };
 use numpy::{PyArrayLike1, PyArrayLike2};
-use pyo3::{exceptions::PyValueError, pyclass, pymethods, PyResult, Python};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    pyclass, pymethods, PyErr, PyResult, Python,
+};
 use uuid::Uuid;
 
 /// Box type local to this module.
@@ -56,6 +61,7 @@ impl fmt::Display for PyTrackInfo {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyTrackInfo {
     #[new]
@@ -130,6 +136,7 @@ impl fmt::Display for PyActiveTrackInfo {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyActiveTrackInfo {
     #[new]
@@ -181,8 +188,17 @@ type AssociatedDetections = (
     Vec<usize>,
 );
 
+/// The Python exception for a tracker error.
+fn tracker_err(e: TrackerError) -> PyErr {
+    memory_error_or(e, |e| PyRuntimeError::new_err(e.to_string()))
+}
+
 impl Tracker<TrackBox> for PyByteTrack {
-    fn update(&mut self, boxes: &[TrackBox], timestamp_ns: u64) -> Vec<Option<TrackInfo>> {
+    fn update(
+        &mut self,
+        boxes: &[TrackBox],
+        timestamp_ns: u64,
+    ) -> Result<Vec<Option<TrackInfo>>, TrackerError> {
         let mut tracker = self
             .tracker
             .lock()
@@ -190,7 +206,7 @@ impl Tracker<TrackBox> for PyByteTrack {
         tracker.update(boxes, timestamp_ns)
     }
 
-    fn get_active_tracks(&self) -> Vec<ActiveTrackInfo<TrackBox>> {
+    fn get_active_tracks(&self) -> Result<Vec<ActiveTrackInfo<TrackBox>>, TrackerError> {
         let tracker = self
             .tracker
             .lock()
@@ -199,6 +215,7 @@ impl Tracker<TrackBox> for PyByteTrack {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyByteTrack {
     #[new]
@@ -224,28 +241,33 @@ impl PyByteTrack {
     pub fn _associate_detections(
         &mut self,
         py: Python<'_>,
-        boxes: Vec<[f32; 4]>,
-        scores: Vec<f32>,
-        labels: Vec<usize>,
+        boxes: SeqArg<[f32; 4]>,
+        scores: SeqArg<f32>,
+        labels: SeqArg<usize>,
         timestamp_ns: u64,
-    ) -> AssociatedDetections {
+    ) -> PyResult<AssociatedDetections> {
         let tracker = Arc::clone(&self.tracker);
         py.detach(move || {
-            let detections: Vec<TrackBox> = boxes
-                .into_iter()
-                .zip(scores)
-                .zip(labels)
-                .map(|((bbox, score), label)| TrackBox { bbox, score, label })
-                .collect();
+            let detections: Vec<TrackBox> = try_collect(
+                boxes
+                    .into_iter()
+                    .zip(scores)
+                    .zip(labels)
+                    .map(|((bbox, score), label)| TrackBox { bbox, score, label }),
+            )?;
             let mut tracker = tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let live = tracker.update(&detections, timestamp_ns);
-            let mut out_boxes = Vec::new();
-            let mut out_scores = Vec::new();
-            let mut out_classes = Vec::new();
-            let mut out_tracks = Vec::new();
-            let mut mask_idx = Vec::new();
+            let live = tracker
+                .update(&detections, timestamp_ns)
+                .map_err(tracker_err)?;
+            let active = tracker.get_active_tracks().map_err(tracker_err)?;
+            let capacity = live.len().saturating_add(active.len());
+            let mut out_boxes = try_vec_with_capacity(capacity)?;
+            let mut out_scores = try_vec_with_capacity(capacity)?;
+            let mut out_classes = try_vec_with_capacity(capacity)?;
+            let mut out_tracks = try_vec_with_capacity(capacity)?;
+            let mut mask_idx = try_vec_with_capacity(live.len())?;
             for (i, (det, track)) in detections.iter().zip(live).enumerate() {
                 let Some(ti) = track else { continue };
                 out_boxes.push(ti.tracked_location);
@@ -254,7 +276,7 @@ impl PyByteTrack {
                 out_tracks.push(PyTrackInfo { track: ti });
                 mask_idx.push(i);
             }
-            for at in tracker.get_active_tracks() {
+            for at in active {
                 if at.info.last_updated == timestamp_ns {
                     continue;
                 }
@@ -263,7 +285,7 @@ impl PyByteTrack {
                 out_classes.push(at.last_box.label);
                 out_tracks.push(PyTrackInfo { track: at.info });
             }
-            (out_boxes, out_scores, out_classes, out_tracks, mask_idx)
+            Ok((out_boxes, out_scores, out_classes, out_tracks, mask_idx))
         })
     }
 
@@ -274,45 +296,52 @@ impl PyByteTrack {
         scores: PyArrayLike1<f32>,
         labels: PyArrayLike1<usize>,
         timestamp_ns: u64,
-    ) -> Vec<Option<PyTrackInfo>> {
-        let boxes = boxes.as_array().to_owned();
-        let scores = scores.as_array().to_owned();
-        let labels = labels.as_array().to_owned();
-        let tracker = Arc::clone(&self.tracker);
-        py.detach(move || {
-            let boxes: Vec<TrackBox> = boxes
+    ) -> PyResult<Vec<Option<PyTrackInfo>>> {
+        let boxes = boxes.as_array();
+        if boxes.ncols() < 4 {
+            return Err(PyValueError::new_err(format!(
+                "boxes must have at least 4 columns, got {}",
+                boxes.ncols()
+            )));
+        }
+        let boxes: Vec<TrackBox> = try_collect(
+            boxes
                 .rows()
                 .into_iter()
-                .zip(scores.iter())
-                .zip(labels.iter())
+                .zip(scores.as_array().iter())
+                .zip(labels.as_array().iter())
                 .map(|((bbox, score), label)| TrackBox {
                     bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
                     score: *score,
                     label: *label,
-                })
-                .collect();
+                }),
+        )?;
+        let tracker = Arc::clone(&self.tracker);
+        py.detach(move || {
+            let mut tracks = try_vec_with_capacity(boxes.len())?;
             let mut tracker = tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tracker
-                .update(&boxes, timestamp_ns)
-                .into_iter()
-                .map(|t| t.map(|ti| PyTrackInfo { track: ti }))
-                .collect()
+            for t in tracker.update(&boxes, timestamp_ns).map_err(tracker_err)? {
+                try_push(&mut tracks, t.map(|track| PyTrackInfo { track }))?;
+            }
+            Ok(tracks)
         })
     }
 
-    pub fn get_active_tracks(&self, py: Python<'_>) -> Vec<PyActiveTrackInfo> {
+    pub fn get_active_tracks(&self, py: Python<'_>) -> PyResult<Vec<PyActiveTrackInfo>> {
         let tracker = Arc::clone(&self.tracker);
         py.detach(move || {
             let tracker = tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tracker
-                .get_active_tracks()
-                .into_iter()
-                .map(|ti| ti.into())
-                .collect()
+            try_collect(
+                tracker
+                    .get_active_tracks()
+                    .map_err(tracker_err)?
+                    .into_iter()
+                    .map(|ti| ti.into()),
+            )
         })
     }
 }

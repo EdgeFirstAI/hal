@@ -45,6 +45,7 @@
 //! The decoder respects `effective_row_stride()` on the destination tensor:
 //! decoded pixel rows are written at the tensor's stride offsets.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 mod decoder;
 mod encoder;
 mod engine;

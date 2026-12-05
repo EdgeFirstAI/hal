@@ -8,6 +8,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use super::ModelConfigError;
+use crate::{alloc, DecoderError};
 
 /// End of central directory signature, `PK\x05\x06`.
 const EOCD_MAGIC: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
@@ -137,7 +138,7 @@ pub(crate) fn read_trailer<R: Read + Seek>(
         return Ok(None);
     }
     r.seek(SeekFrom::Start(len - tail_len)).map_err(io)?;
-    let mut tail = vec![0u8; tail_len as usize];
+    let mut tail = alloc::try_vec_filled(tail_len as usize, 0u8).map_err(DecoderError::from)?;
     r.read_exact(&mut tail).map_err(io)?;
     let Some(start) = archive_start(r, len, &tail) else {
         return Ok(None);
@@ -151,12 +152,16 @@ pub(crate) fn read_trailer<R: Read + Seek>(
     let config = zip::read::Config {
         archive_offset: zip::read::ArchiveOffset::Known(0),
     };
+    // ABORT: zip reads the central directory into a list of entries with infallible
+    // allocations, and aborts when one fails.
     let Ok(mut archive) = zip::ZipArchive::with_config(config, window) else {
         log::debug!("model file ends with a ZIP directory that does not read as an archive");
         return Ok(None);
     };
     let mut first = u64::MAX;
     for i in 0..archive.len() {
+        // ABORT: zip builds the entry's reader with infallible allocations, and aborts when one
+        // fails.
         if let Ok(file) = archive.by_index_raw(i) {
             first = first.min(file.header_start());
         }
@@ -166,6 +171,8 @@ pub(crate) fn read_trailer<R: Read + Seek>(
     }
     let mut entries = Vec::new();
     for i in 0..archive.len() {
+        // ABORT: zip builds the entry's reader and decompressor with infallible allocations, and
+        // aborts when one fails.
         let Ok(mut file) = archive.by_index(i) else {
             continue;
         };
@@ -177,14 +184,16 @@ pub(crate) fn read_trailer<R: Read + Seek>(
             log::debug!("ZIP entry {name} skipped");
             continue;
         }
-        // Inflation stops past the limit, whatever size the entry declares.
-        let mut bytes = Vec::new();
-        let read = (&mut file).take(MAX_TEXT_ENTRY + 1).read_to_end(&mut bytes);
-        if read.is_err() || bytes.len() as u64 > MAX_TEXT_ENTRY {
+        // Inflation stops one byte past the declared size.
+        let mut bytes =
+            alloc::try_vec_filled(file.size() as usize, 0u8).map_err(DecoderError::from)?;
+        let mut past_end = [0u8; 1];
+        if file.read_exact(&mut bytes).is_err() || !matches!(file.read(&mut past_end), Ok(0)) {
+            log::debug!("ZIP entry {name} does not inflate to its declared size");
             continue;
         }
         if let Ok(text) = String::from_utf8(bytes) {
-            entries.push((name, text));
+            alloc::try_push(&mut entries, (name, text)).map_err(DecoderError::from)?;
         }
     }
     Ok(Some(Trailer {
@@ -258,6 +267,39 @@ pub(crate) mod tests {
         let bytes = zip.finish().unwrap().into_inner();
         let t = read(&bytes).expect("trailer");
         assert_eq!(t.entries, [("small.txt".to_string(), "ok".to_string())]);
+    }
+
+    /// An entry that inflates to more or fewer bytes than its declared size
+    /// is dropped, and the other entries are kept.
+    #[test]
+    fn entries_of_another_size_than_declared_are_skipped() {
+        for declared in [2u32, 100] {
+            let mut bytes = with_trailer(b"model", &[("labels.txt", "a\nb\nc\n"), ("x.txt", "ok")]);
+            let mut patched = 0;
+            for at in 0..bytes.len() - 4 {
+                let field = match bytes[at..at + 4] {
+                    [0x50, 0x4b, 0x03, 0x04] => at + 22,
+                    [0x50, 0x4b, 0x01, 0x02] => at + 24,
+                    _ => continue,
+                };
+                let name_at = if bytes[at + 2] == 0x03 {
+                    at + 30
+                } else {
+                    at + 46
+                };
+                if bytes[name_at..].starts_with(b"labels.txt") {
+                    bytes[field..field + 4].copy_from_slice(&declared.to_le_bytes());
+                    patched += 1;
+                }
+            }
+            assert_eq!(patched, 2);
+            let t = read(&bytes).expect("trailer");
+            assert_eq!(
+                t.entries,
+                [("x.txt".to_string(), "ok".to_string())],
+                "declared {declared}"
+            );
+        }
     }
 
     #[test]

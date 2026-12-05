@@ -9,6 +9,7 @@
 //! stride describe one element `[H, W, C]`, and `batch(n)` views the parent at
 //! the element's row pitch.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(not(edgefirst_tensor_dynamic))]
 
 use edgefirst_tensor::{

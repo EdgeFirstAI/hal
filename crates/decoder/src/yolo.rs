@@ -10,9 +10,12 @@ use ndarray::{
     parallel::prelude::{IntoParallelIterator, ParallelIterator},
     s, Array2, Array3, ArrayView1, ArrayView2, ArrayView3, Axis,
 };
+
+use crate::alloc::TryCollectOrdered;
 use num_traits::{AsPrimitive, Float, PrimInt, Signed, WrappingAdd, WrappingMul, WrappingSub};
 
 use crate::{
+    alloc,
     byte::{
         decode_candidates_quant, nms_class_aware_int_on, nms_extra_class_aware_int_on,
         nms_extra_int_on, nms_int_on, quantize_score_threshold,
@@ -24,8 +27,9 @@ use crate::{
         nms_extra_float_on, nms_float_on,
     },
     instance_mask::{dequant_protos, threshold_mask, FloatPlan, Isa, QuantPlan},
-    BBoxTypeTrait, BoundingBox, DetectBox, DetectBoxQuantized, ProtoData, ProtoLayout,
-    Quantization, Segmentation, XYWH, XYXY,
+    neon_dispatch::{sort_by_int_score_desc, sort_by_score_desc},
+    BBoxTypeTrait, BoundingBox, DecoderResult, DetectBox, DetectBoxQuantized, ProtoData,
+    ProtoLayout, Quantization, Segmentation, XYWH, XYXY,
 };
 
 /// Maximum number of above-threshold candidates the test-only seg-det
@@ -52,8 +56,18 @@ pub(crate) trait ScoredCandidate: Sized + Send + Sync {
     /// Ascending comparison of two scores.
     fn cmp_score(a: &Self::Score, b: &Self::Score) -> std::cmp::Ordering;
 
+    /// Sort `boxes` by descending score, equal scores keeping their order. `boxes` is unchanged
+    /// on error.
+    fn sort_desc(boxes: &mut Vec<Self>) -> DecoderResult<()>;
+
     /// Run NMS in `mode` over `boxes` on `isa`, stopping once `max_det` survive.
-    fn suppress(isa: Isa, mode: Nms, iou: f32, max_det: usize, boxes: Vec<Self>) -> Vec<Self>;
+    fn suppress(
+        isa: Isa,
+        mode: Nms,
+        iou: f32,
+        max_det: usize,
+        boxes: Vec<Self>,
+    ) -> DecoderResult<Vec<Self>>;
 }
 
 impl ScoredCandidate for DetectBox {
@@ -64,7 +78,16 @@ impl ScoredCandidate for DetectBox {
     fn cmp_score(a: &f32, b: &f32) -> std::cmp::Ordering {
         a.total_cmp(b)
     }
-    fn suppress(isa: Isa, mode: Nms, iou: f32, max_det: usize, boxes: Vec<Self>) -> Vec<Self> {
+    fn sort_desc(boxes: &mut Vec<Self>) -> DecoderResult<()> {
+        sort_by_score_desc(boxes, |b| b.score_key())
+    }
+    fn suppress(
+        isa: Isa,
+        mode: Nms,
+        iou: f32,
+        max_det: usize,
+        boxes: Vec<Self>,
+    ) -> DecoderResult<Vec<Self>> {
         dispatch_nms_float(isa, Some(mode), iou, Some(max_det), boxes)
     }
 }
@@ -77,7 +100,16 @@ impl<S: PrimInt + AsPrimitive<f32> + Send + Sync> ScoredCandidate for DetectBoxQ
     fn cmp_score(a: &S, b: &S) -> std::cmp::Ordering {
         a.cmp(b)
     }
-    fn suppress(isa: Isa, mode: Nms, iou: f32, max_det: usize, boxes: Vec<Self>) -> Vec<Self> {
+    fn sort_desc(boxes: &mut Vec<Self>) -> DecoderResult<()> {
+        sort_by_int_score_desc(boxes, |b| b.score_key())
+    }
+    fn suppress(
+        isa: Isa,
+        mode: Nms,
+        iou: f32,
+        max_det: usize,
+        boxes: Vec<Self>,
+    ) -> DecoderResult<Vec<Self>> {
         dispatch_nms_int(isa, Some(mode), iou, Some(max_det), boxes)
     }
 }
@@ -90,7 +122,16 @@ impl<E: Send + Sync> ScoredCandidate for (DetectBox, E) {
     fn cmp_score(a: &f32, b: &f32) -> std::cmp::Ordering {
         a.total_cmp(b)
     }
-    fn suppress(isa: Isa, mode: Nms, iou: f32, max_det: usize, boxes: Vec<Self>) -> Vec<Self> {
+    fn sort_desc(boxes: &mut Vec<Self>) -> DecoderResult<()> {
+        sort_by_score_desc(boxes, |b| b.score_key())
+    }
+    fn suppress(
+        isa: Isa,
+        mode: Nms,
+        iou: f32,
+        max_det: usize,
+        boxes: Vec<Self>,
+    ) -> DecoderResult<Vec<Self>> {
         dispatch_nms_extra_float(isa, Some(mode), iou, Some(max_det), boxes)
     }
 }
@@ -105,7 +146,16 @@ impl<S: PrimInt + AsPrimitive<f32> + Send + Sync, E: Send + Sync> ScoredCandidat
     fn cmp_score(a: &S, b: &S) -> std::cmp::Ordering {
         a.cmp(b)
     }
-    fn suppress(isa: Isa, mode: Nms, iou: f32, max_det: usize, boxes: Vec<Self>) -> Vec<Self> {
+    fn sort_desc(boxes: &mut Vec<Self>) -> DecoderResult<()> {
+        sort_by_int_score_desc(boxes, |b| b.score_key())
+    }
+    fn suppress(
+        isa: Isa,
+        mode: Nms,
+        iou: f32,
+        max_det: usize,
+        boxes: Vec<Self>,
+    ) -> DecoderResult<Vec<Self>> {
         dispatch_nms_extra_int(isa, Some(mode), iou, Some(max_det), boxes)
     }
 }
@@ -115,12 +165,15 @@ impl<S: PrimInt + AsPrimitive<f32> + Send + Sync, E: Send + Sync> ScoredCandidat
 ///
 /// Equal scores at the cut keep the earlier candidates. Runs in O(N): one
 /// partial select over a copy of the scores, then one `retain` pass.
-pub(crate) fn truncate_to_top_k_by_score<T: ScoredCandidate>(boxes: &mut Vec<T>, top_k: usize) {
+pub(crate) fn truncate_to_top_k_by_score<T: ScoredCandidate>(
+    boxes: &mut Vec<T>,
+    top_k: usize,
+) -> DecoderResult<()> {
     use std::cmp::Ordering;
     if top_k == 0 || boxes.len() <= top_k {
-        return;
+        return Ok(());
     }
-    let mut scores: Vec<T::Score> = boxes.iter().map(T::score_key).collect();
+    let mut scores: Vec<T::Score> = alloc::try_collect(boxes.iter().map(T::score_key))?;
     let (higher, kth, _) = scores.select_nth_unstable_by(top_k - 1, |a, b| T::cmp_score(b, a));
     let kth = *kth;
     let above = higher
@@ -136,6 +189,7 @@ pub(crate) fn truncate_to_top_k_by_score<T: ScoredCandidate>(boxes: &mut Vec<T>,
         }
         _ => false,
     });
+    Ok(())
 }
 
 /// Cap, suppress and cap again on `isa`, the decode's tier: the shared tail of every NMS decode
@@ -153,7 +207,7 @@ pub(crate) fn nms_and_cap<T: ScoredCandidate>(
     iou_threshold: f32,
     pre_nms_top_k: usize,
     max_det: usize,
-) -> Vec<T> {
+) -> DecoderResult<Vec<T>> {
     let mut boxes = match nms {
         Some(mode) => {
             {
@@ -163,20 +217,20 @@ pub(crate) fn nms_and_cap<T: ScoredCandidate>(
                     n = boxes.len()
                 )
                 .entered();
-                truncate_to_top_k_by_score(&mut boxes, pre_nms_top_k);
+                truncate_to_top_k_by_score(&mut boxes, pre_nms_top_k)?;
             }
             let _s =
                 tracing::trace_span!("decoder.nms_get_boxes.suppress", n = boxes.len()).entered();
-            T::suppress(isa, mode, iou_threshold, max_det, boxes)
+            T::suppress(isa, mode, iou_threshold, max_det, boxes)?
         }
         None => {
-            truncate_to_top_k_by_score(&mut boxes, max_det);
-            boxes.sort_by(|a, b| T::cmp_score(&b.score_key(), &a.score_key()));
+            truncate_to_top_k_by_score(&mut boxes, max_det)?;
+            T::sort_desc(&mut boxes)?;
             boxes
         }
     };
     boxes.truncate(max_det);
-    boxes
+    Ok(boxes)
 }
 
 /// Dispatches to the appropriate NMS function based on mode for float boxes.
@@ -192,7 +246,7 @@ pub(crate) fn dispatch_nms_float(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<DetectBox>,
-) -> Vec<DetectBox> {
+) -> DecoderResult<Vec<DetectBox>> {
     debug_assert_ne!(
         nms,
         Some(Nms::Auto),
@@ -201,7 +255,7 @@ pub(crate) fn dispatch_nms_float(
     match nms {
         Some(Nms::ClassAgnostic) => nms_float_on(isa, iou, max_det, boxes),
         Some(Nms::ClassAware | Nms::Auto) => nms_class_aware_float_on(isa, iou, max_det, boxes),
-        None => boxes, // bypass NMS
+        None => Ok(boxes), // bypass NMS
     }
 }
 
@@ -213,7 +267,7 @@ pub(super) fn dispatch_nms_extra_float<E: Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBox, E)>,
-) -> Vec<(DetectBox, E)> {
+) -> DecoderResult<Vec<(DetectBox, E)>> {
     debug_assert_ne!(
         nms,
         Some(Nms::Auto),
@@ -224,7 +278,7 @@ pub(super) fn dispatch_nms_extra_float<E: Send + Sync>(
         Some(Nms::ClassAware | Nms::Auto) => {
             nms_extra_class_aware_float_on(isa, iou, max_det, boxes)
         }
-        None => boxes, // bypass NMS
+        None => Ok(boxes), // bypass NMS
     }
 }
 
@@ -236,7 +290,7 @@ pub(crate) fn dispatch_nms_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<DetectBoxQuantized<SCORE>>,
-) -> Vec<DetectBoxQuantized<SCORE>> {
+) -> DecoderResult<Vec<DetectBoxQuantized<SCORE>>> {
     debug_assert_ne!(
         nms,
         Some(Nms::Auto),
@@ -245,7 +299,7 @@ pub(crate) fn dispatch_nms_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     match nms {
         Some(Nms::ClassAgnostic) => nms_int_on(isa, iou, max_det, boxes),
         Some(Nms::ClassAware | Nms::Auto) => nms_class_aware_int_on(isa, iou, max_det, boxes),
-        None => boxes, // bypass NMS
+        None => Ok(boxes), // bypass NMS
     }
 }
 
@@ -257,7 +311,7 @@ fn dispatch_nms_extra_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, E: Se
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBoxQuantized<SCORE>, E)>,
-) -> Vec<(DetectBoxQuantized<SCORE>, E)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<SCORE>, E)>> {
     debug_assert_ne!(
         nms,
         Some(Nms::Auto),
@@ -266,7 +320,7 @@ fn dispatch_nms_extra_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, E: Se
     match nms {
         Some(Nms::ClassAgnostic) => nms_extra_int_on(isa, iou, max_det, boxes),
         Some(Nms::ClassAware | Nms::Auto) => nms_extra_class_aware_int_on(isa, iou, max_det, boxes),
-        None => boxes, // bypass NMS
+        None => Ok(boxes), // bypass NMS
     }
 }
 
@@ -567,6 +621,9 @@ where
     )?;
     boxes.truncate(max_det);
     output_boxes.clear();
+    output_boxes
+        .try_reserve(boxes.len())
+        .map_err(|_| alloc::vec_error::<DetectBox>(boxes.len()))?;
     for (mut b, i) in boxes.into_iter() {
         b.label = classes[i].as_() as usize;
         output_boxes.push(b);
@@ -648,16 +705,19 @@ pub(crate) fn decode_yolo_split_end_to_end_det_float<T: Float + AsPrimitive<f32>
         if output_boxes.len() >= cap {
             break;
         }
-        output_boxes.push(DetectBox {
-            bbox: BoundingBox {
-                xmin: boxes[[i, 0]].as_(),
-                ymin: boxes[[i, 1]].as_(),
-                xmax: boxes[[i, 2]].as_(),
-                ymax: boxes[[i, 3]].as_(),
+        alloc::try_push(
+            output_boxes,
+            DetectBox {
+                bbox: BoundingBox {
+                    xmin: boxes[[i, 0]].as_(),
+                    ymin: boxes[[i, 1]].as_(),
+                    xmax: boxes[[i, 2]].as_(),
+                    ymax: boxes[[i, 3]].as_(),
+                },
+                score,
+                label: classes[i].as_() as usize,
             },
-            score,
-            label: classes[i].as_() as usize,
-        });
+        )?;
     }
     Ok(())
 }
@@ -918,10 +978,12 @@ where
         )?
     };
 
-    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det);
+    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?;
     output_boxes.clear();
-    output_boxes.extend(boxes.iter().map(|b| dequant_detect_box(b, quant_boxes)));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        boxes.iter().map(|b| dequant_detect_box(b, quant_boxes)),
+    )
 }
 
 /// Internal implementation of YOLO decoding for float tensors.
@@ -949,26 +1011,19 @@ where
     let _span = tracing::trace_span!("decoder.decode.yolo_float_flat").entered();
     let (boxes_tensor, scores_tensor) = postprocess_yolo(&output);
     let isa = Isa::current()?;
-    let boxes: Vec<DetectBox> = decode_candidates::<B, _, _>(
+    let boxes = decode_candidates::<B, _, _>(
         isa,
         multi_label,
         score_threshold.as_(),
         boxes_tensor,
         scores_tensor,
-    )?
-    .into_iter()
-    .map(|(b, _)| b)
-    .collect();
+    )?;
+    let boxes: Vec<DetectBox> = alloc::try_collect(boxes.into_iter().map(|(b, _)| b))?;
     output_boxes.clear();
-    output_boxes.extend(nms_and_cap(
-        isa,
-        boxes,
-        nms,
-        iou_threshold,
-        pre_nms_top_k,
-        max_det,
-    ));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?,
+    )
 }
 
 /// Internal implementation of YOLO split detection decoding for quantized
@@ -1021,10 +1076,12 @@ where
         )?
     };
 
-    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det);
+    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?;
     output_boxes.clear();
-    output_boxes.extend(boxes.iter().map(|b| dequant_detect_box(b, quant_scores)));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        boxes.iter().map(|b| dequant_detect_box(b, quant_scores)),
+    )
 }
 
 /// Internal implementation of YOLO split detection decoding for float tensors.
@@ -1059,25 +1116,44 @@ where
     let boxes_tensor = boxes_tensor.reversed_axes();
     let scores_tensor = scores_tensor.reversed_axes();
     let isa = Isa::current()?;
-    let boxes: Vec<DetectBox> = decode_candidates::<B, _, _>(
+    let boxes = decode_candidates::<B, _, _>(
         isa,
         multi_label,
         score_threshold.as_(),
         boxes_tensor,
         scores_tensor,
-    )?
-    .into_iter()
-    .map(|(b, _)| b)
-    .collect();
+    )?;
+    let boxes: Vec<DetectBox> = alloc::try_collect(boxes.into_iter().map(|(b, _)| b))?;
     output_boxes.clear();
-    output_boxes.extend(nms_and_cap(
-        isa,
-        boxes,
-        nms,
-        iou_threshold,
-        pre_nms_top_k,
-        max_det,
-    ));
+    alloc::try_extend(
+        output_boxes,
+        nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?,
+    )
+}
+
+/// Appends each detection to `output_boxes` and its mask to `output_masks`.
+fn push_masks(
+    boxes: Vec<(DetectBox, BoundingBox, Array3<u8>)>,
+    output_boxes: &mut Vec<DetectBox>,
+    output_masks: &mut Vec<Segmentation>,
+) -> DecoderResult<()> {
+    output_boxes.try_reserve(boxes.len()).map_err(|_| {
+        alloc::vec_error::<DetectBox>(output_boxes.len().saturating_add(boxes.len()))
+    })?;
+    output_masks.try_reserve(boxes.len()).map_err(|_| {
+        alloc::vec_error::<Segmentation>(output_masks.len().saturating_add(boxes.len()))
+    })?;
+    for (b, roi, m) in boxes.into_iter() {
+        let segmentation = crate::mask_to_tensor(m.view())?;
+        output_boxes.push(b);
+        output_masks.push(Segmentation {
+            xmin: roi.xmin,
+            ymin: roi.ymin,
+            xmax: roi.xmax,
+            ymax: roi.ymax,
+            segmentation,
+        });
+    }
     Ok(())
 }
 
@@ -1291,7 +1367,7 @@ pub(crate) fn impl_yolo_segdet_get_boxes_on<
     };
     span.record("n_candidates", boxes.len());
 
-    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det);
+    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?;
     span.record("n_detections", boxes.len());
 
     Ok(boxes)
@@ -1341,17 +1417,7 @@ pub(crate) fn impl_yolo_split_segdet_process_masks<
     let boxes = decode_segdet_f32(boxes, masks_tensor, protos_tensor)?;
     output_boxes.clear();
     output_masks.clear();
-    for (b, roi, m) in boxes.into_iter() {
-        output_boxes.push(b);
-        output_masks.push(Segmentation {
-            xmin: roi.xmin,
-            ymin: roi.ymin,
-            xmax: roi.xmax,
-            ymax: roi.ymax,
-            segmentation: crate::mask_to_tensor(m.view())?,
-        });
-    }
-    Ok(())
+    push_masks(boxes, output_boxes, output_masks)
 }
 /// Expected input shapes:
 /// - boxes_tensor: (num_boxes, 4)
@@ -1404,14 +1470,15 @@ where
     };
     span.record("n_candidates", boxes.len());
 
-    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det);
+    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?;
     let result: Vec<_> = {
         let _s =
             tracing::trace_span!("decoder.nms_get_boxes.dequant_boxes", n = boxes.len()).entered();
-        boxes
-            .into_iter()
-            .map(|(b, i)| (dequant_detect_box(&b, quant_scores), i))
-            .collect()
+        alloc::try_collect(
+            boxes
+                .into_iter()
+                .map(|(b, i)| (dequant_detect_box(&b, quant_scores), i)),
+        )?
     };
     span.record("n_detections", result.len());
 
@@ -1440,17 +1507,7 @@ pub(crate) fn impl_yolo_split_segdet_quant_process_masks<
     let boxes = decode_segdet_quant(boxes, masks, protos, quant_masks, quant_protos)?;
     output_boxes.clear();
     output_masks.clear();
-    for (b, roi, m) in boxes.into_iter() {
-        output_boxes.push(b);
-        output_masks.push(Segmentation {
-            xmin: roi.xmin,
-            ymin: roi.ymin,
-            xmax: roi.xmax,
-            ymax: roi.ymax,
-            segmentation: crate::mask_to_tensor(m.view())?,
-        });
-    }
-    Ok(())
+    push_masks(boxes, output_boxes, output_masks)
 }
 
 /// Internal implementation of YOLO split detection segmentation decoding for
@@ -1568,7 +1625,7 @@ where
     )?;
     maybe_normalize_boxes_in_place(&mut det_indices, normalized, input_dims);
 
-    Ok(extract_proto_data_quant(
+    extract_proto_data_quant(
         Isa::current()?,
         det_indices,
         mask_tensor,
@@ -1576,7 +1633,7 @@ where
         protos_arr,
         quant_protos,
         output_boxes,
-    ))
+    )
 }
 
 /// Proto-extraction variant of `impl_yolo_segdet_float`.
@@ -1621,12 +1678,7 @@ where
     )?;
     maybe_normalize_boxes_in_place(&mut boxes, normalized, input_dims);
 
-    Ok(extract_proto_data_float(
-        boxes,
-        mask_tensor,
-        protos,
-        output_boxes,
-    ))
+    extract_proto_data_float(boxes, mask_tensor, protos, output_boxes)
 }
 
 /// Proto-extraction variant of `impl_yolo_split_segdet_float`.
@@ -1674,12 +1726,7 @@ where
     )?;
     maybe_normalize_boxes_in_place(&mut det_indices, normalized, input_dims);
 
-    Ok(extract_proto_data_float(
-        det_indices,
-        mask_tensor,
-        protos,
-        output_boxes,
-    ))
+    extract_proto_data_float(det_indices, mask_tensor, protos, output_boxes)
 }
 
 /// Proto-extraction variant of `decode_yolo_end_to_end_segdet_float`.
@@ -1705,12 +1752,7 @@ where
         cap,
     )?;
 
-    Ok(extract_proto_data_float(
-        boxes,
-        mask_coeff,
-        protos,
-        output_boxes,
-    ))
+    extract_proto_data_float(boxes, mask_coeff, protos, output_boxes)
 }
 
 /// Proto-extraction variant of `decode_yolo_split_end_to_end_segdet_float`.
@@ -1740,12 +1782,7 @@ where
         cap,
     )?;
 
-    Ok(extract_proto_data_float(
-        boxes,
-        mask_coeff,
-        protos,
-        output_boxes,
-    ))
+    extract_proto_data_float(boxes, mask_coeff, protos, output_boxes)
 }
 
 /// Helper: extract ProtoData from float mask coefficients + protos.
@@ -1762,7 +1799,7 @@ pub(super) fn extract_proto_data_float<
     mask_tensor: ArrayView2<MASK>,
     protos: ArrayView3<PROTO>,
     output_boxes: &mut Vec<DetectBox>,
-) -> ProtoData {
+) -> DecoderResult<ProtoData> {
     let _span = tracing::trace_span!(
         "decoder.decode_proto.extract_proto_data",
         mode = "float",
@@ -1777,24 +1814,25 @@ pub(super) fn extract_proto_data_float<
 
     // Per-detection coefficients packed row-major into a contiguous buffer
     // in the source dtype. Shape: [N, num_protos]; N may be 0.
-    let mut coeff_rows: Vec<MASK> = Vec::with_capacity(n * num_protos);
+    let mut coeff_rows: Vec<MASK> = alloc::try_vec_with_capacity(alloc::mul(n, num_protos)?)?;
     output_boxes.clear();
+    output_boxes
+        .try_reserve(n)
+        .map_err(|_| alloc::vec_error::<DetectBox>(n))?;
     for (det, idx) in det_indices {
         output_boxes.push(det);
         let row = mask_tensor.row(idx);
         coeff_rows.extend(row.iter().copied());
     }
 
-    let mask_coefficients = MASK::slice_into_tensor_dyn(&coeff_rows, &[n, num_protos])
-        .expect("allocating mask_coefficients TensorDyn");
-    let protos_tensor =
-        PROTO::arrayview3_into_tensor_dyn(protos).expect("allocating protos TensorDyn");
+    let mask_coefficients = MASK::slice_into_tensor_dyn(&coeff_rows, &[n, num_protos])?;
+    let protos_tensor = PROTO::arrayview3_into_tensor_dyn(protos)?;
 
-    ProtoData {
+    Ok(ProtoData {
         mask_coefficients,
         protos: protos_tensor,
         layout: ProtoLayout::Nhwc,
-    }
+    })
 }
 
 /// Helper: extract ProtoData from quantized mask coefficients + protos.
@@ -1816,7 +1854,7 @@ pub(crate) fn extract_proto_data_quant<
     protos: ArrayView3<PROTO>,
     quant_protos: Quantization,
     output_boxes: &mut Vec<DetectBox>,
-) -> ProtoData {
+) -> DecoderResult<ProtoData> {
     use edgefirst_tensor::{Tensor, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait};
 
     let span = tracing::trace_span!(
@@ -1831,14 +1869,18 @@ pub(crate) fn extract_proto_data_quant<
     let num_protos = mask_tensor.ncols();
     let n = det_indices.len();
     span.record("num_protos", num_protos);
+    let coeff_len = alloc::mul(n, num_protos)?;
+    output_boxes.clear();
+    output_boxes
+        .try_reserve(n)
+        .map_err(|_| alloc::vec_error::<DetectBox>(n))?;
 
     // Mask coefficients: i8 and i16 stay raw; other types are dequantized
     // to f32.
     let mask_coefficients: TensorDyn = if std::any::TypeId::of::<MASK>()
         == std::any::TypeId::of::<i8>()
     {
-        let mut coeff_i8 = Vec::<i8>::with_capacity(n * num_protos);
-        output_boxes.clear();
+        let mut coeff_i8 = alloc::try_vec_with_capacity::<i8>(coeff_len)?;
         for (det, idx) in det_indices {
             output_boxes.push(det);
             let row = mask_tensor.row(idx);
@@ -1847,24 +1889,18 @@ pub(crate) fn extract_proto_data_quant<
                 v_i8
             }));
         }
-        let coeff_tensor = Tensor::<i8>::new(&[n, num_protos], Some(TensorMemory::Mem), None)
-            .expect("allocating mask_coefficients tensor");
+        let coeff_tensor = Tensor::<i8>::new(&[n, num_protos], Some(TensorMemory::Mem), None)?;
         if n > 0 {
-            let mut m = coeff_tensor
-                .map()
-                .expect("mapping mask_coefficients tensor");
+            let mut m = coeff_tensor.map()?;
             m.as_mut_slice().copy_from_slice(&coeff_i8);
         }
         let coeff_quant =
             edgefirst_tensor::Quantization::per_tensor(quant_masks.scale, quant_masks.zero_point);
-        let coeff_tensor = coeff_tensor
-            .with_quantization(coeff_quant)
-            .expect("per-tensor quantization on mask coefficients");
+        let coeff_tensor = coeff_tensor.with_quantization(coeff_quant)?;
         coeff_tensor.into()
     } else if std::any::TypeId::of::<MASK>() == std::any::TypeId::of::<i16>() {
         // i16 coefficients stay raw.
-        let mut coeff_i16 = Vec::<i16>::with_capacity(n * num_protos);
-        output_boxes.clear();
+        let mut coeff_i16 = alloc::try_vec_with_capacity::<i16>(coeff_len)?;
         for (det, idx) in det_indices {
             output_boxes.push(det);
             let row = mask_tensor.row(idx);
@@ -1873,26 +1909,20 @@ pub(crate) fn extract_proto_data_quant<
                 v_f32 as i16
             }));
         }
-        let coeff_tensor = Tensor::<i16>::new(&[n, num_protos], Some(TensorMemory::Mem), None)
-            .expect("allocating mask_coefficients tensor");
+        let coeff_tensor = Tensor::<i16>::new(&[n, num_protos], Some(TensorMemory::Mem), None)?;
         if n > 0 {
-            let mut m = coeff_tensor
-                .map()
-                .expect("mapping mask_coefficients tensor");
+            let mut m = coeff_tensor.map()?;
             m.as_mut_slice().copy_from_slice(&coeff_i16);
         }
         let coeff_quant =
             edgefirst_tensor::Quantization::per_tensor(quant_masks.scale, quant_masks.zero_point);
-        let coeff_tensor = coeff_tensor
-            .with_quantization(coeff_quant)
-            .expect("per-tensor quantization on mask coefficients");
+        let coeff_tensor = coeff_tensor.with_quantization(coeff_quant)?;
         coeff_tensor.into()
     } else {
         // Other types (u8, u16, etc.): dequantize to f32.
         let scale = quant_masks.scale;
         let zp = quant_masks.zero_point as f32;
-        let mut coeff_f32 = Vec::<f32>::with_capacity(n * num_protos);
-        output_boxes.clear();
+        let mut coeff_f32 = alloc::try_vec_with_capacity::<f32>(coeff_len)?;
         for (det, idx) in det_indices {
             output_boxes.push(det);
             let row = mask_tensor.row(idx);
@@ -1901,12 +1931,9 @@ pub(crate) fn extract_proto_data_quant<
                 (v_f32 - zp) * scale
             }));
         }
-        let coeff_tensor = Tensor::<f32>::new(&[n, num_protos], Some(TensorMemory::Mem), None)
-            .expect("allocating mask_coefficients tensor");
+        let coeff_tensor = Tensor::<f32>::new(&[n, num_protos], Some(TensorMemory::Mem), None)?;
         if n > 0 {
-            let mut m = coeff_tensor
-                .map()
-                .expect("mapping mask_coefficients tensor");
+            let mut m = coeff_tensor.map()?;
             m.as_mut_slice().copy_from_slice(&coeff_f32);
         }
         coeff_tensor.into()
@@ -1922,10 +1949,9 @@ pub(crate) fn extract_proto_data_quant<
     if std::any::TypeId::of::<PROTO>() != std::any::TypeId::of::<i8>() {
         let scale = quant_protos.scale;
         let zp = quant_protos.zero_point as f32;
-        let protos_tensor = Tensor::<f32>::new(&[h, w, k], Some(TensorMemory::Mem), None)
-            .expect("allocating protos tensor");
+        let protos_tensor = Tensor::<f32>::new(&[h, w, k], Some(TensorMemory::Mem), None)?;
         if n > 0 {
-            let mut m = protos_tensor.map().expect("mapping protos tensor");
+            let mut m = protos_tensor.map()?;
             let dst = m.as_mut_slice();
             if !dequant_protos(isa, &protos, quant_protos, dst) {
                 for (d, s) in dst.iter_mut().zip(protos.iter()) {
@@ -1935,11 +1961,11 @@ pub(crate) fn extract_proto_data_quant<
             }
         }
         span.record("layout", tracing::field::debug(&ProtoLayout::Nhwc));
-        return ProtoData {
+        return Ok(ProtoData {
             mask_coefficients,
             protos: protos_tensor.into(),
             layout: ProtoLayout::Nhwc,
-        };
+        });
     }
 
     // i8 protos stay raw and are copied in their physical layout, which
@@ -1956,10 +1982,9 @@ pub(crate) fn extract_proto_data_quant<
         (&[h, w, k][..], ProtoLayout::Nhwc)
     };
 
-    let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)
-        .expect("allocating protos tensor");
+    let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)?;
     if n > 0 {
-        let mut m = protos_tensor.map().expect("mapping protos tensor");
+        let mut m = protos_tensor.map()?;
         let dst = m.as_mut_slice();
         // SAFETY: `PROTO` is `i8` (checked by `TypeId` above) and a
         // standard-layout view is contiguous over `protos.len()` elements.
@@ -1984,17 +2009,15 @@ pub(crate) fn extract_proto_data_quant<
     }
     let tensor_quant =
         edgefirst_tensor::Quantization::per_tensor(quant_protos.scale, quant_protos.zero_point);
-    let protos_tensor = protos_tensor
-        .with_quantization(tensor_quant)
-        .expect("per-tensor quantization on new Tensor<i8>");
+    let protos_tensor = protos_tensor.with_quantization(tensor_quant)?;
 
     span.record("layout", tracing::field::debug(&proto_layout));
 
-    ProtoData {
+    Ok(ProtoData {
         mask_coefficients,
         protos: protos_tensor.into(),
         layout: proto_layout,
-    }
+    })
 }
 
 /// Per-float-dtype construction of an [`edgefirst_tensor::TensorDyn`] from a
@@ -2051,14 +2074,27 @@ impl FloatProtoElem for f64 {
         values: &[f64],
         shape: &[usize],
     ) -> edgefirst_tensor::Result<edgefirst_tensor::TensorDyn> {
-        let narrowed: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+        let narrowed: Vec<f32> =
+            edgefirst_tensor::alloc::try_collect(values.iter().map(|&v| v as f32))?;
         edgefirst_tensor::Tensor::<f32>::from_slice(&narrowed, shape).map(Into::into)
     }
     fn arrayview3_into_tensor_dyn(
         view: ArrayView3<'_, f64>,
     ) -> edgefirst_tensor::Result<edgefirst_tensor::TensorDyn> {
-        let narrowed: ndarray::Array3<f32> = view.mapv(|v| v as f32);
-        edgefirst_tensor::Tensor::<f32>::from_arrayview3(narrowed.view()).map(Into::into)
+        use edgefirst_tensor::{TensorMapTrait, TensorTrait};
+        let (h, w, c) = view.dim();
+        let t = edgefirst_tensor::Tensor::<f32>::new(
+            &[h, w, c],
+            Some(edgefirst_tensor::TensorMemory::Mem),
+            None,
+        )?;
+        {
+            let mut m = t.map()?;
+            for (d, &s) in m.as_mut_slice().iter_mut().zip(view.iter()) {
+                *d = s as f32;
+            }
+        }
+        Ok(t.into())
     }
 }
 
@@ -2141,7 +2177,7 @@ pub(crate) fn decode_segdet_f32_on<
                 let (crop, roi) = proto_crop(h, w, &b.0.bbox)?;
                 Ok((b.0, roi, plan.mask(masks.row(b.1), crop)?))
             })
-            .collect();
+            .try_collect_ordered();
     }
     boxes
         .into_par_iter()
@@ -2150,9 +2186,9 @@ pub(crate) fn decode_segdet_f32_on<
             // `protobox` returns the cropped proto slice and a `roi` snapped
             // to the proto grid; the detection bbox is unchanged.
             let (protos, roi) = protobox(&protos, &b.0.bbox)?;
-            Ok((b.0, roi, make_segmentation(masks.row(ind), protos.view())))
+            Ok((b.0, roi, make_segmentation(masks.row(ind), protos.view())?))
         })
-        .collect()
+        .try_collect_ordered()
 }
 
 pub(crate) fn decode_segdet_quant<
@@ -2199,45 +2235,39 @@ pub(crate) fn decode_segdet_quant_on<
 ) -> Result<Vec<(DetectBox, BoundingBox, Array3<u8>)>, crate::DecoderError> {
     if let Some(plan) = QuantPlan::new::<MASK, PROTO>(isa, &protos, quant_masks, quant_protos) {
         let (h, w, _) = protos.dim();
-        return boxes
-            .into_iter()
-            .map(|b| {
-                let (crop, roi) = proto_crop(h, w, &b.0.bbox.to_canonical())?;
-                Ok((b.0, roi, plan.mask(masks.row(b.1), crop)?))
-            })
-            .collect();
+        return alloc::try_collect_results(boxes.into_iter().map(|b| {
+            let (crop, roi) = proto_crop(h, w, &b.0.bbox.to_canonical())?;
+            Ok((b.0, roi, plan.mask(masks.row(b.1), crop)?))
+        }));
     }
 
     let total_bits = MASK::zero().count_zeros() + PROTO::zero().count_zeros() + 5; // 32 protos is 2^5
-    boxes
-        .into_iter()
-        .map(|b| {
-            let i = b.1;
-            // `roi` is the crop snapped to the proto grid; the bbox is
-            // unchanged.
-            let (protos, roi) = protobox(&protos, &b.0.bbox.to_canonical())?;
-            let seg = match total_bits {
-                0..=64 => make_segmentation_quant::<MASK, PROTO, i64>(
-                    masks.row(i),
-                    protos.view(),
-                    quant_masks,
-                    quant_protos,
-                )?,
-                65..=128 => make_segmentation_quant::<MASK, PROTO, i128>(
-                    masks.row(i),
-                    protos.view(),
-                    quant_masks,
-                    quant_protos,
-                )?,
-                _ => {
-                    return Err(crate::DecoderError::NotSupported(format!(
-                        "Unsupported bit width ({total_bits}) for segmentation computation"
-                    )));
-                }
-            };
-            Ok((b.0, roi, seg))
-        })
-        .collect()
+    alloc::try_collect_results(boxes.into_iter().map(|b| {
+        let i = b.1;
+        // `roi` is the crop snapped to the proto grid; the bbox is
+        // unchanged.
+        let (protos, roi) = protobox(&protos, &b.0.bbox.to_canonical())?;
+        let seg = match total_bits {
+            0..=64 => make_segmentation_quant::<MASK, PROTO, i64>(
+                masks.row(i),
+                protos.view(),
+                quant_masks,
+                quant_protos,
+            )?,
+            65..=128 => make_segmentation_quant::<MASK, PROTO, i128>(
+                masks.row(i),
+                protos.view(),
+                quant_masks,
+                quant_protos,
+            )?,
+            _ => {
+                return Err(crate::DecoderError::NotSupported(format!(
+                    "Unsupported bit width ({total_bits}) for segmentation computation"
+                )));
+            }
+        };
+        Ok((b.0, roi, seg))
+    }))
 }
 
 fn protobox<'a, T>(
@@ -2316,24 +2346,30 @@ fn make_segmentation<
 >(
     mask: ArrayView1<MASK>,
     protos: ArrayView3<PROTO>,
-) -> Array3<u8> {
-    let shape = protos.shape();
+) -> DecoderResult<Array3<u8>> {
+    let (h, w, k) = protos.dim();
+    let hw = alloc::mul(h, w)?;
 
-    let mask = mask.to_shape((1, mask.len())).unwrap();
-    let protos = protos.to_shape([shape[0] * shape[1], shape[2]]).unwrap();
-    let protos = protos.reversed_axes();
-    let mask = mask.map(|x| x.as_());
-    let protos = protos.map(|x| x.as_());
+    let mut coeff = alloc::try_vec_with_capacity::<f32>(mask.len())?;
+    coeff.extend(mask.iter().map(|x| x.as_()));
+    let mut proto = alloc::try_vec_with_capacity::<f32>(alloc::mul(hw, k)?)?;
+    proto.extend(protos.iter().map(|x| x.as_()));
+    let mut logits = alloc::try_vec_filled(hw, 0f32)?;
+    {
+        let coeff = ArrayView2::from_shape((1, coeff.len()), &coeff)?;
+        let proto = ArrayView2::from_shape((hw, k), &proto)?.reversed_axes();
+        let mut out = ndarray::ArrayViewMut2::from_shape((1, hw), &mut logits)?;
+        // ABORT: matrixmultiply's `sgemm` allocates its packing buffers and aborts when that
+        // allocation fails.
+        ndarray::linalg::general_mat_mul(1.0, &coeff, &proto, 0.0, &mut out);
+    }
 
-    let mask = mask
-        .dot(&protos)
-        .into_shape_with_order((shape[0], shape[1], 1))
-        .unwrap();
-
-    mask.map(|x| {
+    let mut values = alloc::try_vec_with_capacity(hw)?;
+    values.extend(logits.iter().map(|x| {
         let sigmoid = 1.0 / (1.0 + (-*x).exp());
         (sigmoid * 255.0).round() as u8
-    })
+    }));
+    Ok(Array3::from_shape_vec((h, w, 1), values)?)
 }
 
 /// Compute a single instance segmentation mask from quantized mask
@@ -2369,11 +2405,11 @@ where
         }
         &stack[..k]
     } else {
-        heap = mask.iter().map(|&m| m.as_().wrapping_sub(&zm)).collect();
+        heap = alloc::try_collect(mask.iter().map(|&m| m.as_().wrapping_sub(&zm)))?;
         &heap
     };
     let term = |c: DEST, p: PROTO| c.wrapping_mul(&p.as_().wrapping_sub(&zp));
-    let mut values = Vec::with_capacity(h * w);
+    let mut values = alloc::try_vec_with_capacity(alloc::mul(h, w)?)?;
     for px in protos.lanes(Axis(2)) {
         let dot = match px.as_slice() {
             Some(p) => {
@@ -2428,12 +2464,16 @@ pub(crate) fn yolo_segmentation_to_mask(
             segmentation.shape()[2]
         )));
     }
-    if let Some(mask) = threshold_mask(Isa::current_or_scalar(), &segmentation, threshold) {
+    if let Some(mask) = threshold_mask(Isa::current_or_scalar(), &segmentation, threshold)? {
         return Ok(mask);
     }
-    Ok(segmentation
-        .slice(s![.., .., 0])
-        .map(|x| if *x >= threshold { 1 } else { 0 }))
+    alloc::mapv(&segmentation.slice(s![.., .., 0]), |x| {
+        if x >= threshold {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3363,7 +3403,7 @@ mod tests {
     fn truncate_float_top_k_zero_is_unbounded() {
         let mut boxes = make_float_boxes(&[0.9, 0.1, 0.5, 0.3, 0.7]);
         let original_len = boxes.len();
-        truncate_to_top_k_by_score(&mut boxes, 0);
+        truncate_to_top_k_by_score(&mut boxes, 0).unwrap();
         assert_eq!(
             boxes.len(),
             original_len,
@@ -3374,7 +3414,7 @@ mod tests {
     #[test]
     fn truncate_float_top_k_normal() {
         let mut boxes = make_float_boxes(&[0.9, 0.1, 0.5, 0.3, 0.7]);
-        truncate_to_top_k_by_score(&mut boxes, 3);
+        truncate_to_top_k_by_score(&mut boxes, 3).unwrap();
         assert_eq!(boxes.len(), 3);
         // The top-3 scores are 0.9, 0.7, 0.5.
         let mut retained: Vec<f32> = boxes.iter().map(|(b, _)| b.score).collect();
@@ -3385,7 +3425,7 @@ mod tests {
     #[test]
     fn truncate_float_top_k_noop_when_under_cap() {
         let mut boxes = make_float_boxes(&[0.9, 0.5]);
-        truncate_to_top_k_by_score(&mut boxes, 10);
+        truncate_to_top_k_by_score(&mut boxes, 10).unwrap();
         assert_eq!(boxes.len(), 2, "should be no-op when len <= top_k");
     }
 
@@ -3393,7 +3433,7 @@ mod tests {
     fn truncate_quant_top_k_zero_is_unbounded() {
         let mut boxes = make_quant_boxes(&[120, -50, 30, -10, 80]);
         let original_len = boxes.len();
-        truncate_to_top_k_by_score(&mut boxes, 0);
+        truncate_to_top_k_by_score(&mut boxes, 0).unwrap();
         assert_eq!(
             boxes.len(),
             original_len,
@@ -3404,7 +3444,7 @@ mod tests {
     #[test]
     fn truncate_quant_top_k_normal() {
         let mut boxes = make_quant_boxes(&[120, -50, 30, -10, 80]);
-        truncate_to_top_k_by_score(&mut boxes, 3);
+        truncate_to_top_k_by_score(&mut boxes, 3).unwrap();
         assert_eq!(boxes.len(), 3);
         let mut retained: Vec<i8> = boxes.iter().map(|(b, _)| b.score).collect();
         retained.sort_by(|a, b| b.cmp(a));
@@ -3414,7 +3454,7 @@ mod tests {
     #[test]
     fn truncate_quant_top_k_noop_when_under_cap() {
         let mut boxes = make_quant_boxes(&[120, 80]);
-        truncate_to_top_k_by_score(&mut boxes, 10);
+        truncate_to_top_k_by_score(&mut boxes, 10).unwrap();
         assert_eq!(boxes.len(), 2, "should be no-op when len <= top_k");
     }
 
@@ -3433,13 +3473,13 @@ mod tests {
     fn truncate_breaks_boundary_ties_by_candidate_order() {
         let (scores, expected) = tie_scene();
         let mut boxes = make_float_boxes(&scores);
-        truncate_to_top_k_by_score(&mut boxes, 10);
+        truncate_to_top_k_by_score(&mut boxes, 10).unwrap();
         let kept: Vec<usize> = boxes.iter().map(|(b, _)| b.label).collect();
         assert_eq!(kept, expected);
 
         let q: Vec<i8> = scores.iter().map(|&s| (s * 100.0) as i8).collect();
         let mut boxes = make_quant_boxes(&q);
-        truncate_to_top_k_by_score(&mut boxes, 10);
+        truncate_to_top_k_by_score(&mut boxes, 10).unwrap();
         let kept: Vec<usize> = boxes.iter().map(|(b, _)| b.label).collect();
         assert_eq!(kept, expected);
     }
@@ -3468,7 +3508,8 @@ mod tests {
             0.5,
             10,
             300,
-        );
+        )
+        .unwrap();
         assert_eq!(kept.iter().map(|(_, a)| *a).collect::<Vec<_>>(), vec![0]);
         let kept = nms_and_cap(
             Isa::current_or_scalar(),
@@ -3477,7 +3518,8 @@ mod tests {
             0.5,
             10,
             300,
-        );
+        )
+        .unwrap();
         assert_eq!(kept.iter().map(|(_, a)| *a).collect::<Vec<_>>(), vec![150]);
     }
 
@@ -3486,16 +3528,16 @@ mod tests {
         // Anchor order is not score order: the cap keeps the highest scores,
         // in descending score order.
         let boxes = make_float_boxes(&[0.1, 0.2, 0.9, 0.3, 0.8, 0.8]);
-        let kept = nms_and_cap(Isa::current_or_scalar(), boxes.clone(), None, 0.5, 0, 3);
+        let kept = nms_and_cap(Isa::current_or_scalar(), boxes.clone(), None, 0.5, 0, 3).unwrap();
         let labels: Vec<usize> = kept.iter().map(|(b, _)| b.label).collect();
         assert_eq!(labels, vec![2, 4, 5]);
         // Without truncation every candidate stays, in score order.
-        let kept = nms_and_cap(Isa::current_or_scalar(), boxes, None, 0.5, 0, 300);
+        let kept = nms_and_cap(Isa::current_or_scalar(), boxes, None, 0.5, 0, 300).unwrap();
         let labels: Vec<usize> = kept.iter().map(|(b, _)| b.label).collect();
         assert_eq!(labels, vec![2, 4, 5, 3, 1, 0]);
 
         let q = make_quant_boxes(&[10, 20, 90, 30, 80, 80]);
-        let kept = nms_and_cap(Isa::current_or_scalar(), q, None, 0.5, 0, 2);
+        let kept = nms_and_cap(Isa::current_or_scalar(), q, None, 0.5, 0, 2).unwrap();
         let labels: Vec<usize> = kept.iter().map(|(b, _)| b.label).collect();
         assert_eq!(labels, vec![2, 4]);
     }
@@ -3528,7 +3570,8 @@ mod tests {
             0.5,
             300,
             1000,
-        );
+        )
+        .unwrap();
         assert_eq!(capped.len(), 300);
         let all = nms_and_cap(
             Isa::current_or_scalar(),
@@ -3537,7 +3580,8 @@ mod tests {
             0.5,
             0,
             1000,
-        );
+        )
+        .unwrap();
         assert_eq!(all.len(), 400);
     }
 
@@ -3551,7 +3595,8 @@ mod tests {
             0.5,
             None,
             Vec::new(),
-        );
+        )
+        .unwrap();
     }
 
     #[test]
@@ -3564,6 +3609,7 @@ mod tests {
             0.5,
             None,
             Vec::new(),
-        );
+        )
+        .unwrap();
     }
 }

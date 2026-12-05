@@ -89,16 +89,20 @@ fn init_shared_display(
             EglDisplayKind::PlatformDevice => GlContext::egl_get_platform_display_from_device,
             EglDisplayKind::Default => GlContext::egl_get_default_display,
         };
-        vec![(kind, f)]
+        #[allow(clippy::disallowed_macros, reason = "one display kind")]
+        let display_fns = vec![(kind, f)];
+        display_fns
     } else {
-        vec![
+        #[allow(clippy::disallowed_macros, reason = "the three display kinds")]
+        let display_fns = vec![
             (
                 EglDisplayKind::PlatformDevice,
                 GlContext::egl_get_platform_display_from_device as DisplayFn,
             ),
             (EglDisplayKind::Gbm, GlContext::egl_get_gbm_display),
             (EglDisplayKind::Default, GlContext::egl_get_default_display),
-        ]
+        ];
+        display_fns
     };
 
     for (kind, display_fn) in display_fns {
@@ -228,10 +232,12 @@ pub fn probe_egl_displays() -> Result<Vec<EglDisplayInfo>, Error> {
             EglDisplayKind::Gbm => "GBM via /dev/dri/renderD128".to_string(),
             EglDisplayKind::Default => "EGL default display".to_string(),
         };
-        return Ok(vec![EglDisplayInfo {
+        #[allow(clippy::disallowed_macros, reason = "the one shared display")]
+        let displays = vec![EglDisplayInfo {
             kind: shared.kind,
             description,
-        }]);
+        }];
+        return Ok(displays);
     }
 
     let egl_rc: Rc<Egl> = Rc::new(egl);
@@ -399,13 +405,13 @@ impl GlContext {
         }
 
         type EGLDeviceEXT = *mut c_void;
-        let devices = if let Some(ext) = egl.get_proc_address("eglQueryDevicesEXT") {
+        let mut devices: [EGLDeviceEXT; 10] = [std::ptr::null_mut(); 10];
+        let num_devices = if let Some(ext) = egl.get_proc_address("eglQueryDevicesEXT") {
             let func: unsafe extern "system" fn(
                 max_devices: egl::Int,
                 devices: *mut EGLDeviceEXT,
                 num_devices: *mut egl::Int,
             ) -> egl::Boolean = unsafe { std::mem::transmute(ext) };
-            let mut devices = [std::ptr::null_mut(); 10];
             let mut num_devices = 0;
             let ok = unsafe { func(devices.len() as i32, devices.as_mut_ptr(), &mut num_devices) };
             if ok == egl::FALSE {
@@ -414,7 +420,7 @@ impl GlContext {
             for i in 0..num_devices {
                 log::debug!("EGL device: {:?}", devices[i as usize]);
             }
-            devices[0..num_devices as usize].to_vec()
+            (num_devices.max(0) as usize).min(devices.len())
         } else {
             return Err(Error::GLVersion(
                 "EGL doesn't supported eglQueryDevicesEXT function".to_string(),
@@ -427,6 +433,7 @@ impl GlContext {
             ));
         }
 
+        let devices = &devices[..num_devices];
         if devices.is_empty() {
             return Err(Error::GLVersion(
                 "EGL_EXT_device_enumeration returned 0 devices".to_string(),

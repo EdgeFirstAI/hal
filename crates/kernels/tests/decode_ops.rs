@@ -3,6 +3,7 @@
 
 //! DFL, dist2bbox and fused DFL-box decode plans against a float64 reference.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use edgefirst_kernels::prim::dfl_lut::{decode_dfl_lut, DflExpTable, DflGeom};
@@ -865,7 +866,7 @@ fn single_level_call_matches_decoder_level_path() {
         _ => unreachable!(),
     };
     let unsigned: Vec<u8> = input.iter().map(|&b| (i16::from(b) + 128) as u8).collect();
-    let (grid_x, grid_y) = make_anchor_grid(h, w);
+    let (grid_x, grid_y) = make_anchor_grid(h, w).unwrap();
     let geom = DflGeom {
         reg_max: REG_MAX,
         anchors: n,
@@ -1036,7 +1037,7 @@ mod decoder_level {
 fn single_level_calls_match_decoder_kernels() {
     for (w, h, stride) in [(80usize, 80usize, 8.0f32), (13, 13, 32.0)] {
         let n = w * h;
-        let (gx, gy) = make_anchor_grid(h, w);
+        let (gx, gy) = make_anchor_grid(h, w).unwrap();
         let lv = vec![level(w, h, stride)];
         let q16 = logit_quant(DType::I16);
         let Data::I16(bins) = Data::quantize(&dfl_logits(n, REG_MAX, 3), DType::I16, q16) else {

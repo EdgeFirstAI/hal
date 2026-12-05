@@ -43,6 +43,7 @@ crates/
 ├── decoder-capi/   # cdylib: libedgefirst_decoder.so (workspace-excluded)
 ├── tracker-capi/   # cdylib: libedgefirst_tracker.so (workspace-excluded)
 ├── kernels-capi/   # cdylib: libedgefirst_kernels.so (workspace-excluded)
+├── py-guard/       # #[py_guard]: panic guard for PyO3 entry points (proc-macro)
 ├── python-common/  # Shared PyO3 binding code (rlib)
 ├── python-tensor/  # edgefirst.tensor wheel
 ├── python-codec/   # edgefirst.codec wheel
@@ -53,6 +54,7 @@ crates/
 ├── egl/            # Vendored khronos-egl fork (dynamic loading)
 ├── gl/             # Vendored trimmed GLES bindings
 ├── bench/          # Shared benchmark harness + testdata helpers
+├── alloc-fault/    # Test-only global allocator that refuses large requests while armed
 └── gpu-probe/      # Standalone Linux GPU capability probe
 ```
 

@@ -2,6 +2,7 @@
 //! and pins the codes and wire strings of `DType`, `PixelFormat` and
 //! `TensorMemory`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::vocabulary_demo::{demo_code, Demo};
 use edgefirst_tensor::{
     ColorEncoding, ColorRange, ColorSpace, ColorTransfer, CpuAccess, DType, PixelFormat, Tensor,

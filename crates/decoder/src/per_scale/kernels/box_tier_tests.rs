@@ -63,7 +63,7 @@ const LEVELS: [(usize, usize, f32); 7] = [
 ];
 
 fn level(h: usize, w: usize, stride: f32, reg_max: usize) -> LevelPlan {
-    let (grid_x, grid_y) = make_anchor_grid(h, w);
+    let (grid_x, grid_y) = make_anchor_grid(h, w).unwrap();
     LevelPlan {
         stride,
         h,

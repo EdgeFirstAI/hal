@@ -5,10 +5,12 @@
 //! rows and the per-channel dequantize, each equal to the scalar code in `semantic/` bit for bit
 //! except the sigmoid confidence (within `2^-21` relative). Every function reports the kernel
 //! that ran or whether it ran; on [`Ran::Scalar`] or `false` the caller runs its scalar code.
+//! Functions that allocate return [`crate::DecoderError::AllocationFailed`] when they cannot.
 
 #![cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 
 use super::{Isa, Ran};
+use crate::DecoderResult;
 
 /// How a row's class scores lie in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,9 +288,9 @@ pub(crate) fn dequantize_per_channel<T: 'static>(
     scales: &[f32],
     zero_points: &[i32],
     out: &mut [f32],
-) -> bool {
+) -> DecoderResult<bool> {
     if isa.is_scalar() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -307,7 +309,7 @@ pub(crate) fn dequantize_per_channel<T: 'static>(
             u16: nc::dequant_u16_to_f32_exact_neon
         );
     }
-    false
+    Ok(false)
 }
 
 /// Taps of one bilinear output axis: the lower and upper source positions and the upper weight.
@@ -327,9 +329,9 @@ pub(crate) fn nearest_classes<O: 'static>(
     ys: &[u32],
     xs: &[u32],
     dst: &mut [O],
-) -> bool {
+) -> DecoderResult<bool> {
     if isa.is_scalar() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -340,7 +342,7 @@ pub(crate) fn nearest_classes<O: 'static>(
             return resample::nearest(map, width, ys, xs, d);
         }
     }
-    false
+    Ok(false)
 }
 
 /// [`nearest_classes`] of a confidence map into `f32` or `u8` (`(v.clamp(0, 1) · 255 + 0.5) as
@@ -352,9 +354,9 @@ pub(crate) fn nearest_confidence<C: 'static>(
     ys: &[u32],
     xs: &[u32],
     dst: &mut [C],
-) -> bool {
+) -> DecoderResult<bool> {
     if isa.is_scalar() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -365,7 +367,7 @@ pub(crate) fn nearest_confidence<C: 'static>(
             return resample::nearest(map, width, ys, xs, d);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Bilinear resampling of a confidence map (rows of `width`) into `f32` or `u8` confidence, in
@@ -377,9 +379,9 @@ pub(crate) fn bilinear_confidence<C: 'static>(
     ys: Taps<'_>,
     xs: Taps<'_>,
     dst: &mut [C],
-) -> bool {
+) -> DecoderResult<bool> {
     if isa.is_scalar() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -396,7 +398,7 @@ pub(crate) fn bilinear_confidence<C: 'static>(
                 .max()
                 .unwrap_or(0)
         {
-            return false;
+            return Ok(false);
         }
         if let Some(d) = super::cast_mut::<C, f32>(dst) {
             return resample::bilinear(width, fill, ys, xs, d, resample::blend::<f32>);
@@ -405,7 +407,7 @@ pub(crate) fn bilinear_confidence<C: 'static>(
             return resample::bilinear(width, fill, ys, xs, d, resample::blend::<u8>);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Bilinear resampling of one score channel whose row `y` `fill(y, row)` writes as f32 (`width`
@@ -419,9 +421,9 @@ pub(crate) fn bilinear_threshold<O: 'static>(
     xs: Taps<'_>,
     cut: f32,
     dst: &mut [O],
-) -> bool {
+) -> DecoderResult<bool> {
     if isa.is_scalar() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -432,7 +434,7 @@ pub(crate) fn bilinear_threshold<O: 'static>(
             return resample::bilinear(width, fill, ys, xs, d, resample::above::<u16>(cut));
         }
     }
-    false
+    Ok(false)
 }
 
 /// Classes per tiled row of the interleaved per-channel dequantize, at least.
@@ -456,9 +458,9 @@ fn per_channel<T: edgefirst_kernels::prim::neon_convert::PerChannelIn>(
     zero_points: &[i32],
     out: &mut [f32],
     planar: unsafe fn(&[T], edgefirst_kernels::Quant, &mut [f32]),
-) -> bool {
+) -> DecoderResult<bool> {
     if scales.len() != classes || zero_points.len() != classes || out.len() != data.len() {
-        return false;
+        return Ok(false);
     }
     let span = |start: usize, len: usize| start.checked_add(len).filter(|&e| e <= data.len());
     if xs == 1 {
@@ -473,34 +475,26 @@ fn per_channel<T: edgefirst_kernels::prim::neon_convert::PerChannelIn>(
             for y in 0..rows {
                 let start = c * cs + y * step;
                 let Some(end) = span(start, row_len) else {
-                    return false;
+                    return Ok(false);
                 };
                 // SAFETY: NEON is part of the aarch64 baseline.
                 unsafe { planar(&data[start..end], q, &mut out[start..end]) };
             }
         }
-        return true;
+        return Ok(true);
     }
     if cs != 1 || xs != classes {
-        return false;
+        return Ok(false);
     }
     let pixels = TILED_VALUES.div_ceil(classes).max(1);
-    let zp: Vec<f32> = zero_points
-        .iter()
-        .map(|&z| z as f32)
-        .cycle()
-        .take(pixels * classes)
-        .collect();
-    let sc: Vec<f32> = scales
-        .iter()
-        .copied()
-        .cycle()
-        .take(pixels * classes)
-        .collect();
+    let tiled = crate::alloc::mul(pixels, classes)?;
+    let zp: Vec<f32> =
+        crate::alloc::try_collect(zero_points.iter().map(|&z| z as f32).cycle().take(tiled))?;
+    let sc: Vec<f32> = crate::alloc::try_collect(scales.iter().copied().cycle().take(tiled))?;
     for y in 0..height {
         let start = y * ys;
         let Some(end) = span(start, width * classes) else {
-            return false;
+            return Ok(false);
         };
         let rows = data[start..end].chunks(pixels * classes);
         for (s, d) in rows.zip(out[start..end].chunks_mut(pixels * classes)) {
@@ -508,7 +502,7 @@ fn per_channel<T: edgefirst_kernels::prim::neon_convert::PerChannelIn>(
             T::dequant_per_channel_neon(s, &zp[..n], &sc[..n], d);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Resampling rows on the NEON tiers: nearest gathers through `TBL` windows, rows that repeat
@@ -517,6 +511,7 @@ fn per_channel<T: edgefirst_kernels::prim::neon_convert::PerChannelIn>(
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod resample {
     use super::Taps;
+    use crate::{alloc, DecoderError, DecoderResult};
     use edgefirst_kernels::prim::neon_semantic as ns;
     use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
@@ -528,13 +523,13 @@ pub(crate) mod resample {
     /// A nearest-resampling source element and output pairing with a kernel.
     pub(crate) trait Nearest<O>: Copy + Sync {
         /// The gather plan of `xs` over a source row of `width`.
-        fn plan(xs: &[u32], width: usize) -> Option<ns::RowGather>;
+        fn plan(xs: &[u32], width: usize) -> edgefirst_kernels::Result<Option<ns::RowGather>>;
         /// One output row; `scratch` holds `dst.len()` source elements.
         fn row(plan: &ns::RowGather, src: &[Self], scratch: &mut [Self], dst: &mut [O]) -> bool;
     }
 
     impl Nearest<u8> for u16 {
-        fn plan(xs: &[u32], width: usize) -> Option<ns::RowGather> {
+        fn plan(xs: &[u32], width: usize) -> edgefirst_kernels::Result<Option<ns::RowGather>> {
             ns::RowGather::u16_low_byte(xs, width)
         }
         fn row(plan: &ns::RowGather, src: &[u16], _: &mut [u16], dst: &mut [u8]) -> bool {
@@ -543,7 +538,7 @@ pub(crate) mod resample {
     }
 
     impl Nearest<u16> for u16 {
-        fn plan(xs: &[u32], width: usize) -> Option<ns::RowGather> {
+        fn plan(xs: &[u32], width: usize) -> edgefirst_kernels::Result<Option<ns::RowGather>> {
             ns::RowGather::u16(xs, width)
         }
         fn row(plan: &ns::RowGather, src: &[u16], _: &mut [u16], dst: &mut [u16]) -> bool {
@@ -552,7 +547,7 @@ pub(crate) mod resample {
     }
 
     impl Nearest<f32> for f32 {
-        fn plan(xs: &[u32], width: usize) -> Option<ns::RowGather> {
+        fn plan(xs: &[u32], width: usize) -> edgefirst_kernels::Result<Option<ns::RowGather>> {
             ns::RowGather::f32(xs, width)
         }
         fn row(plan: &ns::RowGather, src: &[f32], _: &mut [f32], dst: &mut [f32]) -> bool {
@@ -561,7 +556,7 @@ pub(crate) mod resample {
     }
 
     impl Nearest<u8> for f32 {
-        fn plan(xs: &[u32], width: usize) -> Option<ns::RowGather> {
+        fn plan(xs: &[u32], width: usize) -> edgefirst_kernels::Result<Option<ns::RowGather>> {
             ns::RowGather::f32(xs, width)
         }
         fn row(plan: &ns::RowGather, src: &[f32], scratch: &mut [f32], dst: &mut [u8]) -> bool {
@@ -577,23 +572,25 @@ pub(crate) mod resample {
         ys: &[u32],
         xs: &[u32],
         dst: &mut [O],
-    ) -> bool {
+    ) -> DecoderResult<bool> {
         let out_w = xs.len();
-        let Some(plan) = S::plan(xs, width) else {
-            return false;
+        let Some(plan) = S::plan(xs, width)? else {
+            return Ok(false);
         };
         if out_w == 0 || dst.len() != ys.len() * out_w {
-            return false;
+            return Ok(false);
         }
-        dst.par_chunks_mut(out_w * ROWS_PER_TASK)
+        let ran = dst
+            .par_chunks_mut(out_w * ROWS_PER_TASK)
             .zip(ys.par_chunks(ROWS_PER_TASK))
-            .all(|(rows, sys)| {
-                let mut scratch = vec![S::default(); out_w];
+            .try_for_each(|(rows, sys)| -> Result<(), Option<DecoderError>> {
+                let mut scratch =
+                    alloc::try_vec_filled(out_w, S::default()).map_err(|e| Some(e.into()))?;
                 let mut prev: Option<u32> = None;
                 for (r, &sy) in sys.iter().enumerate() {
                     let (done, rest) = rows.split_at_mut(r * out_w);
                     let Some(out) = rest.get_mut(..out_w) else {
-                        return false;
+                        return Err(None);
                     };
                     if prev == Some(sy) {
                         if let Some(last) =
@@ -605,15 +602,26 @@ pub(crate) mod resample {
                     }
                     let start = sy as usize * width;
                     let Some(src) = map.get(start..start + width) else {
-                        return false;
+                        return Err(None);
                     };
                     if !S::row(&plan, src, &mut scratch, out) {
-                        return false;
+                        return Err(None);
                     }
                     prev = Some(sy);
                 }
-                true
-            })
+                Ok(())
+            });
+        declined(ran)
+    }
+
+    /// `Ok(true)` when every job ran, `Ok(false)` when one declined (`Err(None)`), else the
+    /// allocation error a job returned.
+    fn declined(ran: Result<(), Option<DecoderError>>) -> DecoderResult<bool> {
+        match ran {
+            Ok(()) => Ok(true),
+            Err(None) => Ok(false),
+            Err(Some(e)) => Err(e),
+        }
     }
 
     /// A bilinear output row from two horizontally interpolated source rows.
@@ -647,13 +655,13 @@ pub(crate) mod resample {
         xs: Taps<'_>,
         dst: &mut [O],
         emit: impl Fn(&[f32], &[f32], f32, f32, &mut [O]) -> bool + Sync,
-    ) -> bool {
+    ) -> DecoderResult<bool> {
         let out_w = xs.lo.len();
         let (Some(lo), Some(hi)) = (
-            ns::RowGather::f32(xs.lo, width),
-            ns::RowGather::f32(xs.hi, width),
+            ns::RowGather::f32(xs.lo, width)?,
+            ns::RowGather::f32(xs.hi, width)?,
         ) else {
-            return false;
+            return Ok(false);
         };
         let rows = ys.lo.len();
         if out_w == 0
@@ -662,11 +670,11 @@ pub(crate) mod resample {
             || ys.hi.len() != rows
             || ys.frac.len() != rows
         {
-            return false;
+            return Ok(false);
         }
-        let wx0: Vec<f32> = xs.frac.iter().map(|&f| 1.0 - f).collect();
+        let wx0: Vec<f32> = alloc::try_collect(xs.frac.iter().map(|&f| 1.0 - f))?;
         // Bands of output rows that read the same lower source row.
-        let mut bands: Vec<(usize, &mut [O])> = Vec::new();
+        let mut bands: Vec<(usize, &mut [O])> = alloc::try_vec_with_capacity(rows)?;
         let mut rest = dst;
         let mut start = 0;
         while start < ys.lo.len() {
@@ -685,16 +693,20 @@ pub(crate) mod resample {
                     && ns::lerp_neon(a, b, &wx0, xs.frac, h)
             };
         // One source row and four output-width rows per worker, reused across its bands.
-        let scratch = || {
-            let row = || vec![0f32; out_w];
-            (vec![0f32; width], [row(), row(), row(), row()])
+        let scratch = || -> Result<_, usize> {
+            let row = || alloc::scratch_filled(out_w, 0f32);
+            Ok((
+                alloc::scratch_filled(width, 0f32)?,
+                [row()?, row()?, row()?, row()?],
+            ))
         };
-        bands
-            .into_par_iter()
-            .map_init(scratch, |(row, [a, b, h0, h1]), (first, band)| {
+        let ran = bands.into_par_iter().try_for_each_init(
+            scratch,
+            |scratch, (first, band)| -> Result<(), Option<DecoderError>> {
+                let (row, [a, b, h0, h1]) = alloc::job_scratch(scratch).map_err(Some)?;
                 let y0 = ys.lo[first] as usize;
                 if !horizontal(y0, row, a, b, h0) {
-                    return false;
+                    return Err(None);
                 }
                 let mut upper: Option<usize> = None;
                 for (r, out) in band.chunks_mut(out_w).enumerate() {
@@ -704,19 +716,20 @@ pub(crate) mod resample {
                     } else {
                         if upper != Some(y1) {
                             if !horizontal(y1, row, a, b, h1) {
-                                return false;
+                                return Err(None);
                             }
                             upper = Some(y1);
                         }
                         &*h1
                     };
                     if !emit(h0, h, 1.0 - fy, fy, out) {
-                        return false;
+                        return Err(None);
                     }
                 }
-                true
-            })
-            .all(|ok| ok)
+                Ok(())
+            },
+        );
+        declined(ran)
     }
 
     /// [`bilinear`] output rows as [`Blend`] values.

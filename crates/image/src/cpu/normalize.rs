@@ -13,6 +13,7 @@
 use super::{guard_plane, logical_surface, tensor_row_stride};
 use crate::options::OutputMap;
 use crate::{Error, Rect, Result};
+use edgefirst_tensor::scratch::ScratchVec;
 use edgefirst_tensor::{DType, PixelLayout, Tensor, TensorDyn, TensorMapTrait, TensorTrait};
 
 const PERIOD: usize = 12;
@@ -63,15 +64,15 @@ pub(crate) fn affine_u8_to_f32(src: &[u8], dst: &mut [f32], p: &Pattern) {
     }
 }
 
-/// As [`affine_u8_to_f32`], rounded to the nearest f16.
+/// As [`affine_u8_to_f32`], rounded to the nearest f16, through `scratch`,
+/// which holds `src.len()` elements.
 pub(crate) fn affine_u8_to_f16(
     src: &[u8],
     dst: &mut [half::f16],
     p: &Pattern,
-    scratch: &mut Vec<f32>,
+    scratch: &mut [f32],
 ) {
     use half::slice::HalfFloatSliceExt as _;
-    scratch.resize(src.len(), 0.0);
     affine_u8_to_f32(src, scratch, p);
     dst.convert_from_f32_slice(scratch);
 }
@@ -218,7 +219,13 @@ mod neon {
 }
 
 /// Map the finished 8-bit image `tmp` into `dst` (same format and size).
-pub(super) fn write_mapped(tmp: &Tensor<u8>, dst: &mut TensorDyn, map: &OutputMap) -> Result<()> {
+/// `row_scratch` holds one f32 row for an F16 `dst`.
+pub(super) fn write_mapped(
+    tmp: &Tensor<u8>,
+    dst: &mut TensorDyn,
+    map: &OutputMap,
+    row_scratch: &mut ScratchVec<f32>,
+) -> Result<()> {
     let fmt = tmp.format().ok_or(Error::NotAnImage)?;
     let h = tmp.height().ok_or(Error::NotAnImage)?;
     let (rows, row_len) = logical_surface(tmp)?;
@@ -229,7 +236,9 @@ pub(super) fn write_mapped(tmp: &Tensor<u8>, dst: &mut TensorDyn, map: &OutputMa
             .map(|c| Pattern::new(map, 1, Some(c)))
             .collect()
     } else {
-        vec![Pattern::new(map, channels, None)]
+        #[allow(clippy::disallowed_macros, reason = "one pattern for a packed image")]
+        let one = vec![Pattern::new(map, channels, None)];
+        one
     };
     let pattern_for = |r: usize| &patterns[if planar { r / h } else { 0 }];
 
@@ -268,17 +277,12 @@ pub(super) fn write_mapped(tmp: &Tensor<u8>, dst: &mut TensorDyn, map: &OutputMa
         DType::F16 => {
             let mut m = dst.as_typed_mut::<half::f16>().unwrap().map_for_write()?;
             guard_plane(m.as_slice().len(), dst_stride, rows, row_len, "map f16 dst")?;
-            let mut scratch = Vec::with_capacity(row_len);
+            let scratch = row_scratch.get(row_len)?;
             for (r, (s, d)) in src_rows
                 .zip(m.as_mut_slice().chunks_mut(dst_stride))
                 .enumerate()
             {
-                affine_u8_to_f16(
-                    &s[..row_len],
-                    &mut d[..row_len],
-                    pattern_for(r),
-                    &mut scratch,
-                );
+                affine_u8_to_f16(&s[..row_len], &mut d[..row_len], pattern_for(r), scratch);
             }
         }
         DType::U8 | DType::I8 => {

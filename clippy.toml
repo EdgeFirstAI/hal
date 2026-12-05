@@ -1,0 +1,28 @@
+disallowed-macros = [
+    { path = "std::vec", reason = "aborts on allocation failure; use edgefirst_tensor::alloc::try_vec_filled, try_vec_with_capacity or try_collect" },
+]
+
+disallowed-methods = [
+    { path = "std::vec::Vec::with_capacity", reason = "aborts on allocation failure; use edgefirst_tensor::alloc::try_vec_with_capacity" },
+    { path = "std::vec::Vec::resize", reason = "aborts on allocation failure; use edgefirst_tensor::alloc::try_resize" },
+    { path = "std::vec::Vec::reserve", reason = "aborts on allocation failure; use Vec::try_reserve or edgefirst_tensor::alloc::try_push" },
+    { path = "std::vec::Vec::reserve_exact", reason = "aborts on allocation failure; use Vec::try_reserve_exact" },
+    { path = "std::vec::Vec::extend_from_slice", reason = "aborts on allocation failure; use edgefirst_tensor::alloc::try_extend_from_slice" },
+    { path = "slice::to_vec", reason = "aborts on allocation failure; use edgefirst_tensor::alloc::try_to_vec" },
+    { path = "std::alloc::handle_alloc_error", reason = "aborts the process; return an allocation error sized with edgefirst_tensor::alloc::byte_size" },
+    { path = "ndarray::ArrayBase::to_owned", reason = "aborts on allocation failure; copy through edgefirst_tensor::alloc::try_to_vec" },
+    { path = "ndarray::ArrayRef::to_owned", reason = "aborts on allocation failure; copy through edgefirst_tensor::alloc::try_to_vec", allow-invalid = true },
+    { path = "ndarray::ArrayBase::mapv", reason = "aborts on allocation failure; map into a buffer from edgefirst_tensor::alloc::try_vec_with_capacity", allow-invalid = true },
+    { path = "ndarray::ArrayRef::mapv", reason = "aborts on allocation failure; map into a buffer from edgefirst_tensor::alloc::try_vec_with_capacity", allow-invalid = true },
+    { path = "ndarray::ArrayBase::map", reason = "aborts on allocation failure; map into a buffer from edgefirst_tensor::alloc::try_vec_with_capacity", allow-invalid = true },
+    { path = "ndarray::ArrayRef::map", reason = "aborts on allocation failure; map into a buffer from edgefirst_tensor::alloc::try_vec_with_capacity", allow-invalid = true },
+    { path = "ndarray::ArrayBase::into_owned", reason = "aborts on allocation failure; copy through edgefirst_tensor::alloc::try_to_vec" },
+    { path = "ndarray::ArrayBase::as_standard_layout", reason = "aborts on allocation failure when it copies; copy through edgefirst_tensor::alloc::try_to_vec", allow-invalid = true },
+    { path = "ndarray::ArrayRef::as_standard_layout", reason = "aborts on allocation failure when it copies; copy through edgefirst_tensor::alloc::try_to_vec", allow-invalid = true },
+    { path = "ndarray::ArrayBase::zeros", reason = "aborts on allocation failure; build from edgefirst_tensor::alloc::try_vec_filled" },
+    { path = "ndarray::ArrayBase::from_elem", reason = "aborts on allocation failure; build from edgefirst_tensor::alloc::try_vec_filled" },
+    { path = "ndarray::ArrayBase::from_shape_fn", reason = "aborts on allocation failure; build from edgefirst_tensor::alloc::try_collect" },
+    { path = "std::string::String::with_capacity", reason = "aborts on allocation failure; use String::new and String::try_reserve" },
+    { path = "std::vec::Vec::append", reason = "aborts on allocation failure; Vec::try_reserve first, or use edgefirst_tensor::alloc::try_extend_from_slice" },
+    { path = "std::vec::Vec::extend_from_within", reason = "aborts on allocation failure; Vec::try_reserve first" },
+]

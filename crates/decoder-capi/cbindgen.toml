@@ -11,6 +11,7 @@ autogen_warning = "/* WARNING: The generated portion of this file is produced by
 include_version = true
 documentation = true
 documentation_style = "doxy"
+usize_is_size_t = true
 documentation_length = "full"
 
 header = """

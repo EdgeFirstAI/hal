@@ -67,24 +67,25 @@ impl<T> MemBacking<T> {
 
     /// Build a zeroed backing of `n` elements by writing `T::zero()` into each
     /// cell.
-    fn zeroed(n: usize) -> Self
+    fn zeroed(n: usize) -> Result<Self>
     where
         T: Num + Clone,
     {
-        let cells: Vec<UnsafeCell<T>> = (0..n).map(|_| UnsafeCell::new(T::zero())).collect();
-        MemBacking::Owned(cells.into_boxed_slice())
+        let mut cells = crate::alloc::try_vec_with_capacity::<UnsafeCell<T>>(n)?;
+        cells.extend((0..n).map(|_| UnsafeCell::new(T::zero())));
+        Ok(MemBacking::Owned(cells.into_boxed_slice()))
     }
 
     /// Build a zeroed backing of `n` elements, using the allocator's zeroed
     /// (calloc) path when `T` is one of HAL's primitive numeric element types
     /// (`crate::dtype_of` is `Some`). Any other `T` falls back to the
     /// per-element [`zeroed`](Self::zeroed) loop.
-    fn zeroed_fast(n: usize) -> Self
+    fn zeroed_fast(n: usize) -> Result<Self>
     where
         T: Num + Clone + 'static,
     {
         if n == 0 {
-            return MemBacking::Owned(Vec::new().into_boxed_slice());
+            return Ok(MemBacking::Owned(Vec::new().into_boxed_slice()));
         }
         if crate::dtype_of::<T>().is_some() {
             // SAFETY: `dtype_of` is `Some` only for HAL's primitive numeric
@@ -102,16 +103,20 @@ impl<T> MemBacking<T> {
     ///
     /// The caller must ensure `T::zero()` is the all-zeros bit pattern (so a
     /// zero-filled block is a valid `[UnsafeCell<T>; n]`) and that `n > 0`.
-    unsafe fn alloc_zeroed_unchecked(n: usize) -> Self {
-        use std::alloc::{alloc_zeroed, handle_alloc_error, Layout};
+    unsafe fn alloc_zeroed_unchecked(n: usize) -> Result<Self> {
+        use std::alloc::{alloc_zeroed, Layout};
         // `UnsafeCell<T>` is `#[repr(transparent)]` over `T`, so its layout
         // equals `T`'s.
-        let layout = Layout::array::<UnsafeCell<T>>(n).expect("allocation layout overflow");
+        let layout = Layout::array::<UnsafeCell<T>>(n).map_err(|_| Error::AllocationFailed {
+            bytes: n.saturating_mul(std::mem::size_of::<T>()),
+        })?;
         // SAFETY: `layout` is non-zero-sized (`n > 0` per the caller
         // contract above).
         let ptr = unsafe { alloc_zeroed(layout) } as *mut UnsafeCell<T>;
         if ptr.is_null() {
-            handle_alloc_error(layout);
+            return Err(Error::AllocationFailed {
+                bytes: layout.size(),
+            });
         }
         // SAFETY: `ptr` is a freshly-allocated, suitably-aligned block of `n`
         // zeroed `UnsafeCell<T>`; the zero pattern is a valid `T::zero()` per
@@ -119,7 +124,7 @@ impl<T> MemBacking<T> {
         // `(ptr, n)` and element type deallocates with the matching
         // `Layout::array::<UnsafeCell<T>>(n)` on drop.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
-        MemBacking::Owned(unsafe { Box::from_raw(slice) })
+        Ok(MemBacking::Owned(unsafe { Box::from_raw(slice) }))
     }
 }
 
@@ -173,20 +178,21 @@ where
     where
         T: 'static,
     {
-        let elem = std::mem::size_of::<T>();
-        let cap_elems = byte_capacity / elem;
-        let logical: usize = shape.iter().product();
-        if logical > cap_elems {
+        let needed = crate::alloc::shape_bytes::<T>(shape)?;
+        if needed > byte_capacity {
             return Err(Error::InsufficientCapacity {
-                needed: logical * elem,
+                needed,
                 capacity: byte_capacity,
             });
         }
-        let data = Arc::new(MemBacking::zeroed_fast(cap_elems));
+        let shape = crate::alloc::try_to_vec(shape)?;
+        let data = Arc::new(MemBacking::zeroed_fast(
+            byte_capacity / std::mem::size_of::<T>(),
+        )?);
         let identity = identity_from_ptr(&data);
         Ok(MemTensor {
             name: name.unwrap_or("mem_tensor").to_owned(),
-            shape: shape.to_vec(),
+            shape,
             data,
             offset: 0,
             identity,
@@ -278,21 +284,22 @@ where
         capacity_elems: usize,
         owner: Option<crate::ForeignOwner>,
         name: Option<&str>,
-    ) -> Self {
-        let len: usize = shape.iter().product();
+    ) -> Result<Self> {
+        let len = crate::alloc::shape_len(shape)?;
+        let shape = crate::alloc::try_to_vec(shape)?;
         let data = Arc::new(MemBacking::Foreign {
             ptr: ptr as *mut UnsafeCell<T>,
             len: capacity_elems.max(len),
             _owner: owner,
         });
         let identity = identity_from_ptr(&data);
-        MemTensor {
+        Ok(MemTensor {
             name: name.unwrap_or("foreign_mem_tensor").to_owned(),
-            shape: shape.to_vec(),
+            shape,
             data,
             offset: 0,
             identity,
-        }
+        })
     }
 
     /// Host pin over this tensor's logical window. The pin's keepalive is a
@@ -324,14 +331,15 @@ where
         }
 
         // Zero-element shapes (e.g. `[0, num_protos]`) are permitted.
-        let element_count: usize = shape.iter().product();
+        let element_count = crate::alloc::shape_len(shape)?;
 
         let name = name.unwrap_or("mem_tensor").to_owned();
-        let data = Arc::new(MemBacking::zeroed(element_count));
+        let shape = crate::alloc::try_to_vec(shape)?;
+        let data = Arc::new(MemBacking::zeroed(element_count)?);
         let identity = identity_from_ptr(&data);
         Ok(MemTensor {
             name,
-            shape: shape.to_vec(),
+            shape,
             data,
             offset: 0,
             identity,
@@ -369,7 +377,7 @@ where
             return Err(Error::InvalidSize(0));
         }
 
-        let new_size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let new_size = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if new_size != self.size() {
             return Err(Error::ShapeMismatch(format!(
                 "Cannot reshape incompatible shape: {:?} to {:?}",
@@ -377,7 +385,7 @@ where
             )));
         }
 
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -404,12 +412,12 @@ where
         if shape.is_empty() {
             return Err(Error::InvalidSize(0));
         }
-        let needed = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let needed = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let capacity = self.capacity_bytes();
         if needed > capacity {
             return Err(Error::InsufficientCapacity { needed, capacity });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -434,7 +442,7 @@ where
                 std::mem::align_of::<T>()
             )));
         }
-        let logical: usize = shape.iter().product::<usize>() * elem;
+        let logical = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         // The view is positioned relative to this tensor's own window.
         let abs_offset = self
             .offset
@@ -452,7 +460,7 @@ where
         }
         Ok(MemTensor {
             name: self.name.clone(),
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             data: Arc::clone(&self.data),
             offset: abs_offset,
             // A sub-view shares the parent's identity.
@@ -616,7 +624,8 @@ mod tests {
     fn from_foreign_without_owner_borrows_caller_memory() {
         let mut vec: Vec<i32> = vec![0; 4];
         let ptr = vec.as_mut_ptr();
-        let t = unsafe { MemTensor::<i32>::from_foreign_with_capacity(ptr, &[4], 0, None, None) };
+        let t = unsafe { MemTensor::<i32>::from_foreign_with_capacity(ptr, &[4], 0, None, None) }
+            .unwrap();
         assert_eq!(t.shape(), &[4]);
         assert_eq!(t.memory(), TensorMemory::Mem);
         {
@@ -640,7 +649,8 @@ mod tests {
                 Some(owner),
                 Some("foreign"),
             )
-        };
+        }
+        .unwrap();
         {
             let mut m = t.map().unwrap();
             m.as_mut_slice().copy_from_slice(&[1, 2, 3, 4, 5, 6]);
@@ -671,7 +681,8 @@ mod tests {
             flag: flag.clone(),
         });
         let t =
-            unsafe { MemTensor::<u8>::from_foreign_with_capacity(ptr, &[4], 0, Some(owner), None) };
+            unsafe { MemTensor::<u8>::from_foreign_with_capacity(ptr, &[4], 0, Some(owner), None) }
+                .unwrap();
 
         let m = t.map().unwrap();
         assert_eq!(m.as_slice()[0], 7);
@@ -742,5 +753,24 @@ mod tests {
         expect_insufficient(t.view(8, &[3]), (20, 16));
         let v = t.view(4, &[3]).expect("exact fit");
         assert_eq!(v.map().unwrap().as_slice().len(), 3);
+    }
+
+    #[test]
+    fn shapes_whose_byte_size_overflows_are_refused() {
+        let wraps_to_16 = [usize::MAX / 2 + 9, 2];
+        let mut t = MemTensor::<u8>::new(&[16], None).unwrap();
+        assert!(matches!(
+            t.reshape(&wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            t.set_logical_shape(&wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert!(matches!(
+            t.view(0, &wraps_to_16),
+            Err(Error::InvalidShape(_))
+        ));
+        assert_eq!(t.shape(), &[16]);
     }
 }

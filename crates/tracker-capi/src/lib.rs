@@ -7,16 +7,25 @@
 //! view `ef_detect_box_list_data()`/`_len()` give back. `ef_detect_box` is
 //! declared in `edgefirst/detect.h`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 pub mod bytetrack;
+pub mod error;
+
+pub use error::{ef_tracker_last_error_bytes, ef_tracker_last_error_message};
 
 /// ABI version of this library's C surface.
+///
+/// It is bumped by any change to the layout of a C type and by any change to
+/// the meaning of a return value.
 #[no_mangle]
 pub extern "C" fn ef_tracker_abi_version() -> u32 {
-    1
+    error::guard_value(0, || Ok(2))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     fn header_text() -> String {
         std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -56,6 +65,11 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn the_abi_version_is_2() {
+        assert_eq!(ef_tracker_abi_version(), 2);
     }
 
     #[test]

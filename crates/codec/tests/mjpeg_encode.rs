@@ -6,6 +6,7 @@
 //! with its source. Tests skip (print `SKIPPED` and pass) where the platform
 //! has no hardware JPEG encoder.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::video::{EncoderConfig, FrameOptions, VideoEncoder};
 use edgefirst_codec::{Codec, CodecError, Engine, ImageDecoder, ImageEncoder};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};

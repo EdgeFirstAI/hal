@@ -5,6 +5,7 @@
 //! `crates/tensor/tests/support/dma_require.rs` that gates every DMA-heap test
 //! under `HAL_TEST_REQUIRE_DMA=1`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 /// The shared module, included whole.
 #[path = "support/dma_require.rs"]
 #[allow(dead_code)]

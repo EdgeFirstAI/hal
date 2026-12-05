@@ -52,6 +52,11 @@ pub enum Error {
         /// Bytes the allocation provides.
         capacity: usize,
     },
+    /// An allocation was refused, or its size in bytes overflows `usize`.
+    AllocationFailed {
+        /// Bytes requested; `usize::MAX` when the size overflows.
+        bytes: usize,
+    },
     /// A [`crate::Tensor::view`]-style sub-region extends past the parent's
     /// bounds. `view`/`batch` reject rather than clamp.
     RegionOutOfBounds {
@@ -115,6 +120,7 @@ impl std::fmt::Display for Error {
                 f,
                 "insufficient tensor capacity: need {needed} bytes, have {capacity}"
             ),
+            Error::AllocationFailed { bytes } => write!(f, "cannot allocate {bytes} bytes"),
             Error::RegionOutOfBounds { region, bounds } => write!(
                 f,
                 "region {region:?} out of bounds for {}x{} frame",
@@ -286,6 +292,12 @@ mod tests {
             e.to_string(),
             "insufficient tensor capacity: need 100 bytes, have 64"
         );
+    }
+
+    #[test]
+    fn allocation_failed_message() {
+        let e = Error::AllocationFailed { bytes: 8_294_400 };
+        assert_eq!(e.to_string(), "cannot allocate 8294400 bytes");
     }
 
     #[test]

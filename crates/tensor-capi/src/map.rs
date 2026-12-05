@@ -13,13 +13,14 @@
 //! `ef_tensor_plane_at`.
 
 use std::ffi::c_int;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{CpuAccess, TensorMapTrait};
 use edgefirst_tensor_abi::{EfErrorClass, EfTensorView};
 
 use crate::handle::{impl_of, EfTensor};
-use crate::last_error::{class_of, set_last_error, set_last_error_classified, shield_int};
+use crate::last_error::{
+    fail, set_last_error, set_last_error_classified, shield_int, shield_value, shield_void,
+};
 
 /// The live state behind an outstanding `ef_tensor_map`: the mapping guard.
 pub(crate) struct MapState {
@@ -57,6 +58,7 @@ pub(crate) fn errno_for(e: &edgefirst_tensor::Error) -> c_int {
         }
         Error::InvalidSize(_) => libc::EINVAL,
         Error::InsufficientCapacity { .. } => libc::ERANGE,
+        Error::AllocationFailed { .. } => libc::ENOMEM,
         Error::NotImplemented(_) => libc::ENOTSUP,
         Error::PboDisconnected | Error::PboMapped => libc::EBUSY,
         // `WouldBlock` is `ef_tensor_try_map` reporting that the GPU copy
@@ -72,7 +74,7 @@ pub(crate) fn errno_for(e: &edgefirst_tensor::Error) -> c_int {
 /// Map a tensor's whole extent for CPU access.
 ///
 /// Only one map may be outstanding per tensor at a time; a second call
-/// before the matching `ef_tensor_unmap` returns `EBUSY`. `access` selects
+/// before the matching `ef_tensor_unmap` fails with `EBUSY`. `access` selects
 /// the mapping direction: `EF_CPU_ACCESS_READ`, `_WRITE`, or `_READ_WRITE`.
 /// `EF_CPU_ACCESS_NONE` is not a mappable direction.
 ///
@@ -85,13 +87,15 @@ pub(crate) fn errno_for(e: &edgefirst_tensor::Error) -> c_int {
 /// the double-map `EBUSY`. The count covers CPU-side handles only; it does
 /// not order access against a device writing the same buffer.
 ///
-/// @return 0 on success, `EINVAL` (null tensor/out, or bad access code),
-///         `EBUSY` (a map is already outstanding on this tensor, or a
-///         writable map was requested while the CPU-side handle count is
-///         greater than one), `EACCES` (the requested direction is not
-///         covered by the tensor's declared CPU access, see
-///         `ef_tensor_cpu_access`, or the backend refused the mapping), or
-///         another errno translated from the backend's error.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` (null
+///         tensor/out, or bad access code), `EBUSY` (a map is already
+///         outstanding on this tensor, or a writable map was requested
+///         while the CPU-side handle count is greater than one), `EACCES`
+///         (the requested direction is not covered by the tensor's declared
+///         CPU access, see `ef_tensor_cpu_access`, or the backend refused
+///         the mapping), `ENOMEM` (an allocation failed), `EIO` (an
+///         internal error), or another errno translated from the backend's
+///         error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -107,16 +111,17 @@ pub unsafe extern "C" fn ef_tensor_map(
 }
 
 /// Non-blocking [`ef_tensor_map`]: identical except that a backing whose
-/// map has to wait for a GPU copy returns `EAGAIN` instead of waiting.
+/// map has to wait for a GPU copy fails with `EAGAIN` instead of waiting.
 ///
 /// Only the Windows D3D11 texture has such a copy. Every other backing
-/// behaves as `ef_tensor_map` and never returns `EAGAIN`.
+/// behaves as `ef_tensor_map` and never fails with `EAGAIN`.
 ///
 /// On `EAGAIN` no map is left outstanding and `out` is untouched. Yield or
 /// sleep between attempts.
 ///
-/// @return the codes [`ef_tensor_map`] returns, plus `EAGAIN` when the map
-///         would have had to wait for a GPU copy.
+/// @return 0 on success, or -1 with `errno` set to the values
+///         [`ef_tensor_map`] sets, plus `EAGAIN` when the map would have had
+///         to wait for a GPU copy.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -159,8 +164,7 @@ unsafe fn map_window(
             };
             // Refuse a direction the declared CPU access does not cover.
             if let Err(e) = imp.inner.cpu_access().require(access) {
-                set_last_error_classified(class_of(&e), &format!("{what}: {e}"));
-                return errno_for(&e);
+                return fail(what, &e);
             }
             // A poisoned lock is recovered.
             let mut slot = imp
@@ -196,9 +200,7 @@ unsafe fn map_window(
             let mut view = match mapped {
                 Ok(v) => v,
                 Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("{what}: {e}"));
-                    return errno;
+                    return fail(what, &e);
                 }
             };
             let len = view.as_slice().len();
@@ -220,7 +222,8 @@ unsafe fn map_window(
 /// dma-buf sync-for-device). The pointer returned by the matching
 /// `ef_tensor_map` is invalid once this returns 0.
 ///
-/// @return 0 on success, `EINVAL` (null tensor, or no map is outstanding).
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` (null tensor, or
+///         no map is outstanding), `EIO` (an internal error).
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
@@ -268,12 +271,12 @@ pub unsafe extern "C" fn ef_tensor_unmap(t: *mut EfTensor) -> c_int {
 /// `EF_CPU_ACCESS_NONE` is not a sync direction and is refused with
 /// `EINVAL`.
 ///
-/// @return 0 on success, `EINVAL` (null tensor, or a bad/`NONE` access
-///         code), `EACCES` (the direction is not covered by the tensor's
-///         declared CPU access; see `ef_tensor_cpu_access`), `ENOTSUP` (a
-///         backing with no coherency window independent of its map -- PBO,
-///         and AHardwareBuffer on Android), or another errno translated
-///         from the backend's error.
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` (null tensor, or
+///         a bad/`NONE` access code), `EACCES` (the direction is not covered
+///         by the tensor's declared CPU access; see `ef_tensor_cpu_access`),
+///         `ENOTSUP` (a backing with no coherency window independent of its
+///         map -- PBO, and AHardwareBuffer on Android), `EIO` (an internal
+///         error), or another errno translated from the backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
@@ -287,7 +290,8 @@ pub unsafe extern "C" fn ef_tensor_sync_for_cpu(t: *const EfTensor, access: u32)
 /// `DMA_BUF_SYNC_END` on Linux. `access` must match the one passed to the
 /// [`ef_tensor_sync_for_cpu`] that opened the bracket.
 ///
-/// @return the same codes as [`ef_tensor_sync_for_cpu`].
+/// @return 0 on success, or -1 with `errno` set to the values
+///         [`ef_tensor_sync_for_cpu`] sets.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
@@ -306,35 +310,29 @@ unsafe fn sync_bracket(t: *const EfTensor, access: u32, to_cpu: bool) -> c_int {
     } else {
         "sync_for_device"
     };
-    {
-        shield_int(|| {
-            if t.is_null() {
-                set_last_error(&format!("{what}: null tensor"));
-                return libc::EINVAL;
-            }
-            let Some(access) = crate::codes::cpu_access_from_code(access) else {
-                set_last_error(&format!("{what}: unknown or non-directional access code"));
-                return libc::EINVAL;
-            };
-            let Some(inner) = crate::handle::tensor_of(t) else {
-                set_last_error(&format!("{what}: could not resolve handle"));
-                return libc::EINVAL;
-            };
-            let r = if to_cpu {
-                inner.sync_for_cpu(access)
-            } else {
-                inner.sync_for_device(access)
-            };
-            match r {
-                Ok(()) => 0,
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("{what}: {e}"));
-                    errno
-                }
-            }
-        })
-    }
+    shield_int(|| {
+        if t.is_null() {
+            set_last_error(&format!("{what}: null tensor"));
+            return libc::EINVAL;
+        }
+        let Some(access) = crate::codes::cpu_access_from_code(access) else {
+            set_last_error(&format!("{what}: unknown or non-directional access code"));
+            return libc::EINVAL;
+        };
+        let Some(inner) = crate::handle::tensor_of(t) else {
+            set_last_error(&format!("{what}: could not resolve handle"));
+            return libc::EINVAL;
+        };
+        let r = if to_cpu {
+            inner.sync_for_cpu(access)
+        } else {
+            inner.sync_for_device(access)
+        };
+        match r {
+            Ok(()) => 0,
+            Err(e) => fail(what, &e),
+        }
+    })
 }
 
 /// Copy a tensor's whole extent into a caller-provided buffer.
@@ -342,47 +340,44 @@ unsafe fn sync_bracket(t: *const EfTensor, access: u32, to_cpu: bool) -> c_int {
 /// Needs no outstanding `ef_tensor_map`: it takes its own short-lived read
 /// guard, copies, and drops the guard before returning.
 ///
-/// @return bytes written (`>= 0`) on success, or a negative errno: `-EINVAL`
-///         (null tensor/out), `-EACCES` (the tensor's declared CPU access
-///         has no read direction), `-ERANGE` (`cap` is smaller than the
-///         tensor's byte length), or another negative errno translated from
-///         the backend's error.
+/// @return bytes written (`>= 0`) on success, or -1 with `errno` set:
+///         `EINVAL` (null tensor/out), `EACCES` (the tensor's declared CPU
+///         access has no read direction), `ERANGE` (`cap` is smaller than
+///         the tensor's byte length), `EIO` (an internal error), or another
+///         errno translated from the backend's error.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle; `out` must be writable for `cap`
 /// bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_copy_to(t: *mut EfTensor, out: *mut u8, cap: usize) -> i64 {
-    unsafe {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() || out.is_null() {
-                set_last_error("copy_to: null tensor or out");
-                return -(libc::EINVAL as i64);
+    shield_value(-1, || {
+        if t.is_null() || out.is_null() {
+            set_last_error("copy_to: null tensor or out");
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { impl_of(t) }) else {
+            set_last_error("copy_to: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        let view = match imp.inner.map_bytes(CpuAccess::Read) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(fail("copy_to", &e));
             }
-            let Some(imp) = impl_of(t) else {
-                set_last_error("copy_to: could not resolve handle");
-                return -(libc::EINVAL as i64);
-            };
-            let view = match imp.inner.map_bytes(CpuAccess::Read) {
-                Ok(v) => v,
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("copy_to: {e}"));
-                    return -(errno as i64);
-                }
-            };
-            let bytes = view.as_slice();
-            if cap < bytes.len() {
-                set_last_error("copy_to: buffer is smaller than the tensor's byte length");
-                return -(libc::ERANGE as i64);
-            }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
-            bytes.len() as i64
-            // `view` drops here, running its sync bracket.
-        }))
-        .unwrap_or(-(libc::EINVAL as i64))
-    }
+        };
+        let bytes = view.as_slice();
+        if cap < bytes.len() {
+            set_last_error("copy_to: buffer is smaller than the tensor's byte length");
+            return Err(libc::ERANGE);
+        }
+        let len = i64::try_from(bytes.len()).map_err(|_| libc::ERANGE)?;
+        // SAFETY: `out` is writable for `cap >= bytes.len()` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        Ok(len)
+        // `view` drops here, running its sync bracket.
+    })
 }
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
@@ -391,6 +386,9 @@ pub unsafe extern "C" fn ef_tensor_copy_to(t: *mut EfTensor, out: *mut u8, cap: 
 /// Every tensor mapping this library creates waits until `f` returns; `f`
 /// must not map a tensor itself. `f` is called exactly once, on the calling
 /// thread; a NULL `f` is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error
+/// `"internal error"` and `errno` `EIO`.
 ///
 /// # Safety
 ///
@@ -401,8 +399,10 @@ pub unsafe extern "C" fn ef_tensor_with_cpu_mappings_excluded(
     ctx: *mut std::ffi::c_void,
 ) {
     if let Some(f) = f {
-        // SAFETY: the caller guarantees `f` accepts `ctx`.
-        edgefirst_tensor::pin::with_cpu_mappings_excluded(|| unsafe { f(ctx) });
+        shield_void(|| {
+            // SAFETY: the caller guarantees `f` accepts `ctx`.
+            edgefirst_tensor::pin::with_cpu_mappings_excluded(|| unsafe { f(ctx) });
+        });
     }
 }
 
@@ -410,6 +410,7 @@ pub unsafe extern "C" fn ef_tensor_with_cpu_mappings_excluded(
 mod tests {
     use super::*;
     use crate::handle::{ef_tensor_free, ef_tensor_new, ef_tensor_retain, EfTensorImpl};
+    use crate::last_error::outcome;
     use edgefirst_tensor_abi::EfTensorView;
 
     fn empty_view() -> EfTensorView {
@@ -430,7 +431,7 @@ mod tests {
             CpuAccess::Read,
         )
         .expect("Read-declared RGBA image tensor");
-        let handle = crate::handle::into_handle(t);
+        let handle = crate::handle::into_handle(t).unwrap();
 
         let mut view = empty_view();
         assert_eq!(
@@ -442,12 +443,12 @@ mod tests {
 
         // ReadWrite (3).
         assert_eq!(
-            unsafe { ef_tensor_map(handle, 3, &mut view) },
+            outcome(unsafe { ef_tensor_map(handle, 3, &mut view) }),
             libc::EACCES,
             "a writable map on a Read-declared tensor must be refused"
         );
         // The refused request leaves no outstanding map.
-        assert_eq!(unsafe { ef_tensor_unmap(handle) }, libc::EINVAL);
+        assert_eq!(outcome(unsafe { ef_tensor_unmap(handle) }), libc::EINVAL);
 
         unsafe { ef_tensor_free(handle) };
     }
@@ -464,14 +465,14 @@ mod tests {
                 declared,
             )
             .expect("image tensor");
-            let handle = crate::handle::into_handle(t);
+            let handle = crate::handle::into_handle(t).unwrap();
             assert_eq!(
                 unsafe { crate::handle::ef_tensor_cpu_access(handle) },
                 declared.code()
             );
             let mut view = empty_view();
             assert_eq!(
-                unsafe { ef_tensor_map(handle, 1, &mut view) }, // Read
+                outcome(unsafe { ef_tensor_map(handle, 1, &mut view) }), // Read
                 libc::EACCES,
                 "a read map on a {declared:?}-declared tensor must be refused"
             );
@@ -482,7 +483,7 @@ mod tests {
                 msg.to_str().unwrap().contains("CPU access denied"),
                 "{msg:?}"
             );
-            assert_eq!(unsafe { ef_tensor_unmap(handle) }, libc::EINVAL);
+            assert_eq!(outcome(unsafe { ef_tensor_unmap(handle) }), libc::EINVAL);
             unsafe { ef_tensor_free(handle) };
         }
     }
@@ -497,7 +498,7 @@ mod tests {
             declared,
         )
         .expect("image tensor");
-        crate::handle::into_handle(t)
+        crate::handle::into_handle(t).unwrap()
     }
 
     #[test]
@@ -507,11 +508,11 @@ mod tests {
             for access in [CpuAccess::Write, CpuAccess::ReadWrite] {
                 let mut view = empty_view();
                 assert_eq!(
-                    unsafe { ef_tensor_map(handle, access.code(), &mut view) },
+                    outcome(unsafe { ef_tensor_map(handle, access.code(), &mut view) }),
                     libc::EACCES,
                     "{access:?} map on a {declared:?}-declared tensor"
                 );
-                assert_eq!(unsafe { ef_tensor_unmap(handle) }, libc::EINVAL);
+                assert_eq!(outcome(unsafe { ef_tensor_unmap(handle) }), libc::EINVAL);
             }
             unsafe { ef_tensor_free(handle) };
         }
@@ -522,11 +523,14 @@ mod tests {
         let handle = declared_handle(CpuAccess::Read);
         unsafe {
             assert_eq!(
-                ef_tensor_sync_for_cpu(handle, CpuAccess::Write.code()),
+                outcome(ef_tensor_sync_for_cpu(handle, CpuAccess::Write.code())),
                 libc::EACCES
             );
             assert_eq!(
-                ef_tensor_sync_for_device(handle, CpuAccess::ReadWrite.code()),
+                outcome(ef_tensor_sync_for_device(
+                    handle,
+                    CpuAccess::ReadWrite.code()
+                )),
                 libc::EACCES
             );
             assert_eq!(ef_tensor_sync_for_cpu(handle, CpuAccess::Read.code()), 0);
@@ -536,7 +540,7 @@ mod tests {
         let write_only = declared_handle(CpuAccess::Write);
         unsafe {
             assert_eq!(
-                ef_tensor_sync_for_cpu(write_only, CpuAccess::Read.code()),
+                outcome(ef_tensor_sync_for_cpu(write_only, CpuAccess::Read.code())),
                 libc::EACCES
             );
             ef_tensor_free(write_only);
@@ -553,7 +557,7 @@ mod tests {
         assert_eq!(unsafe { ef_tensor_retain(t) }, 0);
 
         assert_eq!(
-            unsafe { ef_tensor_map(t, 3, &mut view) }, // ReadWrite
+            outcome(unsafe { ef_tensor_map(t, 3, &mut view) }), // ReadWrite
             libc::EBUSY,
             "a writable map must be refused while the CPU-side refcount is > 1"
         );
@@ -623,11 +627,20 @@ mod tests {
         let dims = [4u64];
         let t = unsafe { ef_tensor_new(0, dims.as_ptr(), 1) };
         let mut view = empty_view();
-        assert_eq!(unsafe { ef_tensor_map(t, 0, &mut view) }, libc::EINVAL); // None
-        assert_eq!(unsafe { ef_tensor_map(t, 7, &mut view) }, libc::EINVAL); // unknown
-        assert_eq!(unsafe { ef_tensor_unmap(t) }, libc::EINVAL); // not mapped
+        assert_eq!(
+            outcome(unsafe { ef_tensor_map(t, 0, &mut view) }),
+            libc::EINVAL
+        ); // None
+        assert_eq!(
+            outcome(unsafe { ef_tensor_map(t, 7, &mut view) }),
+            libc::EINVAL
+        ); // unknown
+        assert_eq!(outcome(unsafe { ef_tensor_unmap(t) }), libc::EINVAL); // not mapped
         assert_eq!(unsafe { ef_tensor_map(t, 3, &mut view) }, 0);
-        assert_eq!(unsafe { ef_tensor_map(t, 1, &mut view) }, libc::EBUSY); // double map
+        assert_eq!(
+            outcome(unsafe { ef_tensor_map(t, 1, &mut view) }),
+            libc::EBUSY
+        ); // double map
         assert_eq!(unsafe { ef_tensor_unmap(t) }, 0);
         unsafe { ef_tensor_free(t) };
     }
@@ -691,15 +704,19 @@ mod tests {
     }
 
     #[test]
+    fn errno_for_an_allocation_failure_is_enomem() {
+        let e = edgefirst_tensor::Error::AllocationFailed { bytes: 1 << 20 };
+        assert_eq!(errno_for(&e), libc::ENOMEM);
+    }
+
+    #[test]
     fn copy_to_needs_no_map_and_reports_short_buffers() {
         let dims = [2u64, 2];
         let t = unsafe { ef_tensor_new(0, dims.as_ptr(), 2) };
         let mut out = [0u8; 4];
         assert_eq!(unsafe { ef_tensor_copy_to(t, out.as_mut_ptr(), 4) }, 4);
-        assert_eq!(
-            unsafe { ef_tensor_copy_to(t, out.as_mut_ptr(), 2) },
-            -(libc::ERANGE as i64)
-        );
+        assert_eq!(unsafe { ef_tensor_copy_to(t, out.as_mut_ptr(), 2) }, -1);
+        assert_eq!(errno::errno().0, libc::ERANGE);
         unsafe { ef_tensor_free(t) };
     }
 
@@ -707,30 +724,32 @@ mod tests {
     fn null_arguments_are_errors_not_crashes() {
         let mut view = empty_view();
         assert_eq!(
-            unsafe { ef_tensor_map(std::ptr::null_mut(), 3, &mut view) },
+            outcome(unsafe { ef_tensor_map(std::ptr::null_mut(), 3, &mut view) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_unmap(std::ptr::null_mut()) },
+            outcome(unsafe { ef_tensor_unmap(std::ptr::null_mut()) }),
             libc::EINVAL
         );
         assert_eq!(
             unsafe { ef_tensor_copy_to(std::ptr::null_mut(), std::ptr::null_mut(), 0) },
-            -(libc::EINVAL as i64)
+            -1
         );
+        assert_eq!(errno::errno().0, libc::EINVAL);
 
         let dims = [4u64];
         let t = unsafe { ef_tensor_new(0, dims.as_ptr(), 1) };
         assert_eq!(
-            unsafe { ef_tensor_map(t, 3, std::ptr::null_mut()) },
+            outcome(unsafe { ef_tensor_map(t, 3, std::ptr::null_mut()) }),
             libc::EINVAL,
             "null out for ef_tensor_map"
         );
         assert_eq!(
             unsafe { ef_tensor_copy_to(t, std::ptr::null_mut(), 4) },
-            -(libc::EINVAL as i64),
+            -1,
             "null out for ef_tensor_copy_to"
         );
+        assert_eq!(errno::errno().0, libc::EINVAL);
         unsafe { ef_tensor_free(t) };
     }
 
@@ -750,7 +769,7 @@ mod tests {
             None,
         )
         .expect("alloc a DMA-BUF tensor");
-        let handle = crate::handle::into_handle(t);
+        let handle = crate::handle::into_handle(t).unwrap();
 
         let mut view = empty_view();
         assert_eq!(unsafe { ef_tensor_map(handle, 3, &mut view) }, 0); // ReadWrite
@@ -803,7 +822,7 @@ mod tests {
 
         let mut second = empty_view();
         assert_eq!(
-            unsafe { ef_tensor_map(t, 1, &mut second) },
+            outcome(unsafe { ef_tensor_map(t, 1, &mut second) }),
             libc::EBUSY,
             "a second outstanding map on one handle must be refused"
         );
@@ -834,7 +853,7 @@ mod tests {
 
         let mut view = empty_view();
         assert_eq!(
-            unsafe { ef_tensor_map(t, 2, &mut view) },
+            outcome(unsafe { ef_tensor_map(t, 2, &mut view) }),
             libc::EBUSY,
             "a writable map on a shared handle must be refused"
         );

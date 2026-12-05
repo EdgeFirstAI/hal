@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![allow(clippy::excessive_precision)]
 
 use edgefirst_bench::{run_bench, BenchSuite};
@@ -72,7 +73,8 @@ fn bench_quant_decode_boxes(suite: &mut BenchSuite) {
             boxes_tensor,
             scores_tensor,
             quant,
-        );
+        )
+        .unwrap();
     });
     result.print_summary();
     suite.record(&result);
@@ -121,7 +123,8 @@ fn bench_quant_decode_boxes_i16(suite: &mut BenchSuite) {
     let scores_tensor = out.slice(s![4..(80 + 4), ..,]).reversed_axes();
     let result = run_bench("decoder/quant/decode_boxes_i16", WARMUP, ITERATIONS, || {
         let boxes =
-            postprocess_boxes_quant::<XYWH, _, _>(threshold, boxes_tensor, scores_tensor, quant);
+            postprocess_boxes_quant::<XYWH, _, _>(threshold, boxes_tensor, scores_tensor, quant)
+                .unwrap();
         std::hint::black_box(boxes);
     });
     result.print_summary();
@@ -149,7 +152,8 @@ fn bench_decode_boxes_rows(suite: &mut BenchSuite) {
         WARMUP,
         ITERATIONS,
         || {
-            let kept = postprocess_boxes_quant::<XYWH, _, _>(threshold, boxes, scores, quant);
+            let kept =
+                postprocess_boxes_quant::<XYWH, _, _>(threshold, boxes, scores, quant).unwrap();
             std::hint::black_box(kept);
         },
     );
@@ -160,7 +164,7 @@ fn bench_decode_boxes_rows(suite: &mut BenchSuite) {
     let boxes = f32s.slice(s![.., ..4]);
     let scores = f32s.slice(s![.., 4..]);
     let result = run_bench("decoder/f32/decode_boxes_rows", WARMUP, ITERATIONS, || {
-        let kept = postprocess_boxes_float::<XYWH, _, _>(0.25f32, boxes, scores);
+        let kept = postprocess_boxes_float::<XYWH, _, _>(0.25f32, boxes, scores).unwrap();
         std::hint::black_box(kept);
     });
     result.print_summary();
@@ -171,7 +175,7 @@ fn bench_decode_boxes_rows(suite: &mut BenchSuite) {
     let scores = f16s.slice(s![.., 4..]);
     let threshold = half::f16::from_f32(0.25);
     let result = run_bench("decoder/f16/decode_boxes_rows", WARMUP, ITERATIONS, || {
-        let kept = postprocess_boxes_float::<XYWH, _, _>(threshold, boxes, scores);
+        let kept = postprocess_boxes_float::<XYWH, _, _>(threshold, boxes, scores).unwrap();
         std::hint::black_box(kept);
     });
     result.print_summary();
@@ -194,12 +198,13 @@ fn bench_quant_nms(suite: &mut BenchSuite) {
     let boxes_tensor = out.slice(s![..4, ..,]).reversed_axes();
     let scores_tensor = out.slice(s![4..(80 + 4), ..,]).reversed_axes();
     let boxes =
-        postprocess_boxes_quant::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor, quant);
+        postprocess_boxes_quant::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor, quant)
+            .unwrap();
 
     let result = run_bench("decoder/quant/nms", WARMUP, ITERATIONS, || {
         let boxes = boxes.clone();
         let cap = output_boxes.capacity();
-        let boxes = nms_int(iou_threshold, (cap > 0).then_some(cap), boxes);
+        let boxes = nms_int(iou_threshold, (cap > 0).then_some(cap), boxes).unwrap();
         let len = cap.min(boxes.len());
         output_boxes.clear();
         for b in boxes.iter().take(len) {
@@ -366,7 +371,7 @@ fn bench_dequantize_f16_and_ndarray(suite: &mut BenchSuite) {
 
     let arr = ndarray::Array2::from_shape_vec((84, 8400), out).unwrap();
     let result = run_bench("decoder/dequantize/ndarray_i8", WARMUP, ITERATIONS, || {
-        let deq: ndarray::Array2<f32> = dequantize_ndarray(arr.view(), quant);
+        let deq: ndarray::Array2<f32> = dequantize_ndarray(arr.view(), quant).unwrap();
         std::hint::black_box(deq);
     });
     result.print_summary();
@@ -391,7 +396,8 @@ fn bench_f32_decode_boxes(suite: &mut BenchSuite) {
         let boxes_tensor = out.slice(s![..4, ..,]).reversed_axes();
         let scores_tensor = out.slice(s![4..(80 + 4), ..,]).reversed_axes();
         let boxes =
-            postprocess_boxes_float::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor);
+            postprocess_boxes_float::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor)
+                .unwrap();
         std::hint::black_box(boxes);
     });
     result.print_summary();
@@ -415,7 +421,8 @@ fn bench_float_decode_boxes_views(suite: &mut BenchSuite) {
     let scores_tensor = f16s.slice(s![4..(80 + 4), ..,]).reversed_axes();
     let threshold = half::f16::from_f32(0.25);
     let result = run_bench("decoder/f16/decode_boxes", WARMUP, ITERATIONS, || {
-        let boxes = postprocess_boxes_float::<XYWH, _, _>(threshold, boxes_tensor, scores_tensor);
+        let boxes =
+            postprocess_boxes_float::<XYWH, _, _>(threshold, boxes_tensor, scores_tensor).unwrap();
         std::hint::black_box(boxes);
     });
     result.print_summary();
@@ -424,7 +431,8 @@ fn bench_float_decode_boxes_views(suite: &mut BenchSuite) {
     let boxes_tensor = f32s.slice(s![..4, ..,]).reversed_axes();
     let scores_tensor = f32s.slice(s![4..(80 + 4), ..,]).reversed_axes();
     let result = run_bench("decoder/f32/decode_boxes_view", WARMUP, ITERATIONS, || {
-        let boxes = postprocess_boxes_float::<XYWH, _, _>(0.25f32, boxes_tensor, scores_tensor);
+        let boxes =
+            postprocess_boxes_float::<XYWH, _, _>(0.25f32, boxes_tensor, scores_tensor).unwrap();
         std::hint::black_box(boxes);
     });
     result.print_summary();
@@ -439,7 +447,8 @@ fn bench_float_decode_boxes_views(suite: &mut BenchSuite) {
                 0.25f32,
                 boxes_tensor,
                 scores_tensor,
-            );
+            )
+            .unwrap();
             std::hint::black_box(boxes);
         },
     );
@@ -462,13 +471,14 @@ fn bench_f32_nms(suite: &mut BenchSuite) {
     let out = ndarray::Array2::from_shape_vec((84, 8400), buf).unwrap();
     let boxes_tensor = out.slice(s![..4, ..,]).reversed_axes();
     let scores_tensor = out.slice(s![4..(80 + 4), ..,]).reversed_axes();
-    let boxes = postprocess_boxes_float::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor);
+    let boxes = postprocess_boxes_float::<XYWH, _, _>(score_threshold, boxes_tensor, scores_tensor)
+        .unwrap();
 
     let result = run_bench("decoder/f32/nms", WARMUP, ITERATIONS, || {
         let boxes = boxes.clone();
         let mut output_boxes: Vec<_> = Vec::with_capacity(50);
         let cap = output_boxes.capacity();
-        let boxes = nms_float(iou_threshold, (cap > 0).then_some(cap), boxes);
+        let boxes = nms_float(iou_threshold, (cap > 0).then_some(cap), boxes).unwrap();
         let len = cap.min(boxes.len());
         output_boxes.clear();
         for b in boxes.into_iter().take(len) {
@@ -654,19 +664,21 @@ fn bench_nms_300(suite: &mut BenchSuite) {
         .collect();
     let cases: [(&str, &dyn Fn() -> usize); 5] = [
         ("decoder/nms/f32_6", &|| {
-            nms_float(0.45, Some(300), few.clone()).len()
+            nms_float(0.45, Some(300), few.clone()).unwrap().len()
         }),
         ("decoder/nms/f32_300", &|| {
-            nms_float(0.45, Some(300), clustered.clone()).len()
+            nms_float(0.45, Some(300), clustered.clone()).unwrap().len()
         }),
         ("decoder/nms/f32_300_class_aware", &|| {
-            nms_class_aware_float(0.45, Some(300), clustered.clone()).len()
+            nms_class_aware_float(0.45, Some(300), clustered.clone())
+                .unwrap()
+                .len()
         }),
         ("decoder/nms/f32_300_disjoint", &|| {
-            nms_float(0.45, Some(300), disjoint.clone()).len()
+            nms_float(0.45, Some(300), disjoint.clone()).unwrap().len()
         }),
         ("decoder/nms/i8_300", &|| {
-            nms_int(0.45, Some(300), quantized.clone()).len()
+            nms_int(0.45, Some(300), quantized.clone()).unwrap().len()
         }),
     ];
     for (name, run) in cases {
@@ -814,7 +826,7 @@ fn bench_masks_f32(suite: &mut BenchSuite) {
         scale: 0.01948494464159012,
         zero_point: 20,
     };
-    let boxes_f32 = dequantize_ndarray::<_, _, f32>(boxes_arr.view(), quant_boxes);
+    let boxes_f32 = dequantize_ndarray::<_, _, f32>(boxes_arr.view(), quant_boxes).unwrap();
     let boxes_tensor = TensorDyn::F32(
         Tensor::<f32>::from_slice(boxes_f32.as_slice().unwrap(), &[1, 116, 8400]).unwrap(),
     );
@@ -827,7 +839,7 @@ fn bench_masks_f32(suite: &mut BenchSuite) {
         scale: 0.020889872685074806,
         zero_point: -115,
     };
-    let protos_f32 = dequantize_ndarray::<_, _, f32>(protos_arr.view(), quant_protos);
+    let protos_f32 = dequantize_ndarray::<_, _, f32>(protos_arr.view(), quant_protos).unwrap();
     let protos_tensor = TensorDyn::F32(
         Tensor::<f32>::from_slice(protos_f32.as_slice().unwrap(), &[1, 160, 160, 32]).unwrap(),
     );
@@ -1970,7 +1982,7 @@ fn bench_per_scale_select(suite: &mut BenchSuite) {
 /// One 120x68 level of realistic DFL bins through each 8-bit DFL box kernel, reported per anchor.
 fn bench_per_scale_dfl_kernels(suite: &mut BenchSuite) {
     use edgefirst_decoder::per_scale::bench::{DflKernel, DflLevel};
-    let level = DflLevel::new(120, 68, 8.0, 0.147, 8);
+    let level = DflLevel::new(120, 68, 8.0, 0.147, 8).unwrap();
     let n = level.anchors();
     let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
     let mut input = vec![0i8; n * 64];

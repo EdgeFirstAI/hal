@@ -254,7 +254,7 @@ unsafe impl PboOps for ImportedPboOps {
     }
 }
 
-/// The three parts of a [`PboOpsVtable`], read out of a descriptor's `ptr`
+/// The three parts of a `PboOpsVtable`, read out of a descriptor's `ptr`
 /// or supplied directly by a C caller.
 pub struct PboOpsVtableParts {
     pub state: EfClientState,
@@ -537,6 +537,8 @@ where
     /// Returns `Error::InvalidSize` if `size` is zero.
     /// Returns `Error::InvalidShape` if that shape footprint overflows
     /// `usize`.
+    /// Returns `Error::AllocationFailed` if the shape cannot be copied.
+    /// On every error `buffer_id` is deleted through `ops`.
     pub fn from_pbo(
         buffer_id: u32,
         size: usize,
@@ -544,6 +546,15 @@ where
         name: Option<&str>,
         ops: Arc<dyn PboOps>,
     ) -> Result<Self> {
+        let handle = Arc::new(PboHandle {
+            ops,
+            buffer_id,
+            size,
+            map_state: Mutex::new(MapState::Unmapped),
+            map_cv: Condvar::new(),
+            #[cfg(not(edgefirst_tensor_dynamic))]
+            abi_vtable: OnceLock::new(),
+        });
         if size == 0 {
             return Err(Error::InvalidSize(0));
         }
@@ -560,16 +571,8 @@ where
         let name = name.unwrap_or("pbo_tensor").to_owned();
         Ok(Self {
             name,
-            shape: shape.to_vec(),
-            handle: Arc::new(PboHandle {
-                ops,
-                buffer_id,
-                size,
-                map_state: Mutex::new(MapState::Unmapped),
-                map_cv: Condvar::new(),
-                #[cfg(not(edgefirst_tensor_dynamic))]
-                abi_vtable: OnceLock::new(),
-            }),
+            shape: crate::alloc::try_to_vec(shape)?,
+            handle,
             // A GL buffer name is unique among its context's live PBOs.
             identity: BufferIdentity::derived(IdentityKind::Pbo, buffer_id as u64),
             view_offset: 0,
@@ -716,7 +719,7 @@ where
                 self.shape, shape
             )));
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         self.view_offset = 0;
         Ok(())
     }
@@ -738,7 +741,7 @@ where
                 capacity: self.handle.size,
             });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -785,7 +788,7 @@ where
         }
         Ok(Self {
             name: self.name.clone(),
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             handle: Arc::clone(&self.handle),
             identity: self.identity.clone(),
             view_offset: abs_offset,
@@ -1109,6 +1112,7 @@ mod tests {
             matches!(err, Error::InvalidShape(_)),
             "unexpected error: {err:?}"
         );
+        assert_eq!(ops.delete_count(), 1);
     }
 
     /// The three reshaping paths refuse an overflowing footprint.
@@ -1326,15 +1330,17 @@ mod tests {
     #[test]
     fn test_pbo_tensor_from_pbo_size_mismatch() {
         let ops = MockPboOps::new(24);
-        let result = PboTensor::<u8>::from_pbo(1, 24, &[2, 3, 5], None, ops);
+        let result = PboTensor::<u8>::from_pbo(1, 24, &[2, 3, 5], None, ops.clone());
         assert!(result.is_err(), "mismatched size/shape should fail");
+        assert_eq!(ops.delete_count(), 1);
     }
 
     #[test]
     fn test_pbo_tensor_from_pbo_zero_size() {
         let ops = MockPboOps::new(0);
-        let result = PboTensor::<u8>::from_pbo(1, 0, &[0], None, ops);
+        let result = PboTensor::<u8>::from_pbo(1, 0, &[0], None, ops.clone());
         assert!(result.is_err(), "zero size should fail");
+        assert_eq!(ops.delete_count(), 1);
     }
 
     #[test]

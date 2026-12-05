@@ -23,6 +23,7 @@
 //! EDGEFIRST_FORCE_BACKEND=cpu ./tiled_convert_benchmark --json tiled.json
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};

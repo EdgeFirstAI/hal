@@ -21,7 +21,13 @@ use crate::{Capability, Codec, CodecError, Direction, Engine, Transfer};
 
 /// Adds the H.264 encoders and decoders present here to `out`, as the
 /// encoder and decoder would find them.
-pub(crate) fn capabilities(out: &mut Vec<Capability>) {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`] when a media controller graph cannot be
+/// allocated.
+#[allow(clippy::disallowed_macros, reason = "one entry per pixel format")]
+pub(crate) fn capabilities(out: &mut Vec<Capability>) -> Result<(), CodecError> {
     let entry = |path: &std::path::Path, direction, formats| Capability {
         engine: Engine::V4l2,
         device: path.display().to_string(),
@@ -31,7 +37,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
         formats,
         transfer: Transfer::ZeroCopy,
     };
-    for path in candidates(encoder::ENV_ENCODER) {
+    for path in candidates(encoder::ENV_ENCODER)? {
         let Some(device) = M2mDevice::open(&path) else {
             continue;
         };
@@ -47,7 +53,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
             }
         }
     }
-    for path in candidates(decoder::ENV_DECODER) {
+    for path in candidates(decoder::ENV_DECODER)? {
         if M2mDevice::open(&path).is_some_and(|d| decoder::decodes(&d)) {
             out.push(entry(&path, Direction::Decode, vec![PixelFormat::Nv12]));
         }
@@ -60,6 +66,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
             ..entry(std::path::Path::new(""), Direction::Decode, Vec::new())
         });
     }
+    Ok(())
 }
 
 /// Maps a V4L2 error to [`CodecError::Device`], keeping the errno.
@@ -94,9 +101,11 @@ impl M2mDevice {
     /// [`CodecError::Device`] when its media controller describes it as a
     /// codec but it is busy or out of resources for another user.
     pub fn try_open(path: &std::path::Path) -> Result<Option<Self>, CodecError> {
+        // ABORT: edgefirst-v4l2 `Device::open` copies the path and the driver's
+        // capability strings, and aborts when that allocation fails.
         let dev = match Device::open(path) {
             Ok(dev) => dev,
-            Err(e) if is_busy(&e) && media::is_codec_node(path) => {
+            Err(e) if is_busy(&e) && media::is_codec_node(path)? => {
                 let errno = e.errno().map_or(0, |n| n as i32);
                 return Err(CodecError::Device {
                     op: format!("open {}", path.display()),
@@ -129,6 +138,8 @@ impl M2mDevice {
 
     /// Whether `buf_type` lists `fourcc`.
     pub fn lists(&self, buf_type: BufType, fourcc: u32) -> bool {
+        // ABORT: edgefirst-v4l2 `Device::formats` collects the formats the
+        // driver lists, and aborts when that allocation fails.
         self.dev
             .formats(buf_type)
             .is_ok_and(|f| f.iter().any(|f| f.fourcc == fourcc))
@@ -138,19 +149,29 @@ impl M2mDevice {
 /// The device nodes to try: the node in `env` when set, otherwise every
 /// streaming memory-to-memory node, and every codec node that is busy or
 /// out of resources, in numeric order.
-pub(crate) fn candidates(env: &str) -> Vec<PathBuf> {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`] when a media controller graph cannot be
+/// allocated.
+#[allow(clippy::disallowed_macros, reason = "one path")]
+pub(crate) fn candidates(env: &str) -> Result<Vec<PathBuf>, CodecError> {
     if let Some(path) = std::env::var_os(env) {
-        return vec![PathBuf::from(path)];
+        return Ok(vec![PathBuf::from(path)]);
     }
-    device::enumerate()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|node| match &node.capabilities {
+    let mut out = Vec::new();
+    // ABORT: edgefirst-v4l2 `device::enumerate` lists `/dev/video*` into a
+    // `Vec`, and aborts when that allocation fails.
+    for node in device::enumerate().unwrap_or_default() {
+        let codec = match &node.capabilities {
             Ok(c) => c.is_m2m() && c.has_streaming(),
-            Err(e) => is_busy(e) && media::is_codec_node(&node.path),
-        })
-        .map(|node| node.path)
-        .collect()
+            Err(e) => is_busy(e) && media::is_codec_node(&node.path)?,
+        };
+        if codec {
+            out.push(node.path);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a failed open means the node is busy or out of resources.

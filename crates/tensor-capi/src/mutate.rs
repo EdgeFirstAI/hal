@@ -23,13 +23,14 @@
 //! is in flight.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{DType, PixelFormat};
 
-use crate::handle::{imp_mut, refresh_caches, tensor_of, EfTensor};
-use crate::last_error::{set_last_error, shield_int};
-use crate::map::errno_for;
+use crate::handle::{imp_mut, refresh_caches, reserve_caches, tensor_arg, EfTensor};
+use crate::last_error::{fail, set_last_error, shield_int, shield_status, shield_value};
+
+/// The highest rank of an image allocation shape.
+const IMAGE_RANK: usize = 3;
 
 /// Parse a NUL-terminated `PixelFormat` wire string. Returns `None` for
 /// `NULL`, invalid UTF-8 or an unrecognized format.
@@ -49,10 +50,13 @@ unsafe fn parse_format(f: *const c_char) -> Option<PixelFormat> {
 ///
 /// @retval 0 success; the format is attached and `ef_tensor_format` /
 ///         `ef_tensor_plane_count` / `ef_tensor_plane_at` reflect it.
-/// @retval EINVAL `t` is `NULL`, `format` is `NULL`/non-UTF8/unrecognized, or
-///         the tensor's current shape does not match the format's layout
-///         (packed expects `[H, W, C]`, planar `[C, H, W]`, semi-planar
-///         `[H*k, W]`).
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `format` is
+///         `NULL`/non-UTF8/unrecognized, or the tensor's current shape does
+///         not match the format's layout (packed expects `[H, W, C]`,
+///         planar `[C, H, W]`, semi-planar `[H*k, W]`); `ENOMEM` when the
+///         handle's cached geometry cannot be refreshed; `EIO` on an
+///         internal error; or another errno translated from the backend's
+///         error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -62,34 +66,25 @@ unsafe fn parse_format(f: *const c_char) -> Option<PixelFormat> {
 /// NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_set_format(t: *mut EfTensor, format: *const c_char) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("set_format: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(fmt) = parse_format(format) else {
-                set_last_error("set_format: null, non-UTF8, or unrecognized format string");
-                return libc::EINVAL;
-            };
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("set_format: could not resolve handle");
-                return libc::EINVAL;
-            };
-            match imp.inner.set_format(fmt) {
-                Ok(()) => {
-                    refresh_caches(imp);
-                    0
-                }
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("set_format: {e}"));
-                    errno
-                }
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_status(|| {
+        let what = "set_format";
+        if t.is_null() {
+            set_last_error("set_format: null tensor");
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: this function's own contract.
+        let Some(fmt) = (unsafe { parse_format(format) }) else {
+            set_last_error("set_format: null, non-UTF8, or unrecognized format string");
+            return Err(libc::EINVAL);
+        };
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("set_format: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        imp.inner.set_format(fmt).map_err(|e| fail(what, &e))?;
+        refresh_caches(imp, what)
+    })
 }
 
 /// Set the row stride in bytes for a live handle with padded rows (e.g. a
@@ -98,9 +93,12 @@ pub unsafe extern "C" fn ef_tensor_set_format(t: *mut EfTensor, format: *const c
 /// [`edgefirst_tensor::TensorDyn::set_row_stride`].
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` is `NULL`, no pixel format is set on this tensor yet,
-///         or `stride` is smaller than the format's minimum row size at the
-///         tensor's current width.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, no pixel
+///         format is set on this tensor yet, or `stride` is smaller than the
+///         format's minimum row size at the tensor's current width; `ENOMEM`
+///         when the handle's cached geometry cannot be refreshed; `EIO` on
+///         an internal error; or another errno translated from the
+///         backend's error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -109,30 +107,22 @@ pub unsafe extern "C" fn ef_tensor_set_format(t: *mut EfTensor, format: *const c
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_set_row_stride(t: *mut EfTensor, stride: usize) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("set_row_stride: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("set_row_stride: could not resolve handle");
-                return libc::EINVAL;
-            };
-            match imp.inner.set_row_stride(stride) {
-                Ok(()) => {
-                    refresh_caches(imp);
-                    0
-                }
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("set_row_stride: {e}"));
-                    errno
-                }
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_status(|| {
+        let what = "set_row_stride";
+        if t.is_null() {
+            set_last_error("set_row_stride: null tensor");
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("set_row_stride: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        imp.inner
+            .set_row_stride(stride)
+            .map_err(|e| fail(what, &e))?;
+        refresh_caches(imp, what)
+    })
 }
 
 /// Set the row stride in bytes without format validation. See
@@ -146,7 +136,9 @@ pub unsafe extern "C" fn ef_tensor_set_row_stride(t: *mut EfTensor, stride: usiz
 /// plane 0's stride.
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` is `NULL`.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`; `ENOMEM` when
+///         the handle's cached geometry cannot be refreshed; `EIO` on an
+///         internal error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -158,22 +150,19 @@ pub unsafe extern "C" fn ef_tensor_set_row_stride_unchecked(
     t: *mut EfTensor,
     stride: usize,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("set_row_stride_unchecked: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("set_row_stride_unchecked: could not resolve handle");
-                return libc::EINVAL;
-            };
-            imp.inner.set_row_stride_unchecked(stride);
-            refresh_caches(imp);
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_status(|| {
+        if t.is_null() {
+            set_last_error("set_row_stride_unchecked: null tensor");
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("set_row_stride_unchecked: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        imp.inner.set_row_stride_unchecked(stride);
+        refresh_caches(imp, "set_row_stride_unchecked")
+    })
 }
 
 /// Set the byte offset within the backing buffer where image data starts.
@@ -181,7 +170,8 @@ pub unsafe extern "C" fn ef_tensor_set_row_stride_unchecked(
 /// [`edgefirst_tensor::TensorDyn::set_plane_offset`].
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` is `NULL`.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `EIO` on an
+///         internal error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -190,21 +180,19 @@ pub unsafe extern "C" fn ef_tensor_set_row_stride_unchecked(
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_set_plane_offset(t: *mut EfTensor, offset: usize) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("set_plane_offset: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("set_plane_offset: could not resolve handle");
-                return libc::EINVAL;
-            };
-            imp.inner.set_plane_offset(offset);
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_int(|| {
+        if t.is_null() {
+            set_last_error("set_plane_offset: null tensor");
+            return libc::EINVAL;
+        }
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("set_plane_offset: could not resolve handle");
+            return libc::EINVAL;
+        };
+        imp.inner.set_plane_offset(offset);
+        0
+    })
 }
 
 /// Read back the byte offset within the backing buffer where image data
@@ -213,22 +201,19 @@ pub unsafe extern "C" fn ef_tensor_set_plane_offset(t: *mut EfTensor, offset: us
 /// [`edgefirst_tensor::TensorDyn::plane_offset`].
 ///
 /// @retval `>= 0` the current plane offset in bytes.
-/// @retval `-1` `t` is `NULL`, or no offset has been set (the default).
+/// @retval -1 no offset has been set (the default), leaving `errno`
+///         unchanged; or -1 with `errno` set: `EINVAL` when `t` is `NULL`,
+///         `EIO` on an internal error. Set `errno` to 0 before the call to
+///         tell "no offset" from a failure.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_plane_offset(t: *const EfTensor) -> i64 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if t.is_null() {
-            return -1;
-        }
-        let Some(inner) = tensor_of(t) else {
-            return -1;
-        };
-        inner.plane_offset().map(|o| o as i64).unwrap_or(-1)
-    }))
-    .unwrap_or(-1)
+    shield_value(-1, || {
+        let inner = tensor_arg(t, "plane_offset")?;
+        Ok(inner.plane_offset().map(|o| o as i64).unwrap_or(-1))
+    })
 }
 
 /// Change a tensor's logical shape, keeping the same element count.
@@ -238,10 +223,12 @@ pub unsafe extern "C" fn ef_tensor_plane_offset(t: *const EfTensor) -> i64 {
 ///
 /// @retval 0 success; `ef_tensor_shape`/`ef_tensor_strides` reflect the new
 ///         geometry.
-/// @retval EINVAL `t` or `dims` is `NULL`, `ndim` is 0, or a dimension is
-///         out of range for this host.
-/// @retval ERANGE the new shape's element count differs from the current
-///         one -- the tensor is left untouched.
+/// @retval -1 with `errno` set: `EINVAL` when `t` or `dims` is `NULL`,
+///         `ndim` is 0, or a dimension is out of range for this host;
+///         `ERANGE` when the new shape's element count differs from the
+///         current one; `ENOMEM` when the new shape cannot be stored; `EIO`
+///         on an internal error. The tensor is left untouched on every
+///         failure.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -260,10 +247,11 @@ pub unsafe extern "C" fn ef_tensor_reshape(t: *mut EfTensor, dims: *const u64, n
 /// element count may differ from the current one.
 ///
 /// @retval 0 success.
-/// @retval EINVAL `t` or `dims` is `NULL`, `ndim` is 0, or a dimension is
-///         out of range for this host.
-/// @retval ERANGE the new shape does not fit the existing allocation --
-///         the tensor is left untouched.
+/// @retval -1 with `errno` set: `EINVAL` when `t` or `dims` is `NULL`,
+///         `ndim` is 0, or a dimension is out of range for this host;
+///         `ERANGE` when the new shape does not fit the existing allocation;
+///         `ENOMEM` when the new shape cannot be stored; `EIO` on an
+///         internal error. The tensor is left untouched on every failure.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -292,51 +280,34 @@ unsafe fn reshape_impl(t: *mut EfTensor, dims: *const u64, ndim: u32, by_capacit
     } else {
         "reshape"
     };
-    {
-        shield_int(|| {
-            if t.is_null() || dims.is_null() || ndim == 0 {
-                set_last_error(&format!("{what}: null tensor/dims or zero ndim"));
-                return libc::EINVAL;
-            }
-            // SAFETY: the caller contracts `dims` is readable for `ndim`.
-            let raw = unsafe { std::slice::from_raw_parts(dims, ndim as usize) };
-            let Some(shape) = raw
-                .iter()
-                .map(|d| usize::try_from(*d).ok())
-                .collect::<Option<Vec<usize>>>()
-            else {
-                set_last_error(&format!(
-                    "{what}: a dimension is out of range for this host's usize"
-                ));
-                return libc::EINVAL;
-            };
-            // SAFETY: `t` is checked non-null and contracted live.
-            let Some(imp) = (unsafe { imp_mut(t) }) else {
-                set_last_error(&format!("{what}: could not resolve handle"));
-                return libc::EINVAL;
-            };
-            let r = if by_capacity {
-                imp.inner.set_logical_shape(&shape)
-            } else {
-                imp.inner.reshape(&shape)
-            };
-            match r {
-                Ok(()) => {
-                    refresh_caches(imp);
-                    0
-                }
-                Err(e) => {
-                    let errno = match &e {
-                        edgefirst_tensor::Error::ShapeMismatch(_)
-                        | edgefirst_tensor::Error::InsufficientCapacity { .. } => libc::ERANGE,
-                        other => errno_for(other),
-                    };
-                    set_last_error(&format!("{what}: {e}"));
-                    errno
-                }
-            }
-        })
-    }
+    shield_status(|| {
+        if t.is_null() {
+            set_last_error(&format!("{what}: null tensor/dims or zero ndim"));
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: the caller contracts `dims` is readable for `ndim`.
+        let shape = unsafe { crate::handle::read_dims(dims, ndim, what) }?;
+        // SAFETY: `t` is checked non-null and contracted live.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error(&format!("{what}: could not resolve handle"));
+            return Err(libc::EINVAL);
+        };
+        reserve_caches(imp, shape.len(), what)?;
+        let r = if by_capacity {
+            imp.inner.set_logical_shape(&shape)
+        } else {
+            imp.inner.reshape(&shape)
+        };
+        if let Err(e) = r {
+            let errno = fail(what, &e);
+            return Err(match e {
+                edgefirst_tensor::Error::ShapeMismatch(_)
+                | edgefirst_tensor::Error::InsufficientCapacity { .. } => libc::ERANGE,
+                _ => errno,
+            });
+        }
+        refresh_caches(imp, what)
+    })
 }
 
 /// Platforms: Linux, macOS, iOS, Android.
@@ -346,47 +317,33 @@ unsafe fn reshape_impl(t: *mut EfTensor, dims: *const u64, ndim: u32, by_capacit
 /// allocates.
 ///
 /// @retval `>= 0` a new file descriptor the caller owns and must `close()`.
-/// @retval a negative errno: `-EINVAL` for a `NULL`/invalid handle,
-///         `-ENOTSUP` for a backing with no file descriptor at all,
-///         or another negative errno from the underlying `dup`.
+/// @retval -1 with `errno` set: `EINVAL` for a `NULL` handle, `ENOTSUP` for
+///         a backing with no file descriptor at all and on Windows, `EIO`
+///         on an internal error, or another errno from the underlying
+///         `dup`.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_clone_fd(t: *const EfTensor) -> c_int {
-    {
-        crate::last_error::ensure_hook_installed();
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("clone_fd: null tensor");
-                return -libc::EINVAL;
-            }
-            let Some(inner) = tensor_of(t) else {
-                set_last_error("clone_fd: could not resolve handle");
-                return -libc::EINVAL;
-            };
-            #[cfg(not(unix))]
-            {
-                let _ = inner;
-                set_last_error("clone_fd: not supported on this platform");
-                -libc::ENOTSUP
-            }
-            #[cfg(unix)]
-            match inner.clone_fd() {
-                // `into_raw_fd` transfers ownership of the fd to the C caller.
-                Ok(fd) => {
-                    use std::os::fd::IntoRawFd;
-                    fd.into_raw_fd()
-                }
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("clone_fd: {e}"));
-                    -errno
-                }
-            }
-        }))
-        .unwrap_or(-libc::EINVAL)
-    }
+    shield_value(-1, || {
+        let inner = tensor_arg(t, "clone_fd")?;
+        #[cfg(not(unix))]
+        {
+            let _ = inner;
+            set_last_error("clone_fd: not supported on this platform");
+            Err(libc::ENOTSUP)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::IntoRawFd;
+            // `into_raw_fd` transfers ownership of the fd to the C caller.
+            inner
+                .clone_fd()
+                .map(IntoRawFd::into_raw_fd)
+                .map_err(|e| fail("clone_fd", &e))
+        }
+    })
 }
 
 /// Retag a tensor's element type without touching its bytes.
@@ -396,9 +353,11 @@ pub unsafe extern "C" fn ef_tensor_clone_fd(t: *const EfTensor) -> c_int {
 /// consumer reads them. A dtype of a different width is refused.
 ///
 /// @retval 0 success; `ef_tensor_dtype` reports `dtype`.
-/// @retval EINVAL `t` is `NULL`, or `dtype` is not a recognized code.
-/// @retval ERANGE `dtype` has a different element width than the current one
-///         -- the tensor is left untouched.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL` or `dtype` is
+///         not a recognized code; `ERANGE` when `dtype` has a different
+///         element width than the current one (the tensor is left
+///         untouched); `ENOMEM` when the handle's cached geometry cannot be
+///         refreshed; `EIO` on an internal error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -407,32 +366,26 @@ pub unsafe extern "C" fn ef_tensor_clone_fd(t: *const EfTensor) -> c_int {
 /// `t` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_set_dtype(t: *mut EfTensor, dtype: u32) -> c_int {
-    unsafe {
-        shield_int(|| {
-            if t.is_null() {
-                set_last_error("set_dtype: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(dt) = DType::from_code(dtype) else {
-                set_last_error(&format!("set_dtype: unknown dtype code {dtype}"));
-                return libc::EINVAL;
-            };
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("set_dtype: could not resolve handle");
-                return libc::EINVAL;
-            };
-            match imp.inner.set_dtype(dt) {
-                Ok(()) => {
-                    refresh_caches(imp);
-                    0
-                }
-                Err(e) => {
-                    set_last_error(&format!("set_dtype: {e}"));
-                    libc::ERANGE
-                }
-            }
-        })
-    }
+    shield_status(|| {
+        if t.is_null() {
+            set_last_error("set_dtype: null tensor");
+            return Err(libc::EINVAL);
+        }
+        let Some(dt) = DType::from_code(dtype) else {
+            set_last_error(&format!("set_dtype: unknown dtype code {dtype}"));
+            return Err(libc::EINVAL);
+        };
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("set_dtype: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        if let Err(e) = imp.inner.set_dtype(dt) {
+            fail("set_dtype", &e);
+            return Err(libc::ERANGE);
+        }
+        refresh_caches(imp, "set_dtype")
+    })
 }
 
 /// Reconfigure a live handle's logical dimensions and pixel format, reusing
@@ -441,10 +394,12 @@ pub unsafe extern "C" fn ef_tensor_set_dtype(t: *mut EfTensor, dtype: u32) -> c_
 ///
 /// @retval 0 success; `ef_tensor_shape`/`ef_tensor_strides`/`ef_tensor_format`
 ///         /`ef_tensor_plane_at` reflect the new geometry.
-/// @retval EINVAL `t` is `NULL`, `format` is `NULL`/non-UTF8/unrecognized, or
-///         `width`x`height` is not a valid size for `format`.
-/// @retval ERANGE the existing allocation cannot hold `width`x`height` in
-///         `format`.
+/// @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `format` is
+///         `NULL`/non-UTF8/unrecognized, or `width`x`height` is not a valid
+///         size for `format`; `ERANGE` when the existing allocation cannot
+///         hold `width`x`height` in `format`; `ENOMEM` when the handle's
+///         cached geometry cannot be refreshed; `EIO` on an internal error;
+///         or another errno translated from the backend's error.
 ///
 /// @warning Not safe to call concurrently with any other `tensor-capi` call
 /// on the same handle from another thread.
@@ -459,34 +414,28 @@ pub unsafe extern "C" fn ef_tensor_configure_image(
     height: usize,
     format: *const c_char,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if t.is_null() {
-                set_last_error("configure_image: null tensor");
-                return libc::EINVAL;
-            }
-            let Some(fmt) = parse_format(format) else {
-                set_last_error("configure_image: null, non-UTF8, or unrecognized format string");
-                return libc::EINVAL;
-            };
-            let Some(imp) = imp_mut(t) else {
-                set_last_error("configure_image: could not resolve handle");
-                return libc::EINVAL;
-            };
-            match imp.inner.configure_image(width, height, fmt) {
-                Ok(()) => {
-                    refresh_caches(imp);
-                    0
-                }
-                Err(e) => {
-                    let errno = errno_for(&e);
-                    set_last_error(&format!("configure_image: {e}"));
-                    errno
-                }
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    shield_status(|| {
+        let what = "configure_image";
+        if t.is_null() {
+            set_last_error("configure_image: null tensor");
+            return Err(libc::EINVAL);
+        }
+        // SAFETY: this function's own contract.
+        let Some(fmt) = (unsafe { parse_format(format) }) else {
+            set_last_error("configure_image: null, non-UTF8, or unrecognized format string");
+            return Err(libc::EINVAL);
+        };
+        // SAFETY: `t` is non-null and live by this function's contract.
+        let Some(imp) = (unsafe { imp_mut(t) }) else {
+            set_last_error("configure_image: could not resolve handle");
+            return Err(libc::EINVAL);
+        };
+        reserve_caches(imp, IMAGE_RANK, what)?;
+        imp.inner
+            .configure_image(width, height, fmt)
+            .map_err(|e| fail(what, &e))?;
+        refresh_caches(imp, what)
+    })
 }
 
 #[cfg(test)]
@@ -495,6 +444,7 @@ mod tests {
     use crate::handle::{
         ef_tensor_free, ef_tensor_new, ef_tensor_plane_at, inner_of, EfTensorPlane,
     };
+    use crate::last_error::outcome;
     use edgefirst_tensor::PixelFormat as Fmt;
 
     fn nv12(w: u64, h: u64) -> *mut EfTensor {
@@ -525,7 +475,7 @@ mod tests {
         let t = unsafe { ef_tensor_new(0, dims.as_ptr(), 2) };
         let rgb = std::ffi::CString::new("rgb8").unwrap();
         assert_eq!(
-            unsafe { ef_tensor_set_format(t, rgb.as_ptr()) },
+            outcome(unsafe { ef_tensor_set_format(t, rgb.as_ptr()) }),
             libc::EINVAL
         );
         unsafe { ef_tensor_free(t) };
@@ -534,7 +484,10 @@ mod tests {
     #[test]
     fn set_row_stride_requires_format_first() {
         let t = nv12(64, 48);
-        assert_eq!(unsafe { ef_tensor_set_row_stride(t, 128) }, libc::EINVAL);
+        assert_eq!(
+            outcome(unsafe { ef_tensor_set_row_stride(t, 128) }),
+            libc::EINVAL
+        );
         unsafe { ef_tensor_free(t) };
     }
 
@@ -597,7 +550,7 @@ mod tests {
         let t = nv12(16, 16);
         let grey = std::ffi::CString::new("mono8").unwrap();
         assert_eq!(
-            unsafe { ef_tensor_configure_image(t, 4096, 4096, grey.as_ptr()) },
+            outcome(unsafe { ef_tensor_configure_image(t, 4096, 4096, grey.as_ptr()) }),
             libc::ERANGE
         );
         unsafe { ef_tensor_free(t) };
@@ -607,23 +560,23 @@ mod tests {
     fn every_mutator_rejects_a_null_handle() {
         let fmt = std::ffi::CString::new("NV12").unwrap();
         assert_eq!(
-            unsafe { ef_tensor_set_format(std::ptr::null_mut(), fmt.as_ptr()) },
+            outcome(unsafe { ef_tensor_set_format(std::ptr::null_mut(), fmt.as_ptr()) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_set_row_stride(std::ptr::null_mut(), 128) },
+            outcome(unsafe { ef_tensor_set_row_stride(std::ptr::null_mut(), 128) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_set_row_stride_unchecked(std::ptr::null_mut(), 128) },
+            outcome(unsafe { ef_tensor_set_row_stride_unchecked(std::ptr::null_mut(), 128) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_set_plane_offset(std::ptr::null_mut(), 0) },
+            outcome(unsafe { ef_tensor_set_plane_offset(std::ptr::null_mut(), 0) }),
             libc::EINVAL
         );
         assert_eq!(
-            unsafe { ef_tensor_configure_image(std::ptr::null_mut(), 1, 1, fmt.as_ptr()) },
+            outcome(unsafe { ef_tensor_configure_image(std::ptr::null_mut(), 1, 1, fmt.as_ptr()) }),
             libc::EINVAL
         );
     }

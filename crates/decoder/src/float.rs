@@ -21,10 +21,9 @@ use crate::neon_dispatch::{
     nms_isa, row_arg_max, score_columns, sort_by_score_desc, widen, Isa, Ran, PAR_MIN_ROW_SCORES,
     PAR_MIN_SCORES, ROWS_PER_TASK,
 };
-use crate::{BBoxTypeTrait, BoundingBox, DetectBox};
+use crate::{alloc, BBoxTypeTrait, BoundingBox, DecoderResult, DetectBox};
 use ndarray::{ArrayView1, ArrayView2};
 use num_traits::{AsPrimitive, Float};
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 /// Score elements from which a row-major filter runs on the rayon pool on `isa`.
 fn par_min_scores(isa: Isa) -> usize {
@@ -37,23 +36,18 @@ fn par_min_scores(isa: Isa) -> usize {
 
 /// `f` over every `(index, score row)`, keeping the `Some`s in row order, on the rayon pool
 /// when the score array is large.
-fn filter_map_rows<SCORE, T, F>(isa: Isa, scores: ArrayView2<SCORE>, f: F) -> Vec<T>
+fn filter_map_rows<SCORE, T, F>(isa: Isa, scores: ArrayView2<SCORE>, f: F) -> DecoderResult<Vec<T>>
 where
     SCORE: Sync,
     T: Send,
     F: Fn(usize, ArrayView1<SCORE>) -> Option<T> + Sync + Send,
 {
-    let (n, nc) = scores.dim();
-    let row = |i: usize| f(i, scores.row(i));
-    if n * nc < par_min_scores(isa) {
-        (0..n).filter_map(row).collect()
-    } else {
-        (0..n)
-            .into_par_iter()
-            .with_min_len(ROWS_PER_TASK)
-            .filter_map(row)
-            .collect()
-    }
+    filter_rows(isa, scores, scores, |i, score, _, out| {
+        if let Some(t) = f(i, score) {
+            alloc::try_push(out, t)?;
+        }
+        Ok(())
+    })
 }
 
 /// `f` over every `(index, score row, box row)`, appending its candidates to one list in row
@@ -63,27 +57,28 @@ fn filter_rows<BOX, SCORE, T, F>(
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
     f: F,
-) -> Vec<T>
+) -> DecoderResult<Vec<T>>
 where
     BOX: Sync,
     SCORE: Sync,
     T: Send,
-    F: Fn(usize, ArrayView1<SCORE>, ArrayView1<BOX>, &mut Vec<T>) + Sync + Send,
+    F: Fn(usize, ArrayView1<SCORE>, ArrayView1<BOX>, &mut Vec<T>) -> DecoderResult<()>
+        + Sync
+        + Send,
 {
     let (n, nc) = scores.dim();
-    let row = |mut out: Vec<T>, i: usize| {
-        f(i, scores.row(i), boxes.row(i), &mut out);
-        out
+    let rows = |rows: std::ops::Range<usize>, out: &mut Vec<T>| {
+        for i in rows {
+            f(i, scores.row(i), boxes.row(i), out)?;
+        }
+        Ok(())
     };
     if n * nc < par_min_scores(isa) {
-        (0..n).fold(Vec::new(), row)
+        let mut out = Vec::new();
+        rows(0..n, &mut out)?;
+        Ok(out)
     } else {
-        let parts: Vec<Vec<T>> = (0..n)
-            .into_par_iter()
-            .with_min_len(ROWS_PER_TASK)
-            .fold(Vec::new, row)
-            .collect();
-        parts.into_iter().flatten().collect()
+        alloc::par_ranges(n, ROWS_PER_TASK, rows)
     }
 }
 
@@ -93,6 +88,9 @@ where
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn postprocess_boxes_float<
     B: BBoxTypeTrait,
     BOX: Float + AsPrimitive<f32> + Send + Sync,
@@ -101,13 +99,14 @@ pub fn postprocess_boxes_float<
     threshold: SCORE,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
-) -> Vec<DetectBox> {
+) -> DecoderResult<Vec<DetectBox>> {
     assert_eq!(scores.dim().0, boxes.dim().0);
     assert_eq!(boxes.dim().1, 4);
-    argmax_candidates::<B, _, _>(Isa::current_or_scalar(), threshold, boxes, scores)
-        .into_iter()
-        .map(|(b, _)| b)
-        .collect()
+    alloc::try_collect(
+        argmax_candidates::<B, _, _>(Isa::current_or_scalar(), threshold, boxes, scores)?
+            .into_iter()
+            .map(|(b, _)| b),
+    )
 }
 
 /// Post processes boxes and scores tensors into detection boxes, filtering out
@@ -119,6 +118,9 @@ pub fn postprocess_boxes_float<
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn postprocess_boxes_index_float<
     B: BBoxTypeTrait,
     BOX: Float + AsPrimitive<f32> + Send + Sync,
@@ -127,7 +129,7 @@ pub fn postprocess_boxes_index_float<
     threshold: SCORE,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
-) -> Vec<(DetectBox, usize)> {
+) -> DecoderResult<Vec<(DetectBox, usize)>> {
     assert_eq!(scores.dim().0, boxes.dim().0);
     assert_eq!(boxes.dim().1, 4);
     argmax_candidates::<B, _, _>(Isa::current_or_scalar(), threshold, boxes, scores)
@@ -143,7 +145,7 @@ pub(crate) fn argmax_candidates<
     threshold: SCORE,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
-) -> Vec<(DetectBox, usize)> {
+) -> DecoderResult<Vec<(DetectBox, usize)>> {
     let flat_boxes = boxes.as_slice();
     let detect = |i: usize, score: SCORE, label: usize| {
         let bbox = match flat_boxes.and_then(|b| b.get(4 * i..4 * i + 4)) {
@@ -159,12 +161,19 @@ pub(crate) fn argmax_candidates<
             i,
         )
     };
-    let columns = (!isa.is_scalar()).then(|| score_columns(&scores)).flatten();
-    if let Some(kept) = columns.and_then(|cols| column_argmax(isa, &cols, threshold)) {
-        return kept
-            .into_iter()
-            .filter_map(|(i, c)| scores.get((i, c)).map(|&s| detect(i, s, c)))
-            .collect();
+    let columns = (!isa.is_scalar())
+        .then(|| score_columns(&scores))
+        .transpose()?
+        .flatten();
+    let kept = match columns {
+        Some(cols) => column_argmax(isa, &cols, threshold)?,
+        None => None,
+    };
+    if let Some(kept) = kept {
+        return alloc::try_collect(
+            kept.into_iter()
+                .filter_map(|(i, c)| scores.get((i, c)).map(|&s| detect(i, s, c))),
+        );
     }
     filter_map_rows(isa, scores, |i, score| {
         let (score_, label) = row_arg_max(isa, score);
@@ -189,11 +198,11 @@ pub(crate) fn decode_candidates<
     scores: ArrayView2<SCORE>,
 ) -> crate::DecoderResult<Vec<(DetectBox, usize)>> {
     crate::byte::check_candidate_shapes(boxes.dim(), scores.dim())?;
-    Ok(if multi_label {
+    if multi_label {
         multilabel_candidates::<B, _, _>(isa, threshold, boxes, scores)
     } else {
         argmax_candidates::<B, _, _>(isa, threshold, boxes, scores)
-    })
+    }
 }
 
 /// Multi-label variant of [`postprocess_boxes_index_float`].
@@ -204,6 +213,9 @@ pub(crate) fn decode_candidates<
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn postprocess_boxes_multilabel_index_float<
     B: BBoxTypeTrait,
     BOX: Float + AsPrimitive<f32> + Send + Sync,
@@ -212,7 +224,7 @@ pub fn postprocess_boxes_multilabel_index_float<
     threshold: SCORE,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
-) -> Vec<(DetectBox, usize)> {
+) -> DecoderResult<Vec<(DetectBox, usize)>> {
     assert_eq!(scores.dim().0, boxes.dim().0);
     assert_eq!(boxes.dim().1, 4);
     multilabel_candidates::<B, _, _>(Isa::current_or_scalar(), threshold, boxes, scores)
@@ -231,12 +243,14 @@ pub(crate) fn multilabel_candidates<
     threshold: SCORE,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
-) -> Vec<(DetectBox, usize)> {
+) -> DecoderResult<Vec<(DetectBox, usize)>> {
     if !isa.is_scalar() {
-        if let Some(hits) =
-            score_columns(&scores).and_then(|cols| column_hits(isa, &cols, threshold))
-        {
-            let mut out = Vec::with_capacity(hits.len());
+        let hits = match score_columns(&scores)? {
+            Some(cols) => column_hits(isa, &cols, threshold)?,
+            None => None,
+        };
+        if let Some(hits) = hits {
+            let mut out = alloc::try_vec_with_capacity(hits.len())?;
             let mut current: Option<(usize, BoundingBox)> = None;
             for (anchor, label) in hits {
                 let bbox = match current {
@@ -258,7 +272,7 @@ pub(crate) fn multilabel_candidates<
                     ));
                 }
             }
-            return out;
+            return Ok(out);
         }
     }
     // Row-major scores below the pool's size are one array to the kernel: its hits come out
@@ -266,7 +280,8 @@ pub(crate) fn multilabel_candidates<
     let (n, nc) = scores.dim();
     if !isa.is_scalar() && nc > 0 && n * nc < PAR_MIN_ROW_SCORES {
         if let Some(flat) = scores.as_slice() {
-            let mut out = Vec::with_capacity(n.min(MULTILABEL_RESERVE));
+            let mut out = alloc::try_vec_with_capacity(n.min(MULTILABEL_RESERVE))?;
+            let mut failed = Ok(());
             // Hits ascend; the anchor advances by whole rows to reach each one.
             let (mut anchor, mut row_end) = (0usize, nc);
             let mut current: Option<(usize, BoundingBox)> = None;
@@ -293,18 +308,24 @@ pub(crate) fn multilabel_candidates<
                     }
                 };
                 if let Some(&score) = flat.get(at) {
-                    out.push((
-                        DetectBox {
-                            label,
-                            score: widen(score),
-                            bbox,
-                        },
-                        anchor,
-                    ));
+                    if failed.is_ok() {
+                        failed = alloc::try_push(
+                            &mut out,
+                            (
+                                DetectBox {
+                                    label,
+                                    score: widen(score),
+                                    bbox,
+                                },
+                                anchor,
+                            ),
+                        );
+                    }
                 }
             });
+            failed?;
             if ran != Ran::Scalar {
-                return out;
+                return Ok(out);
             }
         }
     }
@@ -315,18 +336,24 @@ pub(crate) fn multilabel_candidates<
         |anchor_idx, score_row, bbox_row, out| {
             // The bbox is computed once, for the first class that passes.
             let mut bbox: Option<BoundingBox> = None;
+            let mut failed = Ok(());
             let mut emit = |label: usize| {
                 if let Some(&score) = score_row.get(label) {
                     let bbox =
                         *bbox.get_or_insert_with(|| B::ndarray_to_xyxy_float(bbox_row).into());
-                    out.push((
-                        DetectBox {
-                            label,
-                            score: score.as_(),
-                            bbox,
-                        },
-                        anchor_idx,
-                    ));
+                    if failed.is_ok() {
+                        failed = alloc::try_push(
+                            out,
+                            (
+                                DetectBox {
+                                    label,
+                                    score: score.as_(),
+                                    bbox,
+                                },
+                                anchor_idx,
+                            ),
+                        );
+                    }
                 }
             };
             let ran = score_row.as_slice().map_or(Ran::Scalar, |r| {
@@ -339,6 +366,8 @@ pub(crate) fn multilabel_candidates<
                     }
                 }
             }
+            failed?;
+            Ok(())
         },
     )
 }
@@ -350,7 +379,8 @@ pub(crate) fn multilabel_candidates<
 ///
 /// # Errors
 /// [`crate::DecoderError::InvalidShape`] unless boxes are `[N, 4]` and scores
-/// `[N, C]`.
+/// `[N, C]`; [`crate::DecoderError::AllocationFailed`] when the output cannot
+/// be allocated.
 pub fn postprocess_boxes_multilabel_float<
     B: BBoxTypeTrait,
     BOX: Float + AsPrimitive<f32> + Send + Sync,
@@ -361,11 +391,10 @@ pub fn postprocess_boxes_multilabel_float<
     scores: ArrayView2<SCORE>,
 ) -> crate::DecoderResult<Vec<DetectBox>> {
     crate::byte::check_candidate_shapes(boxes.dim(), scores.dim())?;
-    Ok(
-        postprocess_boxes_multilabel_index_float::<B, _, _>(threshold, boxes, scores)
+    alloc::try_collect(
+        postprocess_boxes_multilabel_index_float::<B, _, _>(threshold, boxes, scores)?
             .into_iter()
-            .map(|(b, _)| b)
-            .collect(),
+            .map(|(b, _)| b),
     )
 }
 
@@ -377,31 +406,33 @@ pub fn postprocess_boxes_multilabel_float<
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
-#[must_use]
-pub fn nms_float(iou: f32, max_det: Option<usize>, boxes: Vec<DetectBox>) -> Vec<DetectBox> {
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
+pub fn nms_float(
+    iou: f32,
+    max_det: Option<usize>,
+    boxes: Vec<DetectBox>,
+) -> DecoderResult<Vec<DetectBox>> {
     nms_float_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_float`] on `isa`.
-#[must_use]
 pub(crate) fn nms_float_on(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<DetectBox>,
-) -> Vec<DetectBox> {
-    sort_by_score_desc(&mut boxes, |b| b.score);
+) -> DecoderResult<Vec<DetectBox>> {
+    sort_by_score_desc(&mut boxes, |b| b.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let cap = max_det.unwrap_or(usize::MAX);
@@ -415,8 +446,8 @@ pub(crate) fn nms_float_on(
         |b| b.score >= 0.0,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.score >= 0.0, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.score >= 0.0, cap));
     }
     let mut survivors: usize = 0;
 
@@ -444,11 +475,9 @@ pub(crate) fn nms_float_on(
         }
     }
     // Filter out suppressed boxes and cap at `max_det`.
-    boxes
-        .into_iter()
-        .filter(|b| b.score >= 0.0)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.score >= 0.0);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Uses NMS to filter boxes based on the score and iou. Sorts boxes by score,
@@ -459,35 +488,33 @@ pub(crate) fn nms_float_on(
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
-#[must_use]
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 pub fn nms_extra_float<E: Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBox, E)>,
-) -> Vec<(DetectBox, E)> {
+) -> DecoderResult<Vec<(DetectBox, E)>> {
     nms_extra_float_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_extra_float`] on `isa`.
-#[must_use]
 pub(crate) fn nms_extra_float_on<E: Send + Sync>(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<(DetectBox, E)>,
-) -> Vec<(DetectBox, E)> {
-    sort_by_score_desc(&mut boxes, |b| b.0.score);
+) -> DecoderResult<Vec<(DetectBox, E)>> {
+    sort_by_score_desc(&mut boxes, |b| b.0.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let cap = max_det.unwrap_or(usize::MAX);
@@ -501,8 +528,8 @@ pub(crate) fn nms_extra_float_on<E: Send + Sync>(
         |b| b.0.score >= 0.0,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.0.score >= 0.0, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.0.score >= 0.0, cap));
     }
     let mut survivors: usize = 0;
 
@@ -530,11 +557,9 @@ pub(crate) fn nms_extra_float_on<E: Send + Sync>(
     }
 
     // Filter out suppressed boxes and cap at `max_det`.
-    boxes
-        .into_iter()
-        .filter(|b| b.0.score >= 0.0)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.0.score >= 0.0);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Class-aware NMS: only suppress boxes with the same label.
@@ -559,39 +584,37 @@ pub(crate) fn nms_extra_float_on<E: Send + Sync>(
 ///     }, // different class
 /// ];
 /// // Both boxes survive because they have different labels
-/// let result = nms_class_aware_float(0.3, None, boxes);
+/// let result = nms_class_aware_float(0.3, None, boxes).unwrap();
 /// assert_eq!(result.len(), 2);
 /// ```
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
-#[must_use]
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 pub fn nms_class_aware_float(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<DetectBox>,
-) -> Vec<DetectBox> {
+) -> DecoderResult<Vec<DetectBox>> {
     nms_class_aware_float_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_class_aware_float`] on `isa`.
-#[must_use]
 pub(crate) fn nms_class_aware_float_on(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<DetectBox>,
-) -> Vec<DetectBox> {
-    sort_by_score_desc(&mut boxes, |b| b.score);
+) -> DecoderResult<Vec<DetectBox>> {
+    sort_by_score_desc(&mut boxes, |b| b.score)?;
 
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let cap = max_det.unwrap_or(usize::MAX);
@@ -605,8 +628,8 @@ pub(crate) fn nms_class_aware_float_on(
         |b| b.score >= 0.0,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.score >= 0.0, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.score >= 0.0, cap));
     }
     let mut survivors: usize = 0;
 
@@ -627,11 +650,9 @@ pub(crate) fn nms_class_aware_float_on(
             break;
         }
     }
-    boxes
-        .into_iter()
-        .filter(|b| b.score >= 0.0)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.score >= 0.0);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Class-aware NMS with extra data: only suppress boxes with the same label.
@@ -641,35 +662,33 @@ pub(crate) fn nms_class_aware_float_on(
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
-#[must_use]
+///
+/// # Errors
+/// [`crate::DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 pub fn nms_extra_class_aware_float<E: Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBox, E)>,
-) -> Vec<(DetectBox, E)> {
+) -> DecoderResult<Vec<(DetectBox, E)>> {
     nms_extra_class_aware_float_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_extra_class_aware_float`] on `isa`.
-#[must_use]
 pub(crate) fn nms_extra_class_aware_float_on<E: Send + Sync>(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<(DetectBox, E)>,
-) -> Vec<(DetectBox, E)> {
-    sort_by_score_desc(&mut boxes, |b| b.0.score);
+) -> DecoderResult<Vec<(DetectBox, E)>> {
+    sort_by_score_desc(&mut boxes, |b| b.0.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let cap = max_det.unwrap_or(usize::MAX);
@@ -683,8 +702,8 @@ pub(crate) fn nms_extra_class_aware_float_on<E: Send + Sync>(
         |b| b.0.score >= 0.0,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.0.score >= 0.0, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.0.score >= 0.0, cap));
     }
     let mut survivors: usize = 0;
 
@@ -707,11 +726,9 @@ pub(crate) fn nms_extra_class_aware_float_on<E: Send + Sync>(
             break;
         }
     }
-    boxes
-        .into_iter()
-        .filter(|b| b.0.score >= 0.0)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.0.score >= 0.0);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Area of the axis-aligned intersection of two boxes, clamped to `>= 0` per
@@ -812,7 +829,8 @@ mod tests {
             0.5,
             boxes.view(),
             scores.view(),
-        );
+        )
+        .unwrap();
         let without = postprocess_boxes_multilabel_float::<crate::XYXY, _, _>(
             0.5,
             boxes.view(),
@@ -881,7 +899,7 @@ mod tests {
     /// Overlapping boxes scoring exactly 0.0 are suppressed like any other.
     #[test]
     fn nms_float_suppresses_overlapping_zero_score_boxes() {
-        let result = nms_float(0.5, None, overlapping_pair(0.0));
+        let result = nms_float(0.5, None, overlapping_pair(0.0)).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].score, 0.0);
     }
@@ -906,7 +924,7 @@ mod tests {
 
     #[test]
     fn nms_float_does_not_suppress_on_behalf_of_a_suppressed_box() {
-        let result = nms_float(0.5, None, suppression_chain());
+        let result = nms_float(0.5, None, suppression_chain()).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].score, 0.9);
         assert_eq!(result[1].score, 0.7);
@@ -919,7 +937,7 @@ mod tests {
             .enumerate()
             .map(|(i, b)| (b, i))
             .collect();
-        let result = nms_extra_float(0.5, None, boxes);
+        let result = nms_extra_float(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         // Both boxes score 0.0 and the sort is unstable: either may survive,
         // with its own payload.
@@ -933,7 +951,7 @@ mod tests {
             .enumerate()
             .map(|(i, b)| (b, i))
             .collect();
-        let result = nms_extra_float(0.5, None, boxes);
+        let result = nms_extra_float(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].1, 0);
         assert_eq!(result[1].1, 2);
@@ -944,7 +962,7 @@ mod tests {
     fn nms_class_aware_float_suppresses_same_class_without_a_cap() {
         let mut boxes = overlapping_pair(0.9);
         boxes[1].score = 0.8;
-        let result = nms_class_aware_float(0.5, None, boxes);
+        let result = nms_class_aware_float(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].score, 0.9);
     }
@@ -955,19 +973,19 @@ mod tests {
         let mut boxes = overlapping_pair(0.9);
         boxes[1].score = 0.8;
         boxes[1].label = 1;
-        let result = nms_class_aware_float(0.5, None, boxes);
+        let result = nms_class_aware_float(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
     }
 
     #[test]
     fn nms_class_aware_float_suppresses_overlapping_zero_score_boxes() {
-        let result = nms_class_aware_float(0.5, None, overlapping_pair(0.0));
+        let result = nms_class_aware_float(0.5, None, overlapping_pair(0.0)).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
     }
 
     #[test]
     fn nms_class_aware_float_does_not_suppress_on_behalf_of_a_suppressed_box() {
-        let result = nms_class_aware_float(0.5, None, suppression_chain());
+        let result = nms_class_aware_float(0.5, None, suppression_chain()).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[1].score, 0.7);
     }
@@ -993,7 +1011,7 @@ mod tests {
 
     #[test]
     fn nms_class_aware_float_keeps_suppressing_after_the_first_survivor() {
-        let result = nms_class_aware_float(0.5, None, isolated_then_overlapping_pair());
+        let result = nms_class_aware_float(0.5, None, isolated_then_overlapping_pair()).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].score, 0.9);
         assert_eq!(result[1].score, 0.8);
@@ -1006,7 +1024,8 @@ mod tests {
     #[test]
     fn nms_extra_class_aware_float_keeps_suppressing_after_the_first_survivor() {
         let result =
-            nms_extra_class_aware_float(0.5, None, with_index(isolated_then_overlapping_pair()));
+            nms_extra_class_aware_float(0.5, None, with_index(isolated_then_overlapping_pair()))
+                .unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[1].1, 1);
     }
@@ -1015,7 +1034,7 @@ mod tests {
     fn nms_extra_class_aware_float_suppresses_same_class_without_a_cap() {
         let mut boxes = overlapping_pair(0.9);
         boxes[1].score = 0.8;
-        let result = nms_extra_class_aware_float(0.5, None, with_index(boxes));
+        let result = nms_extra_class_aware_float(0.5, None, with_index(boxes)).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].0.score, 0.9);
         assert_eq!(result[0].1, 0);
@@ -1026,19 +1045,21 @@ mod tests {
         let mut boxes = overlapping_pair(0.9);
         boxes[1].score = 0.8;
         boxes[1].label = 1;
-        let result = nms_extra_class_aware_float(0.5, None, with_index(boxes));
+        let result = nms_extra_class_aware_float(0.5, None, with_index(boxes)).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
     }
 
     #[test]
     fn nms_extra_class_aware_float_suppresses_overlapping_zero_score_boxes() {
-        let result = nms_extra_class_aware_float(0.5, None, with_index(overlapping_pair(0.0)));
+        let result =
+            nms_extra_class_aware_float(0.5, None, with_index(overlapping_pair(0.0))).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
     }
 
     #[test]
     fn nms_extra_class_aware_float_does_not_suppress_on_behalf_of_a_suppressed_box() {
-        let result = nms_extra_class_aware_float(0.5, None, with_index(suppression_chain()));
+        let result =
+            nms_extra_class_aware_float(0.5, None, with_index(suppression_chain())).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[1].1, 2);
     }
@@ -1049,12 +1070,14 @@ mod tests {
         let boxes = ndarray::array![[0.0_f32, 0.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]];
         let scores = ndarray::array![[0.5_f32], [0.25]];
 
-        let kept = postprocess_boxes_float::<crate::XYXY, _, _>(0.5, boxes.view(), scores.view());
+        let kept =
+            postprocess_boxes_float::<crate::XYXY, _, _>(0.5, boxes.view(), scores.view()).unwrap();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].score, 0.5);
 
         let kept =
-            postprocess_boxes_index_float::<crate::XYXY, _, _>(0.5, boxes.view(), scores.view());
+            postprocess_boxes_index_float::<crate::XYXY, _, _>(0.5, boxes.view(), scores.view())
+                .unwrap();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].1, 0);
     }
@@ -1063,8 +1086,8 @@ mod tests {
     fn nms_float_max_det_matches_full_truncated() {
         let boxes = make_nms_boxes_float(20);
         let n = 5;
-        let full = nms_float(0.5, None, boxes.clone());
-        let capped = nms_float(0.5, Some(n), boxes);
+        let full = nms_float(0.5, None, boxes.clone()).unwrap();
+        let capped = nms_float(0.5, Some(n), boxes).unwrap();
         assert_eq!(capped.len(), n);
         for (f, c) in full[..n].iter().zip(capped.iter()) {
             assert_eq!(f.bbox, c.bbox);
@@ -1075,14 +1098,14 @@ mod tests {
     #[test]
     fn nms_float_max_det_zero_returns_empty() {
         let boxes = make_nms_boxes_float(10);
-        let result = nms_float(0.5, Some(0), boxes);
+        let result = nms_float(0.5, Some(0), boxes).unwrap();
         assert!(result.is_empty());
     }
 
     #[test]
     fn nms_float_max_det_iou_ge_1_returns_sorted_truncated() {
         let boxes = make_nms_boxes_float(10);
-        let result = nms_float(1.0, Some(3), boxes);
+        let result = nms_float(1.0, Some(3), boxes).unwrap();
         assert_eq!(result.len(), 3);
         assert!(result[0].score >= result[1].score);
         assert!(result[1].score >= result[2].score);
@@ -1091,8 +1114,8 @@ mod tests {
     #[test]
     fn nms_float_max_det_larger_than_input() {
         let boxes = make_nms_boxes_float(5);
-        let full = nms_float(0.5, None, boxes.clone());
-        let capped = nms_float(0.5, Some(100), boxes);
+        let full = nms_float(0.5, None, boxes.clone()).unwrap();
+        let capped = nms_float(0.5, Some(100), boxes).unwrap();
         assert_eq!(full.len(), capped.len());
     }
 

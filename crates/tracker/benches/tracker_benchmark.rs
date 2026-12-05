@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_bench::{run_bench, BenchSuite};
 use edgefirst_tracker::{
     bytetrack::ByteTrackBuilder, kalman::ConstantVelocityXYAHModel2, MockDetection, Tracker,
@@ -33,7 +34,7 @@ fn bench_bytetrack_update(suite: &mut BenchSuite, n: usize) {
             .track_update(0.25)
             .track_high_conf(0.7)
             .build();
-        tracker.update(&detections, 1_000_000_000);
+        tracker.update(&detections, 1_000_000_000).unwrap();
     });
     result.print_summary();
     suite.record(&result);
@@ -49,7 +50,7 @@ fn bench_bytetrack_100_frames(suite: &mut BenchSuite) {
             .build();
         for frame in 0..100u64 {
             let ts = frame * 33_333_333; // ~30 fps
-            tracker.update(&detections, ts);
+            tracker.update(&detections, ts).unwrap();
         }
     });
     result.print_summary();

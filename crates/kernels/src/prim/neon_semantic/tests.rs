@@ -617,18 +617,18 @@ fn row_gathers_match_indexing() {
                     .map(|_| f32::from_bits(rng.next() as u32))
                     .collect();
                 let ctx = format!("len={len} out={out} index={index:?}");
-                let plan = RowGather::u16(&index, len).unwrap();
+                let plan = RowGather::u16(&index, len).unwrap().unwrap();
                 let mut got = vec![0u16; out];
                 assert!(gather_u16_neon(&plan, &src16, &mut got), "{ctx}");
                 let want: Vec<u16> = index.iter().map(|&i| src16[i as usize]).collect();
                 assert_eq!(got, want, "u16 {ctx}");
                 assert!(!gather_u16_neon(&plan, &src16[..len - 1], &mut got));
-                let plan = RowGather::u16_low_byte(&index, len).unwrap();
+                let plan = RowGather::u16_low_byte(&index, len).unwrap().unwrap();
                 let mut got = vec![0u8; out];
                 assert!(gather_u16_to_u8_neon(&plan, &src16, &mut got), "{ctx}");
                 let want: Vec<u8> = index.iter().map(|&i| src16[i as usize] as u8).collect();
                 assert_eq!(got, want, "u16 low byte {ctx}");
-                let plan = RowGather::f32(&index, len).unwrap();
+                let plan = RowGather::f32(&index, len).unwrap().unwrap();
                 let mut got = vec![0f32; out];
                 assert!(gather_f32_neon(&plan, &src32, &mut got), "{ctx}");
                 let want: Vec<u32> = index.iter().map(|&i| src32[i as usize].to_bits()).collect();
@@ -641,7 +641,7 @@ fn row_gathers_match_indexing() {
             }
         }
     }
-    assert!(RowGather::u16(&[0, 3], 3).is_none());
+    assert!(RowGather::u16(&[0, 3], 3).unwrap().is_none());
 }
 
 fn check_class_index<T: ClassIndex + Copy + std::fmt::Debug>(

@@ -68,16 +68,22 @@ fn for_blocks(n: usize, mut block: impl FnMut(usize)) {
 }
 
 /// Runs `planar(tile, 16, classes, out)` on the `n < 16` pixels of planes `cs` apart copied into
-/// a zero-padded tile of 16-pixel planes, then keeps the first `n` results.
+/// a zero-padded tile of 16-pixel planes, then keeps the first `n` results; `false`, with `dst`
+/// unwritten, when the tile cannot be allocated.
 fn padded<S: Copy + Default, D: Copy + Default>(
     src: &[S],
     cs: usize,
     classes: usize,
     dst: &mut [D],
     planar: impl FnOnce(&[S], &mut [D; BLOCK]),
-) {
+) -> bool {
     let n = dst.len();
-    let mut tile = vec![S::default(); classes * BLOCK];
+    let Some(len) = classes.checked_mul(BLOCK) else {
+        return false;
+    };
+    let Ok(mut tile) = crate::alloc::try_vec_filled(len, S::default()) else {
+        return false;
+    };
     for (c, plane) in tile.chunks_exact_mut(BLOCK).enumerate() {
         if let Some(s) = src.get(c * cs..c * cs + n) {
             plane[..n].copy_from_slice(s);
@@ -86,6 +92,7 @@ fn padded<S: Copy + Default, D: Copy + Default>(
     let mut out = [D::default(); BLOCK];
     planar(&tile, &mut out);
     dst.copy_from_slice(&out[..n]);
+    true
 }
 
 /// Pixels of `classes` interleaved `bytes`-byte scores per transposed tile: a multiple of 16.
@@ -110,7 +117,9 @@ fn interleaved<T: TransposeElement + Default, D>(
         return true;
     }
     let p = tile_pixels(classes, size_of::<T>()).min(n);
-    let mut tile = vec![T::default(); p * classes];
+    let Ok(mut tile) = crate::alloc::try_vec_filled(p * classes, T::default()) else {
+        return false;
+    };
     let mut first = 0;
     for (chunk, out) in src.chunks(p * classes).zip(dst.chunks_mut(p)) {
         let q = out.len();
@@ -474,10 +483,9 @@ fn argmax_planar<L: ArgmaxLanes>(
         return false;
     }
     if n < BLOCK {
-        padded(src, cs, classes, dst, |tile, out| {
+        return padded(src, cs, classes, dst, |tile, out| {
             argmax_planar::<L>(tile, BLOCK, classes, out, true);
         });
-        return true;
     }
     let (p, d) = (src.as_ptr(), dst.as_mut_ptr());
     if cached {
@@ -682,10 +690,9 @@ fn softmax_planar<S: LoadF32>(
     if n < BLOCK {
         let mut t = [0f32; BLOCK];
         t[..n].copy_from_slice(top);
-        padded(src, cs, classes, dst, |tile, out| {
+        return padded(src, cs, classes, dst, |tile, out| {
             softmax_planar(tile, BLOCK, classes, &t, scale, out, true);
         });
-        return true;
     }
     let (p, t, d) = (src.as_ptr(), top.as_ptr(), dst.as_mut_ptr());
     if cached {
@@ -761,14 +768,14 @@ fn threshold<S: LoadF32>(src: &[S], cut: f32, dst: &mut [u16]) -> bool {
 pub trait SemanticScore: Copy + Default {
     /// For each pixel `x < dst.len()`, the first class `c < classes` holding the largest
     /// `src[c * cs + x]` (strict `>` from class 0: NaN never wins and a NaN class 0 stays).
-    /// `false` when a plane does not fit `src`, `classes` is 0 or above 65536, or `cs` is 0
-    /// with several classes.
+    /// `false` when a plane does not fit `src`, `classes` is 0 or above 65536, `cs` is 0
+    /// with several classes, or the scratch tile of a row under 16 pixels cannot be allocated.
     #[doc(hidden)]
     fn argmax_planar_neon(src: &[Self], cs: usize, classes: usize, dst: &mut [u16]) -> bool;
 
     /// [`Self::argmax_planar_neon`] of pixels holding `classes` contiguous scores each,
-    /// `src[x * classes + c]`; `false` when they do not fit `src` or `classes` is 0 or above
-    /// 65536.
+    /// `src[x * classes + c]`; `false` when they do not fit `src`, `classes` is 0 or above
+    /// 65536, or the transposed tile cannot be allocated.
     #[doc(hidden)]
     fn argmax_interleaved_neon(src: &[Self], classes: usize, dst: &mut [u16]) -> bool;
 
@@ -785,7 +792,8 @@ pub trait SemanticScore: Copy + Default {
         dst: &mut [f32],
     ) -> bool;
 
-    /// [`Self::softmax_planar_neon`] of interleaved scores `src[x * classes + c]`.
+    /// [`Self::softmax_planar_neon`] of interleaved scores `src[x * classes + c]`; `false` as
+    /// [`Self::argmax_interleaved_neon`] or when `top` and `dst` differ in length.
     #[doc(hidden)]
     fn softmax_interleaved_neon(
         src: &[Self],
@@ -1227,14 +1235,21 @@ pub struct RowGather {
 
 impl RowGather {
     /// Positions `index` into a row of `src_len` `bytes`-byte elements, keeping the low `keep`
-    /// bytes of each; `None` when a position is outside the row.
-    fn new(index: &[u32], src_len: usize, bytes: usize, keep: usize) -> Option<Self> {
+    /// bytes of each; `Ok(None)` when a position is outside the row.
+    fn new(
+        index: &[u32],
+        src_len: usize,
+        bytes: usize,
+        keep: usize,
+    ) -> crate::Result<Option<Self>> {
         if index.iter().any(|&i| i as usize >= src_len) {
-            return None;
+            return Ok(None);
         }
         let window = 64 / bytes;
         let n = index.len();
-        let mut blocks = Vec::new();
+        let mut blocks =
+            crate::alloc::try_vec_with_capacity(if n >= BLOCK { n.div_ceil(BLOCK) } else { 0 })?;
+        let index = crate::alloc::try_to_vec(index)?;
         if n >= BLOCK {
             for_blocks(n, |at| {
                 let pos = &index[at..at + BLOCK];
@@ -1260,27 +1275,40 @@ impl RowGather {
                 blocks.push(Some((base, tbl.map(|t| unsafe { vld1q_u8(t.as_ptr()) }))));
             });
         }
-        Some(Self {
+        Ok(Some(Self {
             src_len,
             bytes,
             keep,
-            index: index.to_vec(),
+            index,
             blocks,
-        })
+        }))
     }
 
-    /// Positions of `u16` elements kept whole.
-    pub fn u16(index: &[u32], src_len: usize) -> Option<Self> {
+    /// Positions of `u16` elements kept whole; `Ok(None)` when a position is outside the row.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::KernelError::AllocationFailed`] when the plan cannot be allocated.
+    pub fn u16(index: &[u32], src_len: usize) -> crate::Result<Option<Self>> {
         Self::new(index, src_len, 2, 2)
     }
 
-    /// Positions of `u16` elements kept as their low byte (`as u8`).
-    pub fn u16_low_byte(index: &[u32], src_len: usize) -> Option<Self> {
+    /// Positions of `u16` elements kept as their low byte (`as u8`); `Ok(None)` when a position
+    /// is outside the row.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::KernelError::AllocationFailed`] when the plan cannot be allocated.
+    pub fn u16_low_byte(index: &[u32], src_len: usize) -> crate::Result<Option<Self>> {
         Self::new(index, src_len, 2, 1)
     }
 
-    /// Positions of `f32` elements.
-    pub fn f32(index: &[u32], src_len: usize) -> Option<Self> {
+    /// Positions of `f32` elements; `Ok(None)` when a position is outside the row.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::KernelError::AllocationFailed`] when the plan cannot be allocated.
+    pub fn f32(index: &[u32], src_len: usize) -> crate::Result<Option<Self>> {
         Self::new(index, src_len, 4, 4)
     }
 

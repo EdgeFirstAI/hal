@@ -12,7 +12,7 @@
     do {                                                                     \
         if (!(cond)) {                                                       \
             fprintf(stderr, "FAIL %s:%d: %s (last error: %s)\n", __FILE__,   \
-                    __LINE__, #cond, ef_kernels_last_error() ? ef_kernels_last_error() : "none"); \
+                    __LINE__, #cond, ef_kernels_last_error_message()); \
             return 1;                                                        \
         }                                                                    \
     } while (0)
@@ -66,7 +66,7 @@ int main(void) {
         CHECK(ef_softmax_i8_plan_new(&p, &plan) == -1);
         CHECK(errno == ENOTSUP);
         CHECK(plan == NULL);
-        CHECK(ef_kernels_last_error() != NULL);
+        CHECK(ef_kernels_last_error_message()[0] != '\0');
         ef_softmax_i8_plan_free(NULL);
     }
 
@@ -336,7 +336,18 @@ int main(void) {
         ef_attention_i8_plan_free(plan);
     }
 
-    CHECK(ef_kernels_abi_version() == 1);
+    CHECK(ef_kernels_abi_version() == 2);
+
+    /* A success leaves errno as the caller set it; a refused allocation is ENOMEM with its size. */
+    errno = EEXIST;
+    CHECK(ef_matmul_i8_check_depth(8) == 0 && errno == EEXIST);
+    CHECK(ef_kernels_last_error_message()[0] != '\0');
+    {
+        ef_softmax_i8_plan *splan = NULL;
+        errno = 0;
+        CHECK(ef_softmax_i8_plan_new(NULL, &splan) == -1 && errno == EINVAL);
+        CHECK(ef_kernels_last_error_bytes() == 0);
+    }
     printf("OK\n");
     return 0;
 }

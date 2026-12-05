@@ -10,6 +10,7 @@
 
 use super::kernels::dispatch::DstSliceMut;
 use super::DecodeDtype;
+use crate::{alloc, DecoderResult};
 use half::f16;
 use ndarray::{Array4, ArrayView2, ArrayView4};
 
@@ -61,52 +62,56 @@ pub(crate) struct LayoutScratch {
 impl LayoutScratch {
     /// Grow the i8 scratch to at least `n` elements; return the prefix
     /// of length `n`. New elements are zero-initialized.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DecoderError::AllocationFailed`] when the scratch cannot grow.
     #[allow(dead_code)]
-    pub(crate) fn ensure_i8(&mut self, n: usize) -> &mut [i8] {
+    pub(crate) fn ensure_i8(&mut self, n: usize) -> DecoderResult<&mut [i8]> {
         if self.i8.len() < n {
-            self.i8.resize(n, 0);
+            alloc::try_resize(&mut self.i8, n, 0)?;
         }
-        &mut self.i8[..n]
+        Ok(&mut self.i8[..n])
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ensure_u8(&mut self, n: usize) -> &mut [u8] {
+    pub(crate) fn ensure_u8(&mut self, n: usize) -> DecoderResult<&mut [u8]> {
         if self.u8.len() < n {
-            self.u8.resize(n, 0);
+            alloc::try_resize(&mut self.u8, n, 0)?;
         }
-        &mut self.u8[..n]
+        Ok(&mut self.u8[..n])
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ensure_i16(&mut self, n: usize) -> &mut [i16] {
+    pub(crate) fn ensure_i16(&mut self, n: usize) -> DecoderResult<&mut [i16]> {
         if self.i16.len() < n {
-            self.i16.resize(n, 0);
+            alloc::try_resize(&mut self.i16, n, 0)?;
         }
-        &mut self.i16[..n]
+        Ok(&mut self.i16[..n])
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ensure_u16(&mut self, n: usize) -> &mut [u16] {
+    pub(crate) fn ensure_u16(&mut self, n: usize) -> DecoderResult<&mut [u16]> {
         if self.u16.len() < n {
-            self.u16.resize(n, 0);
+            alloc::try_resize(&mut self.u16, n, 0)?;
         }
-        &mut self.u16[..n]
+        Ok(&mut self.u16[..n])
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ensure_f16(&mut self, n: usize) -> &mut [f16] {
+    pub(crate) fn ensure_f16(&mut self, n: usize) -> DecoderResult<&mut [f16]> {
         if self.f16.len() < n {
-            self.f16.resize(n, f16::ZERO);
+            alloc::try_resize(&mut self.f16, n, f16::ZERO)?;
         }
-        &mut self.f16[..n]
+        Ok(&mut self.f16[..n])
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ensure_f32(&mut self, n: usize) -> &mut [f32] {
+    pub(crate) fn ensure_f32(&mut self, n: usize) -> DecoderResult<&mut [f32]> {
         if self.f32.len() < n {
-            self.f32.resize(n, 0.0);
+            alloc::try_resize(&mut self.f32, n, 0.0)?;
         }
-        &mut self.f32[..n]
+        Ok(&mut self.f32[..n])
     }
 }
 
@@ -127,29 +132,41 @@ impl DecodedOutputBuffers {
         num_classes: usize,
         num_mask_coefs: usize,
         proto_shape: Option<&[usize]>,
-    ) -> Self {
-        let alloc_buf = |n: usize| match out_dtype {
-            DecodeDtype::F32 => Buffer::F32(vec![0.0; n]),
-            DecodeDtype::F16 => Buffer::F16(vec![f16::ZERO; n]),
+    ) -> DecoderResult<Self> {
+        let alloc_buf = |n: usize| -> DecoderResult<Buffer> {
+            Ok(match out_dtype {
+                DecodeDtype::F32 => Buffer::F32(alloc::try_vec_filled(n, 0.0)?),
+                DecodeDtype::F16 => Buffer::F16(alloc::try_vec_filled(n, f16::ZERO)?),
+            })
         };
-        let alloc_proto = |s: &[usize]| -> Option<Array4<f32>> {
-            (s.len() == 4).then(|| Array4::zeros((s[0], s[1], s[2], s[3])))
+        let protos = match proto_shape {
+            Some(&[a, b, c, d]) => Some(alloc::array_zeros((a, b, c, d))?),
+            _ => None,
         };
         // Room for the prefilter's last pack: up to one pack, less an anchor,
         // past the anchor count.
-        let capacity = total_anchors + super::prefilter::PACK_ANCHORS - 1;
-        Self {
-            boxes: alloc_buf(4 * capacity),
-            scores: alloc_buf(num_classes * capacity),
-            mask_coefs: (num_mask_coefs > 0)
-                .then(|| Buffer::F32(vec![0.0; num_mask_coefs * capacity])),
-            protos: proto_shape.and_then(alloc_proto),
+        let capacity = total_anchors
+            .checked_add(super::prefilter::PACK_ANCHORS - 1)
+            .ok_or(alloc::OVERFLOW)?;
+        let mask_coefs = if num_mask_coefs > 0 {
+            Some(Buffer::F32(alloc::try_vec_filled(
+                alloc::mul(num_mask_coefs, capacity)?,
+                0.0,
+            )?))
+        } else {
+            None
+        };
+        Ok(Self {
+            boxes: alloc_buf(alloc::mul(4, capacity)?)?,
+            scores: alloc_buf(alloc::mul(num_classes, capacity)?)?,
+            mask_coefs,
+            protos,
             layout_scratch: LayoutScratch::default(),
             prefilter: Vec::new(),
             dfl_tables: Vec::new(),
             score_tables: Vec::new(),
             pieces: (0, Vec::new()),
-        }
+        })
     }
 
     /// Get a mutable dispatch slice for the boxes buffer.
@@ -220,30 +237,29 @@ impl DecodedOutputBuffers {
         total_anchors: usize,
         num_classes: usize,
         num_mc: usize,
-    ) -> crate::per_scale::PreNmsCapture {
-        let widen = |buf: &Buffer, n: usize, k: usize| -> ndarray::Array2<f32> {
-            match buf {
-                Buffer::F32(v) => ndarray::Array2::from_shape_vec((n, k), v[..n * k].to_vec())
-                    .expect("f32 reshape"),
-                Buffer::F16(v) => {
-                    let widened: Vec<f32> = v[..n * k].iter().map(|h| h.to_f32()).collect();
-                    ndarray::Array2::from_shape_vec((n, k), widened).expect("f16 reshape")
-                }
-            }
+    ) -> DecoderResult<crate::per_scale::PreNmsCapture> {
+        let widen = |buf: &Buffer, n: usize, k: usize| -> DecoderResult<ndarray::Array2<f32>> {
+            let len = alloc::mul(n, k)?;
+            let widened = match buf {
+                Buffer::F32(v) => alloc::try_to_vec(&v[..len])?,
+                Buffer::F16(v) => alloc::try_collect(v[..len].iter().map(|h| h.to_f32()))?,
+            };
+            Ok(ndarray::Array2::from_shape_vec((n, k), widened)?)
         };
-        let boxes_xywh = widen(&self.boxes, total_anchors, 4);
-        let scores = widen(&self.scores, total_anchors, num_classes);
+        let boxes_xywh = widen(&self.boxes, total_anchors, 4)?;
+        let scores = widen(&self.scores, total_anchors, num_classes)?;
         let mask_coefs = self
             .mask_coefs
             .as_ref()
-            .map(|b| widen(b, total_anchors, num_mc));
-        let protos = self.protos.clone();
-        crate::per_scale::PreNmsCapture {
+            .map(|b| widen(b, total_anchors, num_mc))
+            .transpose()?;
+        let protos = self.protos.as_ref().map(alloc::to_owned).transpose()?;
+        Ok(crate::per_scale::PreNmsCapture {
             boxes_xywh,
             scores,
             mask_coefs,
             protos,
-        }
+        })
     }
 }
 
@@ -356,7 +372,8 @@ mod tests {
 
     #[test]
     fn buffers_alloc_f32_correct_sizes() {
-        let b = DecodedOutputBuffers::new(DecodeDtype::F32, 8400, 80, 32, Some(&[1, 160, 160, 32]));
+        let b = DecodedOutputBuffers::new(DecodeDtype::F32, 8400, 80, 32, Some(&[1, 160, 160, 32]))
+            .unwrap();
         let n = 8400 + crate::per_scale::prefilter::PACK_ANCHORS - 1;
         match &b.boxes {
             Buffer::F32(v) => assert_eq!(v.len(), 4 * n),
@@ -375,7 +392,7 @@ mod tests {
 
     #[test]
     fn buffers_alloc_f16_correct_sizes() {
-        let b = DecodedOutputBuffers::new(DecodeDtype::F16, 100, 80, 0, None);
+        let b = DecodedOutputBuffers::new(DecodeDtype::F16, 100, 80, 0, None).unwrap();
         let n = 100 + crate::per_scale::prefilter::PACK_ANCHORS - 1;
         match &b.boxes {
             Buffer::F16(v) => assert_eq!(v.len(), 4 * n),
@@ -391,14 +408,14 @@ mod tests {
 
     #[test]
     fn buffers_detection_only_no_mc() {
-        let b = DecodedOutputBuffers::new(DecodeDtype::F32, 100, 80, 0, None);
+        let b = DecodedOutputBuffers::new(DecodeDtype::F32, 100, 80, 0, None).unwrap();
         assert!(b.mask_coefs.is_none());
         assert!(b.protos.is_none());
     }
 
     #[test]
     fn boxes_level_slice_carves_disjoint_ranges() {
-        let mut b = DecodedOutputBuffers::new(DecodeDtype::F32, 100, 80, 0, None);
+        let mut b = DecodedOutputBuffers::new(DecodeDtype::F32, 100, 80, 0, None).unwrap();
         // First level (anchor_offset=0, h*w=64)
         let s1 = b.boxes_level_slice(0, 64);
         if let DstSliceMut::F32(v) = s1 {

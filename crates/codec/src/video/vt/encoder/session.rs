@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use edgefirst_tensor::alloc::{try_collect, try_to_vec, try_vec_filled};
 use edgefirst_tensor::Colorimetry;
 
 use super::{DEVICE, MAX_FRAME_DELAY};
@@ -147,13 +148,19 @@ impl State {
             log::debug!("{DEVICE}: frame {seq} dropped: not a key frame at the stream's start");
             return;
         }
-        let first = std::mem::take(&mut self.first);
         let idr = AccessUnit::parse(&sample.data).idr;
-        let data = if first || (repeat_headers && idr) {
-            with_parameter_sets(&sample.data, &sample.parameter_sets)
+        let data = if self.first || (repeat_headers && idr) {
+            match with_parameter_sets(&sample.data, &sample.parameter_sets) {
+                Ok(data) => data,
+                Err(e) => {
+                    self.fail(seq, e);
+                    return;
+                }
+            }
         } else {
             sample.data
         };
+        self.first = false;
         self.ready.push_back(EncodedFrame {
             data,
             keyframe: sample.keyframe,
@@ -253,7 +260,7 @@ unsafe fn read_sample(sample: CMSampleBufferRef, constrained: bool) -> Result<Sa
     }
     // SAFETY: `block` is a live block buffer.
     let len = unsafe { CMBlockBufferGetDataLength(block) };
-    let mut avcc = vec![0u8; len];
+    let mut avcc = try_vec_filled(len, 0u8)?;
     // SAFETY: `avcc` is `len` writable bytes.
     let s = unsafe { CMBlockBufferCopyDataBytes(block, 0, len, avcc.as_mut_ptr().cast()) };
     if s != 0 {
@@ -282,7 +289,9 @@ unsafe fn read_sample(sample: CMSampleBufferRef, constrained: bool) -> Result<Sa
             ));
         }
         // SAFETY: the description holds `size` bytes at `ptr` while it lives.
-        sets.push(unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec());
+        sets.push(try_to_vec(unsafe {
+            std::slice::from_raw_parts(ptr, size)
+        })?);
         index += 1;
         if index >= count {
             break;
@@ -291,13 +300,13 @@ unsafe fn read_sample(sample: CMSampleBufferRef, constrained: bool) -> Result<Sa
     if constrained {
         constrain(&mut sets)?;
     }
-    let parameter_sets = sets
-        .iter()
-        .flat_map(|set| [&[0, 0, 0, 1][..], set])
-        .flatten()
-        .copied()
-        .collect();
-    let data = avcc_to_annex_b(&avcc, length_size as usize).map_err(CodecError::InvalidData)?;
+    let parameter_sets = try_collect(
+        sets.iter()
+            .flat_map(|set| [&[0, 0, 0, 1][..], set])
+            .flatten()
+            .copied(),
+    )?;
+    let data = avcc_to_annex_b(&avcc, length_size as usize)?;
     // SAFETY: `sample` is live.
     let keyframe = unsafe { !not_sync(sample) };
     Ok(Sample {
@@ -560,7 +569,9 @@ impl Session {
         session.encoder_id = session
             .copy(unsafe { kVTCompressionPropertyKey_EncoderID })
             // SAFETY: `id` is a live CF object.
-            .and_then(|id| unsafe { string_of(id.as_ptr()) });
+            .map(|id| unsafe { string_of(id.as_ptr()) })
+            .transpose()?
+            .flatten();
         session.bounded_delay = session.bounded(delay_set);
         Ok(session)
     }

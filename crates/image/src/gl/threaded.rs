@@ -99,6 +99,10 @@ enum GLProcessorMessage {
     EglCacheStats(tokio::sync::oneshot::Sender<Result<super::cache::GlCacheStats, Error>>),
     /// Snapshot the per-convert source-feed counters.
     ConvertStats(tokio::sync::oneshot::Sender<Result<super::cache::ConvertStats, Error>>),
+    /// Snapshot the internal buffer counters.
+    BufferStats(tokio::sync::oneshot::Sender<Result<Vec<edgefirst_tensor::BufferStats>, Error>>),
+    /// Free the internal buffers.
+    ReleaseBuffers(tokio::sync::oneshot::Sender<Result<(), Error>>),
     PboCreate(
         usize, // buffer size in bytes
         tokio::sync::oneshot::Sender<Result<u32, Error>>,
@@ -142,9 +146,11 @@ fn pbo_elem_count(
 /// [`PixelFormat::allocation_shape`] (Planar `[C,H,W]`, SemiPlanar `[total_h, W]`,
 /// Packed `[H,W,C]`).
 fn pbo_shape(width: usize, height: usize, format: edgefirst_tensor::PixelFormat) -> Vec<usize> {
-    format
-        .allocation_shape(width, height)
-        .unwrap_or_else(|| vec![height, width, format.channels()])
+    format.allocation_shape(width, height).unwrap_or_else(|| {
+        #[allow(clippy::disallowed_macros, reason = "three dimensions")]
+        let shape = vec![height, width, format.channels()];
+        shape
+    })
 }
 
 /// Best-effort registration of a freshly-created PBO with CUDA GL interop.
@@ -527,6 +533,12 @@ fn reject_poisoned_message(msg: GLProcessorMessage) {
         GLProcessorMessage::ConvertStats(resp) => {
             let _ = resp.send(Err(poison_err));
         }
+        GLProcessorMessage::BufferStats(resp) => {
+            let _ = resp.send(Err(poison_err));
+        }
+        GLProcessorMessage::ReleaseBuffers(resp) => {
+            let _ = resp.send(Err(poison_err));
+        }
         GLProcessorMessage::PboCreate(_, resp) => {
             let _ = resp.send(Err(poison_err));
         }
@@ -741,10 +753,10 @@ fn handle_gl_message(
                 let items =
                     unsafe { std::slice::from_raw_parts_mut(items.ptr.as_mut(), items.len) };
                 let owed = gl_converter.pending_flush;
-                let results = items
-                    .iter_mut()
-                    .map(|(dst, options)| gl_converter.convert_deferred(src, dst, Some(*options)))
-                    .collect::<Vec<_>>();
+                let mut results = edgefirst_tensor::alloc::try_vec_with_capacity(items.len())?;
+                for (dst, options) in items.iter_mut() {
+                    results.push(gl_converter.convert_deferred(src, dst, Some(*options)));
+                }
                 // A batch with a declined convert completes before the reply.
                 let fence = if fenced && results.iter().all(Result::is_ok) {
                     gl_converter.flush_pending_fenced(owed)
@@ -854,6 +866,18 @@ fn handle_gl_message(
             let result =
                 std::panic::catch_unwind(AssertUnwindSafe(|| Ok(gl_converter.convert_stats())));
             reply_caught(result, resp, poisoned, "ConvertStats");
+        }
+        GLProcessorMessage::BufferStats(resp) => {
+            let result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| Ok(gl_converter.buffer_stats())));
+            reply_caught(result, resp, poisoned, "BufferStats");
+        }
+        GLProcessorMessage::ReleaseBuffers(resp) => {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                gl_converter.release_buffers();
+                Ok(())
+            }));
+            reply_caught(result, resp, poisoned, "ReleaseBuffers");
         }
         GLProcessorMessage::PboCreate(size, resp) => {
             handle_pbo_create(size, resp, poisoned);
@@ -1154,7 +1178,7 @@ impl GLProcessorThreaded {
 
         let owned_pbos = std::sync::Arc::<super::processor::OwnedPbos>::default();
         let worker_owned = owned_pbos.clone();
-        let handle = std::thread::spawn(move || {
+        let handle = std::thread::Builder::new().spawn(move || {
             run_gl_worker(
                 worker_id,
                 worker_owned,
@@ -1164,7 +1188,7 @@ impl GLProcessorThreaded {
                 recv,
                 create_ctx_send,
             );
-        });
+        })?;
 
         let caps = match create_ctx_recv.blocking_recv() {
             Ok(Err(e)) => return Err(e),
@@ -1362,7 +1386,10 @@ impl ImageProcessorTrait for GLProcessorThreaded {
         self.sender
             .as_ref()
             .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
-            .blocking_send(GLProcessorMessage::SetColors(colors.to_vec(), err_send))
+            .blocking_send(GLProcessorMessage::SetColors(
+                edgefirst_tensor::alloc::try_to_vec(colors)?,
+                err_send,
+            ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
         err_recv.blocking_recv().map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
@@ -1642,6 +1669,63 @@ impl GLProcessorThreaded {
         })?
     }
 
+    /// Usage of every internal buffer and texture the GL worker holds,
+    /// attributed to backend `"opengl"`: one entry per buffer, including
+    /// released ones with `bytes` 0.
+    ///
+    /// The YUYV staging image, the intermediate texture and the render
+    /// targets of Mem, PBO and float destinations grow to the largest width
+    /// and the largest height a convert has requested of them, and are reused
+    /// for any request within both; a render target whose format changes is
+    /// reallocated at the requested size. Source upload, proto and mask
+    /// textures are reallocated when their dimensions change and reused
+    /// otherwise; on Adreno the NV source textures are recreated for every
+    /// upload.
+    ///
+    /// To pre-allocate, the caller warms each convert path up with converts
+    /// of the largest frame, of a crop offset one pixel from the frame origin
+    /// and one pixel short of the frame on each axis, and of a strict
+    /// sub-region crop of near-full size; later converts of smaller crops
+    /// then allocate nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the worker has exited or is shutting down, or the
+    /// worker's error after a panic poisoned it.
+    pub fn buffer_stats(&self) -> Result<Vec<edgefirst_tensor::BufferStats>, Error> {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
+            .blocking_send(GLProcessorMessage::BufferStats(send))
+            .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
+        recv.blocking_recv().map_err(|_| {
+            Error::Internal("GL converter error messaging closed without update".to_string())
+        })?
+    }
+
+    /// Completes the GL work issued so far, then frees every buffer and
+    /// texture [`Self::buffer_stats`] lists, on the GL worker. Framebuffers
+    /// and textures that reference imported buffers are recreated, so none
+    /// keeps a freed buffer alive. Allocation and use counts are kept. The
+    /// next convert allocates the buffers it needs again.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the worker has exited or is shutting down, or the
+    /// worker's error after a panic poisoned it.
+    pub fn release_buffers(&mut self) -> Result<(), Error> {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
+            .blocking_send(GLProcessorMessage::ReleaseBuffers(send))
+            .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
+        recv.blocking_recv().map_err(|_| {
+            Error::Internal("GL converter error messaging closed without update".to_string())
+        })?
+    }
+
     /// Create a PBO-backed [`Tensor<u8>`](edgefirst_tensor::Tensor) image on the GL thread,
     /// declared [`CpuAccess::ReadWrite`](edgefirst_tensor::CpuAccess).
     pub fn create_pbo_image(
@@ -1773,6 +1857,15 @@ impl GLProcessorThreaded {
         };
         self.owned_pbos.insert(tensor.pbo_vtable_ptr(), &owned_ops);
         Ok(tensor)
+    }
+
+    /// Whether an NV source uploaded rather than imported goes into freshly
+    /// created luma and chroma textures on every convert, each counted as an
+    /// allocation of `nv_luma_texture` and `nv_chroma_texture` in
+    /// [`Self::buffer_stats`].
+    #[doc(hidden)]
+    pub fn recreates_uploaded_nv_textures(&self) -> bool {
+        self.caps.recreates_uploaded_nv_textures
     }
 
     /// Returns the active transfer backend.

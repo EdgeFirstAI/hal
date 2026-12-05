@@ -7,6 +7,7 @@
 //! `GLProcessorThreaded` is driven directly. The NV12 case sets a plane offset
 //! on a DMA-BUF NV12 surface with `set_plane_offset`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "opengl"))]
 
 use edgefirst_image::{CPUProcessor, GLProcessorThreaded, ImageProcessorTrait};

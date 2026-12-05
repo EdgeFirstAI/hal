@@ -37,6 +37,8 @@ whichever of the three the platform provides; see
 | [`colorimetry.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/colorimetry.rs) | local | `Colorimetry` and its parts (`ColorSpace`, `ColorRange`, `ColorTransfer`, `MatrixWeights`, `RangeScaling`) — the YUV↔RGB conversion contract carried as image metadata |
 | [`preprocess.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/preprocess.rs) | local | Preprocessing values shared by the image crate (applies them) and the decoder crate (reads them from model metadata): `Normalization` + `NormalizationPreset`, `LetterboxPlacement`, `FitMode`/`Fit`, `Interpolation`, `PadSpace`, `PreprocessSpec`, the one `letterbox_rect` computation, `ContentRegion` and the `ContentRegionSource` trait, and `broadcast_rgb` for one-or-three-value fields. The enums are `#[non_exhaustive]`. Plain values and pure functions only |
 | [`covguard.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/covguard.rs) | local | `SIGABRT` handler that flushes LLVM coverage before re-raising. Compiled only under `-Cinstrument-coverage` on Linux (the Vivante driver aborts at shutdown on imx8mp) |
+| [`alloc.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/alloc.rs) | local | Fallible allocation helpers (`try_vec_with_capacity`, `try_vec_filled`, `try_resize`, `try_extend_from_slice`, `try_to_vec`, `try_collect`, `try_push`, `byte_size`), each returning `Error::AllocationFailed`. See [Allocation failure and retained buffers](#allocation-failure-and-retained-buffers) |
+| [`scratch.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/scratch.rs) | local | Grow-only retained buffers with usage counters (`ScratchVec<T>`, `ScratchImage`, `BufferCounters`) and the `BufferStats` / `BufferMemory` they report |
 | [`error.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/src/error.rs) | local | `Error`, `Result` |
 
 ## Key Types and Traits
@@ -56,6 +58,7 @@ whichever of the three the platform provides; see
 - [`ImageDesc`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/struct.ImageDesc.html) — the full-featured image request (builder style), and the only way to ask for [`Compression`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/enum.Compression.html). `Tensor::image` is the shorthand for the common case.
 - [`PreprocessSpec`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/struct.PreprocessSpec.html) — a model's input preprocessing as plain values (normalization, fit, placement, pad and pad space, interpolation, size). The decoder produces it from model metadata and the image crate turns it into convert options; it lives here so neither crate depends on the other. [`ContentRegion`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/struct.ContentRegion.html) is where the image sits in a letterboxed destination, in pixels and normalized; [`letterbox_rect`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/fn.letterbox_rect.html) is the one computation of it (the inverse is `unletter_norm`), and `ContentRegionSource` lets the decoder take the image crate's `ConvertOptions` without naming it.
 - [`Colorimetry`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/colorimetry/struct.Colorimetry.html) — the YUV↔RGB conversion contract (space, range, transfer, matrix weights) carried alongside the pixel format.
+- [`BufferStats`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/struct.BufferStats.html) / [`BufferMemory`](https://docs.rs/edgefirst-tensor/latest/edgefirst_tensor/enum.BufferMemory.html) — one retained buffer's owner, name, memory kind, bytes held, allocation count and use count. `ScratchVec<T>` and `ScratchImage` in `scratch` are the grow-only buffers that report them.
 
 ## Shape, strides and planes
 
@@ -379,7 +382,7 @@ CPU involvement is the one thing the caller declares, as a `CpuAccess` parameter
 
 **Write-only maps.** A write-only map does not invalidate the CPU cache, so it is valid only for a pass that overwrites the whole buffer. `TensorTrait::write_access` gives the direction such a pass maps with: the declaration plus `Write` for a whole tensor, `ReadWrite` for a view (`is_view`), whose rows share cache lines with bytes outside it. A view is a `view`/`batch` with a `ViewOrigin`, or a tensor rebuilt from a view's descriptor: the descriptor cannot carry the `ViewOrigin`, so it reports the `VIEW` flag bit and `import_descriptor` calls `mark_view` (C `ef_tensor_mark_view`, read back by `ef_tensor_is_view`). `TensorTrait::map_for_write` maps in that direction, and `map_for_partial_write` always maps `ReadWrite`.
 
-The declaration covers **all** CPU access, the HAL's own included, and is **enforced**: a map, pin or sync bracket whose direction it does not cover fails with `Error::CpuAccessDenied { declared, requested }` before the backing is touched. The static backend checks in `Tensor::map_impl`, `pin_host` and `sync_for_cpu`/`sync_for_device`; the dynamic backend checks the same declaration (read through `ef_tensor_cpu_access`) before calling `ef_tensor_map`/`ef_tensor_sync_*`, so both raise the identical error, and `ef_tensor_map` itself returns `EACCES` for C callers. A descriptor reports the declaration in its `CPU_ACCESS_DECLARED`/`CPU_READ`/`CPU_WRITE` flag bits and `import_descriptor` narrows the alias to it (`restrict_cpu_access`, which never widens), so an alias refuses what its producer refuses. A Windows D3D11 texture import opens the texture with that declaration, so a `Write`-declared texture keeps its host-buffer path instead of gaining a staging texture. Producers that fill caller tensors on the CPU (the CPU image backend, codec decodes, `decode_semantic`) check up front and map with `map_for_write` or `map_for_partial_write`. Combining `CpuAccess != None` with a compression request is `InvalidArgument` at creation — the contradiction fails loudly at allocation, not at first map.
+The declaration covers **all** CPU access, the HAL's own included, and is **enforced**: a map, pin or sync bracket whose direction it does not cover fails with `Error::CpuAccessDenied { declared, requested }` before the backing is touched. The static backend checks in `Tensor::map_impl`, `pin_host` and `sync_for_cpu`/`sync_for_device`; the dynamic backend checks the same declaration (read through `ef_tensor_cpu_access`) before calling `ef_tensor_map`/`ef_tensor_sync_*`, so both raise the identical error, and `ef_tensor_map` itself returns `-1` with `errno` `EACCES` for C callers. A descriptor reports the declaration in its `CPU_ACCESS_DECLARED`/`CPU_READ`/`CPU_WRITE` flag bits and `import_descriptor` narrows the alias to it (`restrict_cpu_access`, which never widens), so an alias refuses what its producer refuses. A Windows D3D11 texture import opens the texture with that declaration, so a `Write`-declared texture keeps its host-buffer path instead of gaining a staging texture. Producers that fill caller tensors on the CPU (the CPU image backend, codec decodes, `decode_semantic`) check up front and map with `map_for_write` or `map_for_partial_write`. Combining `CpuAccess != None` with a compression request is `InvalidArgument` at creation — the contradiction fails loudly at allocation, not at first map.
 
 ### PBO tensors and the WeakSender pattern
 
@@ -637,6 +640,41 @@ the requirement from the CUDA–GL interop spec.
 GPU-registered (e.g. `MemTensor`, `DmaTensor` without a CUDA import, or
 `ShmTensor`). `cuda_map()` calls `cuda()` internally and propagates the
 `None` without going to the GL thread.
+
+## Allocation failure and retained buffers
+
+### Allocation failure
+
+An allocation whose size comes from data (a shape, a caller's array, a file, a driver's list) is fallible. A refused allocation, or a size that overflows `usize`, is `Error::AllocationFailed { bytes }`, where `bytes` is the size requested and `usize::MAX` for an overflow. The image, decoder, codec, kernels and tracker error types carry the same variant, and their `From<edgefirst_tensor::Error>` maps this one onto it. The `alloc` module holds the helpers the crates allocate with. `clippy.toml` disallows the aborting forms (`vec!`, `Vec::with_capacity`, `resize`, `reserve`, `reserve_exact`, `extend_from_slice`, `slice::to_vec`, `ndarray::ArrayBase::to_owned` and `handle_alloc_error`) in library code, test code excepted, across every crate but the benchmark, build-support and `gpu-probe` tooling; a constant-sized use carries `#[allow(..., reason = ...)]`.
+
+Each backend reports its own refusal as `AllocationFailed`:
+
+- **`Mem`** allocates zeroed storage through the fallible allocator; a null pointer is `AllocationFailed { bytes }`.
+- **`Shm`** sizes the segment with `ftruncate` and, on Linux, reserves its pages with `posix_fallocate`, retried on `EINTR`. `ENOSPC`, `ENOMEM` and `EFBIG` are `AllocationFailed { bytes }` at creation: a full `/dev/shm` fails the allocation, and a later write through the mapping does not raise `SIGBUS`. Reserving touches every page at creation.
+- **`DmaBuf`** on Linux reports a DMA heap's `ENOMEM` (the contiguous request, the system heap and the CMA fallback) as `AllocationFailed { bytes }`; other heap errors stay `IoError`.
+- **The dynamic backend** reads `ENOMEM` from `libedgefirst_tensor` as `AllocationFailed`, with the size from `ef_tensor_last_error_bytes`.
+
+`TensorDyn::quantization` and `Tensor<T>::quantization` return `Result<Option<&Quantization>>`: `Ok(None)` is a tensor without quantization, and `Err` a quantization the dynamic backend could not copy out of the library. A failed read caches nothing, so the next call reads again.
+
+### Retained buffers
+
+A component that keeps working buffers between calls (the image processor, the image decoder) holds each one in a `ScratchVec<T>`, a `ScratchImage`, or, for storage it does not allocate itself (GL textures, a resampler's internal buffers), next to a `BufferCounters`. Every such buffer follows one contract:
+
+- It grows to the largest size requested of it and never shrinks inside a call. A request it already covers allocates nothing.
+- A failed grow returns `AllocationFailed` and leaves the buffer, its contents and its counters unchanged.
+- Contents are not cleared between uses.
+- `release()` frees the storage. The counts are kept, and the next use allocates again.
+- To allocate up front, warm the component up with a dummy call at the largest size it will see. Later calls at that size or smaller then allocate nothing. The image processor and the image decoder document the calls their warm-up needs.
+
+`ScratchVec<T>::get(len)` returns the first `len` elements, growing by an exact reservation when the buffer is shorter. `ScratchImage::view(width, height, format, dtype, memory, access)` returns an image laid out from the first byte of its held storage and sharing it by reference count. The storage grows on each axis to the largest width and the largest height requested, and is reallocated at the requested size when `dtype`, `memory` or `access` changes. An image handed out earlier stays valid after the storage grows or is released; it then keeps the earlier allocation alive.
+
+Each buffer reports a `BufferStats`: the `backend` that owns it, its `name`, its `BufferMemory` (`Heap`, `Shm`, `DmaBuf`, `GpuTexture` or `DriverMapped`), the `bytes` it holds (0 after a release), and the `allocations` and `uses` since it was created. `BufferMemory` is `#[non_exhaustive]`. The C libraries report the same fields as `ef_buffer_stats` and `ef_buffer_memory`, declared in `tensor-abi` and emitted into `tensor.h`; `BufferMemory` maps onto `ef_buffer_memory` one to one, and a variant added later reads as `EF_BUFFER_MEMORY_OTHER`.
+
+### Calls that can still end the process
+
+Each site below carries an `// ABORT:` comment at the call.
+
+- `src/shm.rs`, `ftruncate` in `size_segment` (1 call): outside Linux, `ftruncate` reserves no pages, and a write through a mapping of the segment raises `SIGBUS` when the system cannot back the page.
 
 ## Performance Considerations
 

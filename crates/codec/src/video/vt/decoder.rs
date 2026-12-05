@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
+use edgefirst_tensor::alloc::try_to_vec;
 use edgefirst_tensor::{DType, PixelFormat, Region, TensorDyn};
 
 use super::color::from_attachments;
@@ -445,7 +446,7 @@ impl VtDecoder {
         if same && self.session.is_some() {
             return Ok(());
         }
-        let params = (sps_nal.to_vec(), pps_nal.to_vec());
+        let params = (try_to_vec(sps_nal)?, try_to_vec(pps_nal)?);
         let description = format_description(&params.0, &params.1)?;
         let format = Format::of(
             self.sets
@@ -777,7 +778,7 @@ impl VtDecoder {
             unreachable!("a session follows the parameter sets");
         };
         let sample = sample(
-            &annex_b_to_avcc(au, &[NAL_SPS, NAL_PPS, NAL_AUD]),
+            &annex_b_to_avcc(au, &[NAL_SPS, NAL_PPS, NAL_AUD])?,
             description,
         )?;
         let seq = self.next_seq;
@@ -854,7 +855,7 @@ impl DecoderBackend for VtDecoder {
         for nal in nal_units(access_unit) {
             match nal.first().map(|h| h & 0x1f) {
                 Some(NAL_SPS | NAL_PPS) => {
-                    self.sets.update(nal).map_err(CodecError::InvalidData)?;
+                    self.sets.update(nal)?;
                 }
                 Some(NAL_SLICE | NAL_IDR) if slice.is_none() => slice = Some(nal),
                 _ => {}

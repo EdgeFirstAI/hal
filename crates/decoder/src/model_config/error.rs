@@ -59,7 +59,9 @@ pub enum ModelConfigError {
     },
     /// Ultralytics metadata was found but could not be interpreted.
     Infer(InferError),
-    /// A configuration was found but is not a valid schema.
+    /// A configuration was found but is not a valid schema, or
+    /// [`DecoderError::AllocationFailed`] when reading or resolving it
+    /// could not allocate.
     Schema(DecoderError),
 }
 
@@ -89,6 +91,7 @@ impl fmt::Display for ModelConfigError {
                 write!(f, "missing {missing}; supply {overrides}")
             }
             Self::Infer(e) => write!(f, "Ultralytics metadata: {e}"),
+            Self::Schema(e @ DecoderError::AllocationFailed { .. }) => write!(f, "{e}"),
             Self::Schema(e) => write!(f, "invalid model schema: {e}"),
         }
     }

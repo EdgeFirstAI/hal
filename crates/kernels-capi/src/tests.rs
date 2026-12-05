@@ -163,9 +163,10 @@ fn errno() -> i32 {
 }
 
 fn last_error() -> Option<String> {
-    let p = ef_kernels_last_error();
-    // SAFETY: a non-null result is a NUL-terminated string valid until the next call.
-    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    let p = ef_kernels_last_error_message();
+    // SAFETY: the result is a NUL-terminated string valid until the next failing call.
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    (!s.is_empty()).then_some(s)
 }
 
 fn softmax_i8_params() -> EfSoftmaxI8Params {
@@ -177,13 +178,13 @@ fn softmax_i8_params() -> EfSoftmaxI8Params {
 }
 
 #[test]
-fn abi_version_is_one() {
-    assert_eq!(ef_kernels_abi_version(), 1);
+fn abi_version_is_two() {
+    assert_eq!(ef_kernels_abi_version(), 2);
 }
 
 #[test]
-fn last_error_is_null_on_a_fresh_thread() {
-    std::thread::spawn(|| assert!(ef_kernels_last_error().is_null()))
+fn last_error_is_empty_on_a_fresh_thread() {
+    std::thread::spawn(|| assert_eq!(last_error(), None))
         .join()
         .unwrap();
 }
@@ -290,19 +291,69 @@ fn invalid_params_return_einval() {
     assert_eq!(errno(), libc::EINVAL);
 }
 
+#[cfg(target_pointer_width = "64")]
 #[test]
-fn panic_is_caught_as_internal_error() {
-    assert_eq!(error::ffi(|| panic!("boom")), -1);
-    assert_eq!(errno(), libc::EINVAL);
-    assert_eq!(last_error().as_deref(), Some("internal error"));
+fn an_oversized_scratch_is_enomem_with_its_size() {
+    let x = q(0.1251, -15);
+    let params = EfAttentionI8Params {
+        q: x,
+        q_mul: ptr::null(),
+        k: x,
+        v: x,
+        scores: q(0.1279, -9),
+        beta: 1.0,
+        probs: out_q(),
+        output: q(0.06333, 2),
+        kernels: EfTfliteKernels::NeonRuy as u32,
+    };
+    let mut plan = ptr::null_mut();
+    let mut scratch = ptr::null_mut();
+    // SAFETY: valid pointers; the sizes are under test.
+    unsafe {
+        assert_eq!(ef_attention_i8_plan_new(&params, &mut plan), 0);
+        assert_eq!(
+            ef_attention_scratch_new(plan, 1 << 58, 4, 8, 8, 8, &mut scratch),
+            -1
+        );
+        assert_eq!(errno(), libc::ENOMEM);
+        assert!(scratch.is_null());
+        assert_eq!(ef_kernels_last_error_bytes(), (1usize << 63) + 16);
+        assert_eq!(
+            last_error().unwrap(),
+            format!("cannot allocate {} bytes", ef_kernels_last_error_bytes())
+        );
+        ef_attention_i8_plan_free(plan);
+    }
 }
 
 #[test]
-fn success_clears_the_last_error() {
-    let _ = error::ffi(|| Err(error::CError::Invalid("x")));
-    assert!(last_error().is_some());
-    assert_eq!(error::ffi(|| Ok(())), 0);
-    assert!(last_error().is_none());
+fn an_overflowing_scratch_size_is_enomem_with_size_max() {
+    let x = q(0.1251, -15);
+    let params = EfAttentionI8Params {
+        q: x,
+        q_mul: ptr::null(),
+        k: x,
+        v: x,
+        scores: q(0.1279, -9),
+        beta: 1.0,
+        probs: out_q(),
+        output: q(0.06333, 2),
+        kernels: EfTfliteKernels::NeonRuy as u32,
+    };
+    let mut plan = ptr::null_mut();
+    let mut scratch = ptr::null_mut();
+    // SAFETY: valid pointers; the sizes are under test.
+    unsafe {
+        assert_eq!(ef_attention_i8_plan_new(&params, &mut plan), 0);
+        assert_eq!(
+            ef_attention_scratch_new(plan, usize::MAX, 4, 8, 8, 8, &mut scratch),
+            -1
+        );
+        assert_eq!(errno(), libc::ENOMEM);
+        assert!(scratch.is_null());
+        assert_eq!(ef_kernels_last_error_bytes(), usize::MAX);
+        ef_attention_i8_plan_free(plan);
+    }
 }
 
 struct Fixture {
@@ -670,7 +721,7 @@ fn run_plan_maps_a_pool_task_panic_to_internal_error() {
         }
     });
     assert_eq!(rc, -1);
-    assert_eq!(errno(), libc::EINVAL);
+    assert_eq!(errno(), libc::EIO);
     assert_eq!(last_error().as_deref(), Some("internal error"));
 }
 

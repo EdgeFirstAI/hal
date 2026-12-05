@@ -13,6 +13,7 @@
  * no libedgefirst_detect.so. Layout matches crates/decoder-abi.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -69,7 +70,7 @@ typedef struct ef_merge_config {
     uint32_t metric;
     float threshold;
     int class_agnostic;
-    uintptr_t max_det;
+    size_t max_det;
     float score_threshold;
     uint32_t mode;
 } ef_merge_config;
@@ -78,8 +79,8 @@ typedef struct ef_merge_config {
  * Where one tile sits within the frame.
  */
 typedef struct ef_tile_placement {
-    uintptr_t index;
-    uintptr_t count;
+    size_t index;
+    size_t count;
     float origin_x;
     float origin_y;
     float crop_width;

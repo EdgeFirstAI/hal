@@ -22,11 +22,11 @@ static int infer_round_trip(void) {
     ef_infer_signals *s = ef_infer_signals_new(0); /* 0 = onnx */
     if (!s) { fprintf(stderr, "FAIL: ef_infer_signals_new returned NULL\n"); return 1; }
 
-    const uintptr_t in_shape[4] = { 1, 3, 640, 640 };
+    const size_t in_shape[4] = { 1, 3, 640, 640 };
     if (ef_infer_signals_add_input(s, "images", in_shape, 4, EF_INFER_DTYPE_FLOAT32) != 0) {
         fprintf(stderr, "FAIL: add_input\n"); ef_infer_signals_free(s); return 1;
     }
-    const uintptr_t out_shape[3] = { 1, 6, 8400 }; /* 4 box + 2 classes */
+    const size_t out_shape[3] = { 1, 6, 8400 }; /* 4 box + 2 classes */
     if (ef_infer_signals_add_output(s, "output0", out_shape, 3, EF_INFER_DTYPE_FLOAT32,
                                     NULL, NULL, 0) != 0) {
         fprintf(stderr, "FAIL: add_output\n"); ef_infer_signals_free(s); return 1;
@@ -135,14 +135,15 @@ static int model_config_round_trip(void) {
     if (f) { fputs("model bytes", f); fclose(f); } else { rc = 1; }
 
     ef_infer_signals *s = ef_infer_signals_new(EF_MODEL_SOURCE_ONNX);
-    const uintptr_t in_shape[4] = { 1, 3, 512, 512 };
-    const uintptr_t out_shape[4] = { 1, 150, 128, 128 };
+    const size_t in_shape[4] = { 1, 3, 512, 512 };
+    const size_t out_shape[4] = { 1, 150, 128, 128 };
     ef_infer_signals_add_input(s, "pixel_values", in_shape, 4, EF_DTYPE_F32);
     ef_infer_signals_add_output(s, "logits", out_shape, 4, EF_DTYPE_F32, NULL, NULL, 0);
 
     ef_model_overrides *o = ef_model_overrides_new();
     char *err = NULL;
-    if (ef_model_overrides_set(o, "resize", "fill", &err) != EINVAL || !err) {
+    errno = 0;
+    if (ef_model_overrides_set(o, "resize", "fill", &err) != -1 || errno != EINVAL || !err) {
         fprintf(stderr, "FAIL: a bad override was accepted\n"); rc = 1;
     }
     ef_decoder_string_free(err);
@@ -188,7 +189,7 @@ static int model_config_round_trip(void) {
         ef_decoder *d = ef_decoder_new(p);
         ef_decoder_params_free(p);
         ef_decoder_string_free(schema);
-        uintptr_t classes = 0;
+        size_t classes = 0;
         if (!d || ef_decoder_semantic_classes(d, &classes) != 0 || classes != 150) {
             fprintf(stderr, "FAIL: schema did not build a 150-class semantic decoder\n"); rc = 1;
         }
@@ -204,9 +205,55 @@ static int model_config_round_trip(void) {
     return rc;
 }
 
+/* Failures return -1 or NULL with errno set and a last-error message; an
+ * allocation failure is ENOMEM and reports its size. */
+static int errors_follow_the_convention(void) {
+    ef_decoder_params *p = ef_decoder_params_new();
+    if (!p) { fprintf(stderr, "FAIL: ef_decoder_params_new returned NULL\n"); return 1; }
+
+    errno = 0;
+    if (ef_decoder_params_set_nms(p, 99) != -1 || errno != EINVAL) {
+        fprintf(stderr, "FAIL: an unknown NMS mode was not -1/EINVAL\n");
+        ef_decoder_params_free(p); return 1;
+    }
+    if (ef_decoder_last_error_message()[0] == '\0') {
+        fprintf(stderr, "FAIL: a failed call left no last-error message\n");
+        ef_decoder_params_free(p); return 1;
+    }
+    errno = 0;
+    if (ef_decoder_new(p) != NULL || errno != EINVAL) {
+        fprintf(stderr, "FAIL: a decoder built with no configuration source\n");
+        ef_decoder_params_free(p); return 1;
+    }
+    errno = EEXIST;
+    if (ef_decoder_params_set_nms(p, EF_NMS_AUTO) != 0 || errno != EEXIST) {
+        fprintf(stderr, "FAIL: a successful call changed errno\n");
+        ef_decoder_params_free(p); return 1;
+    }
+    ef_decoder_params_free(p);
+
+    ef_merge_config cfg;
+    if (ef_merge_config_default(&cfg) != 0) { fprintf(stderr, "FAIL: merge default\n"); return 1; }
+    errno = 0;
+    ef_tiled_frame_accumulator *a = ef_tiled_frame_accumulator_new(640.0f, 480.0f, SIZE_MAX, &cfg, 1);
+    if (a != NULL || errno != ENOMEM || ef_decoder_last_error_bytes() != SIZE_MAX) {
+        fprintf(stderr, "FAIL: an impossible tile count was not ENOMEM with its size\n");
+        ef_tiled_frame_accumulator_free(a); return 1;
+    }
+#if SIZE_MAX > 0xFFFFFFFFu
+    errno = 0;
+    a = ef_tiled_frame_accumulator_new(640.0f, 480.0f, (size_t)1 << 50, &cfg, 0);
+    if (a != NULL || errno != ENOMEM || ef_decoder_last_error_bytes() != ((size_t)1 << 50)) {
+        fprintf(stderr, "FAIL: a refused 2^50-tile accumulator was not ENOMEM with its size\n");
+        ef_tiled_frame_accumulator_free(a); return 1;
+    }
+#endif
+    return 0;
+}
+
 int main(void) {
-    if (ef_decoder_abi_version() != 4) {
-        fprintf(stderr, "FAIL: ef_decoder_abi_version() = %u, expected 4\n",
+    if (ef_decoder_abi_version() != 5) {
+        fprintf(stderr, "FAIL: ef_decoder_abi_version() = %u, expected 5\n",
                 (unsigned) ef_decoder_abi_version());
         return 1;
     }
@@ -218,6 +265,7 @@ int main(void) {
     if (infer_round_trip() != 0) return 1;
     if (infer_reports_failure() != 0) return 1;
     if (model_config_round_trip() != 0) return 1;
+    if (errors_follow_the_convention() != 0) return 1;
 
     printf("PASS: decoder links and runs\n");
     return 0;

@@ -3,9 +3,42 @@
 
 use super::cache::BufferImportKey;
 use super::platform::{GlPlatform, Platform};
-use super::shaders::check_gl_error;
+use super::shaders::{check_gl_error, check_gl_storage};
+use edgefirst_tensor::scratch::{BufferCounters, BufferMemory, BufferStats};
 use std::ffi::{c_void, CStr};
 use std::ptr::null;
+
+/// The storage bytes of a `w`x`h`x`layers` texture in `internal_format`.
+///
+/// # Errors
+///
+/// `AllocationFailed { bytes: usize::MAX }` when the size overflows, and
+/// `Internal` for an internal format this backend does not allocate.
+pub(super) fn texture_bytes(
+    w: usize,
+    h: usize,
+    layers: usize,
+    internal_format: u32,
+) -> crate::Result<usize> {
+    use edgefirst_gl::gl;
+    let texel = match internal_format {
+        gl::R8 | gl::R8I | gl::RED => 1,
+        gl::RG8 | gl::RG => 2,
+        gl::RGB8 | gl::RGB => 3,
+        gl::RGBA8 | gl::RGBA | gl::R32F | gl::R32I | super::processor::BGRA_EXT => 4,
+        gl::RGBA16F => 8,
+        gl::RGBA32F => 16,
+        other => {
+            return Err(crate::Error::Internal(format!(
+                "no texel size for GL internal format {other:#x}"
+            )))
+        }
+    };
+    w.checked_mul(h)
+        .and_then(|n| n.checked_mul(texel))
+        .and_then(|n| n.checked_mul(layers))
+        .ok_or(crate::Error::AllocationFailed { bytes: usize::MAX })
+}
 
 /// Where [`Texture::upload`] reads its pixels from.
 #[derive(Clone, Copy)]
@@ -43,6 +76,8 @@ pub(super) struct Texture {
     /// the binding has been invalidated, or the platform re-attaches on
     /// every use.
     bound_egl: Option<(BufferImportKey, u64)>,
+    /// Counters of the storage [`Self::upload`] allocates.
+    counters: Option<BufferCounters>,
 }
 
 impl Default for Texture {
@@ -62,7 +97,20 @@ impl Texture {
             height: 0,
             format: 0,
             bound_egl: None,
+            counters: None,
         }
+    }
+
+    /// A texture whose [`Self::upload`] storage is reported as `name`.
+    pub(super) fn counted(name: &'static str) -> Self {
+        let mut texture = Self::new();
+        texture.counters = Some(BufferCounters::new(name, BufferMemory::GpuTexture));
+        texture
+    }
+
+    /// The counters of a [`Self::counted`] texture.
+    pub(super) fn stats(&self, backend: &'static str) -> Option<BufferStats> {
+        self.counters.as_ref().map(|c| c.stats(backend))
     }
 
     /// Upload `src` as this texture's contents, reallocating storage only
@@ -75,6 +123,15 @@ impl Texture {
     ///
     /// `format` is also the internal format, except that `RED` and `RG` are
     /// allocated as the sized `R8` and `RG8`.
+    ///
+    /// Returns whether it allocated storage, which also checks the GL error
+    /// state; an update of the existing storage checks nothing.
+    ///
+    /// # Errors
+    ///
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY` for new
+    /// storage, or `OpenGl` for another GL error then; the texture then holds
+    /// none. `NotSupported` for a short [`UploadSource::Bytes`].
     pub(super) fn upload(
         &mut self,
         target: edgefirst_gl::gl::types::GLenum,
@@ -83,7 +140,7 @@ impl Texture {
         format: edgefirst_gl::gl::types::GLenum,
         required: usize,
         src: UploadSource<'_>,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<bool> {
         let (pixels, pbo) = match src {
             UploadSource::Bytes(data) => {
                 if data.len() < required {
@@ -106,15 +163,20 @@ impl Texture {
             edgefirst_gl::gl::RG => edgefirst_gl::gl::RG8,
             other => other,
         };
+        let reallocate = target != self.target
+            || width != self.width
+            || height != self.height
+            || format != self.format;
+        let bytes = if reallocate {
+            texture_bytes(width, height, 1, internal_format)?
+        } else {
+            0
+        };
         unsafe {
             if let Some(buffer_id) = pbo {
                 edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::PIXEL_UNPACK_BUFFER, buffer_id);
             }
-            if target != self.target
-                || width != self.width
-                || height != self.height
-                || format != self.format
-            {
+            if reallocate {
                 edgefirst_gl::gl::TexImage2D(
                     target,
                     0,
@@ -126,12 +188,22 @@ impl Texture {
                     edgefirst_gl::gl::UNSIGNED_BYTE,
                     pixels,
                 );
+                // TexImage2D reallocates the texture, invalidating any EGLImage binding.
+                self.bound_egl = None;
+                if let Err(e) = check_gl_storage(bytes, function!(), line!()) {
+                    if pbo.is_some() {
+                        edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::PIXEL_UNPACK_BUFFER, 0);
+                    }
+                    self.forget_storage();
+                    return Err(e);
+                }
                 self.target = target;
                 self.format = format;
                 self.width = width;
                 self.height = height;
-                // TexImage2D reallocates the texture, invalidating any EGLImage binding.
-                self.bound_egl = None;
+                if let Some(c) = &mut self.counters {
+                    c.record_allocation(bytes);
+                }
             } else {
                 edgefirst_gl::gl::TexSubImage2D(
                     target,
@@ -149,20 +221,38 @@ impl Texture {
                 edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::PIXEL_UNPACK_BUFFER, 0);
             }
         }
-        Ok(())
+        if let Some(c) = &mut self.counters {
+            c.record_use();
+        }
+        Ok(reallocate)
     }
 
     /// Forget the recorded storage: the next [`Self::upload`] allocates
     /// afresh with `TexImage2D`.
     pub(super) fn forget_storage(&mut self) {
         self.target = 0;
+        if let Some(c) = &mut self.counters {
+            c.record_release();
+        }
+    }
+
+    /// Replaces the texture object with a new one that holds no storage,
+    /// keeping its counters, which record the release.
+    pub(super) fn recreate(&mut self) {
+        let mut fresh = Self::new();
+        fresh.counters = self.counters.take();
+        if let Some(c) = &mut fresh.counters {
+            c.record_release();
+        }
+        *self = fresh;
     }
 
     /// Attach a platform import to this GL_TEXTURE_2D texture unless the
     /// same key is still bound in the platform's current binding epoch
     /// (`GlPlatform::tex_binding_epoch`). Returns `true` if the attach was
     /// performed, `false` if skipped (already bound). Where the platform has
-    /// no epoch, every call attaches.
+    /// no epoch, every call attaches. An attach replaces the storage, so the
+    /// next [`Self::upload`] allocates afresh.
     ///
     /// # Safety
     /// Caller must ensure the texture is bound to the active texture unit
@@ -178,6 +268,7 @@ impl Texture {
             return Ok(false);
         }
         unsafe { Platform::attach_tex_image_2d(display, handle)? };
+        self.forget_storage();
         self.bound_egl = bound;
         Ok(true)
     }
@@ -185,7 +276,8 @@ impl Texture {
     /// Attach a platform import to this GL_TEXTURE_EXTERNAL_OES texture if
     /// the key differs from what's already bound. Returns `true` if the
     /// attach was performed, `false` if skipped. Errors on platforms
-    /// without the OES extension.
+    /// without the OES extension. An attach replaces the storage, so the
+    /// next [`Self::upload`] allocates afresh.
     ///
     /// # Safety
     /// As [`Self::bind_egl_image`].
@@ -200,6 +292,7 @@ impl Texture {
             return Ok(false);
         }
         unsafe { Platform::attach_tex_image_external(display, handle)? };
+        self.forget_storage();
         self.bound_egl = bound;
         Ok(true)
     }

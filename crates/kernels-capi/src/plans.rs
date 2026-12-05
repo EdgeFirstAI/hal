@@ -8,7 +8,7 @@ use std::ptr;
 
 use edgefirst_kernels as k;
 
-use crate::error::{ffi, CError};
+use crate::error::{ffi, guard_void, CError};
 use crate::pool::CPool;
 use crate::types::*;
 use crate::view::{dtype_of, span, tensor_mut, tensor_ref};
@@ -29,8 +29,12 @@ unsafe fn levels(ptr: *const EfKernelLevel, n: usize) -> Result<Vec<k::Level>, C
         return Err(CError::Invalid("levels is NULL"));
     }
     let mut v = Vec::new();
-    v.try_reserve_exact(n)
-        .map_err(|_| CError::NoMemory("cannot allocate levels"))?;
+    v.try_reserve_exact(n).map_err(|_| {
+        CError::NoMemory(
+            "cannot allocate levels",
+            n.saturating_mul(std::mem::size_of::<k::Level>()),
+        )
+    })?;
     // SAFETY: `ptr` is non-null and the caller guarantees `n` elements.
     v.extend(
         unsafe { std::slice::from_raw_parts(ptr, n) }
@@ -67,8 +71,9 @@ unsafe fn make<T, W>(
     }
     // SAFETY: `params` is non-null and valid.
     let plan = build(unsafe { &*params })?;
+    let boxed = Box::new(plan);
     // SAFETY: as above.
-    unsafe { *out = Box::into_raw(Box::new(plan)) };
+    unsafe { *out = Box::into_raw(boxed) };
     Ok(())
 }
 
@@ -142,7 +147,7 @@ pub(crate) unsafe fn run_plan_n<P, const N: usize>(
         pool.as_ref().map(|p| p as &dyn k::Pool),
     )?;
     if pool.as_ref().is_some_and(CPool::panicked) {
-        return Err(CError::Invalid("internal error"));
+        return Err(CError::Internal("internal error"));
     }
     Ok(())
 }
@@ -152,14 +157,12 @@ pub(crate) unsafe fn run_plan_n<P, const N: usize>(
 /// # Safety
 /// `plan` must be NULL or a pointer from the matching `new` that is not used again.
 unsafe fn free_plan<P>(plan: *mut P) {
-    if plan.is_null() {
-        return;
-    }
-    // Catches a panic from the plan's drop.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: the caller owns `plan`, which came from `Box::into_raw`.
-        drop(unsafe { Box::from_raw(plan) });
-    }));
+    guard_void(|| {
+        if !plan.is_null() {
+            // SAFETY: the caller owns `plan`, which came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(plan) });
+        }
+    });
 }
 
 /// Creates a plan for an int8 softmax over the last axis.
@@ -168,8 +171,8 @@ unsafe fn free_plan<P>(plan: *mut P) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -203,8 +206,8 @@ pub unsafe extern "C" fn ef_softmax_i8_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -223,6 +226,8 @@ pub unsafe extern "C" fn ef_softmax_i8_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -238,8 +243,8 @@ pub unsafe extern "C" fn ef_softmax_i8_plan_free(plan: *mut EfSoftmaxI8Plan) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -273,8 +278,8 @@ pub unsafe extern "C" fn ef_softmax_i16_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -293,6 +298,8 @@ pub unsafe extern "C" fn ef_softmax_i16_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -308,8 +315,8 @@ pub unsafe extern "C" fn ef_softmax_i16_plan_free(plan: *mut EfSoftmaxI16Plan) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -342,8 +349,8 @@ pub unsafe extern "C" fn ef_sigmoid_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -362,6 +369,8 @@ pub unsafe extern "C" fn ef_sigmoid_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -377,8 +386,8 @@ pub unsafe extern "C" fn ef_sigmoid_plan_free(plan: *mut EfSigmoidPlan) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -412,8 +421,8 @@ pub unsafe extern "C" fn ef_dfl_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -432,6 +441,8 @@ pub unsafe extern "C" fn ef_dfl_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -447,8 +458,9 @@ pub unsafe extern "C" fn ef_dfl_plan_free(plan: *mut EfDflPlan) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled), ENOMEM (the levels cannot be copied,
+///         with the size in ef_kernels_last_error_bytes()) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -485,8 +497,8 @@ pub unsafe extern "C" fn ef_dist2bbox_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -505,6 +517,8 @@ pub unsafe extern "C" fn ef_dist2bbox_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -520,8 +534,9 @@ pub unsafe extern "C" fn ef_dist2bbox_plan_free(plan: *mut EfDist2bboxPlan) {
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown dtype, invalid
-///         parameters) or ENOTSUP (valid but not handled), and a message for
-///         ef_kernels_last_error().
+///         parameters), ENOTSUP (valid but not handled), ENOMEM (the levels cannot be copied,
+///         with the size in ef_kernels_last_error_bytes()) or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and any array it points to) and
@@ -557,8 +572,8 @@ pub unsafe extern "C" fn ef_dfl_box_plan_new(
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -577,6 +592,8 @@ pub unsafe extern "C" fn ef_dfl_box_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from the matching `_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -592,8 +609,8 @@ pub unsafe extern "C" fn ef_dfl_box_plan_free(plan: *mut EfDflBoxPlan) {
 /// @param dtype `EF_KERNEL_DTYPE_I8` or `EF_KERNEL_DTYPE_U8`.
 /// @param table 256 bytes, indexed by the element reinterpreted as `uint8_t`.
 /// @param out Receives the new plan, or NULL on failure.
-/// @return 0 on success; -1 with errno EINVAL or ENOTSUP, and a message for
-///         ef_kernels_last_error().
+/// @return 0 on success; -1 with errno EINVAL, ENOTSUP or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `table` must be NULL or point to 256 readable bytes; `out` must be NULL or writable.
@@ -629,8 +646,8 @@ pub unsafe extern "C" fn ef_lut_i8_plan_new_table(
 /// @param input Input quantization.
 /// @param output Output quantization.
 /// @param out Receives the new plan, or NULL on failure.
-/// @return 0 on success; -1 with errno EINVAL or ENOTSUP, and a message for
-///         ef_kernels_last_error().
+/// @return 0 on success; -1 with errno EINVAL, ENOTSUP or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `out` must be NULL or writable.
@@ -665,8 +682,8 @@ pub unsafe extern "C" fn ef_lut_i8_plan_new_sigmoid(
 /// @param output Output tensor of the same dtype and shape. Views whose memory spans
 ///        overlap the input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
-/// @return 0 on success; -1 with errno EINVAL or ENOTSUP, and a message for
-///         ef_kernels_last_error().
+/// @return 0 on success; -1 with errno EINVAL or ENOTSUP, EIO for a pool task that
+///         panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -684,6 +701,8 @@ pub unsafe extern "C" fn ef_lut_i8_plan_run(
 }
 
 /// Frees a table plan. NULL is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
 ///
 /// @param plan A plan from a `ef_lut_i8_plan_new_*` function, not used afterwards.
 ///
@@ -720,8 +739,12 @@ unsafe fn copy_array<T: Copy, U>(
         return Err(CError::Invalid(null));
     }
     let mut v = Vec::new();
-    v.try_reserve_exact(n)
-        .map_err(|_| CError::NoMemory("cannot allocate a parameter array"))?;
+    v.try_reserve_exact(n).map_err(|_| {
+        CError::NoMemory(
+            "cannot allocate a parameter array",
+            n.saturating_mul(std::mem::size_of::<U>()),
+        )
+    })?;
     // SAFETY: `ptr` is non-null and the caller guarantees `n` elements.
     v.extend(
         unsafe { std::slice::from_raw_parts(ptr, n) }
@@ -779,7 +802,7 @@ unsafe fn requant_out(
 /// @param output_scale Output scale.
 /// @param out Receives the requantization.
 /// @return 0 on success; -1 with errno EINVAL (NULL `out`, a multiplier that is not finite
-///         and positive), and a message for ef_kernels_last_error().
+///         and positive), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `out` must be NULL or writable.
@@ -807,7 +830,7 @@ pub unsafe extern "C" fn ef_kernel_requant_tflite_batch_matmul(
 /// @param output_scale Output scale.
 /// @param out Receives the requantization.
 /// @return 0 on success; -1 with errno EINVAL (NULL `out`, a multiplier that is not finite
-///         and positive), and a message for ef_kernels_last_error().
+///         and positive), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `out` must be NULL or writable.
@@ -832,8 +855,8 @@ pub unsafe extern "C" fn ef_kernel_requant_tflite_conv(
 /// @param params Plan parameters; read during the call only.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown enum value, invalid
-///         parameters) or ENOTSUP (scale ratios or an activation range TFLite does not take),
-///         and a message for ef_kernels_last_error().
+///         parameters), ENOTSUP (scale ratios or an activation range TFLite does not take) or
+///         EIO (an internal error), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct and `out` to writable storage for one
@@ -872,8 +895,8 @@ pub unsafe extern "C" fn ef_binary_i8_plan_new(
 ///        overlap either input's, interleaved views of one buffer included, are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -905,7 +928,7 @@ pub unsafe extern "C" fn ef_binary_i8_plan_run(
 /// @param table Receives 256 bytes.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer) or ENOTSUP (the call would give
 ///         some elements TFLite's NEON-block arithmetic and others its scalar code, and the
-///         two disagree for this `rhs`), and a message for ef_kernels_last_error().
+///         two disagree for this `rhs`), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `plan` must be NULL or a live plan; `table` must be NULL or point to 256 writable bytes.
@@ -934,6 +957,8 @@ pub unsafe extern "C" fn ef_binary_i8_plan_table_for_rhs(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from `ef_binary_i8_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -951,8 +976,8 @@ pub unsafe extern "C" fn ef_binary_i8_plan_free(plan: *mut EfBinaryI8Plan) {
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, NULL array with a nonzero count,
 ///         unknown enum value, invalid parameters), ENOTSUP (ruy rounding of a multiplier of
-///         0.5 or more, an empty activation range) or ENOMEM, and a message for
-///         ef_kernels_last_error().
+///         0.5 or more, an empty activation range), ENOMEM or EIO (an internal error), and a
+///         message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and the arrays it points to) and `out` to
@@ -985,8 +1010,8 @@ pub unsafe extern "C" fn ef_matmul_i8_plan_new(
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
 ///         misaligned data, overlapping views, shapes that do not chain, a requantization or
-///         bias count that is not one per column, a pool task that panicked) or ENOTSUP (a
-///         reduction axis above 4096), and a message for ef_kernels_last_error().
+///         bias count that is not one per column) or ENOTSUP (a
+///         reduction axis above 4096), EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -1012,13 +1037,15 @@ pub unsafe extern "C" fn ef_matmul_i8_plan_run(
 ///
 /// @param k Reduction axis length.
 /// @return 0 when they do; -1 with errno ENOTSUP past 4096, and a message for
-///         ef_kernels_last_error().
+///         ef_kernels_last_error_message().
 #[no_mangle]
 pub extern "C" fn ef_matmul_i8_check_depth(k: usize) -> c_int {
     ffi(|| Ok(k::MatMulI8Plan::check_depth(k)?))
 }
 
 /// Frees a plan. NULL is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
 ///
 /// @param plan A plan from `ef_matmul_i8_plan_new`, not used afterwards.
 ///
@@ -1038,8 +1065,8 @@ pub unsafe extern "C" fn ef_matmul_i8_plan_free(plan: *mut EfMatmulI8Plan) {
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, NULL array with a nonzero count,
 ///         no weights, a projection with more than one requantization or bias or another left
-///         zero point than the softmax output's, invalid parameters), ENOTSUP or ENOMEM, and a
-///         message for ef_kernels_last_error().
+///         zero point than the softmax output's, invalid parameters), ENOTSUP, ENOMEM or EIO (an
+///         internal error), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (and the arrays it points to) and `out` to
@@ -1079,9 +1106,9 @@ pub unsafe extern "C" fn ef_softmax_dot_i8_plan_new(
 ///        overlap the input's are EINVAL.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a pool task that panicked) or
-///         ENOTSUP (an input row axis that is not unit-stride), and a message for
-///         ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch) or ENOTSUP (an input row axis
+///         that is not unit-stride), EIO for a pool task that panicked, and a message for
+///         ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, and the views must address memory the caller owns.
@@ -1100,6 +1127,8 @@ pub unsafe extern "C" fn ef_softmax_dot_i8_plan_run(
 
 /// Frees a plan. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param plan A plan from `ef_softmax_dot_i8_plan_new`, not used afterwards.
 ///
 /// # Safety
@@ -1117,9 +1146,9 @@ pub unsafe extern "C" fn ef_softmax_dot_i8_plan_free(plan: *mut EfSoftmaxDotI8Pl
 /// @param params Plan parameters; read during the call only, `q_mul` included.
 /// @param out Receives the new plan, or NULL on failure.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, unknown enum value, invalid
-///         scales or zero points) or ENOTSUP (probabilities not quantized (1/256, -128), a
-///         requantization the rounding cannot apply), and a message for
-///         ef_kernels_last_error().
+///         scales or zero points), ENOTSUP (probabilities not quantized (1/256, -128), a
+///         requantization the rounding cannot apply) or EIO (an internal error), and a message
+///         for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `params` must point to a valid params struct (`q_mul` NULL or valid) and `out` to writable
@@ -1168,7 +1197,7 @@ pub unsafe extern "C" fn ef_attention_i8_plan_new(
 /// @param dk Query and key length.
 /// @param dv Value length.
 /// @return 0 when they do; -1 with errno ENOTSUP past 2048 tokens or a head dim of 256, and a
-///         message for ef_kernels_last_error().
+///         message for ef_kernels_last_error_message().
 #[no_mangle]
 pub extern "C" fn ef_attention_i8_check_shape(tokens: usize, dk: usize, dv: usize) -> c_int {
     ffi(|| Ok(k::AttentionI8Plan::check_shape(tokens, dk, dv)?))
@@ -1186,9 +1215,10 @@ pub extern "C" fn ef_attention_i8_check_shape(tokens: usize, dk: usize, dv: usiz
 /// @param dk Query and key length.
 /// @param dv Value length.
 /// @param out Receives the new scratch, or NULL on failure.
-/// @return 0 on success; -1 with errno EINVAL (NULL pointer, sizes that overflow) or ENOTSUP
-///         (a shape `ef_attention_i8_check_shape` refuses, an allocation that failed), and a
-///         message for ef_kernels_last_error().
+/// @return 0 on success; -1 with errno EINVAL (NULL pointer) or ENOTSUP (a shape
+///         `ef_attention_i8_check_shape` refuses) or ENOMEM (an allocation that failed or
+///         whose size overflows, with its size in ef_kernels_last_error_bytes(), SIZE_MAX for
+///         an overflow), and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// `plan` must be NULL or a live plan; `out` must be NULL or writable.
@@ -1216,6 +1246,8 @@ pub unsafe extern "C" fn ef_attention_scratch_new(
 
 /// Frees a scratch. NULL is a no-op.
 ///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
+///
 /// @param scratch A scratch from `ef_attention_scratch_new`, not used afterwards.
 ///
 /// # Safety
@@ -1242,8 +1274,8 @@ pub unsafe extern "C" fn ef_attention_scratch_free(scratch: *mut EfAttentionScra
 ///        kernel, is EINVAL and nothing is written.
 /// @param pool Optional thread pool; NULL runs on the calling thread.
 /// @return 0 on success; -1 with errno EINVAL (NULL pointer, bad dtype, rank or view,
-///         misaligned data, overlapping views, shape mismatch, a mismatched scratch, a pool
-///         task that panicked) or ENOTSUP, and a message for ef_kernels_last_error().
+///         misaligned data, overlapping views, shape mismatch, a mismatched scratch) or
+///         ENOTSUP, EIO for a pool task that panicked, and a message for ef_kernels_last_error_message().
 ///
 /// # Safety
 /// All pointers must be NULL or valid, the views must address memory the caller owns, and no
@@ -1274,6 +1306,8 @@ pub unsafe extern "C" fn ef_attention_i8_plan_run(
 }
 
 /// Frees a plan. NULL is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error "internal error" and errno EIO.
 ///
 /// @param plan A plan from `ef_attention_i8_plan_new`, not used afterwards.
 ///

@@ -30,6 +30,7 @@
 //! perf record -g ./mask_decode_benchmark --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};
@@ -499,7 +500,7 @@ fn bench_detection_count_scaling(suite: &mut BenchSuite) {
         _ => panic!("expected I8 coefficients"),
     };
     let coeff_quant = match &proto_data_all.mask_coefficients {
-        TensorDyn::I8(t) => t.quantization().unwrap().clone(),
+        TensorDyn::I8(t) => t.quantization().unwrap().unwrap().clone(),
         _ => panic!("expected I8 coefficients"),
     };
 
@@ -513,7 +514,7 @@ fn bench_detection_count_scaling(suite: &mut BenchSuite) {
     };
     let proto_shape = proto_data_all.protos.shape().to_vec();
     let proto_quant = match &proto_data_all.protos {
-        TensorDyn::I8(t) => t.quantization().unwrap().clone(),
+        TensorDyn::I8(t) => t.quantization().unwrap().unwrap().clone(),
         _ => panic!("expected I8 protos"),
     };
 

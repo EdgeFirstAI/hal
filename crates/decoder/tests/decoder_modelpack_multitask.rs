@@ -11,6 +11,7 @@
 //! head is not read, and the segmentation class count is taken from the NHWC
 //! channel axis.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{schema::SchemaV2, DecoderBuilder};
 
 /// A 2-scale multitask ModelPack model with 2 annotated classes.

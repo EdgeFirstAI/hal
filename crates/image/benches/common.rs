@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared utilities for image processing benchmarks.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![allow(dead_code, unused_imports)]
 
 use edgefirst_tensor::PixelFormat;

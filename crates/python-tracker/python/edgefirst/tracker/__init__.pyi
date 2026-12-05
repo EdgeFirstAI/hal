@@ -64,6 +64,17 @@ class ByteTrack:
         """Associate detections for this timestamp.
 
         ``boxes`` is ``(N, 4)`` XYXY, ``scores`` and ``labels`` are length ``N``.
+
+        Raises:
+            ValueError: ``boxes`` has fewer than 4 columns.
+            MemoryError: an allocation failed. The tracker is unchanged,
+                except when Python cannot build the returned list: the frame
+                has then been applied.
         """
 
-    def get_active_tracks(self) -> list[ActiveTrackInfo]: ...
+    def get_active_tracks(self) -> list[ActiveTrackInfo]:
+        """Every track that has not expired.
+
+        Raises:
+            MemoryError: the list cannot be allocated.
+        """

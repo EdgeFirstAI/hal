@@ -412,7 +412,6 @@ dependencies = [
  "edgefirst-tensor",
  "edgefirst-v4l2",
  "jpeg-encoder",
- "kamadak-exif",
  "libc",
  "libloading",
  "log",

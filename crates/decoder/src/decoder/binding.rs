@@ -13,7 +13,7 @@
 //! look roles up.
 
 use super::config::ConfigOutput;
-use crate::DecoderError;
+use crate::{alloc, DecoderError, DecoderResult};
 use edgefirst_tensor::TensorDyn;
 
 /// A decoded output's role, declared in the order the decode functions look
@@ -70,12 +70,12 @@ pub(crate) struct ConfiguredOutput {
 
 impl ConfiguredOutput {
     /// An output of a configuration that names none.
-    pub(crate) fn unnamed(output: &ConfigOutput) -> Self {
-        Self {
+    pub(crate) fn unnamed(output: &ConfigOutput) -> DecoderResult<Self> {
+        Ok(Self {
             name: None,
-            shape: output.shape().to_vec(),
+            shape: alloc::try_to_vec(output.shape())?,
             role: Role::of(output),
-        }
+        })
     }
 }
 
@@ -102,7 +102,7 @@ pub(crate) struct OutputBinding {
 impl OutputBinding {
     /// The binding for `outputs`, or `None` when every decoded output has a
     /// shape of its own and lookup by shape is exact.
-    pub(crate) fn new(outputs: &[ConfiguredOutput]) -> Option<Self> {
+    pub(crate) fn new(outputs: &[ConfiguredOutput]) -> DecoderResult<Option<Self>> {
         let sharing = |index: usize| {
             outputs
                 .iter()
@@ -115,36 +115,36 @@ impl OutputBinding {
             .enumerate()
             .any(|(index, o)| o.role.is_some() && sharing(index).next().is_some());
         if !ambiguous {
-            return None;
+            return Ok(None);
         }
-        let mut slots: Vec<Slot> = outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(position, o)| {
-                let shared_with = sharing(position)
-                    .map(|other| match (other.role, &other.name) {
-                        (Some(role), _) => format!("`{}`", role.name()),
-                        (None, Some(name)) => format!("`{name}`"),
-                        (None, None) => "an output that is not decoded".to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" and ");
-                Some(Slot {
-                    role: o.role?,
-                    name: o.name.clone(),
-                    shape: o.shape.clone(),
-                    position,
-                    shared_with,
-                })
-            })
-            .collect();
-        // Stable: outputs of one role (ModelPack's per-scale detections)
-        // keep their configured order.
-        slots.sort_by_key(|slot| slot.role);
-        Some(Self {
+        let mut slots: Vec<Slot> = alloc::try_vec_with_capacity(outputs.len())?;
+        for (position, o) in outputs.iter().enumerate() {
+            let Some(role) = o.role else {
+                continue;
+            };
+            let shared_with = alloc::try_collect(sharing(position).map(|other| {
+                match (other.role, &other.name) {
+                    (Some(role), _) => format!("`{}`", role.name()),
+                    (None, Some(name)) => format!("`{name}`"),
+                    (None, None) => "an output that is not decoded".to_string(),
+                }
+            }))?
+            .join(" and ");
+            slots.push(Slot {
+                role,
+                name: o.name.clone(),
+                shape: alloc::try_to_vec(&o.shape)?,
+                position,
+                shared_with,
+            });
+        }
+        // Outputs of one role (ModelPack's per-scale detections) keep their
+        // configured order.
+        slots.sort_unstable_by_key(|slot| (slot.role, slot.position));
+        Ok(Some(Self {
             slots,
             count: outputs.len(),
-        })
+        }))
     }
 
     /// The tensor of each decoded output, in lookup order.
@@ -158,10 +158,10 @@ impl OutputBinding {
         &self,
         outputs: &[&'a TensorDyn],
     ) -> Result<Vec<&'a TensorDyn>, DecoderError> {
-        let mut taken = vec![false; outputs.len()];
+        let mut taken = alloc::try_vec_filled(outputs.len(), false)?;
         // Binds every named output before any output falls back to shape or
         // position.
-        let mut bound: Vec<Option<usize>> = Vec::with_capacity(self.slots.len());
+        let mut bound: Vec<Option<usize>> = alloc::try_vec_with_capacity(self.slots.len())?;
         for slot in &self.slots {
             let index = slot.named(outputs, &taken);
             if let Some(index) = index {
@@ -176,7 +176,7 @@ impl OutputBinding {
                 *index = Some(found);
             }
         }
-        Ok(bound.into_iter().flatten().map(|i| outputs[i]).collect())
+        alloc::try_collect(bound.into_iter().flatten().map(|i| outputs[i]))
     }
 
     /// The tensor for `slot` among those no output names: the only one of
@@ -205,10 +205,7 @@ impl OutputBinding {
                 "no output has the shape {:?} of the `{}` output; got {:?}",
                 slot.shape,
                 slot.role.name(),
-                outputs
-                    .iter()
-                    .map(|t| t.shape().to_vec())
-                    .collect::<Vec<_>>(),
+                crate::error::Shapes(outputs),
             ))),
         }
     }
@@ -229,14 +226,14 @@ impl Slot {
 /// The order in which merged logical outputs, produced in schema order, are
 /// handed to the decode functions: by role, with an output no function reads
 /// last. `None` when the schema already lists them that way.
-pub(crate) fn lookup_order(outputs: &[ConfigOutput]) -> Option<Vec<usize>> {
-    let mut order: Vec<usize> = (0..outputs.len()).collect();
-    order.sort_by_key(|&index| {
+pub(crate) fn lookup_order(outputs: &[ConfigOutput]) -> DecoderResult<Option<Vec<usize>>> {
+    let mut order: Vec<usize> = alloc::try_collect(0..outputs.len())?;
+    order.sort_unstable_by_key(|&index| {
         let role = Role::of(&outputs[index]);
-        (role.is_none(), role)
+        (role.is_none(), role, index)
     });
     let reordered = order.iter().enumerate().any(|(at, &index)| at != index);
-    reordered.then_some(order)
+    Ok(reordered.then_some(order))
 }
 
 #[cfg(test)]
@@ -257,7 +254,7 @@ mod tests {
             output(None, &[1, 4, 8400], Some(Role::Boxes)),
             output(None, &[1, 80, 8400], Some(Role::Scores)),
         ];
-        assert_eq!(OutputBinding::new(&outputs), None);
+        assert_eq!(OutputBinding::new(&outputs).unwrap(), None);
     }
 
     /// An output the decoder does not read makes a decoded output of its shape ambiguous.
@@ -267,7 +264,9 @@ mod tests {
             output(None, &[1, 4, 8400], Some(Role::Boxes)),
             output(Some("aux"), &[1, 4, 8400], None),
         ];
-        let binding = OutputBinding::new(&outputs).expect("shapes collide");
+        let binding = OutputBinding::new(&outputs)
+            .unwrap()
+            .expect("shapes collide");
         assert_eq!(binding.slots.len(), 1);
         assert_eq!(binding.count, 2);
         assert_eq!(binding.slots[0].shared_with, "`aux`");
@@ -281,13 +280,17 @@ mod tests {
             ConfiguredOutput::unnamed(&ConfigOutput::Segmentation(crate::configs::Segmentation {
                 shape: shape.clone(),
                 ..Default::default()
-            })),
+            }))
+            .unwrap(),
             ConfiguredOutput::unnamed(&ConfigOutput::Mask(crate::configs::Mask {
                 shape,
                 ..Default::default()
-            })),
+            }))
+            .unwrap(),
         ];
-        let binding = OutputBinding::new(&outputs).expect("shapes collide");
+        let binding = OutputBinding::new(&outputs)
+            .unwrap()
+            .expect("shapes collide");
         assert_eq!(binding.slots.len(), 1);
         assert_eq!(binding.slots[0].role, Role::Segmentation);
         assert_eq!(binding.count, 2);
@@ -300,7 +303,7 @@ mod tests {
             ConfigOutput::Mask(Default::default()),
             ConfigOutput::Segmentation(Default::default()),
         ];
-        assert_eq!(lookup_order(&outputs), Some(vec![1, 0]));
+        assert_eq!(lookup_order(&outputs).unwrap(), Some(vec![1, 0]));
     }
 
     /// Two undecoded outputs of one shape concern no role.
@@ -311,6 +314,6 @@ mod tests {
             output(Some("a"), &[1, 7], None),
             output(Some("b"), &[1, 7], None),
         ];
-        assert_eq!(OutputBinding::new(&outputs), None);
+        assert_eq!(OutputBinding::new(&outputs).unwrap(), None);
     }
 }

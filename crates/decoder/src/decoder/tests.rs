@@ -1945,7 +1945,7 @@ mod decoder_builder_tests {
         let out = edgefirst_bench::testdata::read("yolov8s_80_classes.bin");
         let out = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const i8, out.len()) };
         let out = Array3::from_shape_vec((1, 84, 8400), out.to_vec()).unwrap();
-        let out_float: Array3<f32> = dequantize_ndarray(out.view(), quant.into());
+        let out_float: Array3<f32> = dequantize_ndarray(out.view(), quant.into()).unwrap();
 
         let decoder = DecoderBuilder::default()
             .with_config_yolo_det(
@@ -3415,7 +3415,8 @@ outputs:
             protos.view(),
             Quantization::new(0.5, 3),
             &mut output_boxes,
-        );
+        )
+        .unwrap();
 
         assert_eq!(output_boxes.len(), 2);
         assert_eq!(proto_data.layout, ProtoLayout::Nhwc);
@@ -3425,7 +3426,10 @@ outputs:
             .mask_coefficients
             .as_i16()
             .expect("I16 coefficients");
-        let coeff_quant = coeff_t.quantization().expect("I16 coeff quantization");
+        let coeff_quant = coeff_t
+            .quantization()
+            .unwrap()
+            .expect("I16 coeff quantization");
         assert!(coeff_quant.is_per_tensor());
         let coeff_map = coeff_t.map().expect("map I16 coefficients");
         assert_eq!(
@@ -3475,7 +3479,8 @@ outputs:
             protos_hwk,
             Quantization::new(scale, zp),
             &mut output_boxes,
-        );
+        )
+        .unwrap();
 
         assert_eq!(proto_data.layout, ProtoLayout::Nhwc);
         assert_eq!(proto_data.protos.dtype(), DType::F32);
@@ -3507,7 +3512,8 @@ outputs:
             protos_u8.view(),
             Quantization::new(0.5, 128),
             &mut Vec::new(),
-        );
+        )
+        .unwrap();
         let protos_t = proto_data.protos.as_f32().expect("F32 protos");
         assert_eq!(protos_t.map().unwrap().as_slice(), &[36.0, -59.0]);
 
@@ -3521,7 +3527,8 @@ outputs:
             protos_hwk,
             Quantization::new(scale, zp),
             &mut output_boxes,
-        );
+        )
+        .unwrap();
         assert!(output_boxes.is_empty());
         assert_eq!(empty.layout, ProtoLayout::Nhwc);
         assert_eq!(empty.protos.dtype(), DType::F32);
@@ -3589,6 +3596,7 @@ outputs:
         let coeff_quant = proto_data
             .mask_coefficients
             .quantization()
+            .unwrap()
             .expect("I8 mask_coefficients must carry quantization metadata");
         assert!(
             coeff_quant.is_per_tensor(),
@@ -3603,6 +3611,7 @@ outputs:
         let quant = proto_data
             .protos
             .quantization()
+            .unwrap()
             .expect("quantized proto tensor carries quantization metadata");
         assert!(quant.is_per_tensor(), "quantization should be per-tensor");
     }
@@ -4806,7 +4815,7 @@ mod per_scale_prefilter_tests {
                 let owned = inputs_for(&plan);
                 let inputs: Vec<&TensorDyn> = owned.iter().collect();
                 let total = plan.total_anchors;
-                let mut decoder = PerScaleDecoder::new(plan);
+                let mut decoder = PerScaleDecoder::new(plan).unwrap();
                 for threshold in [0.001, 0.05, 0.25, 0.6] {
                     for multi_label in [false, true] {
                         let label =
@@ -4843,7 +4852,7 @@ mod per_scale_prefilter_tests {
                 .unwrap();
             let owned = inputs_for(&plan);
             let inputs: Vec<&TensorDyn> = owned.iter().collect();
-            let mut decoder = PerScaleDecoder::new(plan);
+            let mut decoder = PerScaleDecoder::new(plan).unwrap();
             let out = decoder.run(&inputs, None).unwrap();
             let is_f16 = matches!(out.boxes, crate::per_scale::outputs::BufferRef::F16(_))
                 && matches!(out.scores, crate::per_scale::outputs::BufferRef::F16(_));
@@ -4891,7 +4900,7 @@ mod per_scale_prefilter_tests {
                         let owned = inputs_for(&plan);
                         let inputs: Vec<&TensorDyn> = owned.iter().collect();
                         let total = plan.total_anchors;
-                        let mut decoder = PerScaleDecoder::new(plan);
+                        let mut decoder = PerScaleDecoder::new(plan).unwrap();
                         for threshold in [0.001, 0.25, 0.6] {
                             for multi_label in [false, true] {
                                 let label = format!(
@@ -4945,7 +4954,7 @@ mod per_scale_prefilter_tests {
                     .unwrap();
                 let owned = inputs_for(&plan);
                 let inputs: Vec<&TensorDyn> = owned.iter().collect();
-                let mut decoder = PerScaleDecoder::new(plan);
+                let mut decoder = PerScaleDecoder::new(plan).unwrap();
                 let mut first: Option<[Vec<u32>; 3]> = None;
                 for threads in [1, 2, 3, 6] {
                     let pool = rayon::ThreadPoolBuilder::new()
@@ -4992,7 +5001,7 @@ mod per_scale_prefilter_tests {
             }
         }
         let inputs: Vec<&TensorDyn> = owned.iter().collect();
-        let mut decoder = PerScaleDecoder::new(plan);
+        let mut decoder = PerScaleDecoder::new(plan).unwrap();
         let (kept, boxes, _) = decode(&mut decoder, &inputs, Some(0.001), 0.001, true);
         assert_eq!(kept, 0);
         assert!(boxes.is_empty());
@@ -5019,7 +5028,7 @@ mod per_scale_prefilter_tests {
             }
         }
         let inputs: Vec<&TensorDyn> = owned.iter().collect();
-        let mut decoder = PerScaleDecoder::new(plan);
+        let mut decoder = PerScaleDecoder::new(plan).unwrap();
         for prefilter in [None, Some(0.001)] {
             let err = decoder
                 .run(&inputs, prefilter)
@@ -5164,7 +5173,7 @@ mod per_scale_prefilter_tests {
                     }
                 }
                 let inputs: Vec<&TensorDyn> = owned.iter().collect();
-                let mut decoder = PerScaleDecoder::new(plan);
+                let mut decoder = PerScaleDecoder::new(plan).unwrap();
                 for &threshold in &thresholds {
                     for multi_label in [false, true] {
                         let label =
@@ -5199,7 +5208,7 @@ mod per_scale_prefilter_tests {
         let total = plan.total_anchors;
         let owned = inputs_for(&plan);
         let inputs: Vec<&TensorDyn> = owned.iter().collect();
-        let mut decoder = PerScaleDecoder::new(plan);
+        let mut decoder = PerScaleDecoder::new(plan).unwrap();
         for t in [0.0, -1.0, f32::NAN] {
             let (kept, _, _) = decode(&mut decoder, &inputs, Some(t), t, false);
             assert_eq!(kept, total, "t={t}");

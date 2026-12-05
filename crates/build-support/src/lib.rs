@@ -19,6 +19,11 @@
 //! Everything that inspects the environment is a thin wrapper over a pure
 //! function.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "development tooling that is not shipped at runtime"
+)]
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -13,6 +13,7 @@ use ndarray::{Array2, ArrayView2, ArrayView3};
 use num_traits::{AsPrimitive, Float, PrimInt};
 
 use crate::{
+    alloc,
     byte::{decode_candidates_quant, quantize_score_threshold},
     configs::{Detection, Nms},
     dequant_detect_box,
@@ -35,11 +36,10 @@ fn float_candidates<
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
 ) -> DecoderResult<Vec<DetectBox>> {
-    Ok(
+    alloc::try_collect(
         decode_candidates::<B, _, _>(isa, multi_label, threshold, boxes, scores)?
             .into_iter()
-            .map(|(b, _)| b)
-            .collect(),
+            .map(|(b, _)| b),
     )
 }
 
@@ -270,10 +270,12 @@ where
             |b, _| b,
         )?
     };
-    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det);
+    let boxes = nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?;
     output_boxes.clear();
-    output_boxes.extend(boxes.iter().map(|b| dequant_detect_box(b, quant_scores)));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        boxes.iter().map(|b| dequant_detect_box(b, quant_scores)),
+    )
 }
 
 /// Implementation of ModelPack detection decoding for float tensors.
@@ -313,15 +315,10 @@ where
         scores_tensor,
     )?;
     output_boxes.clear();
-    output_boxes.extend(nms_and_cap(
-        isa,
-        boxes,
-        nms,
-        iou_threshold,
-        pre_nms_top_k,
-        max_det,
-    ));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?,
+    )
 }
 
 /// Implementation of ModelPack split detection decoding for quantized tensors.
@@ -391,7 +388,7 @@ pub(crate) fn impl_modelpack_split_float<
     multi_label: bool,
     output_boxes: &mut Vec<DetectBox>,
 ) -> DecoderResult<()> {
-    let (boxes_tensor, scores_tensor) = postprocess_modelpack_split_float(isa, outputs, configs);
+    let (boxes_tensor, scores_tensor) = postprocess_modelpack_split_float(isa, outputs, configs)?;
     impl_modelpack_split_boxes::<B>(
         isa,
         (boxes_tensor, scores_tensor),
@@ -427,15 +424,10 @@ pub(crate) fn impl_modelpack_split_boxes<B: BBoxTypeTrait>(
         scores_tensor.view(),
     )?;
     output_boxes.clear();
-    output_boxes.extend(nms_and_cap(
-        isa,
-        boxes,
-        nms,
-        iou_threshold,
-        pre_nms_top_k,
-        max_det,
-    ));
-    Ok(())
+    alloc::try_extend(
+        output_boxes,
+        nms_and_cap(isa, boxes, nms, iou_threshold, pre_nms_top_k, max_det)?,
+    )
 }
 
 /// Post processes ModelPack split detection into detection boxes,
@@ -543,20 +535,23 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
     isa: Isa,
     outputs: &[ArrayView3<T>],
     config: &[ModelPackDetectionConfig],
-) -> (Array2<f32>, Array2<f32>) {
-    let layers: Vec<_> = outputs
-        .iter()
-        .zip(config)
-        .map(|(p, c)| (p.dim(), c.anchors.len()))
-        .collect();
-    if let Some(mut split) = SplitDecode::new(isa, &layers) {
-        let decoded = outputs.len() == config.len()
-            && outputs
-                .iter()
-                .zip(config)
-                .all(|(p, c)| split.push(p.view(), &c.anchors, None));
+) -> DecoderResult<(Array2<f32>, Array2<f32>)> {
+    let layers: Vec<_> = alloc::try_collect(
+        outputs
+            .iter()
+            .zip(config)
+            .map(|(p, c)| (p.dim(), c.anchors.len())),
+    )?;
+    if let Some(mut split) = SplitDecode::new(isa, &layers)? {
+        let mut decoded = outputs.len() == config.len();
+        for (p, c) in outputs.iter().zip(config) {
+            if !decoded {
+                break;
+            }
+            decoded = split.push(p.view(), &c.anchors, None)?;
+        }
         if let Some(out) = decoded.then(|| split.finish()).flatten() {
-            return out;
+            return Ok(out);
         }
     }
     let mut total_capacity = 0;
@@ -569,10 +564,12 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
             .expect("Shape must have at least one dimension")
             / na
             - 5;
-        total_capacity += shape[0] * shape[1] * na;
+        total_capacity = alloc::mul(alloc::mul(shape[0], shape[1])?, na)?
+            .checked_add(total_capacity)
+            .ok_or(alloc::OVERFLOW)?;
     }
-    let mut bboxes = Vec::with_capacity(total_capacity * 4);
-    let mut bscores = Vec::with_capacity(total_capacity * nc);
+    let mut bboxes = alloc::try_vec_with_capacity(alloc::mul(total_capacity, 4)?)?;
+    let mut bscores = alloc::try_vec_with_capacity(alloc::mul(total_capacity, nc)?)?;
 
     for (p, detail) in outputs.iter().zip(config) {
         let anchors = &detail.anchors;
@@ -583,8 +580,8 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
             p.len(),
             "Shape product doesn't match tensor length"
         );
-        let p_sigmoid = p.mapv(|x| fast_sigmoid(x.as_()));
-        let p_sigmoid = p_sigmoid.as_standard_layout();
+        let p_sigmoid = alloc::mapv(p, |x| fast_sigmoid(x.as_()))?;
+        let p_sigmoid = alloc::standard_layout(p_sigmoid.view())?;
 
         let p = p_sigmoid
             .as_slice()
@@ -595,7 +592,10 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
         let div_width = 1.0 / width as f32;
         let div_height = 1.0 / height as f32;
 
-        let mut grid = Vec::with_capacity(height * width * na * 2);
+        let mut grid = alloc::try_vec_with_capacity(alloc::mul(
+            alloc::mul(alloc::mul(height, width)?, na)?,
+            2,
+        )?)?;
         for y in 0..height {
             for x in 0..width {
                 for _ in 0..na {
@@ -616,17 +616,13 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
             let w = w * w * 4.0 * anchor[0];
             let h = h * h * 4.0 * anchor[1];
 
-            bboxes.push(x);
-            bboxes.push(y);
-            bboxes.push(w);
-            bboxes.push(h);
+            alloc::try_extend_from_slice(&mut bboxes, &[x, y, w, h])?;
 
             if nc == 1 {
-                bscores.push(p[4]);
+                alloc::try_push(&mut bscores, p[4])?;
             } else {
                 let obj = p[4];
-                let probs = p[5..].iter().map(|x| *x * obj);
-                bscores.extend(probs);
+                alloc::try_extend(&mut bscores, p[5..].iter().map(|x| *x * obj))?;
             }
         }
     }
@@ -634,11 +630,9 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
     debug_assert_eq!(bboxes.len() % 4, 0);
     debug_assert_eq!(bscores.len() % nc, 0);
 
-    let bboxes = Array2::from_shape_vec((bboxes.len() / 4, 4), bboxes)
-        .expect("Failed to create bboxes array");
-    let bscores = Array2::from_shape_vec((bscores.len() / nc, nc), bscores)
-        .expect("Failed to create bscores array");
-    (bboxes, bscores)
+    let bboxes = Array2::from_shape_vec((bboxes.len() / 4, 4), bboxes)?;
+    let bscores = Array2::from_shape_vec((bscores.len() / nc, nc), bscores)?;
+    Ok((bboxes, bscores))
 }
 
 /// Converts ModelPack segmentation into a 2D mask.
@@ -649,7 +643,9 @@ pub(crate) fn postprocess_modelpack_split_float<T: AsPrimitive<f32> + Send + Syn
 ///
 /// # Panics
 /// Panics if the input tensor does not have more than one channel.
-pub(crate) fn modelpack_segmentation_to_mask(segmentation: ArrayView3<u8>) -> Array2<u8> {
+pub(crate) fn modelpack_segmentation_to_mask(
+    segmentation: ArrayView3<u8>,
+) -> DecoderResult<Array2<u8>> {
     use argminmax::ArgMinMax;
     assert!(
         segmentation.shape()[2] > 1,
@@ -658,17 +654,16 @@ pub(crate) fn modelpack_segmentation_to_mask(segmentation: ArrayView3<u8>) -> Ar
     let height = segmentation.shape()[0];
     let width = segmentation.shape()[1];
     let channels = segmentation.shape()[2];
-    let segmentation = segmentation.as_standard_layout();
+    let segmentation = alloc::standard_layout(segmentation)?;
     let seg = segmentation
         .as_slice()
         .expect("Segmentation is not in standard layout");
-    let argmax = channel_argmax(Isa::current_or_scalar(), seg, channels).unwrap_or_else(|| {
-        seg.chunks_exact(channels)
-            .map(|x| x.argmax() as u8)
-            .collect::<Vec<_>>()
-    });
+    let argmax = match channel_argmax(Isa::current_or_scalar(), seg, channels)? {
+        Some(argmax) => argmax,
+        None => alloc::try_collect(seg.chunks_exact(channels).map(|x| x.argmax() as u8))?,
+    };
 
-    Array2::from_shape_vec((height, width), argmax).expect("Failed to create mask array")
+    Ok(Array2::from_shape_vec((height, width), argmax)?)
 }
 
 #[cfg(test)]
@@ -772,7 +767,7 @@ mod modelpack_tests {
         }];
 
         let (boxes, scores) =
-            postprocess_modelpack_split_float(Isa::SCALAR, &[raw.view()], &config);
+            postprocess_modelpack_split_float(Isa::SCALAR, &[raw.view()], &config).unwrap();
 
         assert_eq!(boxes.shape(), &[1, 4]);
         assert_eq!(scores.shape(), &[1, 2]);
@@ -818,7 +813,7 @@ mod modelpack_tests {
         }];
 
         let (boxes, scores) =
-            postprocess_modelpack_split_float(Isa::SCALAR, &[raw.view()], &config);
+            postprocess_modelpack_split_float(Isa::SCALAR, &[raw.view()], &config).unwrap();
 
         assert_eq!(boxes.shape(), &[1, 4]);
         assert_eq!(scores.shape(), &[1, 1]);
@@ -837,7 +832,7 @@ mod modelpack_tests {
             ],
         )
         .unwrap();
-        let mask = modelpack_segmentation_to_mask(seg.view());
+        let mask = modelpack_segmentation_to_mask(seg.view()).unwrap();
         let expected_mask = Array2::from_shape_vec((2, 2), vec![1u8, 2, 0, 0]).unwrap();
         assert_eq!(mask, expected_mask);
     }
@@ -848,7 +843,7 @@ mod modelpack_tests {
     )]
     fn test_modelpack_segmentation_to_mask_invalid() {
         let seg = Array3::from_shape_vec((2, 2, 1), vec![0u8, 10, 20, 30]).unwrap();
-        let _ = modelpack_segmentation_to_mask(seg.view());
+        let _ = modelpack_segmentation_to_mask(seg.view()).unwrap();
     }
 
     #[test]

@@ -237,6 +237,11 @@ class Tensor:
             ``EDGEFIRST_TENSOR_FORCE_MEM``: when set to a non-zero,
             non-false value, forces ``TensorMemory.MEM`` regardless of
             platform capabilities.
+
+        Raises:
+            MemoryError: If the storage cannot be allocated, including a
+                shape whose byte size overflows; the message names the
+                requested size in bytes.
         """
 
     if sys.platform != "win32":

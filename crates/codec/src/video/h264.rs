@@ -8,6 +8,9 @@
 //! and classifies the ones the encoder cares about, without parsing slice
 //! data.
 
+use crate::CodecError;
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_vec_with_capacity};
+
 /// `nal_unit_type` of a coded slice of an IDR picture.
 pub(crate) const NAL_IDR: u8 = 5;
 /// `nal_unit_type` of a sequence parameter set.
@@ -25,33 +28,33 @@ const NAL_FILLER: u8 = 12;
 
 /// The `nal_unit_type` values of every NAL unit in an Annex B buffer, in
 /// order. Bytes before the first start code are ignored.
-pub(crate) fn nal_types(data: &[u8]) -> Vec<u8> {
-    let mut types = Vec::new();
+pub(crate) fn nal_types(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
     let mut i = 0;
-    while let Some(start) = next_start_code(data, i) {
-        if let Some(&header) = data.get(start) {
-            types.push(header & 0x1f);
-        }
+    std::iter::from_fn(move || loop {
+        let start = next_start_code(data, i)?;
         i = start;
-    }
-    types
+        if let Some(&header) = data.get(start) {
+            return Some(header & 0x1f);
+        }
+    })
 }
 
 /// The SPS and PPS NAL units of an Annex B buffer, each with a 4-byte
 /// start code, in stream order.
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed) when
+/// the copy cannot be allocated.
 #[cfg_attr(
     all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox"),
     allow(dead_code)
 )]
-pub(crate) fn parameter_sets(data: &[u8]) -> Vec<u8> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while let Some(start) = next_start_code(data, i) {
-        starts.push(start);
-        i = start;
-    }
+pub(crate) fn parameter_sets(data: &[u8]) -> crate::Result<Vec<u8>> {
     let mut out = Vec::new();
-    for (k, &start) in starts.iter().enumerate() {
+    let mut next = next_start_code(data, 0);
+    while let Some(start) = next {
+        next = next_start_code(data, start);
         let Some(&header) = data.get(start) else {
             continue;
         };
@@ -60,14 +63,14 @@ pub(crate) fn parameter_sets(data: &[u8]) -> Vec<u8> {
         }
         // The NAL unit ends where the next start code (and any zero byte of a
         // 4-byte code) begins.
-        let mut end = starts.get(k + 1).map_or(data.len(), |&next| next - 3);
-        while end > start && data[end - 1] == 0 && k + 1 < starts.len() {
+        let mut end = next.map_or(data.len(), |next| next - 3);
+        while end > start && data[end - 1] == 0 && next.is_some() {
             end -= 1;
         }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&data[start..end]);
+        try_extend_from_slice(&mut out, &[0, 0, 0, 1])?;
+        try_extend_from_slice(&mut out, &data[start..end])?;
     }
-    out
+    Ok(out)
 }
 
 /// The end of the first NAL unit at or after `from` in an Annex B buffer:
@@ -86,6 +89,11 @@ fn nal_end(data: &[u8], from: usize) -> usize {
 /// `au` with `parameter_sets` inserted before its first NAL unit, or after
 /// it when that is an access unit delimiter, which must come first
 /// (§7.4.1.2.3).
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed) when
+/// the result cannot be allocated.
 #[cfg_attr(
     not(any(
         all(windows, feature = "media-foundation"),
@@ -93,37 +101,42 @@ fn nal_end(data: &[u8], from: usize) -> usize {
     )),
     allow(dead_code)
 )]
-pub(crate) fn with_parameter_sets(au: &[u8], parameter_sets: &[u8]) -> Vec<u8> {
-    let at = if nal_types(au).first() == Some(&NAL_AUD) {
+pub(crate) fn with_parameter_sets(au: &[u8], parameter_sets: &[u8]) -> crate::Result<Vec<u8>> {
+    let at = if nal_types(au).next() == Some(NAL_AUD) {
         nal_end(au, 0)
     } else {
         0
     };
-    let mut out = Vec::with_capacity(au.len() + parameter_sets.len());
-    out.extend_from_slice(&au[..at]);
-    out.extend_from_slice(parameter_sets);
-    out.extend_from_slice(&au[at..]);
-    out
+    let mut out = try_vec_with_capacity(au.len().saturating_add(parameter_sets.len()))?;
+    try_extend_from_slice(&mut out, &au[..at])?;
+    try_extend_from_slice(&mut out, parameter_sets)?;
+    try_extend_from_slice(&mut out, &au[at..])?;
+    Ok(out)
 }
 
 /// Converts an Annex B buffer to AVCC: every NAL unit whose `nal_unit_type`
 /// is not in `drop`, each preceded by its length as a 4-byte big-endian
 /// integer. Bytes before the first start code are ignored.
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed) when
+/// the result cannot be allocated.
 #[cfg_attr(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox")),
     allow(dead_code)
 )]
-pub(crate) fn annex_b_to_avcc(au: &[u8], drop: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(au.len() + 16);
+pub(crate) fn annex_b_to_avcc(au: &[u8], drop: &[u8]) -> crate::Result<Vec<u8>> {
+    let mut out = try_vec_with_capacity(au.len().saturating_add(16))?;
     for nal in nal_units(au) {
         if let Some(&header) = nal.first() {
             if !drop.contains(&(header & 0x1f)) {
-                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                out.extend_from_slice(nal);
+                try_extend_from_slice(&mut out, &(nal.len() as u32).to_be_bytes())?;
+                try_extend_from_slice(&mut out, nal)?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The NAL units of an Annex B buffer, each from its header byte to the
@@ -144,21 +157,24 @@ pub(crate) fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 ///
 /// # Errors
 ///
-/// `length_size` is not 1, 2 or 4, a length prefix is cut short, or a length
-/// runs past the end of the sample. The message names the byte offset.
+/// [`CodecError::InvalidData`] when `length_size` is not 1, 2 or 4, a length
+/// prefix is cut short, or a length runs past the end of the sample; the
+/// message names the byte offset. [`CodecError::AllocationFailed`] when the
+/// result cannot be allocated.
 #[cfg_attr(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox")),
     allow(dead_code)
 )]
-pub(crate) fn avcc_to_annex_b(sample: &[u8], length_size: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn avcc_to_annex_b(sample: &[u8], length_size: usize) -> crate::Result<Vec<u8>> {
+    let invalid = |what: String| Err(CodecError::InvalidData(what));
     if !matches!(length_size, 1 | 2 | 4) {
-        return Err(format!("unsupported NAL length size {length_size}"));
+        return invalid(format!("unsupported NAL length size {length_size}"));
     }
-    let mut out = Vec::with_capacity(sample.len() + 16);
+    let mut out = try_vec_with_capacity(sample.len().saturating_add(16))?;
     let mut at = 0;
     while at < sample.len() {
         let Some(prefix) = sample.get(at..at + length_size) else {
-            return Err(format!("truncated NAL length at byte {at}"));
+            return invalid(format!("truncated NAL length at byte {at}"));
         };
         let len = prefix.iter().fold(0usize, |n, &b| (n << 8) | b as usize);
         let start = at + length_size;
@@ -166,10 +182,10 @@ pub(crate) fn avcc_to_annex_b(sample: &[u8], length_size: usize) -> Result<Vec<u
             .checked_add(len)
             .and_then(|end| sample.get(start..end))
         else {
-            return Err(format!("NAL length {len} at byte {at} runs past the end"));
+            return invalid(format!("NAL length {len} at byte {at} runs past the end"));
         };
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
+        try_extend_from_slice(&mut out, &[0, 0, 0, 1])?;
+        try_extend_from_slice(&mut out, nal)?;
         at = start + len;
     }
     Ok(out)
@@ -271,16 +287,19 @@ pub(crate) struct AccessUnit {
 impl AccessUnit {
     /// Classifies an Annex B buffer.
     pub(crate) fn parse(data: &[u8]) -> Self {
-        let types = nal_types(data);
-        Self {
-            idr: types.contains(&NAL_IDR),
-            parameter_sets: types.contains(&NAL_SPS) && types.contains(&NAL_PPS),
-            has_picture: types.iter().any(|t| (1..=5).contains(t)),
-            trailing_only: !types.is_empty()
-                && types
-                    .iter()
-                    .all(|t| matches!(*t, NAL_END_OF_SEQUENCE | NAL_END_OF_STREAM | NAL_FILLER)),
+        let (mut sps, mut pps, mut any, mut trailing) = (false, false, false, true);
+        let mut au = Self::default();
+        for t in nal_types(data) {
+            any = true;
+            au.idr |= t == NAL_IDR;
+            sps |= t == NAL_SPS;
+            pps |= t == NAL_PPS;
+            au.has_picture |= (1..=5).contains(&t);
+            trailing &= matches!(t, NAL_END_OF_SEQUENCE | NAL_END_OF_STREAM | NAL_FILLER);
         }
+        au.parameter_sets = sps && pps;
+        au.trailing_only = any && trailing;
+        au
     }
 
     /// Belongs to the access unit before it: no picture, only NAL units that
@@ -325,7 +344,7 @@ mod tests {
             &[0, 0, 0, 1, 0x65, 4, 5, 6],
         ]);
         assert_eq!(
-            annex_b_to_avcc(&au, &[]),
+            annex_b_to_avcc(&au, &[]).unwrap(),
             cat(&[
                 &[0, 0, 0, 3, 0x67, 1, 2],
                 &[0, 0, 0, 2, 0x68, 3],
@@ -342,20 +361,23 @@ mod tests {
             &[0, 0, 1, 0x68, 2],
             &[0, 0, 1, 0x65, 3],
         ]);
-        assert_eq!(annex_b_to_avcc(&au, &[9, 7, 8]), vec![0, 0, 0, 2, 0x65, 3]);
+        assert_eq!(
+            annex_b_to_avcc(&au, &[9, 7, 8]).unwrap(),
+            vec![0, 0, 0, 2, 0x65, 3]
+        );
     }
 
     #[test]
     fn empty_input_converts_to_empty_output() {
-        assert!(annex_b_to_avcc(&[], &[]).is_empty());
-        assert_eq!(avcc_to_annex_b(&[], 4), Ok(Vec::new()));
+        assert!(annex_b_to_avcc(&[], &[]).unwrap().is_empty());
+        assert!(avcc_to_annex_b(&[], 4).unwrap().is_empty());
     }
 
     #[test]
     fn emulation_prevention_bytes_are_kept() {
         let au = [0, 0, 1, 0x65, 0, 0, 3, 1];
         assert_eq!(
-            annex_b_to_avcc(&au, &[]),
+            annex_b_to_avcc(&au, &[]).unwrap(),
             vec![0, 0, 0, 5, 0x65, 0, 0, 3, 1]
         );
     }
@@ -406,8 +428,8 @@ mod tests {
             let stream = pieces.concat();
             let mut back = Vec::new();
             for au in access_units(&stream) {
-                let converted = avcc_to_annex_b(&annex_b_to_avcc(au, &[]), 4).unwrap();
-                assert_eq!(nal_types(&converted), nal_types(au));
+                let converted = avcc_to_annex_b(&annex_b_to_avcc(au, &[]).unwrap(), 4).unwrap();
+                assert!(nal_types(&converted).eq(nal_types(au)));
                 back.extend_from_slice(&converted);
             }
             assert_eq!(back, expected);
@@ -417,19 +439,28 @@ mod tests {
     #[test]
     fn finds_nal_types_after_3_and_4_byte_start_codes() {
         let au = cat(&[SPS, PPS, SEI, IDR]);
-        assert_eq!(nal_types(&au), vec![NAL_SPS, NAL_PPS, 6, NAL_IDR]);
+        assert_eq!(
+            nal_types(&au).collect::<Vec<_>>(),
+            vec![NAL_SPS, NAL_PPS, 6, NAL_IDR]
+        );
     }
 
     #[test]
     fn ignores_leading_garbage_and_empty_input() {
-        assert!(nal_types(&[]).is_empty());
-        assert!(nal_types(&[0, 0]).is_empty());
-        assert_eq!(nal_types(&cat(&[&[0xaa, 0xbb], P_SLICE])), vec![1]);
+        assert!(nal_types(&[]).next().is_none());
+        assert!(nal_types(&[0, 0]).next().is_none());
+        assert_eq!(
+            nal_types(&cat(&[&[0xaa, 0xbb], P_SLICE])).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]
     fn start_code_at_the_very_end_has_no_nal() {
-        assert_eq!(nal_types(&cat(&[P_SLICE, &[0, 0, 1]])), vec![1]);
+        assert_eq!(
+            nal_types(&cat(&[P_SLICE, &[0, 0, 1]])).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 
     #[test]
@@ -468,15 +499,19 @@ mod tests {
     #[test]
     fn extracts_parameter_sets_with_4_byte_start_codes() {
         let au = cat(&[SPS, PPS, SEI, IDR]);
-        assert_eq!(parameter_sets(&au), cat(&[SPS, PPS]));
+        assert_eq!(parameter_sets(&au).unwrap(), cat(&[SPS, PPS]));
         // 3-byte start codes come back as 4-byte ones.
         let short = cat(&[&[0, 0, 1, 0x67, 0x42], &[0, 0, 1, 0x68, 0xce], IDR]);
         assert_eq!(
-            parameter_sets(&short),
+            parameter_sets(&short).unwrap(),
             vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]
         );
-        assert!(parameter_sets(&cat(&[P_SLICE, SEI])).is_empty());
-        assert_eq!(parameter_sets(&cat(&[IDR, PPS])), PPS.to_vec(), "last NAL");
+        assert!(parameter_sets(&cat(&[P_SLICE, SEI])).unwrap().is_empty());
+        assert_eq!(
+            parameter_sets(&cat(&[IDR, PPS])).unwrap(),
+            PPS.to_vec(),
+            "last NAL"
+        );
     }
 
     #[test]
@@ -532,14 +567,17 @@ mod tests {
         let aud: &[u8] = &[0, 0, 0, 1, 0x09, 0xf0];
         let au = cat(&[aud, IDR]);
         assert_eq!(
-            with_parameter_sets(&au, &sps_pps),
+            with_parameter_sets(&au, &sps_pps).unwrap(),
             cat(&[aud, SPS, PPS, IDR])
         );
-        assert_eq!(with_parameter_sets(IDR, &sps_pps), cat(&[SPS, PPS, IDR]));
+        assert_eq!(
+            with_parameter_sets(IDR, &sps_pps).unwrap(),
+            cat(&[SPS, PPS, IDR])
+        );
         let short_aud: &[u8] = &[0, 0, 1, 0x09, 0xf0];
         let au = cat(&[short_aud, IDR]);
         assert_eq!(
-            with_parameter_sets(&au, &sps_pps),
+            with_parameter_sets(&au, &sps_pps).unwrap(),
             cat(&[short_aud, SPS, PPS, IDR])
         );
     }

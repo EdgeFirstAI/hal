@@ -9,6 +9,7 @@
 //! enough capacity. `info.width`/`info.height` are the source's unrotated
 //! dims.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{peek_info, CodecError, Engine, ImageDecoder, ImageLoad, UnsupportedFeature};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory, TensorTrait};
 

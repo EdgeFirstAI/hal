@@ -9,6 +9,7 @@
 //! Every declaration is transcribed from the generated
 //! `crates/tensor-capi/include/edgefirst/tensor.h`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 use std::ffi::{c_char, c_int};
 
 pub use edgefirst_tensor_abi::{
@@ -179,6 +180,7 @@ declare_abi! {
 
     pub fn ef_tensor_last_error_message() -> *const c_char;
     pub fn ef_tensor_last_error_class() -> u32;
+    pub fn ef_tensor_last_error_bytes() -> usize;
     pub fn ef_tensor_map(t: *mut EfTensor, access: u32, out: *mut EfTensorView) -> c_int;
     pub fn ef_tensor_try_map(t: *mut EfTensor, access: u32, out: *mut EfTensorView) -> c_int;
     pub fn ef_tensor_unmap(t: *mut EfTensor) -> c_int;
@@ -348,6 +350,7 @@ declare_abi! {
     ) -> *mut EfTensor;
 
     pub fn ef_tensor_name(t: *const EfTensor) -> *mut c_char;
+    pub fn ef_tensor_string_free(s: *mut c_char);
 
     pub fn ef_start_tracing(path: *const c_char) -> c_int;
     pub fn ef_stop_tracing();
@@ -369,7 +372,7 @@ mod tests {
     /// The number of function declarations in `include/edgefirst/tensor.h`
     /// (`grep -cE '^[A-Za-z].*ef_.*\(' include/edgefirst/tensor.h` from
     /// `crates/tensor-capi`).
-    const HEADER_DECLARATION_COUNT: usize = 117;
+    const HEADER_DECLARATION_COUNT: usize = 119;
 
     #[test]
     fn declared_matches_the_header_derived_count() {
