@@ -7,7 +7,7 @@
 //! and the last error "internal error"; a success leaves `errno` and the last error as they
 //! were. The first guarded call in the process installs a panic hook that logs the payload at
 //! `error` level through the `log` facade instead of printing it; it chains to the previous
-//! hook only when `EF_PANIC_VERBOSE=1`.
+//! hook only when `EF_PANIC_VERBOSE=1` or in this crate's own tests.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, CString};
@@ -231,7 +231,7 @@ pub(crate) fn ensure_hook_installed() {
             };
             log::error!("internal error: {msg}");
             // Read on every panic.
-            if std::env::var("EF_PANIC_VERBOSE").as_deref() == Ok("1") {
+            if cfg!(test) || std::env::var("EF_PANIC_VERBOSE").as_deref() == Ok("1") {
                 previous(info);
             }
         }));
@@ -269,6 +269,29 @@ mod tests {
         assert_eq!(ef_kernels_test_panic(), -1);
         assert_eq!(errno::errno().0, libc::EIO);
         assert_eq!(last_message(), "internal error");
+    }
+
+    #[test]
+    fn a_test_build_prints_the_panic_message() {
+        let name = format!(
+            "{}::a_panicking_entry_point_returns_minus_one_with_eio_and_internal_error",
+            module_path!().split_once("::").expect("crate path").1
+        );
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env_remove("EF_PANIC_VERBOSE")
+            .output()
+            .expect("test binary runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{name} did not run once and pass:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("deliberate: test panic"),
+            "the panic message is missing from stderr:\n{stderr}"
+        );
     }
 
     #[test]
