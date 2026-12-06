@@ -6,6 +6,7 @@
 //! Without a runtime this skips; under `HAL_TEST_REQUIRE_CUDA=1` that skip is
 //! a failure.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 /// Only `decide` is used.
 #[path = "support/cuda_require.rs"]
 #[allow(dead_code)]

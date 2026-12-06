@@ -9,6 +9,7 @@
 //!
 //! The tests run on both backends.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_tensor::{CpuAccess, PixelFormat, Tensor, TensorMemory, TensorTrait};
 
 /// 16x16 Grey = 256 bytes of allocation.

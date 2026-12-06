@@ -89,6 +89,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # The subscriber for the span-field capture in `gl/tests.rs`.
 tracing-subscriber = { workspace = true }
+# `tests/alloc_failure.rs` installs its failing global allocator.
+edgefirst-alloc-fault = { path = "../alloc-fault" }
 
 [[test]]
 name = "known_issue_g2d"

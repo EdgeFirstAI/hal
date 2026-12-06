@@ -7,6 +7,11 @@
 #include <stdio.h>
 
 int main(void) {
+    if (ef_tensor_abi_version() != 3) {
+        fprintf(stderr, "FAIL: ef_tensor_abi_version() = %u, expected 3\n",
+                (unsigned) ef_tensor_abi_version());
+        return 3;
+    }
     uint64_t dims[1] = {4};
     ef_tensor *t = ef_tensor_new(EF_DTYPE_U8, dims, 1);
     if (!t) { fprintf(stderr, "FAIL: ef_tensor_new returned NULL\n"); return 1; }

@@ -16,6 +16,7 @@
 //! ./mask_benchmark --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};
@@ -118,7 +119,7 @@ fn materialize_segmentations(detect: &[DetectBox], proto_data: &ProtoData) -> Ve
     let proto_map = match &proto_data.protos {
         TensorDyn::I8(t) => {
             let m = t.map().unwrap();
-            let (scale, zp) = match t.quantization() {
+            let (scale, zp) = match t.quantization().unwrap() {
                 Some(q) => (q.scale()[0], q.zero_point().map_or(0, |z| z[0])),
                 None => (1.0, 0),
             };
@@ -149,6 +150,7 @@ fn materialize_segmentations(detect: &[DetectBox], proto_data: &ProtoData) -> Ve
         TensorDyn::I8(t) => {
             let q = t
                 .quantization()
+                .unwrap()
                 .expect("i8 mask coefficients must carry quant");
             let scale = q.scale()[0];
             let zp = q.zero_point().map(|z| z[0]).unwrap_or(0) as f32;
@@ -232,7 +234,10 @@ fn build_proto_dtypes(detect: &[DetectBox], proto_data_i8: &ProtoData) -> (Proto
             proto_h = shape[0];
             proto_w = shape[1];
             num_protos = shape[2];
-            let q = t.quantization().expect("i8 protos must carry quant");
+            let q = t
+                .quantization()
+                .unwrap()
+                .expect("i8 protos must carry quant");
             let scale = q.scale()[0];
             let zp = q.zero_point().map(|z| z[0]).unwrap_or(0) as f32;
             let m = t.map().unwrap();
@@ -257,6 +262,7 @@ fn build_proto_dtypes(detect: &[DetectBox], proto_data_i8: &ProtoData) -> (Proto
         TensorDyn::I8(t) => {
             let q = t
                 .quantization()
+                .unwrap()
                 .expect("i8 mask coefficients must carry quant");
             let scale = q.scale()[0];
             let zp = q.zero_point().map(|z| z[0]).unwrap_or(0) as f32;
@@ -583,7 +589,7 @@ fn tile_proto_data(
             let (d, s) = cycle_rows(m.as_slice(), TensorTrait::shape(t), count);
             drop(m);
             let mut nt = Tensor::<i8>::from_slice(&d, &s).unwrap();
-            if let Some(q) = t.quantization() {
+            if let Some(q) = t.quantization().unwrap() {
                 nt.set_quantization(q.clone()).unwrap();
             }
             TensorDyn::I8(nt)
@@ -605,7 +611,7 @@ fn tile_proto_data(
                 let m = t.map().unwrap();
                 Tensor::<i8>::from_slice(m.as_slice(), TensorTrait::shape(t)).unwrap()
             };
-            if let Some(q) = t.quantization() {
+            if let Some(q) = t.quantization().unwrap() {
                 nt.set_quantization(q.clone()).unwrap();
             }
             TensorDyn::I8(nt)

@@ -59,8 +59,11 @@ typedef struct ef_tensor_builder ef_tensor_builder;
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+
 
 /**
  * Log severity. Maps 1:1 to Rust `log::Level`.
@@ -360,6 +363,48 @@ typedef uint32_t ef_error_class;
 #endif // __cplusplus
 
 /**
+ * Where an internal buffer keeps its storage, as `ef_buffer_stats` reports
+ * it. A value this header does not name is memory of another kind.
+ */
+enum ef_buffer_memory
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * Process heap.
+   */
+  EF_BUFFER_MEMORY_HEAP = 0,
+  /**
+   * POSIX shared memory.
+   */
+  EF_BUFFER_MEMORY_SHM = 1,
+  /**
+   * DMA-BUF, or the platform's native zero-copy buffer.
+   */
+  EF_BUFFER_MEMORY_DMABUF = 2,
+  /**
+   * A GPU texture or other GPU-resident buffer.
+   */
+  EF_BUFFER_MEMORY_GPU_TEXTURE = 3,
+  /**
+   * Memory a device driver allocated and mapped into the process.
+   */
+  EF_BUFFER_MEMORY_DRIVER_MAPPED = 4,
+  /**
+   * Memory of a kind this library version does not name.
+   */
+  EF_BUFFER_MEMORY_OTHER = 255,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ef_buffer_memory ef_buffer_memory;
+#else
+typedef uint32_t ef_buffer_memory;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * An image request, built up field by field.
  */
 typedef struct ef_tensor_image_desc ef_tensor_image_desc;
@@ -412,10 +457,7 @@ typedef struct ef_client_state {
  * May be NULL where an entry point takes one; such an entry point refuses a
  * NULL.
  */
-typedef int (*EfCudaMapFnNullable)(const void *ctx,
-                                   void *resource,
-                                   void **out_ptr,
-                                   uintptr_t *out_len);
+typedef int (*EfCudaMapFnNullable)(const void *ctx, void *resource, void **out_ptr, size_t *out_len);
 
 /**
  * Unmap a resource previously mapped by an `ef_cuda_map_fn`.
@@ -615,7 +657,7 @@ typedef void (*EfLogCallback)(ef_log_level level,
  */
 typedef struct ef_tensor_view {
   uint8_t *ptr;
-  uintptr_t len;
+  size_t len;
 } ef_tensor_view;
 
 /**
@@ -627,9 +669,9 @@ typedef struct ef_tensor_view {
  */
 typedef int (*ef_pbo_map_fn)(const void *ctx,
                              uint32_t buffer_id,
-                             uintptr_t size,
+                             size_t size,
                              uint8_t **out_ptr,
-                             uintptr_t *out_len);
+                             size_t *out_len);
 
 /**
  * Unmap a PBO previously mapped by an `ef_pbo_map_fn`. Same return codes.
@@ -666,6 +708,42 @@ typedef struct ef_quantization_info {
   uint32_t has_quantization;
 } ef_quantization_info;
 
+/**
+ * Usage of one internal buffer of a library object.
+ *
+ * `backend` and `name` point at NUL-terminated strings owned by the library
+ * that wrote the entry, valid for as long as it stays loaded. Never free
+ * them.
+ */
+typedef struct ef_buffer_stats {
+  /**
+   * The component that owns the buffer, or `"unknown"` for a component
+   * the library version does not name.
+   */
+  const char *backend;
+  /**
+   * The buffer's name within its component, or `"unknown"` for a buffer
+   * the library version does not name.
+   */
+  const char *name;
+  /**
+   * Where the buffer's storage lives: an `ef_buffer_memory` code.
+   */
+  uint32_t memory;
+  /**
+   * Bytes currently held; zero after a release.
+   */
+  size_t bytes;
+  /**
+   * Allocations made since the object was created.
+   */
+  uint64_t allocations;
+  /**
+   * Times the buffer was handed out since the object was created.
+   */
+  uint64_t uses;
+} ef_buffer_stats;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -675,16 +753,25 @@ extern "C" {
  *
  * Incremented when the C ABI breaks; adding an exported function does not
  * change it.
+ *
+ * @return the version; this call cannot fail.
  */
 uint32_t ef_tensor_abi_version(void);
 
 /**
- * Create a builder. Returns `NULL` only on allocation failure.
+ * Create a builder.
+ *
+ * @return a new builder the caller must free with
+ *         [`ef_tensor_builder_free`], or `NULL` with `errno` set to `EIO`
+ *         on an internal error.
  */
 ef_tensor_builder *ef_tensor_builder_new(void);
 
 /**
  * Free a builder. Freeing `NULL` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  * `b` must have come from [`ef_tensor_builder_new`].
@@ -692,7 +779,11 @@ ef_tensor_builder *ef_tensor_builder_new(void);
 void ef_tensor_builder_free(ef_tensor_builder *b);
 
 /**
- * The first error recorded, or 0. `EINVAL` for a `NULL` builder.
+ * The `errno` of the first failure recorded on the builder.
+ *
+ * @return the `errno` (`> 0`), 0 when no setter or terminal call has
+ *         failed, or -1 with `errno` set: `EINVAL` for a `NULL` builder,
+ *         `EIO` on an internal error.
  *
  * # Safety
  * `b` must be `NULL` or a live builder.
@@ -700,8 +791,11 @@ void ef_tensor_builder_free(ef_tensor_builder *b);
 int ef_tensor_builder_error(const ef_tensor_builder *b);
 
 /**
- * Set the element type. `dtype` is an `EF_DTYPE_*` code; an unknown code
- * is `EINVAL`.
+ * Set the element type. `dtype` is an `EF_DTYPE_*` code.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or an unknown code; a pending error's `errno`; `EIO` on
+ *         an internal error.
  *
  * # Safety
  * `b` must be `NULL` or a live builder.
@@ -711,6 +805,10 @@ int ef_tensor_builder_dtype(ef_tensor_builder *b, uint32_t dtype);
 /**
  * Set the addressing grid.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or `dims`, or `ndim == 0`; `ENOMEM` when the shape cannot
+ *         be stored; a pending error's `errno`; `EIO` on an internal error.
+ *
  * # Safety
  * `dims` must point to `ndim` readable `uint64_t`.
  */
@@ -719,14 +817,22 @@ int ef_tensor_builder_shape(ef_tensor_builder *b, const uint64_t *dims, uint32_t
 /**
  * Set strides, in bytes. Must have the same rank as the shape.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or `str_`, `ndim == 0`, or a rank that differs from the
+ *         shape's; `ENOMEM` when the strides cannot be stored; a pending
+ *         error's `errno`; `EIO` on an internal error.
+ *
  * # Safety
  * `str_` must point to `ndim` readable `int64_t`.
  */
 int ef_tensor_builder_strides(ef_tensor_builder *b, const int64_t *str, uint32_t ndim);
 
 /**
- * Set the backing store. `kind` is an `EF_STORAGE_KIND_*` code; an unknown
- * code is `EINVAL`.
+ * Set the backing store. `kind` is an `EF_STORAGE_KIND_*` code.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or an unknown code; a pending error's `errno`; `EIO` on
+ *         an internal error.
  *
  * # Safety
  * `b` must be `NULL` or a live builder.
@@ -752,6 +858,10 @@ int ef_tensor_builder_storage(ef_tensor_builder *b, uint32_t kind);
  * * a second and later plane -- rejected: `wrap` adopts one handle per
  *   tensor.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or `used > size`; `ENOMEM` when the plane cannot be
+ *         stored; a pending error's `errno`; `EIO` on an internal error.
+ *
  * # Safety
  * `b` must be `NULL` or a live builder.
  */
@@ -766,6 +876,11 @@ int ef_tensor_builder_add_plane(ef_tensor_builder *b,
 /**
  * Set the format descriptor (`"NV12"`, `"rgb8"`); `""` means not an image.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or `f`, or a non-UTF-8 `f`; `ENOMEM` when `f` cannot be
+ *         copied; a pending error's `errno`; `EIO` on an internal error. An
+ *         unrecognized format is reported by the terminal call.
+ *
  * # Safety
  * `f` must be `NULL` or a NUL-terminated string.
  */
@@ -773,6 +888,11 @@ int ef_tensor_builder_format(ef_tensor_builder *b, const char *f);
 
 /**
  * Set the four colorimetry axes. Any may be `""` for unspecified.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or axis, or a non-UTF-8 axis; `ENOMEM` when an axis
+ *         cannot be copied; a pending error's `errno`; `EIO` on an internal
+ *         error.
  *
  * # Safety
  * Each argument must be `NULL` or a NUL-terminated string.
@@ -786,6 +906,11 @@ int ef_tensor_builder_colorimetry(ef_tensor_builder *b,
 /**
  * Set quantization. `axis` is `-2` for none, `-1` per-tensor, `>= 0` per-channel.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or `scales`, `n == 0`, or `axis == -1` with `n != 1`;
+ *         `ENOMEM` when the arrays cannot be stored; a pending error's
+ *         `errno`; `EIO` on an internal error.
+ *
  * # Safety
  * `scales` must point to `n` floats; `zps` must be `NULL` or point to `n` ints.
  */
@@ -798,15 +923,26 @@ int ef_tensor_builder_quantization(ef_tensor_builder *b,
 /**
  * Set the acquire fence fd, or `-1` for none.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         builder or an `fd` below -1; a pending error's `errno`; `EIO` on
+ *         an internal error.
+ *
  * # Safety
  * `b` must be `NULL` or a live builder.
  */
 int ef_tensor_builder_fence(ef_tensor_builder *b, int fd);
 
 /**
- * Allocate storage and produce a tensor. Returns `NULL` on failure.
+ * Allocate storage and produce a tensor.
  *
  * Fails when planes were added. The builder survives and may be used again.
+ *
+ * @return a new tensor the caller must free with `ef_tensor_free`, or
+ *         `NULL` with `errno` set and recorded on the builder: `EINVAL` for
+ *         a `NULL` builder, planes added, no shape or dtype, or metadata
+ *         the tensor refuses; `ENOMEM` when the allocation fails or its
+ *         size overflows; a pending error's `errno`; `EIO` on an internal
+ *         error; or another errno translated from the backend's error.
  *
  * # Safety
  * `b` must be `NULL` or a live builder.
@@ -814,8 +950,7 @@ int ef_tensor_builder_fence(ef_tensor_builder *b, int fd);
 ef_tensor *ef_tensor_builder_alloc(ef_tensor_builder *b);
 
 /**
- * Adopt an externally-owned handle and produce a tensor. Returns `NULL` on
- * failure.
+ * Adopt an externally-owned handle and produce a tensor.
  *
  * Requires exactly one plane carrying a handle.
  *
@@ -828,17 +963,21 @@ ef_tensor *ef_tensor_builder_alloc(ef_tensor_builder *b);
  * (`ef_tensor_builder_format`) is validated against that format.
  *
  * @retval non-`NULL` success.
- * @retval `NULL` on failure; [`ef_tensor_builder_error`] distinguishes why:
- *   - `EINVAL` no plane was added, `handle` is negative or does not fit an
- *     `int`, no dtype/shape was set, `stride` is nonzero and smaller than
- *     the format's minimum row size (checked only when a format is
- *     attached), or the fd could not be imported.
+ * @retval `NULL` on failure, with `errno` set and recorded on the builder,
+ *   where [`ef_tensor_builder_error`] reads it back:
+ *   - `EINVAL` a `NULL` builder, no plane was added, `handle` is negative
+ *     or does not fit an `int`, no dtype/shape was set, `stride` is
+ *     nonzero and smaller than the format's minimum row size (checked only
+ *     when a format is attached), or the fd could not be imported.
  *   - `ERANGE` `size` is nonzero and smaller than the extent `shape` and
  *     `stride` require.
  *   - `EBADMSG` `used` does not equal `size`.
  *   - `EDOM` `modifier` is nonzero.
  *   - `ENOTSUP` more than one plane was added.
  *   - `ENOSYS` the platform is non-Unix.
+ *   - `ENOMEM` an allocation failed.
+ *   - `EIO` an internal error.
+ *   - a pending error's `errno`.
  *
  * # Safety
  * `b` must be `NULL` or a live builder, and any plane handle must be a valid
@@ -849,7 +988,7 @@ ef_tensor *ef_tensor_builder_wrap(ef_tensor_builder *b);
 /**
  * Platforms: any host with a CUDA driver.
  *
- * Map `t` for CUDA use. Returns an opaque map, or NULL if CUDA is unavailable.
+ * Map `t` for CUDA use.
  *
  * The map retains `t`. The caller may `ef_tensor_free` their own handle
  * while the map is outstanding; [`ef_tensor_cuda_unmap`] releases that
@@ -864,6 +1003,10 @@ ef_tensor *ef_tensor_builder_wrap(ef_tensor_builder *b);
  * For a semi-planar texture (NV12, NV16, NV24) the mapping is
  * `ef_tensor_row_stride` times the combined height, and striding by
  * `ef_tensor_row_stride` is correct.
+ *
+ * @return an opaque map, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `ENOTSUP` when CUDA is unavailable or cannot map this
+ *         tensor, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -886,8 +1029,10 @@ void *ef_tensor_cuda_map(const ef_tensor *t);
  * `ef_tensor_row_stride` times the combined height, and striding by
  * `ef_tensor_row_stride` is correct.
  *
- * Retains `t` and returns NULL when CUDA is unavailable, as
- * [`ef_tensor_cuda_map`] does.
+ * Retains `t`, as [`ef_tensor_cuda_map`] does.
+ *
+ * @return an opaque map, or `NULL` with `errno` set to the values
+ *         [`ef_tensor_cuda_map`] sets.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -902,15 +1047,19 @@ void *ef_tensor_cuda_map_mut(const ef_tensor *t);
  *
  * `*out_size` is the mapping's length in bytes. On Windows that is the
  * D3D11 texture's tight rows of `width * bytes_per_texel` summed over the
- * rows, not `ef_tensor_row_stride` times the row count.
+ * rows, not `ef_tensor_row_stride` times the row count. It is set to 0 on
+ * failure.
  *
  * For a semi-planar texture (NV12, NV16, NV24) the mapping is
  * `ef_tensor_row_stride` times the combined height.
  *
+ * @return the device pointer, or `NULL` with `errno` set: `EINVAL` for a
+ *         `NULL` `map`, `EIO` on an internal error.
+ *
  * # Safety
  * `map` must be `NULL` or a live map. `out_size` may be NULL.
  */
-void *ef_tensor_cuda_device_ptr(const void *map, uintptr_t *out_size);
+void *ef_tensor_cuda_device_ptr(const void *map, size_t *out_size);
 
 /**
  * Platforms: any host with a CUDA driver.
@@ -921,6 +1070,9 @@ void *ef_tensor_cuda_device_ptr(const void *map, uintptr_t *out_size);
  * Drops the CUDA mapping first, then releases the retain taken at map. For
  * a writable map, the device buffer is copied into the tensor and the copy
  * is synchronized before this returns.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  * `map` must be `NULL` or have come from [`ef_tensor_cuda_map`] or
@@ -940,14 +1092,16 @@ void ef_tensor_cuda_unmap(void *map);
  * success, the CUDA graphics registration for that buffer is consumed by
  * the library tensor and torn down through `unregister_fn` when the tensor
  * is freed: do not call `cudaGraphicsUnregisterResource` on that
- * registration after success. On failure (`EINVAL`), nothing is stored and
- * the registration remains caller-owned.
+ * registration after success. On failure, nothing is stored and the
+ * registration remains caller-owned.
  *
  * `map_fn` / `unmap_fn` / `unregister_fn` must be non-NULL. They run on
  * the caller's thread (typically the GL worker).
  *
  * @retval 0 success.
- * @retval EINVAL `t` is NULL, the channel is incomplete, or an op is NULL.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is NULL, the channel is
+ *         incomplete, or an op is NULL; `EIO` on an internal error; or
+ *         another errno translated from the backend's error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread, or while a live map from
@@ -960,7 +1114,7 @@ void ef_tensor_cuda_unmap(void *map);
 int ef_tensor_cuda_attach(ef_tensor *t,
                           struct ef_client_state state,
                           void *resource,
-                          uintptr_t size,
+                          size_t size,
                           EfCudaMapFnNullable map_fn,
                           EfCudaUnmapFnNullable unmap_fn,
                           EfCudaUnregisterFnNullable unregister_fn);
@@ -969,7 +1123,9 @@ int ef_tensor_cuda_attach(ef_tensor *t,
  * Whether `t` carries a CUDA registration (GL attach or D3D11 import).
  *
  * @retval 1 attached.
- * @retval 0 `t` is NULL or has no registration.
+ * @retval 0 `t` has no registration.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is NULL, `EIO` on an
+ *         internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -988,8 +1144,8 @@ int ef_tensor_cuda_attached(const ef_tensor *t);
  *
  * @retval `NULL` with `errno` set: `EIO` when no device could be created
  *         (no adapter, or `D3D11CreateDevice` failed --
- *         `ef_tensor_last_error_message` carries the reason), `ENOTSUP`
- *         off Windows.
+ *         `ef_tensor_last_error_message` carries the reason) or on an
+ *         internal error, `ENOTSUP` off Windows.
  */
 void *ef_d3d11_device(void);
 
@@ -1004,9 +1160,10 @@ void *ef_d3d11_device(void);
  * `ef_d3d11_device`, `ef_is_gpu_buffer_available`, or any texture
  * allocation. Once the device exists it cannot be replaced.
  *
- * @return 0 on success, `EINVAL` for `NULL` or a pointer that is not a live
- *         `ID3D11Device`, `EBUSY` when the device is already initialized,
- *         `ENOTSUP` off Windows.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for `NULL` or a
+ *         pointer that is not a live `ID3D11Device`, `EBUSY` when the
+ *         device is already initialized, `ENOTSUP` off Windows, `EIO` on an
+ *         internal error.
  *
  * # Safety
  * `device` must be `NULL` or a live `ID3D11Device *`.
@@ -1021,7 +1178,8 @@ int ef_d3d11_use_external_device(void *device);
  * another device or process use [`ef_tensor_d3d11_shared_handle`].
  *
  * @retval `NULL` with `errno` set: `EINVAL` for a `NULL` tensor, `ENOTSUP`
- *         for a tensor that is not a D3D11 texture and off Windows.
+ *         for a tensor that is not a D3D11 texture and off Windows, `EIO`
+ *         on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1038,8 +1196,9 @@ void *ef_tensor_d3d11_texture(const ef_tensor *t);
  *
  * `out` is written only on success.
  *
- * @return 0 on success, `EINVAL` for a `NULL` tensor or `out`, `ENOTSUP`
- *         for a tensor that is not a D3D11 texture and off Windows.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         tensor or `out`, `ENOTSUP` for a tensor that is not a D3D11
+ *         texture and off Windows, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -1056,8 +1215,9 @@ int ef_tensor_d3d11_layout(const ef_tensor *t, struct ef_d3d11_layout *out);
  * affect the tensor.
  *
  * @retval `NULL` with `errno` set: `EINVAL` for a `NULL` tensor, `ENOTSUP`
- *         for a tensor that is not a D3D11 texture and off Windows, or
- *         another errno translated from the backend's error.
+ *         for a tensor that is not a D3D11 texture and off Windows, `EIO`
+ *         on an internal error, or another errno translated from the
+ *         backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1079,9 +1239,10 @@ void *ef_tensor_d3d11_shared_handle(const ef_tensor *t);
  * `ID3D12Device::OpenSharedHandle`, `ID3D11Device5::OpenSharedFence`, or
  * `cudaImportExternalSemaphore`, and wait for `*value`.
  *
- * @return 0 on success, whether or not a write is recorded; `EINVAL` for a
- *         `NULL` tensor, `fence` or `value`; `ENOTSUP` for a tensor that is
- *         not a D3D11 texture and off Windows; or another errno translated
+ * @return 0 on success, whether or not a write is recorded; or -1 with
+ *         `errno` set: `EINVAL` for a `NULL` tensor, `fence` or `value`;
+ *         `ENOTSUP` for a tensor that is not a D3D11 texture and off
+ *         Windows; `EIO` on an internal error; or another errno translated
  *         from the backend's error.
  *
  * # Safety
@@ -1098,8 +1259,9 @@ int ef_tensor_gpu_completion(const ef_tensor *t, void **fence, uint64_t *value);
  *
  * @return the recorded value, or 0 with `errno` set: `EINVAL` for a `NULL`
  *         tensor, `ENOTSUP` for a tensor that is not a D3D11 texture and
- *         off Windows. A texture with no recorded write returns 0 and
- *         leaves `errno` unchanged.
+ *         off Windows, `EIO` on an internal error. A texture with no
+ *         recorded write returns 0 and leaves `errno` unchanged: set
+ *         `errno` to 0 before the call to tell the two apart.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1117,9 +1279,10 @@ uint64_t ef_tensor_gpu_write_value(const ef_tensor *t);
  * May be called while other threads hold the same handle and read the
  * tensor; it needs no exclusive access.
  *
- * @return 0 on success, `EINVAL` for a `NULL` tensor, `ENOTSUP` for a
- *         tensor that is not a D3D11 texture and off Windows, or another
- *         errno translated from the backend's error.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         tensor, `ENOTSUP` for a tensor that is not a D3D11 texture and
+ *         off Windows, `EIO` on an internal error, or another errno
+ *         translated from the backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1154,9 +1317,11 @@ int ef_tensor_set_gpu_write(ef_tensor *t, uint64_t value);
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`.
  * @retval `NULL` with `errno` set: `EINVAL` for a `NULL`/unshaped argument,
- *         an unknown format/dtype/access code, or a `dims` the texture does
- *         not have; the errno the backend's own failure maps to when the
- *         import itself fails; `ENOTSUP` off Windows.
+ *         an unknown format/dtype/access code, a non-UTF-8 `name`, or a
+ *         `dims` the texture does not have; the errno the backend's own
+ *         failure maps to when the import itself fails; `ENOMEM` when an
+ *         allocation fails; `ENOTSUP` off Windows; `EIO` on an internal
+ *         error.
  *         `ef_tensor_last_error_message` carries the reason.
  *
  * # Safety
@@ -1212,18 +1377,24 @@ ef_tensor *ef_tensor_from_d3d11_shared_handle(void *handle,
  * `format` is the wire descriptor (`"NV12"`, `"rgb8"`). `dtype` is an
  * `ef_dtype` code. CPU access defaults to `EF_CPU_ACCESS_READ_WRITE`.
  *
- * @return `NULL` for an unknown format or dtype, or zero dimensions.
+ * @return a new request the caller must free with
+ *         `ef_tensor_image_desc_free`, or `NULL` with `errno` set: `EINVAL`
+ *         for a `NULL`, non-UTF-8 or unknown format, an unknown dtype, or a
+ *         zero dimension; `EIO` on an internal error.
  *
  * # Safety
  * `format` must be a NUL-terminated string.
  */
-struct ef_tensor_image_desc *ef_tensor_image_desc_new(uintptr_t width,
-                                                      uintptr_t height,
+struct ef_tensor_image_desc *ef_tensor_image_desc_new(size_t width,
+                                                      size_t height,
                                                       const char *format,
                                                       uint32_t dtype);
 
 /**
  * Free a request. Freeing `NULL` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  * `d` must be `NULL` or have come from this library.
@@ -1233,6 +1404,9 @@ void ef_tensor_image_desc_free(struct ef_tensor_image_desc *d);
 /**
  * Request a specific backing store, by `ef_storage_kind` code.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         request or an unknown code, `EIO` on an internal error.
+ *
  * # Safety
  * `d` must be `NULL` or a live request.
  */
@@ -1240,6 +1414,9 @@ int ef_tensor_image_desc_set_memory(struct ef_tensor_image_desc *d, uint32_t kin
 
 /**
  * Declare CPU access, by `ef_cpu_access` code (`EF_CPU_ACCESS_*`).
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         request or an unknown code, `EIO` on an internal error.
  *
  * # Safety
  * `d` must be `NULL` or a live request.
@@ -1249,10 +1426,13 @@ int ef_tensor_image_desc_set_access(struct ef_tensor_image_desc *d, uint32_t acc
 /**
  * Request compression, by `ef_compression_request` code:
  * `EF_COMPRESSION_REQUEST_NONE` or `EF_COMPRESSION_REQUEST_ANY` (any scheme
- * the platform offers). Any other code is `EINVAL`.
+ * the platform offers).
  *
  * `Any` allocates linear when the format is not eligible and counts the
  * fallback.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         request or any other code, `EIO` on an internal error.
  *
  * # Safety
  * `d` must be `NULL` or a live request.
@@ -1266,14 +1446,19 @@ int ef_tensor_image_desc_set_compression(struct ef_tensor_image_desc *d, uint32_
  * `ef_tensor_image_desc_alloc` fails, naming the heap, when that heap
  * cannot serve it.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         request or a value other than 0 or 1, `EIO` on an internal error.
+ *
  * # Safety
  * `d` must be `NULL` or a live request.
  */
 int ef_tensor_image_desc_set_contiguous(struct ef_tensor_image_desc *d, int contiguous);
 
 /**
- * Whether the request requires physically contiguous memory: 1 if it does,
- * 0 if not or `d` is `NULL`.
+ * Whether the request requires physically contiguous memory.
+ *
+ * @return 1 if it does, 0 if not, or -1 with `errno` set: `EINVAL` for a
+ *         `NULL` request, `EIO` on an internal error.
  *
  * # Safety
  * `d` must be `NULL` or a live request.
@@ -1283,7 +1468,8 @@ int ef_tensor_image_desc_contiguous(const struct ef_tensor_image_desc *d);
 /**
  * Read a request's fields into `out`.
  *
- * @return 0 on success, `EINVAL` for a `NULL` argument.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         argument, `EIO` on an internal error.
  *
  * # Safety
  * `d` must be `NULL` or a live request. `out` must be a valid pointer to a
@@ -1297,11 +1483,12 @@ int ef_tensor_image_desc_get(const struct ef_tensor_image_desc *d, struct ef_ima
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`, on
  *         success.
- * @retval `NULL` for a `NULL` request, or if the underlying allocation
- *         fails (an incompatible `CpuAccess`/compression combination, an
- *         unsupported compression request, or an invalid `width`x`height`
- *         for the format) -- `ef_tensor_last_error_message` carries the
- *         reason.
+ * @retval `NULL` with `errno` set: `EINVAL` for a `NULL` request; `ENOMEM`
+ *         when the allocation fails; `EIO` on an internal error; or the
+ *         errno the backend's failure maps to (an incompatible
+ *         `CpuAccess`/compression combination, an unsupported compression
+ *         request, or an invalid `width`x`height` for the format) --
+ *         `ef_tensor_last_error_message` carries the reason.
  *
  * # Safety
  * `d` must be `NULL` or a live request from this library.
@@ -1309,7 +1496,10 @@ int ef_tensor_image_desc_get(const struct ef_tensor_image_desc *d, struct ef_ima
 ef_tensor *ef_tensor_image_desc_alloc(const struct ef_tensor_image_desc *d);
 
 /**
- * Number of dimensions in the addressing grid; 0 for an invalid handle.
+ * Number of dimensions in the addressing grid.
+ *
+ * @return the rank (`>= 1`), or 0 with `errno` set to `EINVAL` for a
+ *         `NULL` handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1319,7 +1509,8 @@ uint32_t ef_tensor_ndim(const ef_tensor *t);
 /**
  * Borrowed pointer to `ndim` dimension extents, valid while `t` lives.
  *
- * Returns NULL for an invalid or NULL handle.
+ * @return the extents, or `NULL` with `errno` set to `EINVAL` for a `NULL`
+ *         handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1329,7 +1520,8 @@ const uint64_t *ef_tensor_shape(const ef_tensor *t);
 /**
  * Borrowed pointer to `ndim` strides in bytes, valid while `t` lives.
  *
- * Returns NULL for an invalid or NULL handle.
+ * @return the strides, or `NULL` with `errno` set to `EINVAL` for a `NULL`
+ *         handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1339,7 +1531,9 @@ const int64_t *ef_tensor_strides(const ef_tensor *t);
 /**
  * The `ef_dtype` code of the addressing grid's element type.
  *
- * Returns 0 for an invalid or NULL handle.
+ * @return the code, or 0 with `errno` set to `EINVAL` for a `NULL` handle,
+ *         or `EIO` on an internal error. 0 is also `EF_DTYPE_U8`: set
+ *         `errno` to 0 before the call to tell the two apart.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1349,7 +1543,9 @@ uint32_t ef_tensor_dtype(const ef_tensor *t);
 /**
  * The `ef_storage_kind` code of the backing store.
  *
- * Returns 0 for an invalid or NULL handle.
+ * @return the code, or 0 with `errno` set to `EINVAL` for a `NULL` handle,
+ *         or `EIO` on an internal error. 0 is also `EF_STORAGE_KIND_MEM`:
+ *         set `errno` to 0 before the call to tell the two apart.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1359,7 +1555,8 @@ uint32_t ef_tensor_storage_kind(const ef_tensor *t);
 /**
  * Number of planes; 1 for a bare (formatless) tensor.
  *
- * Returns 0 for an invalid or NULL handle.
+ * @return the count (`>= 1`), or 0 with `errno` set to `EINVAL` for a
+ *         `NULL` handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1367,9 +1564,10 @@ uint32_t ef_tensor_storage_kind(const ef_tensor *t);
 uint32_t ef_tensor_plane_count(const ef_tensor *t);
 
 /**
- * Borrowed format descriptor, "" when this is not an image.
+ * Borrowed format descriptor, `""` when this is not an image.
  *
- * Returns NULL for an invalid or NULL handle.
+ * @return the descriptor, or `NULL` with `errno` set to `EINVAL` for a
+ *         `NULL` handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1380,7 +1578,9 @@ const char *ef_tensor_format(const ef_tensor *t);
  * Packed colorimetry (`space | transfer<<8 | encoding<<16 | range<<24`),
  * or 0 when undefined. See `edgefirst_tensor::Colorimetry::pack`.
  *
- * Returns 0 for an invalid or NULL handle.
+ * @return the packed value, or 0 with `errno` set to `EINVAL` for a `NULL`
+ *         handle, or `EIO` on an internal error. 0 is also "undefined": set
+ *         `errno` to 0 before the call to tell the two apart.
  *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
@@ -1388,7 +1588,11 @@ const char *ef_tensor_format(const ef_tensor *t);
 uint32_t ef_tensor_colorimetry(const ef_tensor *t);
 
 /**
- * Describe plane `index`. Returns 0 on success, EINVAL otherwise.
+ * Describe plane `index`.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or `out`, or an `index` at or past `ef_tensor_plane_count`;
+ *         `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable.
@@ -1399,8 +1603,9 @@ int ef_tensor_plane_at(const ef_tensor *t, uint32_t index, struct ef_tensor_plan
  * Bytes of the underlying allocation, which is `>=` the tensor's logical
  * size.
  *
- * @retval `>= 0` the allocation's byte count.
- * @retval `-1` `t` is `NULL` or invalid.
+ * @return the allocation's byte count (`>= 0`), or -1 with `errno` set:
+ *         `EINVAL` for a `NULL` handle, `ERANGE` for a count past
+ *         `INT64_MAX`, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1408,14 +1613,16 @@ int ef_tensor_plane_at(const ef_tensor *t, uint32_t index, struct ef_tensor_plan
 int64_t ef_tensor_capacity_bytes(const ef_tensor *t);
 
 /**
- * The recorded row stride in bytes, or `-1` when none is recorded
- * (tightly packed).
+ * The recorded row stride in bytes.
  *
  * `ef_tensor_plane_at`'s `stride` is the effective pitch: the recorded one
  * when there is one, else a pitch computed from the format and width.
  *
- * @retval `>= 0` the recorded row stride in bytes.
- * @retval `-1` `t` is `NULL`/invalid, or no row stride is recorded.
+ * @return the recorded row stride (`>= 0`); -1 when none is recorded
+ *         (tightly packed), leaving `errno` unchanged; or -1 with `errno`
+ *         set to `EINVAL` for a `NULL` handle, or `EIO` on an internal
+ *         error. Set `errno` to 0 before the call to tell "none recorded"
+ *         from a failure.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1428,7 +1635,10 @@ int64_t ef_tensor_row_stride(const ef_tensor *t);
  * layout. Non-zero only for an Android AHardwareBuffer allocation that
  * requested compression and received it.
  *
- * Returns `EF_COMPRESSION_NONE` (0) for a `NULL`/invalid handle.
+ * @return the code, or `EF_COMPRESSION_NONE` (0) with `errno` set to
+ *         `EINVAL` for a `NULL` handle, or `EIO` on an internal error. Set
+ *         `errno` to 0 before the call to tell a linear layout from a
+ *         failure.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1441,7 +1651,10 @@ uint32_t ef_tensor_compression(const ef_tensor *t);
  * map, copy or sync bracket whose direction it does not cover fails with
  * `EACCES`.
  *
- * Returns `EF_CPU_ACCESS_NONE` (0) for a `NULL`/invalid handle.
+ * @return the code, or `EF_CPU_ACCESS_NONE` (0) with `errno` set to
+ *         `EINVAL` for a `NULL` handle, or `EIO` on an internal error. Set
+ *         `errno` to 0 before the call to tell a `NONE` declaration from a
+ *         failure.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1454,7 +1667,8 @@ uint32_t ef_tensor_cpu_access(const ef_tensor *t);
  * Never widens: a code wider than the declaration leaves it unchanged and
  * is not an error.
  *
- * @return 0, or `EINVAL` for a `NULL`/invalid handle or an unknown code.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle or an unknown code, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle with no concurrent `tensor-capi`
@@ -1468,7 +1682,9 @@ int ef_tensor_restrict_cpu_access(ef_tensor *t, uint32_t access);
  * non-contiguous for the system heap, unknown for an imported fd and every
  * other kind of memory.
  *
- * Returns unknown (0) for a `NULL`/invalid handle.
+ * @return the code, or `EF_CONTIGUITY_UNKNOWN` (0) with `errno` set to
+ *         `EINVAL` for a `NULL` handle, or `EIO` on an internal error. Set
+ *         `errno` to 0 before the call to tell "unknown" from a failure.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1480,8 +1696,9 @@ uint32_t ef_tensor_contiguity(const ef_tensor *t);
  * sub-region. `out->has_origin` is 0 for a whole tensor, in which case the
  * rest of `out` is zeroed and unused.
  *
- * Returns 0 on success (`out` always written), EINVAL for a NULL/invalid
- * handle or a NULL `out`.
+ * @return 0 on success (`out` always written), or -1 with `errno` set:
+ *         `EINVAL` for a `NULL` handle or `out`, `EIO` on an internal
+ *         error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable.
@@ -1493,7 +1710,8 @@ int ef_tensor_view_origin(const ef_tensor *t, struct EfViewOrigin *out);
  * sub-region, or a tensor rebuilt from one's descriptor and marked with
  * `ef_tensor_mark_view`. A CPU write into such a tensor maps read-write.
  *
- * Returns 1 for a view, 0 for a whole tensor or a `NULL`/invalid handle.
+ * @return 1 for a view, 0 for a whole tensor, or -1 with `errno` set to
+ *         `EINVAL` for a `NULL` handle, or `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1504,7 +1722,8 @@ int ef_tensor_is_view(const ef_tensor *t);
  * Record that this tensor addresses part of a larger buffer, which
  * `ef_tensor_is_view` then reports. Never cleared.
  *
- * @return 0, or `EINVAL` for a `NULL`/invalid handle.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle with no concurrent `tensor-capi`
@@ -1515,7 +1734,11 @@ int ef_tensor_mark_view(ef_tensor *t);
 /**
  * Allocate a host-memory tensor.
  *
- * Returns `NULL` on failure.
+ * @return a new tensor the caller must free with `ef_tensor_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a `NULL` `dims`,
+ *         `ndim == 0`, an unknown `dtype` or a dimension past `SIZE_MAX`;
+ *         `ENOMEM` when the allocation fails or its size overflows; `EIO`
+ *         on an internal error.
  *
  * # Safety
  * `dims` must point to `ndim` readable `uint64_t`.
@@ -1523,12 +1746,31 @@ int ef_tensor_mark_view(ef_tensor *t);
 ef_tensor *ef_tensor_new(uint32_t dtype, const uint64_t *dims, uint32_t ndim);
 
 /**
- * Caller-owned debug name. Free with `free(3)`.
+ * Caller-owned debug name. Free with [`ef_tensor_string_free`].
+ *
+ * A NUL byte in the name is returned as `?`.
+ *
+ * @return the name, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `ENOMEM` when the copy cannot be allocated, `EIO` on an
+ *         internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
  */
 char *ef_tensor_name(const ef_tensor *t);
+
+/**
+ * Free a string this library returned, such as the result of
+ * [`ef_tensor_name`]. Freeing `NULL` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
+ *
+ * # Safety
+ * `s` must be `NULL` or a string returned by an `ef_tensor_*` function
+ * that names this function as its release, not yet freed.
+ */
+void ef_tensor_string_free(char *s);
 
 /**
  * Wrap a caller-owned host allocation as a tensor that aliases it, without
@@ -1540,11 +1782,14 @@ char *ef_tensor_name(const ef_tensor *t);
  * The returned tensor does not keep `ptr` alive: it is valid only while
  * the caller keeps that memory alive.
  *
- * @retval a new tensor the caller must free with `ef_tensor_free`.
- * @retval `NULL` for a `NULL` `ptr`/`dims`, `ndim == 0`, or an
- *         unrecognized `dtype` -- `ef_tensor_last_error_message` carries
- *         the reason, `ef_tensor_last_error_class` is
- *         `EF_ERROR_CLASS_INVALID_ARGUMENT`, and `errno` is `EINVAL`.
+ * @return a new tensor the caller must free with `ef_tensor_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a `NULL` `ptr`/`dims`,
+ *         `ndim == 0` or an unrecognized `dtype`
+ *         (`ef_tensor_last_error_class` is
+ *         `EF_ERROR_CLASS_INVALID_ARGUMENT`); the errno the backend's
+ *         failure maps to, `EINVAL` for a `capacity` the tensor does not
+ *         fit; `ENOMEM` when the tight footprint overflows or the handle
+ *         cannot be allocated; `EIO` on an internal error.
  *
  * # Safety
  * `ptr` must be non-null, aligned for `dtype`, and valid for
@@ -1553,7 +1798,7 @@ char *ef_tensor_name(const ef_tensor *t);
  * must point to `ndim` readable `uint64_t`.
  */
 ef_tensor *ef_tensor_wrap_host(uint8_t *ptr,
-                               uintptr_t capacity,
+                               size_t capacity,
                                uint32_t dtype,
                                const uint64_t *dims,
                                uint32_t ndim);
@@ -1564,14 +1809,15 @@ ef_tensor *ef_tensor_wrap_host(uint8_t *ptr,
  * Wrap a live IOSurface, named by its cross-process `IOSurfaceID`, as a
  * tensor.
  *
- * The symbol is exported on every platform and returns `NULL` off Apple
- * platforms.
+ * The symbol is exported on every platform and fails with `ENOTSUP` off
+ * Apple platforms.
  *
- * @retval a new tensor the caller must free with `ef_tensor_free`. It
- *         holds its own retain on the surface.
- * @retval `NULL` off Apple platforms, for a `NULL` `dims`/`ndim == 0`/
- *         unrecognized `dtype`, or for an `id` no live surface has --
- *         `ef_tensor_last_error_message` carries the reason.
+ * @return a new tensor the caller must free with `ef_tensor_free`, which
+ *         holds its own retain on the surface; or `NULL` with `errno` set:
+ *         `EINVAL` for a `NULL` `dims`, `ndim == 0` or an unrecognized
+ *         `dtype`; `ENOTSUP` off Apple platforms; the errno the backend's
+ *         failure maps to for an `id` no live surface has; `ENOMEM` when
+ *         the handle cannot be allocated; `EIO` on an internal error.
  *
  * # Safety
  * `dims` must point to `ndim` readable `uint64_t`.
@@ -1591,6 +1837,9 @@ ef_tensor *ef_tensor_from_iosurface_id(uint32_t id,
  *
  * Accepts a handle from any EdgeFirst library.
  *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
+ *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library. `t` must
  * not be used after the release of the caller's own last reference to it.
@@ -1600,6 +1849,9 @@ void ef_tensor_free(ef_tensor *t);
 /**
  * Add one reference, keeping the tensor alive until a matching
  * `ef_tensor_free` releases it.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be NULL or a live handle from an EdgeFirst library.
@@ -1613,6 +1865,9 @@ int ef_tensor_retain(ef_tensor *t);
  * This function and [`ef_tensor_colorimetry`] may be called concurrently
  * on the same handle from any number of threads, with no external locking.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `EIO` on an internal error.
+ *
  * # Safety
  * `t` must be `NULL` or a live handle from an EdgeFirst library.
  */
@@ -1621,7 +1876,13 @@ int ef_tensor_set_colorimetry(ef_tensor *t, uint32_t packed);
 /**
  * Platforms: Android.
  *
- * Wrap an AHardwareBuffer. `NULL` / `ENOTSUP` off Android.
+ * Wrap an AHardwareBuffer.
+ *
+ * @return a new tensor the caller must free with `ef_tensor_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a `NULL` `buffer`/`dims`,
+ *         `ndim` of 0 or above 8, or an unknown `dtype`; `ENOTSUP` off
+ *         Android; `ENOMEM` when an allocation fails; `EIO` on an internal
+ *         error; or another errno translated from the backend's error.
  *
  * # Safety
  * `buffer` and `dims` must be valid when non-NULL.
@@ -1635,7 +1896,11 @@ ef_tensor *ef_tensor_from_hardware_buffer(uint32_t dtype,
 /**
  * Platforms: Android.
  *
- * Borrowed AHardwareBuffer pointer, or NULL / `ENOTSUP`.
+ * Borrowed AHardwareBuffer pointer.
+ *
+ * @return the pointer, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `ENOTSUP` for a tensor with no AHardwareBuffer and off
+ *         Android, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1647,17 +1912,23 @@ void *ef_tensor_hardware_buffer_ptr(const ef_tensor *t);
  *
  * Physical AHardwareBuffer dimensions in texels.
  *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `width` or `height`; `ENOTSUP` for a tensor with no
+ *         AHardwareBuffer and off Android; `EIO` on an internal error.
+ *
  * # Safety
  * `width` and `height` must be writable when non-NULL.
  */
-int ef_tensor_hardware_buffer_physical_dims(const ef_tensor *t,
-                                            uintptr_t *width,
-                                            uintptr_t *height);
+int ef_tensor_hardware_buffer_physical_dims(const ef_tensor *t, size_t *width, size_t *height);
 
 /**
  * Platforms: macOS, iOS.
  *
- * Borrowed IOSurfaceRef, or NULL / `ENOTSUP` off Apple.
+ * Borrowed IOSurfaceRef.
+ *
+ * @return the reference, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ *         handle, `ENOTSUP` for a tensor with no IOSurface and off Apple
+ *         platforms, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1670,17 +1941,19 @@ void *ef_tensor_iosurface_ref(const ef_tensor *t);
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`, on
  *         success.
- * @retval `NULL` for a `NULL`/unrecognized `format`, an unknown `dtype` or
- *         `memory` code, an unrecognized `access` code, or if the
- *         underlying allocation fails (invalid `width`x`height` for
- *         `format`, or the requested `memory` is unavailable) --
- *         `ef_tensor_last_error_message` carries the reason.
+ * @retval `NULL` with `errno` set: `EINVAL` for a `NULL`/unrecognized
+ *         `format`, an unknown `dtype` or `memory` code, or an
+ *         unrecognized `access` code; `ENOMEM` when the allocation fails;
+ *         `EIO` on an internal error; or the errno the backend's failure
+ *         maps to (invalid `width`x`height` for `format`, or the requested
+ *         `memory` is unavailable) -- `ef_tensor_last_error_message`
+ *         carries the reason.
  *
  * # Safety
  * `format` must be `NULL` or a NUL-terminated string.
  */
-ef_tensor *ef_tensor_image_alloc(uintptr_t width,
-                                 uintptr_t height,
+ef_tensor *ef_tensor_image_alloc(size_t width,
+                                 size_t height,
                                  const char *format,
                                  uint32_t dtype,
                                  int has_memory,
@@ -1695,20 +1968,21 @@ ef_tensor *ef_tensor_image_alloc(uintptr_t width,
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`, on
  *         success.
- * @retval `NULL` for the same argument reasons as [`ef_tensor_image_alloc`],
- *         plus a `row_stride_bytes` smaller than the format's minimum row
- *         size, a non-packed `format` (only packed layouts support a
- *         padded stride), or non-DMA `memory` --
+ * @retval `NULL` with `errno` set, for the same reasons as
+ *         [`ef_tensor_image_alloc`], plus the errno the backend's failure
+ *         maps to for a `row_stride_bytes` smaller than the format's
+ *         minimum row size, a non-packed `format` (only packed layouts
+ *         support a padded stride), or non-DMA `memory` --
  *         `ef_tensor_last_error_message` carries the reason.
  *
  * # Safety
  * `format` must be `NULL` or a NUL-terminated string.
  */
-ef_tensor *ef_tensor_image_with_stride_alloc(uintptr_t width,
-                                             uintptr_t height,
+ef_tensor *ef_tensor_image_with_stride_alloc(size_t width,
+                                             size_t height,
                                              const char *format,
                                              uint32_t dtype,
-                                             uintptr_t row_stride_bytes,
+                                             size_t row_stride_bytes,
                                              int has_memory,
                                              uint32_t memory,
                                              uint32_t access);
@@ -1721,9 +1995,12 @@ ef_tensor *ef_tensor_image_with_stride_alloc(uintptr_t width,
  * @retval a new tensor the caller must free with `ef_tensor_free`
  *         (independently of `t`; both stay valid, sharing the same
  *         backing), on success.
- * @retval `NULL` for a `NULL`/invalid `t`, or a region that does not fit
- *         within `t`'s frame -- `ef_tensor_last_error_message` carries the
- *         reason.
+ * @retval `NULL` with `errno` set: `EINVAL` for a `NULL` `t` or a region
+ *         that does not fit within `t`'s frame (class
+ *         `EF_ERROR_CLASS_REGION_OUT_OF_BOUNDS`); `ENOMEM` when the handle
+ *         cannot be allocated; `EIO` on an internal error; or another
+ *         errno the backend's failure maps to --
+ *         `ef_tensor_last_error_message` carries the reason.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1745,8 +2022,12 @@ ef_tensor *ef_tensor_view_region(const ef_tensor *t,
  * @retval a new tensor the caller must free with `ef_tensor_free`
  *         (independently of `t`; both stay valid, sharing the same
  *         backing), on success.
- * @retval `NULL` for a `NULL`/invalid `t`, or an `n` outside the leading
- *         dimension -- `ef_tensor_last_error_message` carries the reason.
+ * @retval `NULL` with `errno` set: `EINVAL` for a `NULL` `t` or an `n`
+ *         outside the leading dimension (class
+ *         `EF_ERROR_CLASS_BATCH_INDEX_OUT_OF_BOUNDS`); `ENOMEM` when the
+ *         handle cannot be allocated; `EIO` on an internal error; or
+ *         another errno the backend's failure maps to --
+ *         `ef_tensor_last_error_message` carries the reason.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1763,14 +2044,17 @@ ef_tensor *ef_tensor_batch(const ef_tensor *t, uint64_t n);
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`, on
  *         success (`luma`/`chroma` consumed).
- * @retval `NULL`, `luma`/`chroma` left valid and unconsumed -- a
- *         `NULL`/invalid `luma` or `chroma`, an unrecognized `format`, a
+ * @retval `NULL` with `errno` set to `EINVAL`, `luma`/`chroma` left valid
+ *         and unconsumed -- a `NULL`/invalid `luma` or `chroma`, `luma`
+ *         and `chroma` the same handle, an unrecognized `format`, a
  *         `luma`/`chroma` element-type mismatch, or an outstanding
  *         `ef_tensor_retain`/`ef_tensor_map` on either handle.
- * @retval `NULL`, `luma`/`chroma` consumed -- every precondition above
- *         passed but `Tensor::from_planes` refused (it accepts only
- *         NV12/NV16, matching luma/chroma widths, and the format-specific
- *         height ratio).
+ * @retval `NULL` with `errno` set, `luma`/`chroma` consumed -- every
+ *         precondition above passed but `Tensor::from_planes` refused (it
+ *         accepts only NV12/NV16, matching luma/chroma widths, and the
+ *         format-specific height ratio), with the errno that failure maps
+ *         to; or `ENOMEM` when the handle cannot be allocated.
+ * @retval `NULL` with `errno` set to `EIO` on an internal error.
  *
  * Every `NULL` case sets `ef_tensor_last_error_message` with the reason.
  *
@@ -1784,7 +2068,9 @@ ef_tensor *ef_tensor_from_planes(ef_tensor *luma, ef_tensor *chroma, const char 
  * Whether `t` was assembled from separate luma/chroma allocations.
  *
  * @retval 1 `t` is a two-allocation NV12/NV16 tensor (`Tensor::from_planes`).
- * @retval 0 `t` is `NULL`, invalid, or a single contiguous buffer.
+ * @retval 0 `t` is a single contiguous buffer.
+ * @retval -1 with `errno` set: `EINVAL` for a `NULL` `t`, `EIO` on an
+ *         internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1801,8 +2087,9 @@ int ef_tensor_is_multiplane(const ef_tensor *t);
  * `ef_tensor_from_planes`.
  *
  * @retval a new tensor on success.
- * @retval `NULL` if `t` is `NULL`, not multiplane, or the chroma plane
- *         cannot be cloned into its own handle.
+ * @retval `NULL` with `errno` set: `EINVAL` if `t` is `NULL` or not
+ *         multiplane; `ENOMEM` when the handle cannot be allocated; `EIO`
+ *         on an internal error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1816,7 +2103,14 @@ ef_tensor *ef_tensor_chroma(const ef_tensor *t);
  * The returned pointer is valid only until this thread's next failing
  * `tensor-capi` call (or the thread's exit); a caller that wants to keep
  * the text must copy it out before calling in again. The string is a log
- * line and is not meant to be parsed.
+ * line and is not meant to be parsed. A call that caught an internal panic
+ * records `"internal error"`.
+ *
+ * Every failing call sets `errno`. On Windows it also sets
+ * `GetLastError()` to the same value, after `errno`: read
+ * `GetLastError()` when the caller's C runtime is not this library's.
+ *
+ * @return the message; never `NULL`. Sets no `errno`.
  *
  * # Safety
  * The returned pointer must not be read after this thread makes another
@@ -1830,12 +2124,13 @@ const char *ef_tensor_last_error_message(void);
  * that failure recorded no class.
  *
  * The companion to [`ef_tensor_last_error_message`]. Unlike that string,
- * this value may be programmed against. It serves the entry points that
- * report failure by returning `NULL`.
+ * this value may be programmed against.
  *
  * Thread-local, set by every failing call, unchanged by a successful one.
- * Read it immediately after the call that returned `NULL`, before making
- * another.
+ * Read it immediately after the call that returned `-1` or `NULL`, before
+ * making another.
+ *
+ * @return an `ef_error_class` code. Sets no `errno`.
  *
  * # Safety
  * Safe to call at any time.
@@ -1843,7 +2138,29 @@ const char *ef_tensor_last_error_message(void);
 uint32_t ef_tensor_last_error_class(void);
 
 /**
- * Initialise logging to a `FILE*`. First successful call wins (`EALREADY` after).
+ * The size in bytes of the allocation the calling thread's last failing
+ * `ef_tensor_*` call could not make.
+ *
+ * The companion to [`ef_tensor_last_error_class`] for
+ * `EF_ERROR_CLASS_ALLOCATION_FAILED`. Thread-local, set by every failing
+ * call, unchanged by a successful one. Read it immediately after the call
+ * that returned `-1` or `NULL`, before making another.
+ *
+ * @return the byte count; `SIZE_MAX` when the size overflowed. 0 when
+ *         nothing has failed yet, when the last failure was not an
+ *         allocation failure, or when it reported no size. Sets no `errno`.
+ *
+ * # Safety
+ * Safe to call at any time.
+ */
+size_t ef_tensor_last_error_bytes(void);
+
+/**
+ * Initialise logging to a `FILE*`. First successful call wins.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+ *         `stream` or an unknown `max_level`; `EALREADY` after the first
+ *         successful call; `EIO` on an internal error.
  *
  * # Safety
  * `stream` must remain valid for the process lifetime.
@@ -1852,6 +2169,10 @@ int ef_log_init_file(FILE *stream, uint32_t max_level);
 
 /**
  * Initialise logging with a callback. First successful call wins.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL` `cb`
+ *         or an unknown `max_level`; `EALREADY` after the first successful
+ *         call; `EIO` on an internal error.
  *
  * # Safety
  * `cb` must remain valid for the process lifetime.
@@ -1862,7 +2183,7 @@ int ef_log_init_callback(EfLogCallback cb, void *userdata, uint32_t max_level);
  * Map a tensor's whole extent for CPU access.
  *
  * Only one map may be outstanding per tensor at a time; a second call
- * before the matching `ef_tensor_unmap` returns `EBUSY`. `access` selects
+ * before the matching `ef_tensor_unmap` fails with `EBUSY`. `access` selects
  * the mapping direction: `EF_CPU_ACCESS_READ`, `_WRITE`, or `_READ_WRITE`.
  * `EF_CPU_ACCESS_NONE` is not a mappable direction.
  *
@@ -1875,13 +2196,15 @@ int ef_log_init_callback(EfLogCallback cb, void *userdata, uint32_t max_level);
  * the double-map `EBUSY`. The count covers CPU-side handles only; it does
  * not order access against a device writing the same buffer.
  *
- * @return 0 on success, `EINVAL` (null tensor/out, or bad access code),
- *         `EBUSY` (a map is already outstanding on this tensor, or a
- *         writable map was requested while the CPU-side handle count is
- *         greater than one), `EACCES` (the requested direction is not
- *         covered by the tensor's declared CPU access, see
- *         `ef_tensor_cpu_access`, or the backend refused the mapping), or
- *         another errno translated from the backend's error.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` (null
+ *         tensor/out, or bad access code), `EBUSY` (a map is already
+ *         outstanding on this tensor, or a writable map was requested
+ *         while the CPU-side handle count is greater than one), `EACCES`
+ *         (the requested direction is not covered by the tensor's declared
+ *         CPU access, see `ef_tensor_cpu_access`, or the backend refused
+ *         the mapping), `ENOMEM` (an allocation failed), `EIO` (an
+ *         internal error), or another errno translated from the backend's
+ *         error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -1891,16 +2214,17 @@ int ef_tensor_map(ef_tensor *t, uint32_t access, struct ef_tensor_view *out);
 
 /**
  * Non-blocking [`ef_tensor_map`]: identical except that a backing whose
- * map has to wait for a GPU copy returns `EAGAIN` instead of waiting.
+ * map has to wait for a GPU copy fails with `EAGAIN` instead of waiting.
  *
  * Only the Windows D3D11 texture has such a copy. Every other backing
- * behaves as `ef_tensor_map` and never returns `EAGAIN`.
+ * behaves as `ef_tensor_map` and never fails with `EAGAIN`.
  *
  * On `EAGAIN` no map is left outstanding and `out` is untouched. Yield or
  * sleep between attempts.
  *
- * @return the codes [`ef_tensor_map`] returns, plus `EAGAIN` when the map
- *         would have had to wait for a GPU copy.
+ * @return 0 on success, or -1 with `errno` set to the values
+ *         [`ef_tensor_map`] sets, plus `EAGAIN` when the map would have had
+ *         to wait for a GPU copy.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -1915,7 +2239,8 @@ int ef_tensor_try_map(ef_tensor *t, uint32_t access, struct ef_tensor_view *out)
  * dma-buf sync-for-device). The pointer returned by the matching
  * `ef_tensor_map` is invalid once this returns 0.
  *
- * @return 0 on success, `EINVAL` (null tensor, or no map is outstanding).
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` (null tensor, or
+ *         no map is outstanding), `EIO` (an internal error).
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1936,12 +2261,12 @@ int ef_tensor_unmap(ef_tensor *t);
  * `EF_CPU_ACCESS_NONE` is not a sync direction and is refused with
  * `EINVAL`.
  *
- * @return 0 on success, `EINVAL` (null tensor, or a bad/`NONE` access
- *         code), `EACCES` (the direction is not covered by the tensor's
- *         declared CPU access; see `ef_tensor_cpu_access`), `ENOTSUP` (a
- *         backing with no coherency window independent of its map -- PBO,
- *         and AHardwareBuffer on Android), or another errno translated
- *         from the backend's error.
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` (null tensor, or
+ *         a bad/`NONE` access code), `EACCES` (the direction is not covered
+ *         by the tensor's declared CPU access; see `ef_tensor_cpu_access`),
+ *         `ENOTSUP` (a backing with no coherency window independent of its
+ *         map -- PBO, and AHardwareBuffer on Android), `EIO` (an internal
+ *         error), or another errno translated from the backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1954,7 +2279,8 @@ int ef_tensor_sync_for_cpu(const ef_tensor *t, uint32_t access);
  * `DMA_BUF_SYNC_END` on Linux. `access` must match the one passed to the
  * [`ef_tensor_sync_for_cpu`] that opened the bracket.
  *
- * @return the same codes as [`ef_tensor_sync_for_cpu`].
+ * @return 0 on success, or -1 with `errno` set to the values
+ *         [`ef_tensor_sync_for_cpu`] sets.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -1967,17 +2293,17 @@ int ef_tensor_sync_for_device(const ef_tensor *t, uint32_t access);
  * Needs no outstanding `ef_tensor_map`: it takes its own short-lived read
  * guard, copies, and drops the guard before returning.
  *
- * @return bytes written (`>= 0`) on success, or a negative errno: `-EINVAL`
- *         (null tensor/out), `-EACCES` (the tensor's declared CPU access
- *         has no read direction), `-ERANGE` (`cap` is smaller than the
- *         tensor's byte length), or another negative errno translated from
- *         the backend's error.
+ * @return bytes written (`>= 0`) on success, or -1 with `errno` set:
+ *         `EINVAL` (null tensor/out), `EACCES` (the tensor's declared CPU
+ *         access has no read direction), `ERANGE` (`cap` is smaller than
+ *         the tensor's byte length), `EIO` (an internal error), or another
+ *         errno translated from the backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable for `cap`
  * bytes.
  */
-int64_t ef_tensor_copy_to(ef_tensor *t, uint8_t *out, uintptr_t cap);
+int64_t ef_tensor_copy_to(ef_tensor *t, uint8_t *out, size_t cap);
 
 /**
  * Runs `f(ctx)` while no tensor CPU mapping can be created in this process.
@@ -1985,6 +2311,9 @@ int64_t ef_tensor_copy_to(ef_tensor *t, uint8_t *out, uintptr_t cap);
  * Every tensor mapping this library creates waits until `f` returns; `f`
  * must not map a tensor itself. `f` is called exactly once, on the calling
  * thread; a NULL `f` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  *
@@ -1999,10 +2328,13 @@ void ef_tensor_with_cpu_mappings_excluded(void (*f)(void *ctx), void *ctx);
  *
  * @retval 0 success; the format is attached and `ef_tensor_format` /
  *         `ef_tensor_plane_count` / `ef_tensor_plane_at` reflect it.
- * @retval EINVAL `t` is `NULL`, `format` is `NULL`/non-UTF8/unrecognized, or
- *         the tensor's current shape does not match the format's layout
- *         (packed expects `[H, W, C]`, planar `[C, H, W]`, semi-planar
- *         `[H*k, W]`).
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `format` is
+ *         `NULL`/non-UTF8/unrecognized, or the tensor's current shape does
+ *         not match the format's layout (packed expects `[H, W, C]`,
+ *         planar `[C, H, W]`, semi-planar `[H*k, W]`); `ENOMEM` when the
+ *         handle's cached geometry cannot be refreshed; `EIO` on an
+ *         internal error; or another errno translated from the backend's
+ *         error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2020,9 +2352,12 @@ int ef_tensor_set_format(ef_tensor *t, const char *format);
  * [`edgefirst_tensor::TensorDyn::set_row_stride`].
  *
  * @retval 0 success.
- * @retval EINVAL `t` is `NULL`, no pixel format is set on this tensor yet,
- *         or `stride` is smaller than the format's minimum row size at the
- *         tensor's current width.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, no pixel
+ *         format is set on this tensor yet, or `stride` is smaller than the
+ *         format's minimum row size at the tensor's current width; `ENOMEM`
+ *         when the handle's cached geometry cannot be refreshed; `EIO` on
+ *         an internal error; or another errno translated from the
+ *         backend's error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2030,7 +2365,7 @@ int ef_tensor_set_format(ef_tensor *t, const char *format);
  * # Safety
  * `t` must be `NULL` or a live handle.
  */
-int ef_tensor_set_row_stride(ef_tensor *t, uintptr_t stride);
+int ef_tensor_set_row_stride(ef_tensor *t, size_t stride);
 
 /**
  * Set the row stride in bytes without format validation. See
@@ -2044,7 +2379,9 @@ int ef_tensor_set_row_stride(ef_tensor *t, uintptr_t stride);
  * plane 0's stride.
  *
  * @retval 0 success.
- * @retval EINVAL `t` is `NULL`.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`; `ENOMEM` when
+ *         the handle's cached geometry cannot be refreshed; `EIO` on an
+ *         internal error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2052,7 +2389,7 @@ int ef_tensor_set_row_stride(ef_tensor *t, uintptr_t stride);
  * # Safety
  * `t` must be `NULL` or a live handle.
  */
-int ef_tensor_set_row_stride_unchecked(ef_tensor *t, uintptr_t stride);
+int ef_tensor_set_row_stride_unchecked(ef_tensor *t, size_t stride);
 
 /**
  * Set the byte offset within the backing buffer where image data starts.
@@ -2060,7 +2397,8 @@ int ef_tensor_set_row_stride_unchecked(ef_tensor *t, uintptr_t stride);
  * [`edgefirst_tensor::TensorDyn::set_plane_offset`].
  *
  * @retval 0 success.
- * @retval EINVAL `t` is `NULL`.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `EIO` on an
+ *         internal error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2068,7 +2406,7 @@ int ef_tensor_set_row_stride_unchecked(ef_tensor *t, uintptr_t stride);
  * # Safety
  * `t` must be `NULL` or a live handle.
  */
-int ef_tensor_set_plane_offset(ef_tensor *t, uintptr_t offset);
+int ef_tensor_set_plane_offset(ef_tensor *t, size_t offset);
 
 /**
  * Read back the byte offset within the backing buffer where image data
@@ -2077,7 +2415,10 @@ int ef_tensor_set_plane_offset(ef_tensor *t, uintptr_t offset);
  * [`edgefirst_tensor::TensorDyn::plane_offset`].
  *
  * @retval `>= 0` the current plane offset in bytes.
- * @retval `-1` `t` is `NULL`, or no offset has been set (the default).
+ * @retval -1 no offset has been set (the default), leaving `errno`
+ *         unchanged; or -1 with `errno` set: `EINVAL` when `t` is `NULL`,
+ *         `EIO` on an internal error. Set `errno` to 0 before the call to
+ *         tell "no offset" from a failure.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -2092,10 +2433,12 @@ int64_t ef_tensor_plane_offset(const ef_tensor *t);
  *
  * @retval 0 success; `ef_tensor_shape`/`ef_tensor_strides` reflect the new
  *         geometry.
- * @retval EINVAL `t` or `dims` is `NULL`, `ndim` is 0, or a dimension is
- *         out of range for this host.
- * @retval ERANGE the new shape's element count differs from the current
- *         one -- the tensor is left untouched.
+ * @retval -1 with `errno` set: `EINVAL` when `t` or `dims` is `NULL`,
+ *         `ndim` is 0, or a dimension is out of range for this host;
+ *         `ERANGE` when the new shape's element count differs from the
+ *         current one; `ENOMEM` when the new shape cannot be stored; `EIO`
+ *         on an internal error. The tensor is left untouched on every
+ *         failure.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2113,10 +2456,11 @@ int ef_tensor_reshape(ef_tensor *t, const uint64_t *dims, uint32_t ndim);
  * element count may differ from the current one.
  *
  * @retval 0 success.
- * @retval EINVAL `t` or `dims` is `NULL`, `ndim` is 0, or a dimension is
- *         out of range for this host.
- * @retval ERANGE the new shape does not fit the existing allocation --
- *         the tensor is left untouched.
+ * @retval -1 with `errno` set: `EINVAL` when `t` or `dims` is `NULL`,
+ *         `ndim` is 0, or a dimension is out of range for this host;
+ *         `ERANGE` when the new shape does not fit the existing allocation;
+ *         `ENOMEM` when the new shape cannot be stored; `EIO` on an
+ *         internal error. The tensor is left untouched on every failure.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2135,9 +2479,10 @@ int ef_tensor_set_logical_shape(ef_tensor *t, const uint64_t *dims, uint32_t ndi
  * allocates.
  *
  * @retval `>= 0` a new file descriptor the caller owns and must `close()`.
- * @retval a negative errno: `-EINVAL` for a `NULL`/invalid handle,
- *         `-ENOTSUP` for a backing with no file descriptor at all,
- *         or another negative errno from the underlying `dup`.
+ * @retval -1 with `errno` set: `EINVAL` for a `NULL` handle, `ENOTSUP` for
+ *         a backing with no file descriptor at all and on Windows, `EIO`
+ *         on an internal error, or another errno from the underlying
+ *         `dup`.
  *
  * # Safety
  * `t` must be `NULL` or a live handle.
@@ -2152,9 +2497,11 @@ int ef_tensor_clone_fd(const ef_tensor *t);
  * consumer reads them. A dtype of a different width is refused.
  *
  * @retval 0 success; `ef_tensor_dtype` reports `dtype`.
- * @retval EINVAL `t` is `NULL`, or `dtype` is not a recognized code.
- * @retval ERANGE `dtype` has a different element width than the current one
- *         -- the tensor is left untouched.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL` or `dtype` is
+ *         not a recognized code; `ERANGE` when `dtype` has a different
+ *         element width than the current one (the tensor is left
+ *         untouched); `ENOMEM` when the handle's cached geometry cannot be
+ *         refreshed; `EIO` on an internal error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2171,10 +2518,12 @@ int ef_tensor_set_dtype(ef_tensor *t, uint32_t dtype);
  *
  * @retval 0 success; `ef_tensor_shape`/`ef_tensor_strides`/`ef_tensor_format`
  *         /`ef_tensor_plane_at` reflect the new geometry.
- * @retval EINVAL `t` is `NULL`, `format` is `NULL`/non-UTF8/unrecognized, or
- *         `width`x`height` is not a valid size for `format`.
- * @retval ERANGE the existing allocation cannot hold `width`x`height` in
- *         `format`.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `format` is
+ *         `NULL`/non-UTF8/unrecognized, or `width`x`height` is not a valid
+ *         size for `format`; `ERANGE` when the existing allocation cannot
+ *         hold `width`x`height` in `format`; `ENOMEM` when the handle's
+ *         cached geometry cannot be refreshed; `EIO` on an internal error;
+ *         or another errno translated from the backend's error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2183,7 +2532,7 @@ int ef_tensor_set_dtype(ef_tensor *t, uint32_t dtype);
  * `t` must be `NULL` or a live handle; `format` must be `NULL` or a
  * NUL-terminated string.
  */
-int ef_tensor_configure_image(ef_tensor *t, uintptr_t width, uintptr_t height, const char *format);
+int ef_tensor_configure_image(ef_tensor *t, size_t width, size_t height, const char *format);
 
 /**
  * Wrap a client-owned OpenGL Pixel Buffer Object as a tensor.
@@ -2209,12 +2558,12 @@ int ef_tensor_configure_image(ef_tensor *t, uintptr_t width, uintptr_t height, c
  * constructed.
  *
  * @retval a new tensor the caller must free with `ef_tensor_free`.
- * @retval `NULL` for a NULL `state.ctx`/`state.retain`/`state.release`/
- *         `map_fn`/`unmap_fn`, a NULL `dims`, `ndim == 0`, an
- *         unrecognized `dtype`, or a `size` smaller than the shape needs
- *         — `ef_tensor_last_error_message` carries the reason and
- *         `ef_tensor_last_error_class` its class. `errno` is set to
- *         `EINVAL` for these argument-validation refusals.
+ * @retval `NULL` with `errno` set: `EINVAL` for a NULL
+ *         `state.ctx`/`state.retain`/`state.release`/`map_fn`/`unmap_fn`,
+ *         a NULL `dims`, `ndim == 0`, an unrecognized `dtype`, or a `size`
+ *         smaller than the shape needs; `ENOMEM` when an allocation fails;
+ *         `EIO` on an internal error. `ef_tensor_last_error_message`
+ *         carries the reason and `ef_tensor_last_error_class` its class.
  *
  * # Safety
  * `dims` must point to `ndim` readable `uint64_t`. `state.ctx` must remain
@@ -2223,7 +2572,7 @@ int ef_tensor_configure_image(ef_tensor *t, uintptr_t width, uintptr_t height, c
  */
 ef_tensor *ef_tensor_wrap_pbo(struct ef_client_state state,
                               uint32_t buffer_id,
-                              uintptr_t size,
+                              size_t size,
                               uint32_t dtype,
                               const uint64_t *dims,
                               uint32_t ndim,
@@ -2234,9 +2583,9 @@ ef_tensor *ef_tensor_wrap_pbo(struct ef_client_state state,
  * The GL buffer name behind a PBO-backed tensor.
  *
  * @retval 0 success; `*out_id` holds the buffer name.
- * @retval EINVAL `t` is NULL/unresolvable, `out_id` is NULL, or `t` is not
- *         PBO-backed. Use `ef_tensor_storage_kind` to test whether a tensor
- *         is PBO-backed.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is NULL, `out_id` is
+ *         NULL, or `t` is not PBO-backed; `EIO` on an internal error. Use
+ *         `ef_tensor_storage_kind` to test whether a tensor is PBO-backed.
  *
  * # Safety
  * `t` must be NULL or a live handle; `out_id` must be NULL or a writable
@@ -2249,7 +2598,8 @@ int ef_tensor_pbo_id(const ef_tensor *t, uint32_t *out_id);
  *
  * @retval 1 mapped, or a map/unmap is in flight.
  * @retval 0 fully unmapped.
- * @retval -1 `t` is NULL/unresolvable or not PBO-backed.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is NULL or not
+ *         PBO-backed, `EIO` on an internal error.
  *
  * @warning Three-valued: the error value `-1` is truthy. Test `< 0` before
  * testing for non-zero.
@@ -2268,7 +2618,8 @@ int ef_tensor_pbo_is_mapped(const ef_tensor *t);
  * embedded in it.
  *
  * @retval the vtable address.
- * @retval `NULL` when `t` is NULL/unresolvable or not PBO-backed.
+ * @retval `NULL` with `errno` set: `EINVAL` when `t` is NULL or not
+ *         PBO-backed, `EIO` on an internal error.
  *
  * # Safety
  * `t` must be NULL or a live handle.
@@ -2278,6 +2629,8 @@ const void *ef_tensor_pbo_vtable(const ef_tensor *t);
 /**
  * Whether CUDA interop symbols resolved. Declared and answered on every
  * platform; `1` only where a CUDA runtime loaded.
+ *
+ * @return 1 or 0, or -1 with `errno` set to `EIO` on an internal error.
  */
 int ef_is_cuda_available(void);
 
@@ -2285,6 +2638,8 @@ int ef_is_cuda_available(void);
  * Whether Linux DMA-BUF allocation is available. Declared and answered on
  * every platform; `1` only on Linux. `ef_is_gpu_buffer_available` is the
  * portable question.
+ *
+ * @return 1 or 0, or -1 with `errno` set to `EIO` on an internal error.
  */
 int ef_is_dma_available(void);
 
@@ -2292,6 +2647,8 @@ int ef_is_dma_available(void);
  * Whether a platform GPU-coherent buffer kind can be allocated: a DMA-BUF on
  * Linux, an IOSurface on macOS and iOS, an AHardwareBuffer on Android, a
  * D3D11 texture on Windows. Declared and answered on every platform.
+ *
+ * @return 1 or 0, or -1 with `errno` set to `EIO` on an internal error.
  */
 int ef_is_gpu_buffer_available(void);
 
@@ -2299,6 +2656,8 @@ int ef_is_gpu_buffer_available(void);
  * Whether IOSurface allocation is available. Declared and answered on every
  * platform; `1` only on macOS and iOS. `ef_is_gpu_buffer_available` is the
  * portable question.
+ *
+ * @return 1 or 0, or -1 with `errno` set to `EIO` on an internal error.
  */
 int ef_is_iosurface_available(void);
 
@@ -2306,14 +2665,19 @@ int ef_is_iosurface_available(void);
  * Whether POSIX shared memory allocation is available. Declared and answered
  * on every platform; `1` only where `/dev/shm` is writable, so not on
  * Windows.
+ *
+ * @return 1 or 0, or -1 with `errno` set to `EIO` on an internal error.
  */
 int ef_is_shm_available(void);
 
 /**
  * Whether this platform can honour a tile-compression request for `format`/`dtype`.
  *
- * `format` is a wire code (`"NV12"`, `"rgba8"`). Returns 1 when a request can
- * be honoured, 0 otherwise (including unknown format/dtype).
+ * `format` is a wire code (`"NV12"`, `"rgba8"`).
+ *
+ * @return 1 when a request can be honoured, 0 otherwise, or -1 with
+ *         `errno` set: `EINVAL` for a `NULL`, non-UTF-8 or unknown
+ *         `format`, or an unknown `dtype`; `EIO` on an internal error.
  *
  * # Safety
  * `format` must be `NULL` or a NUL-terminated string.
@@ -2323,6 +2687,10 @@ int ef_platform_compression_support(const char *format, uint32_t dtype);
 /**
  * Number of `EF_COMPRESSION_REQUEST_ANY` requests that fell back to a
  * linear layout.
+ *
+ * @return the count, or 0 with `errno` set to `EIO` on an internal error.
+ *         0 is also a count: set `errno` to 0 before the call to tell the
+ *         two apart.
  */
 uint64_t ef_compression_fallback_count(void);
 
@@ -2334,7 +2702,9 @@ uint64_t ef_compression_fallback_count(void);
  *
  * @retval 0 success (`out` is always fully written, whether or not
  *         quantization is present).
- * @retval EINVAL `t` or `out` is `NULL`.
+ * @retval -1 with `errno` set: `EINVAL` when `t` or `out` is `NULL`, `EIO`
+ *         on an internal error, or another errno translated from the
+ *         backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `out` must be writable for one
@@ -2349,8 +2719,10 @@ int ef_tensor_quantization_info(const ef_tensor *t, struct ef_quantization_info 
  *
  * @retval 0 success; `scales[0..n]` is filled, and `zps[0..n]` too when
  *         `zps` is non-`NULL` (zero-filled for a symmetric quantization).
- * @retval EINVAL `t` or `scales` is `NULL`, this tensor has no quantization
- *         attached, or `n` does not match its actual entry count.
+ * @retval -1 with `errno` set: `EINVAL` when `t` or `scales` is `NULL`,
+ *         this tensor has no quantization attached, or `n` does not match
+ *         its actual entry count; `EIO` on an internal error; or another
+ *         errno translated from the backend's error.
  *
  * # Safety
  * `t` must be `NULL` or a live handle; `scales` must point to `n` writable
@@ -2366,10 +2738,11 @@ int ef_tensor_quantization_get(const ef_tensor *t, float *scales, int32_t *zps, 
  * A float tensor is refused.
  *
  * @retval 0 success.
- * @retval EINVAL `t` or `scales` is `NULL`, `n == 0`, `axis` is `< -1`,
- *         `axis == -1` with `n != 1`, or the backend rejects the resulting
- *         `Quantization` (dtype not integer, or `axis`/`n` incompatible
- *         with the tensor's shape).
+ * @retval -1 with `errno` set: `EINVAL` when `t` or `scales` is `NULL`,
+ *         `n == 0`, `axis` is `< -1`, `axis == -1` with `n != 1`, or the
+ *         backend rejects the resulting `Quantization` (dtype not integer,
+ *         or `axis`/`n` incompatible with the tensor's shape); `ENOMEM`
+ *         when the arrays cannot be copied; `EIO` on an internal error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2389,7 +2762,8 @@ int ef_tensor_quantization_set(ef_tensor *t,
  * attached.
  *
  * @retval 0 success.
- * @retval EINVAL `t` is `NULL`.
+ * @retval -1 with `errno` set: `EINVAL` when `t` is `NULL`, `EIO` on an
+ *         internal error.
  *
  * @warning Not safe to call concurrently with any other `tensor-capi` call
  * on the same handle from another thread.
@@ -2417,22 +2791,23 @@ int ef_tensor_quantization_clear(ef_tensor *t);
  * shareable handle is exported by reference, and one without (`mem`, `pbo`)
  * is inlined.
  *
- * @return 0 on success; `ENOSPC` when a buffer is too small (with the
- *         required lengths written), including a `NULL` `fds_out` on an
- *         export that produced handles; `EINVAL` on a null tensor, a null
- *         `blob_len` or a null `fds_len`; `EIO` if the tensor cannot be
- *         serialized.
+ * @return 0 on success, or -1 with `errno` set: `ENOSPC` when a buffer is
+ *         too small (with the required lengths written), including a
+ *         `NULL` `fds_out` on an export that produced handles; `EINVAL` on
+ *         a null tensor, a null `blob_len` or a null `fds_len`; `ENOMEM`
+ *         when the blob cannot be allocated; `EIO` if the tensor cannot be
+ *         serialized or on an internal error.
  *
  * # Safety
  * `blob` must be writable for `blob_cap` bytes and `fds` for `fds_cap` ints.
  */
 int ef_tensor_export(const ef_tensor *t,
                      uint8_t *blob_out,
-                     uintptr_t blob_cap,
-                     uintptr_t *blob_len,
+                     size_t blob_cap,
+                     size_t *blob_len,
                      int *fds_out,
-                     uintptr_t fds_cap,
-                     uintptr_t *fds_len);
+                     size_t fds_cap,
+                     size_t *fds_len);
 
 /**
  * Reconstruct a tensor from a blob and its handle table.
@@ -2443,18 +2818,28 @@ int ef_tensor_export(const ef_tensor *t,
  * Every length and index inside `blob` is validated against the buffer and
  * against `fds_len` before use.
  *
- * @return a new tensor the caller must free with `ef_tensor_free`, or `NULL`.
+ * @return a new tensor the caller must free with `ef_tensor_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a `NULL` or empty blob, a
+ *         `NULL` `fds_in` with a nonzero `fds_len`, or a blob that does not
+ *         decode; `ENOMEM` when an allocation fails; `EIO` on an internal
+ *         error; or another errno translated from the backend's error.
  *
  * # Safety
  * `blob` must be readable for `blob_len` bytes and `fds` for `fds_len` ints.
  */
 ef_tensor *ef_tensor_import(const uint8_t *blob_in,
-                            uintptr_t blob_len,
+                            size_t blob_len,
                             const int *fds_in,
-                            uintptr_t fds_len);
+                            size_t fds_len);
 
 /**
  * Start a process-wide trace to `path`. Only one session per process.
+ *
+ * @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL` or
+ *         non-UTF-8 `path`; `EALREADY` when a session is active or the
+ *         process has used its session; `ENOTSUP` when the trace subscriber
+ *         cannot be installed; `ENOSYS` when tracing is not compiled in;
+ *         `EIO` on an internal error.
  *
  * # Safety
  * `path` must be a NUL-terminated UTF-8 string.
@@ -2463,11 +2848,17 @@ int ef_start_tracing(const char *path);
 
 /**
  * Stop tracing and flush. No-op if inactive or tracing is not compiled in.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  */
 void ef_stop_tracing(void);
 
 /**
- * 1 if a session is active, else 0.
+ * Whether a trace session is active.
+ *
+ * @return 1 if a session is active, else 0; or -1 with `errno` set to
+ *         `EIO` on an internal error.
  */
 int ef_is_tracing_active(void);
 

@@ -20,6 +20,11 @@
 //! result.print_summary_with_throughput(1920 * 1080 * 4);
 //! ```
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    reason = "development tooling that is not shipped at runtime"
+)]
 pub mod testdata;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

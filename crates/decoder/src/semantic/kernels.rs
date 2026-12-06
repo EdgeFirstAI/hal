@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::neon_dispatch::semantic::{self as nd, ScoreRow, Taps};
 use crate::neon_dispatch::{Isa, Ran};
+use crate::{alloc, DecoderResult};
 
 /// Output rows handed to one rayon task at minimum.
 const MIN_ROWS_PER_TASK: usize = 8;
@@ -141,40 +142,44 @@ pub(super) fn bilinear_taps(
     roi0: f32,
     roi_len: f32,
     align_corners: bool,
-) -> Vec<Tap> {
+) -> DecoderResult<Vec<Tap>> {
     let last = len.saturating_sub(1) as f32;
-    (0..out)
-        .map(|d| {
-            let src = if align_corners {
-                if out > 1 {
-                    roi0 + d as f32 * ((roi_len - 1.0) / (out - 1) as f32)
-                } else {
-                    roi0
-                }
+    alloc::try_collect((0..out).map(|d| {
+        let src = if align_corners {
+            if out > 1 {
+                roi0 + d as f32 * ((roi_len - 1.0) / (out - 1) as f32)
             } else {
-                roi0 + (roi_len / out as f32) * (d as f32 + 0.5) - 0.5
-            };
-            let src = src.clamp(0.0, last);
-            let lo = src as u32;
-            let frac = src - lo as f32;
-            let hi = if frac > 0.0 && (lo as f32) < last {
-                lo + 1
-            } else {
-                lo
-            };
-            let frac = if hi == lo { 0.0 } else { frac };
-            Tap { lo, hi, frac }
-        })
-        .collect()
+                roi0
+            }
+        } else {
+            roi0 + (roi_len / out as f32) * (d as f32 + 0.5) - 0.5
+        };
+        let src = src.clamp(0.0, last);
+        let lo = src as u32;
+        let frac = src - lo as f32;
+        let hi = if frac > 0.0 && (lo as f32) < last {
+            lo + 1
+        } else {
+            lo
+        };
+        let frac = if hi == lo { 0.0 } else { frac };
+        Tap { lo, hi, frac }
+    }))
 }
 
 /// Nearest source index for `out` samples of `[roi0, roi0 + roi_len)`, using
 /// pixel centres.
-pub(super) fn nearest_taps(out: usize, len: usize, roi0: f32, roi_len: f32) -> Vec<u32> {
+pub(super) fn nearest_taps(
+    out: usize,
+    len: usize,
+    roi0: f32,
+    roi_len: f32,
+) -> DecoderResult<Vec<u32>> {
     let last = len.saturating_sub(1) as f32;
-    (0..out)
-        .map(|d| (roi0 + (roi_len / out as f32) * (d as f32 + 0.5)).clamp(0.0, last) as u32)
-        .collect()
+    alloc::try_collect(
+        (0..out)
+            .map(|d| (roi0 + (roi_len / out as f32) * (d as f32 + 0.5)).clamp(0.0, last) as u32),
+    )
 }
 
 /// The scores from row `y`'s first one to the end of `data`.
@@ -190,34 +195,40 @@ fn contiguous_row<T>(data: &[T], g: Grid, y: usize) -> Option<&[T]> {
 }
 
 /// Per-pixel argmax over the class axis; ties go to the lowest index.
-pub(super) fn argmax_map<T: Score>(isa: Isa, data: &[T], g: Grid) -> Vec<u16> {
-    let mut out = vec![0u16; g.height * g.width];
+pub(super) fn argmax_map<T: Score>(isa: Isa, data: &[T], g: Grid) -> DecoderResult<Vec<u16>> {
+    let mut out = alloc::try_vec_zeroed::<u16>(alloc::mul(g.height, g.width)?)?;
     let layout = ScoreRow::of(g.classes, g.cs, g.xs);
     out.par_chunks_mut(g.width)
         .enumerate()
         .with_min_len(MIN_ROWS_PER_TASK)
-        .for_each(|(y, row)| {
+        .try_for_each(|(y, row)| -> DecoderResult<()> {
             if let Some(layout) = layout {
                 let src = row_scores(data, g, y);
                 if nd::argmax_row(isa, src, layout, g.classes, row) != Ran::Scalar {
-                    return;
+                    return Ok(());
                 }
             }
             if g.xs == 1 {
-                argmax_row_planar(data, g, y, row)
+                argmax_row_planar(data, g, y, row)?;
             } else {
                 for (x, slot) in row.iter_mut().enumerate() {
                     *slot = argmax_pixel(data, g, y * g.ys + x * g.xs);
                 }
             }
-        });
-    out
+            Ok(())
+        })?;
+    Ok(out)
 }
 
 /// Running maximum across contiguous class planes, one row at a time.
-fn argmax_row_planar<T: Score>(data: &[T], g: Grid, y: usize, row: &mut [u16]) {
+fn argmax_row_planar<T: Score>(
+    data: &[T],
+    g: Grid,
+    y: usize,
+    row: &mut [u16],
+) -> DecoderResult<()> {
     let base = y * g.ys;
-    let mut best: Vec<T> = data[base..base + g.width].to_vec();
+    let mut best: Vec<T> = alloc::try_to_vec(&data[base..base + g.width])?;
     for c in 1..g.classes {
         let plane = &data[base + c * g.cs..base + c * g.cs + g.width];
         for ((b, i), &v) in best.iter_mut().zip(row.iter_mut()).zip(plane) {
@@ -227,6 +238,7 @@ fn argmax_row_planar<T: Score>(data: &[T], g: Grid, y: usize, row: &mut [u16]) {
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -244,8 +256,13 @@ fn argmax_pixel<T: Score>(data: &[T], g: Grid, base: usize) -> u16 {
 }
 
 /// Single-channel foreground map: 1 where the stored value exceeds `cut`.
-pub(super) fn threshold_map<T: Score>(isa: Isa, data: &[T], g: Grid, cut: f32) -> Vec<u16> {
-    let mut out = vec![0u16; g.height * g.width];
+pub(super) fn threshold_map<T: Score>(
+    isa: Isa,
+    data: &[T],
+    g: Grid,
+    cut: f32,
+) -> DecoderResult<Vec<u16>> {
+    let mut out = alloc::try_vec_zeroed::<u16>(alloc::mul(g.height, g.width)?)?;
     for (y, row) in out.chunks_mut(g.width).enumerate() {
         if let Some(src) = contiguous_row(data, g, y) {
             if nd::threshold_row(isa, src, cut, row) != Ran::Scalar {
@@ -256,7 +273,7 @@ pub(super) fn threshold_map<T: Score>(isa: Isa, data: &[T], g: Grid, cut: f32) -
             *slot = u16::from(data[y * g.ys + x * g.xs].to_f32() > cut);
         }
     }
-    out
+    Ok(out)
 }
 
 /// How the confidence of the winning class is computed.
@@ -282,19 +299,25 @@ pub(super) fn confidence_map<T: Score>(
     winners: &[u16],
     dq: Dequant,
     kind: ConfKind,
-) -> Vec<f32> {
-    let mut out = vec![0f32; g.height * g.width];
+) -> DecoderResult<Vec<f32>> {
+    let mut out = alloc::try_vec_zeroed::<f32>(alloc::mul(g.height, g.width)?)?;
     out.par_chunks_mut(g.width)
         .enumerate()
         .with_min_len(MIN_ROWS_PER_TASK)
-        .for_each_init(
-            || (vec![0f32; g.width], vec![0f32; g.width]),
-            |scratch, (y, row)| {
+        .try_for_each_init(
+            || -> Result<_, usize> {
+                Ok((
+                    alloc::scratch_filled(g.width, 0f32)?,
+                    alloc::scratch_filled(g.width, 0f32)?,
+                ))
+            },
+            |scratch, (y, row)| -> DecoderResult<()> {
+                let scratch = alloc::job_scratch(scratch)?;
                 let win = &winners[y * g.width..][..g.width];
                 let at =
                     |c: usize, x: usize| dq.real(data[c * g.cs + y * g.ys + x * g.xs].to_f32());
                 if confidence_row_neon(isa, data, g, y, win, dq, kind, scratch, row) {
-                    return;
+                    return Ok(());
                 }
                 match kind {
                     ConfKind::Probability => winner_row(row, win, at),
@@ -303,9 +326,10 @@ pub(super) fn confidence_map<T: Score>(
                     ConfKind::BinaryLogit => binary_row(row, |x| sigmoid(at(0, x))),
                     ConfKind::BinaryProbability => binary_row(row, |x| at(0, x)),
                 }
+                Ok(())
             },
-        );
-    out
+        )?;
+    Ok(out)
 }
 
 /// [`confidence_map`]'s row `y` on a NEON tier; `false` when the scalar code computes it.
@@ -417,10 +441,11 @@ pub(super) fn upsample_classes<O: ClassOut>(
     ys: &[u32],
     xs: &[u32],
     dst: &mut [O],
-) {
-    if !nd::nearest_classes(isa, map, width, ys, xs, dst) {
+) -> DecoderResult<()> {
+    if !nd::nearest_classes(isa, map, width, ys, xs, dst)? {
         upsample_nearest(map, width, ys, xs, dst, O::from_class);
     }
+    Ok(())
 }
 
 /// Nearest-neighbour upsample of a low-resolution confidence map.
@@ -431,10 +456,11 @@ pub(super) fn upsample_conf_nearest<C: ConfOut>(
     ys: &[u32],
     xs: &[u32],
     dst: &mut [C],
-) {
-    if !nd::nearest_confidence(isa, map, width, ys, xs, dst) {
+) -> DecoderResult<()> {
+    if !nd::nearest_confidence(isa, map, width, ys, xs, dst)? {
         upsample_nearest(map, width, ys, xs, dst, C::from_conf);
     }
+    Ok(())
 }
 
 /// The lower and upper positions and weights of a tap list, as separate arrays.
@@ -445,12 +471,12 @@ struct SplitTaps {
 }
 
 impl SplitTaps {
-    fn new(taps: &[Tap]) -> Self {
-        Self {
-            lo: taps.iter().map(|t| t.lo).collect(),
-            hi: taps.iter().map(|t| t.hi).collect(),
-            frac: taps.iter().map(|t| t.frac).collect(),
-        }
+    fn new(taps: &[Tap]) -> DecoderResult<Self> {
+        Ok(Self {
+            lo: alloc::try_collect(taps.iter().map(|t| t.lo))?,
+            hi: alloc::try_collect(taps.iter().map(|t| t.hi))?,
+            frac: alloc::try_collect(taps.iter().map(|t| t.frac))?,
+        })
     }
 
     fn view(&self) -> Taps<'_> {
@@ -490,11 +516,11 @@ pub(super) fn upsample_conf_bilinear<C: ConfOut>(
     ys: &[Tap],
     xs: &[Tap],
     dst: &mut [C],
-) {
+) -> DecoderResult<()> {
     if !isa.is_scalar() {
-        let (ty, tx) = (SplitTaps::new(ys), SplitTaps::new(xs));
-        if nd::bilinear_confidence(isa, map, width, ty.view(), tx.view(), dst) {
-            return;
+        let (ty, tx) = (SplitTaps::new(ys)?, SplitTaps::new(xs)?);
+        if nd::bilinear_confidence(isa, map, width, ty.view(), tx.view(), dst)? {
+            return Ok(());
         }
     }
     dst.par_chunks_mut(xs.len())
@@ -515,6 +541,7 @@ pub(super) fn upsample_conf_bilinear<C: ConfOut>(
                 *o = C::from_conf(v);
             }
         });
+    Ok(())
 }
 
 /// PyTorch's bilinear blend, in its operation order.
@@ -534,16 +561,16 @@ pub(super) fn upsample_threshold<T: Score, O: ClassOut>(
     ys: &[Tap],
     xs: &[Tap],
     dst: &mut [O],
-) {
+) -> DecoderResult<()> {
     if !isa.is_scalar() {
-        let (ty, tx) = (SplitTaps::new(ys), SplitTaps::new(xs));
+        let (ty, tx) = (SplitTaps::new(ys)?, SplitTaps::new(xs)?);
         let fill = |y: usize, row: &mut [f32]| {
             for (x, v) in row.iter_mut().enumerate() {
                 *v = data[y * g.ys + x * g.xs].to_f32();
             }
         };
-        if nd::bilinear_threshold(isa, g.width, fill, ty.view(), tx.view(), cut, dst) {
-            return;
+        if nd::bilinear_threshold(isa, g.width, fill, ty.view(), tx.view(), cut, dst)? {
+            return Ok(());
         }
     }
     dst.par_chunks_mut(xs.len())
@@ -563,6 +590,7 @@ pub(super) fn upsample_threshold<T: Score, O: ClassOut>(
                 *o = O::from_class(u16::from(v > cut));
             }
         });
+    Ok(())
 }
 
 /// Bilinear upsample of every class channel followed by argmax.
@@ -583,9 +611,9 @@ pub(super) fn upsample_argmax<T: Score, O: ClassOut>(
     ys: &[Tap],
     xs: &[Tap],
     dst: &mut [O],
-) {
+) -> DecoderResult<()> {
     let out_w = xs.len();
-    let mut bands: Vec<(usize, &mut [O])> = Vec::new();
+    let mut bands: Vec<(usize, &mut [O])> = alloc::try_vec_with_capacity(ys.len())?;
     let mut rest = dst;
     let mut start = 0;
     while start < ys.len() {
@@ -597,19 +625,20 @@ pub(super) fn upsample_argmax<T: Score, O: ClassOut>(
         start = end;
     }
     // Output columns grouped by the source column their left tap reads.
-    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize, usize)> = alloc::try_vec_with_capacity(xs.len())?;
     for (dx, tx) in xs.iter().enumerate() {
         match runs.last_mut() {
             Some((lo, _, end)) if *lo == tx.lo as usize => *end = dx + 1,
             _ => runs.push((tx.lo as usize, dx, dx + 1)),
         }
     }
-    let fx: Vec<f32> = xs.iter().map(|t| t.frac).collect();
-    bands.into_par_iter().for_each_init(
-        || (Band::new(g, isa), vec![0u16; out_w]),
-        |(cells, picks), (first, band)| {
+    let fx: Vec<f32> = alloc::try_collect(xs.iter().map(|t| t.frac))?;
+    bands.into_par_iter().try_for_each_init(
+        || -> Result<_, usize> { Ok((Band::new(g, isa)?, alloc::scratch_filled(out_w, 0u16)?)) },
+        |scratch, (first, band)| -> DecoderResult<()> {
+            let (cells, picks) = alloc::job_scratch(scratch)?;
             let y0 = ys[first].lo as usize;
-            cells.prepare(data, winners, y0, (y0 + 1).min(g.height - 1));
+            cells.prepare(data, winners, y0, (y0 + 1).min(g.height - 1))?;
             for (r, row) in band.chunks_mut(out_w).enumerate() {
                 let ty = &ys[first + r];
                 for &(x0, start, end) in &runs {
@@ -634,8 +663,9 @@ pub(super) fn upsample_argmax<T: Score, O: ClassOut>(
                     }
                 }
             }
+            Ok(())
         },
-    );
+    )
 }
 
 /// Appends to `classes` and `out` each class (by its position in `corners`) whose largest corner
@@ -645,13 +675,25 @@ fn push_candidates(
     floor: f32,
     classes: &mut Vec<u16>,
     out: &mut Vec<[f32; 4]>,
-) {
+) -> DecoderResult<()> {
+    reserve_candidates(classes, out, corners.len())?;
     for (c, v) in corners.iter().enumerate() {
         if v[0].max(v[1]).max(v[2]).max(v[3]) >= floor {
             classes.push(c as u16);
             out.push(*v);
         }
     }
+    Ok(())
+}
+
+/// Reserves room in `classes` and `out` for `more` candidates past their lengths.
+fn reserve_candidates(
+    classes: &mut Vec<u16>,
+    out: &mut Vec<[f32; 4]>,
+    more: usize,
+) -> DecoderResult<()> {
+    alloc::reserve_output(classes, classes.len().saturating_add(more))?;
+    alloc::reserve_output(out, out.len().saturating_add(more))
 }
 
 /// Candidate classes and their corner scores for the boundary cells of one
@@ -662,6 +704,8 @@ struct Band {
     /// Per source column: index into `cols` once gathered.
     col_slot: Vec<u32>,
     cols: Vec<usize>,
+    /// The boundary cells (left source column) of the band being prepared.
+    boundary: Vec<usize>,
     /// Gathered scores, `[class][slot]`, for the band's two source rows; `[slot][class]` when
     /// gathered on a NEON tier.
     rows: [Vec<f32>; 2],
@@ -677,37 +721,44 @@ struct Band {
 }
 
 impl Band {
-    fn new(g: Grid, isa: Isa) -> Self {
-        Self {
+    fn new(g: Grid, isa: Isa) -> Result<Self, usize> {
+        Ok(Self {
             g,
             isa,
-            col_slot: vec![u32::MAX; g.width],
-            cols: Vec::with_capacity(g.width),
+            col_slot: alloc::scratch_filled(g.width, u32::MAX)?,
+            cols: alloc::scratch_with_capacity(g.width)?,
+            boundary: alloc::scratch_with_capacity(g.width)?,
             rows: [Vec::new(), Vec::new()],
-            uniform: vec![None; g.width],
-            spans: vec![(0, 0); g.width],
+            uniform: alloc::scratch_filled(g.width, None)?,
+            spans: alloc::scratch_filled(g.width, (0, 0))?,
             classes: Vec::new(),
             corners: Vec::new(),
             scratch: Vec::new(),
-        }
+        })
     }
 
-    fn prepare<T: Score>(&mut self, data: &[T], winners: &[u16], y0: usize, y1: usize) {
+    fn prepare<T: Score>(
+        &mut self,
+        data: &[T],
+        winners: &[u16],
+        y0: usize,
+        y1: usize,
+    ) -> DecoderResult<()> {
         let g = self.g;
         let w0 = &winners[y0 * g.width..][..g.width];
         let w1 = &winners[y1 * g.width..][..g.width];
         self.col_slot.fill(u32::MAX);
         self.cols.clear();
+        self.boundary.clear();
         self.classes.clear();
         self.corners.clear();
-        let mut boundary = Vec::new();
         for x in 0..g.width {
             let x1 = (x + 1).min(g.width - 1);
             let c = w0[x];
             let agree = c == w0[x1] && c == w1[x] && c == w1[x1];
             self.uniform[x] = agree.then_some(c);
             if !agree {
-                boundary.push(x);
+                self.boundary.push(x);
                 for col in [x, x1] {
                     if self.col_slot[col] == u32::MAX {
                         self.col_slot[col] = self.cols.len() as u32;
@@ -716,19 +767,20 @@ impl Band {
                 }
             }
         }
-        if boundary.is_empty() {
-            return;
+        if self.boundary.is_empty() {
+            return Ok(());
         }
         let n = self.cols.len();
-        if self.gather_by_slot(data, y0, y1) {
-            for x in boundary {
-                self.build_by_slot(x);
+        if self.gather_by_slot(data, y0, y1)? {
+            for i in 0..self.boundary.len() {
+                self.build_by_slot(self.boundary[i])?;
             }
-            return;
+            return Ok(());
         }
+        let len = alloc::mul(g.classes, n)?;
         for (row, y) in self.rows.iter_mut().zip([y0, y1]) {
             row.clear();
-            row.resize(g.classes * n, 0.0);
+            alloc::try_resize(row, len, 0.0)?;
             for c in 0..g.classes {
                 let base = c * g.cs + y * g.ys;
                 let out = &mut row[c * n..][..n];
@@ -737,30 +789,40 @@ impl Band {
                 }
             }
         }
-        for x in boundary {
-            self.build(x);
+        for i in 0..self.boundary.len() {
+            self.build(self.boundary[i])?;
         }
+        Ok(())
     }
 
     /// The `[slot][class]` gather of both source rows on a NEON tier; `false` when the scalar
     /// `[class][slot]` gather runs instead.
-    fn gather_by_slot<T: Score>(&mut self, data: &[T], y0: usize, y1: usize) -> bool {
+    fn gather_by_slot<T: Score>(
+        &mut self,
+        data: &[T],
+        y0: usize,
+        y1: usize,
+    ) -> DecoderResult<bool> {
         if self.isa.is_scalar() {
-            return false;
+            return Ok(false);
         }
         let g = self.g;
-        let cols: Vec<u32> = self.cols.iter().map(|&x| x as u32).collect();
+        let cols: Vec<u32> = alloc::try_collect(self.cols.iter().map(|&x| x as u32))?;
         let layout = (g.cs, g.xs, g.classes);
-        self.rows.iter_mut().zip([y0, y1]).all(|(row, y)| {
+        let len = alloc::mul(g.classes, cols.len())?;
+        for (row, y) in self.rows.iter_mut().zip([y0, y1]) {
             row.clear();
-            row.resize(g.classes * cols.len(), 0.0);
+            alloc::try_resize(row, len, 0.0)?;
             let src = row_scores(data, g, y);
-            nd::gather_columns(self.isa, src, layout, &cols, row) != Ran::Scalar
-        })
+            if nd::gather_columns(self.isa, src, layout, &cols, row) == Ran::Scalar {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`Self::build`] from `[slot][class]` rows.
-    fn build_by_slot(&mut self, x0: usize) {
+    fn build_by_slot(&mut self, x0: usize) -> DecoderResult<()> {
         let g = self.g;
         let a = self.col_slot[x0] as usize;
         let b = self.col_slot[(x0 + 1).min(g.width - 1)] as usize;
@@ -768,33 +830,36 @@ impl Band {
         let corners = [slot(0, a), slot(0, b), slot(1, a), slot(1, b)];
         let start = self.classes.len() as u32;
         let (classes, out) = (&mut self.classes, &mut self.corners);
+        reserve_candidates(classes, out, g.classes)?;
         if nd::cell_candidates(self.isa, corners, classes, out) == Ran::Scalar {
-            self.scratch.resize(g.classes, [0.0; 4]);
+            alloc::try_resize(&mut self.scratch, g.classes, [0.0; 4])?;
             let mut floor = f32::NEG_INFINITY;
             for (c, v) in self.scratch.iter_mut().enumerate() {
                 *v = corners.map(|k| k[c]);
                 floor = floor.max(v[0].min(v[1]).min(v[2]).min(v[3]));
             }
-            push_candidates(&self.scratch, floor, classes, out);
+            push_candidates(&self.scratch, floor, classes, out)?;
         }
         self.spans[x0] = (start, self.classes.len() as u32 - start);
+        Ok(())
     }
 
-    fn build(&mut self, x0: usize) {
+    fn build(&mut self, x0: usize) -> DecoderResult<()> {
         let g = self.g;
         let n = self.cols.len();
         let a = self.col_slot[x0] as usize;
         let b = self.col_slot[(x0 + 1).min(g.width - 1)] as usize;
         let start = self.classes.len() as u32;
-        self.scratch.resize(g.classes, [0.0; 4]);
+        alloc::try_resize(&mut self.scratch, g.classes, [0.0; 4])?;
         let mut floor = f32::NEG_INFINITY;
         for (c, v) in self.scratch.iter_mut().enumerate() {
             let (r0, r1) = (&self.rows[0][c * n..], &self.rows[1][c * n..]);
             *v = [r0[a], r0[b], r1[a], r1[b]];
             floor = floor.max(v[0].min(v[1]).min(v[2]).min(v[3]));
         }
-        push_candidates(&self.scratch, floor, &mut self.classes, &mut self.corners);
+        push_candidates(&self.scratch, floor, &mut self.classes, &mut self.corners)?;
         self.spans[x0] = (start, self.classes.len() as u32 - start);
+        Ok(())
     }
 
     /// Candidate classes and their corner scores of the boundary cell whose
@@ -830,7 +895,7 @@ mod tests {
     #[test]
     fn bilinear_taps_match_pytorch_half_pixel() {
         // 4 -> 8, align_corners=false: src = (d + 0.5) / 2 - 0.5, clamped at 0.
-        let t = bilinear_taps(8, 4, 0.0, 4.0, false);
+        let t = bilinear_taps(8, 4, 0.0, 4.0, false).unwrap();
         assert_eq!(
             t[0],
             Tap {
@@ -868,7 +933,7 @@ mod tests {
     #[test]
     fn bilinear_taps_align_corners() {
         // 3 -> 5, align_corners=true: src = d * 2 / 4.
-        let t = bilinear_taps(5, 3, 0.0, 3.0, true);
+        let t = bilinear_taps(5, 3, 0.0, 3.0, true).unwrap();
         assert_eq!(
             t[0],
             Tap {
@@ -905,9 +970,12 @@ mod tests {
 
     #[test]
     fn nearest_taps_use_pixel_centres() {
-        assert_eq!(nearest_taps(8, 4, 0.0, 4.0), vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(
+            nearest_taps(8, 4, 0.0, 4.0).unwrap(),
+            vec![0, 0, 1, 1, 2, 2, 3, 3]
+        );
         // A region covering source rows [1, 3) of 4.
-        assert_eq!(nearest_taps(4, 4, 1.0, 2.0), vec![1, 1, 2, 2]);
+        assert_eq!(nearest_taps(4, 4, 1.0, 2.0).unwrap(), vec![1, 1, 2, 2]);
     }
 
     #[test]
@@ -922,7 +990,7 @@ mod tests {
             ys: 2,
             xs: 1,
         };
-        assert_eq!(argmax_map(Isa::SCALAR, &data, g), vec![1, 0]);
+        assert_eq!(argmax_map(Isa::SCALAR, &data, g).unwrap(), vec![1, 0]);
         let nhwc = Grid {
             cs: 1,
             ys: 6,
@@ -930,6 +998,6 @@ mod tests {
             ..g
         };
         let data: [f32; 6] = [0.0, 3.0, 3.0, 5.0, 5.0, 5.0];
-        assert_eq!(argmax_map(Isa::SCALAR, &data, nhwc), vec![1, 0]);
+        assert_eq!(argmax_map(Isa::SCALAR, &data, nhwc).unwrap(), vec![1, 0]);
     }
 }

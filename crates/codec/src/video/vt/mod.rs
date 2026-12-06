@@ -32,7 +32,12 @@ pub(crate) struct ListedEncoder {
 }
 
 /// The H.264 encoders VideoToolbox lists, in its order.
-pub(crate) fn h264_encoders() -> Vec<ListedEncoder> {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`] when an encoder's name cannot be
+/// allocated.
+pub(crate) fn h264_encoders() -> crate::Result<Vec<ListedEncoder>> {
     let mut list = std::ptr::null();
     // SAFETY: a valid out-pointer; on success `list` holds a +1 reference.
     let list = match unsafe { ffi::VTCopyVideoEncoderList(std::ptr::null(), &mut list) } {
@@ -40,13 +45,13 @@ pub(crate) fn h264_encoders() -> Vec<ListedEncoder> {
         _ => None,
     };
     let Some(list) = list else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     // SAFETY: `list` is a live `CFArray` of `CFDictionary` entries, each
     // read at +0 while `list` holds it.
     unsafe {
         (0..ffi::CFArrayGetCount(list.as_ptr()))
-            .filter_map(|i| {
+            .filter_map(|i| -> Option<crate::Result<ListedEncoder>> {
                 let entry = ffi::CFArrayGetValueAtIndex(list.as_ptr(), i);
                 let value = |key| ffi::CFDictionaryGetValue(entry, key);
                 let codec = value(ffi::kVTVideoEncoderList_CodecType);
@@ -61,14 +66,20 @@ pub(crate) fn h264_encoders() -> Vec<ListedEncoder> {
                 {
                     return None;
                 }
-                let id = ffi::string_of(value(ffi::kVTVideoEncoderList_EncoderID))?;
-                let name = ffi::string_of(value(ffi::kVTVideoEncoderList_DisplayName))
-                    .unwrap_or_else(|| id.clone());
-                Some(ListedEncoder {
+                let id = match ffi::string_of(value(ffi::kVTVideoEncoderList_EncoderID)) {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e)),
+                };
+                let name = match ffi::string_of(value(ffi::kVTVideoEncoderList_DisplayName)) {
+                    Ok(name) => name.unwrap_or_else(|| id.clone()),
+                    Err(e) => return Some(Err(e)),
+                };
+                Some(Ok(ListedEncoder {
                     id,
                     name,
                     hardware: listed_hardware(entry),
-                })
+                }))
             })
             .collect()
     }
@@ -104,7 +115,13 @@ unsafe fn listed_hardware(_entry: ffi::CFDictionaryRef) -> bool {
 }
 
 /// Adds the VideoToolbox H.264 decoder and encoders to `out`.
-pub(crate) fn capabilities(out: &mut Vec<Capability>) {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed)
+/// when the encoder list cannot be copied.
+#[allow(clippy::disallowed_macros, reason = "one entry per pixel format")]
+pub(crate) fn capabilities(out: &mut Vec<Capability>) -> crate::Result<()> {
     // SAFETY: takes a codec type and has no other preconditions.
     let hardware = unsafe { ffi::VTIsHardwareDecodeSupported(ffi::kCMVideoCodecType_H264) } != 0;
     out.push(Capability {
@@ -116,7 +133,8 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
         formats: vec![PixelFormat::Nv12],
         transfer: Transfer::ZeroCopy,
     });
-    out.extend(h264_encoders().into_iter().map(|e| Capability {
+    let encoders = h264_encoders()?;
+    out.extend(encoders.into_iter().map(|e| Capability {
         engine: Engine::VideoToolbox,
         device: e.name,
         codec: Codec::H264,
@@ -129,6 +147,7 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) {
             Transfer::CpuCopy
         },
     }));
+    Ok(())
 }
 
 /// The offset of a chroma plane at address `chroma` from a luma plane at

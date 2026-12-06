@@ -7,26 +7,29 @@
 //! nvJPEG handle and the chosen DCT method.
 
 use std::ffi::{c_char, c_int, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_codec::{ImageDecoder, ImageLoad};
 use edgefirst_tensor::TensorDyn;
 use edgefirst_tensor_ffi::EfTensor;
 
+use crate::error::{echo, fail, guard, guard_new, guard_value, guard_void, invalid};
+
 /// An opaque image decoder.
 pub struct EfImageDecoder {
-    inner: ImageDecoder,
+    pub(crate) inner: ImageDecoder,
 }
 
-/// Create a decoder. `NULL` on failure.
+/// Create a decoder.
+///
+/// @return the decoder, freed with [`ef_image_decoder_free`]; `NULL` with
+///         `errno` `EIO` on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_image_decoder_new() -> *mut EfImageDecoder {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfImageDecoder {
+    guard_new(|| {
+        Ok(EfImageDecoder {
             inner: ImageDecoder::default(),
-        }))
+        })
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a decoder. Freeing `NULL` is a no-op.
@@ -35,12 +38,11 @@ pub extern "C" fn ef_image_decoder_new() -> *mut EfImageDecoder {
 /// `d` must be `NULL` or have come from [`ef_image_decoder_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_decoder_free(d: *mut EfImageDecoder) {
-    unsafe {
-        if d.is_null() {
-            return;
+    guard_void(|| {
+        if !d.is_null() {
+            drop(unsafe { Box::from_raw(d) });
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(d))));
-    }
+    })
 }
 
 /// Decode JPEG or PNG bytes into `dst`, sizing and formatting it to the image.
@@ -48,11 +50,14 @@ pub unsafe extern "C" fn ef_image_decoder_free(d: *mut EfImageDecoder) {
 /// The container is detected from magic bytes. `dst` must be large enough;
 /// a smaller allocation is an error.
 ///
-/// @return 0 on success, `ENOSPC` when `dst` is too small, `EACCES` when the
-///         CPU decoder must write a `dst` not declared CPU-writable,
-///         `EBADMSG` for data that is not a decodable image, `ENOTSUP` for a
-///         feature or destination format the decoder does not support,
-///         otherwise an errno, with the reason in `ef_codec_last_error`.
+/// @return 0, or -1 with `errno` set: `ENOSPC` when `dst` is too small,
+///         `EACCES` when the CPU decoder must write a `dst` not declared
+///         CPU-writable, `EBADMSG` for data that is not a decodable image,
+///         `ENOTSUP` for a feature or destination format the decoder does not
+///         support, `EINVAL` for a `NULL` argument or empty data, `ENOMEM`
+///         when an allocation fails, `ENODEV` when the engine selected by
+///         name is not present, otherwise `EIO` or the device's `errno`. The
+///         reason is in `ef_codec_last_error_message`.
 ///
 /// # Safety
 /// `data` must be readable for `len` bytes; `dst` must be a live handle.
@@ -63,26 +68,28 @@ pub unsafe extern "C" fn ef_image_decoder_decode_into(
     len: usize,
     dst: *mut EfTensor,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if d.is_null() || dst.is_null() {
-                return crate::error::invalid("the decoder or the destination tensor is NULL");
-            }
-            if data.is_null() || len == 0 {
-                return crate::error::invalid("the image data is empty");
-            }
+    guard(|| {
+        if d.is_null() || dst.is_null() {
+            return invalid("the decoder or the destination tensor is NULL");
+        }
+        if data.is_null() || len == 0 {
+            return invalid("the image data is empty");
+        }
+        // SAFETY: the caller's contract.
+        unsafe {
             let bytes = std::slice::from_raw_parts(data, len);
             match TensorDyn::with_raw(dst, |t| t.load_image(&mut (*d).inner, bytes)) {
                 Ok(_) => 0,
-                Err(e) => crate::error::fail(&e),
+                Err(e) => fail(&e),
             }
-        })
-    }
+        }
+    })
 }
 
 /// Decode an image file into `dst`.
 ///
-/// @return as [`ef_image_decoder_decode_into`], plus `ENOENT` for a missing file.
+/// @return as [`ef_image_decoder_decode_into`], plus `ENOENT` for a missing
+///         file and `EINVAL` for a path that is not UTF-8.
 ///
 /// # Safety
 /// `path` must be a NUL-terminated string; `dst` must be a live handle.
@@ -92,44 +99,43 @@ pub unsafe extern "C" fn ef_image_decoder_decode_file_into(
     path: *const c_char,
     dst: *mut EfTensor,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if d.is_null() || path.is_null() {
-                return crate::error::invalid("the decoder or the path is NULL");
-            }
-            let Ok(p) = CStr::from_ptr(path).to_str() else {
-                return crate::error::invalid("the path is not UTF-8");
-            };
-            if dst.is_null() {
-                return crate::error::invalid("the destination tensor is NULL");
-            }
-            match TensorDyn::with_raw(dst, |t| t.load_image_file(&mut (*d).inner, p)) {
-                Ok(_) => 0,
-                Err(e) => crate::error::fail(&e),
-            }
-        })
-    }
-}
-
-/// `EACCES` for a tensor whose declared CPU access does not cover the work,
-/// else `EIO`.
-fn tensor_errno(e: &edgefirst_tensor::Error) -> c_int {
-    if e.cpu_access_denied().is_some() {
-        return libc::EACCES;
-    }
-    libc::EIO
+    guard(|| {
+        if d.is_null() || path.is_null() {
+            return invalid("the decoder or the path is NULL");
+        }
+        // SAFETY: the caller's contract.
+        let Ok(p) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return invalid("the path is not UTF-8");
+        };
+        if dst.is_null() {
+            return invalid("the destination tensor is NULL");
+        }
+        // SAFETY: the caller's contract.
+        match unsafe { TensorDyn::with_raw(dst, |t| t.load_image_file(&mut (*d).inner, p)) } {
+            Ok(_) => 0,
+            Err(e) => fail(&e),
+        }
+    })
 }
 
 /// Whether a hardware V4L2 JPEG decoder is present.
+///
+/// @return 1 when present; 0 when absent, or with `errno` `EIO` on an
+///         internal error. Set `errno` to 0 before the call to tell the two
+///         apart.
 #[no_mangle]
 pub extern "C" fn ef_codec_v4l2_available() -> c_int {
-    catch_unwind(|| i32::from(edgefirst_codec::v4l2_available())).unwrap_or(0)
+    guard_value(0, || Ok(i32::from(edgefirst_codec::v4l2_available())))
 }
 
 /// Whether nvJPEG is present.
+///
+/// @return 1 when present; 0 when absent, or with `errno` `EIO` on an
+///         internal error. Set `errno` to 0 before the call to tell the two
+///         apart.
 #[no_mangle]
 pub extern "C" fn ef_codec_nvjpeg_available() -> c_int {
-    catch_unwind(|| i32::from(edgefirst_codec::nvjpeg_available())).unwrap_or(0)
+    guard_value(0, || Ok(i32::from(edgefirst_codec::nvjpeg_available())))
 }
 
 /// Selects the engine that decodes JPEG, an `ef_codec_engine`:
@@ -138,15 +144,16 @@ pub extern "C" fn ef_codec_nvjpeg_available() -> c_int {
 /// `EF_CODEC_ENGINE_NVJPEG`). PNG is decoded on the CPU under `AUTO` and
 /// `CPU` only.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a value
+///         outside `ef_codec_engine`.
 ///
 /// # Safety
-/// `d` must be a live decoder.
+/// `d` must be `NULL` or a live decoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_decoder_set_engine(d: *mut EfImageDecoder, engine: u32) -> c_int {
-    crate::error::guard(|| {
+    guard(|| {
         let Some(d) = (unsafe { d.as_mut() }) else {
-            return crate::error::invalid("the decoder is NULL");
+            return invalid("the decoder is NULL");
         };
         match crate::engine::engine_arg(engine) {
             Ok(engine) => {
@@ -160,6 +167,9 @@ pub unsafe extern "C" fn ef_image_decoder_set_engine(d: *mut EfImageDecoder, eng
 
 /// Select the software JPEG IDCT kernel. `0` = accurate, `1` = fast.
 ///
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a method
+///         other than 0 or 1.
+///
 /// # Safety
 /// `d` must be `NULL` or a live decoder.
 #[no_mangle]
@@ -167,67 +177,68 @@ pub unsafe extern "C" fn ef_image_decoder_set_dct_method(
     d: *mut EfImageDecoder,
     method: u32,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if d.is_null() {
-                return crate::error::invalid("the decoder is NULL");
-            }
-            let m = match method {
-                0 => edgefirst_codec::DctMethod::Accurate,
-                1 => edgefirst_codec::DctMethod::Fast,
-                _ => return crate::error::invalid(&format!("DCT method {method} is not 0 or 1")),
-            };
-            (*d).inner.set_dct_method(m);
-            0
-        })
-    }
+    guard(|| {
+        let Some(d) = (unsafe { d.as_mut() }) else {
+            return invalid("the decoder is NULL");
+        };
+        let m = match method {
+            0 => edgefirst_codec::DctMethod::Accurate,
+            1 => edgefirst_codec::DctMethod::Fast,
+            _ => return invalid(&format!("DCT method {method} is not 0 or 1")),
+        };
+        d.inner.set_dct_method(m);
+        0
+    })
 }
 
 /// Request a fused JPEG output format (`"rgb8"`, `"NV12"`, …). `NULL` resets.
 ///
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder or a string
+///         that names no pixel format.
+///
 /// # Safety
-/// `format` must be `NULL` or a NUL-terminated string.
+/// `d` must be `NULL` or a live decoder; `format` must be `NULL` or a
+/// NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_decoder_set_output_format(
     d: *mut EfImageDecoder,
     format: *const c_char,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if d.is_null() {
-                return crate::error::invalid("the decoder is NULL");
-            }
-            if format.is_null() {
-                (*d).inner.set_output_format(None);
-                return 0;
-            }
-            let Ok(s) = CStr::from_ptr(format).to_str() else {
-                return crate::error::invalid("the pixel format is not UTF-8");
-            };
-            let Some(fmt) = edgefirst_tensor::PixelFormat::from_str_code(s) else {
-                return crate::error::invalid(&format!("{s:?} is not a pixel format"));
-            };
-            (*d).inner.set_output_format(Some(fmt));
-            0
-        })
-    }
+    guard(|| {
+        let Some(d) = (unsafe { d.as_mut() }) else {
+            return invalid("the decoder is NULL");
+        };
+        if format.is_null() {
+            d.inner.set_output_format(None);
+            return 0;
+        }
+        // SAFETY: the caller's contract.
+        let Ok(s) = (unsafe { CStr::from_ptr(format) }).to_str() else {
+            return invalid("the pixel format is not UTF-8");
+        };
+        let Some(fmt) = edgefirst_tensor::PixelFormat::from_str_code(s) else {
+            return invalid(&format!("{:?} is not a pixel format", echo(s)));
+        };
+        d.inner.set_output_format(Some(fmt));
+        0
+    })
 }
 
 /// Reset fused JPEG output to the source's native format.
+///
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` decoder.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live decoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_decoder_reset_output_format(d: *mut EfImageDecoder) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if d.is_null() {
-                return crate::error::invalid("the decoder is NULL");
-            }
-            (*d).inner.set_output_format(None);
-            0
-        })
-    }
+    guard(|| {
+        let Some(d) = (unsafe { d.as_mut() }) else {
+            return invalid("the decoder is NULL");
+        };
+        d.inner.set_output_format(None);
+        0
+    })
 }
 
 /// Map raw V4L2 colorimetry integers to the packed `ef_tensor_colorimetry` form.
@@ -239,8 +250,10 @@ pub unsafe extern "C" fn ef_image_decoder_reset_output_format(d: *mut EfImageDec
 /// recognised colorspace; and unset (range byte 0) for a YUV format in a
 /// `DEFAULT` or unrecognised colorspace.
 ///
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` `out`.
+///
 /// # Safety
-/// `out` must be writable.
+/// `out` must be `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_codec_colorimetry_from_v4l2(
     colorspace: u32,
@@ -250,30 +263,33 @@ pub unsafe extern "C" fn ef_codec_colorimetry_from_v4l2(
     is_rgb_or_hsv: c_int,
     out: *mut u32,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if out.is_null() {
-                return crate::error::invalid("out is NULL");
-            }
-            *out = edgefirst_tensor::Colorimetry::from_v4l2(
-                colorspace,
-                xfer,
-                ycbcr_enc,
-                quant,
-                is_rgb_or_hsv != 0,
-            )
-            .pack();
-            0
-        })
-    }
+    guard(|| {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            return invalid("out is NULL");
+        };
+        *out = edgefirst_tensor::Colorimetry::from_v4l2(
+            colorspace,
+            xfer,
+            ycbcr_enc,
+            quant,
+            is_rgb_or_hsv != 0,
+        )
+        .pack();
+        0
+    })
 }
 
 /// Encode a packed RGB/RGBA u8 tensor as JPEG.
 ///
 /// `quality` in 1–100; `0` or out-of-range uses 80.
 ///
-/// @return 0 on success, `EACCES` when `t` is not declared CPU-readable,
-///         otherwise an errno.
+/// @return 0, or -1 with `errno` set: `EACCES` when `t` is not declared
+///         CPU-readable, `EINVAL` for a `NULL` argument, a path that is not
+///         UTF-8, or a tensor that is not a `u8` image, `ENOTSUP` for an image
+///         that is not RGB or RGBA or is larger than 65535x65535, `ENOMEM`
+///         when an allocation fails, with the size in
+///         `ef_codec_last_error_bytes()`, otherwise `EIO`. A failed encode
+///         writes no file.
 ///
 /// # Safety
 /// `path` must be a NUL-terminated string; `t` must be a live handle.
@@ -283,31 +299,32 @@ pub unsafe extern "C" fn ef_codec_save_jpeg(
     path: *const c_char,
     quality: c_int,
 ) -> c_int {
-    unsafe {
-        crate::error::guard(|| {
-            if t.is_null() || path.is_null() {
-                return crate::error::invalid("the tensor or the path is NULL");
-            }
-            let Ok(p) = CStr::from_ptr(path).to_str() else {
-                return crate::error::invalid("the path is not UTF-8");
-            };
-            let quality = if quality <= 0 || quality > 100 {
-                80
-            } else {
-                quality as u8
-            };
-            match TensorDyn::with_raw(t as *mut EfTensor, |td| save_jpeg(td, p, quality)) {
-                Ok(()) => 0,
-                Err(e) => e,
-            }
-        })
-    }
+    guard(|| {
+        if t.is_null() || path.is_null() {
+            return invalid("the tensor or the path is NULL");
+        }
+        // SAFETY: the caller's contract.
+        let Ok(p) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+            return invalid("the path is not UTF-8");
+        };
+        let quality = if quality <= 0 || quality > 100 {
+            80
+        } else {
+            quality as u8
+        };
+        // SAFETY: the caller's contract.
+        match unsafe { TensorDyn::with_raw(t as *mut EfTensor, |td| save_jpeg(td, p, quality)) } {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    })
 }
 
 /// Writes `tensor` as a JPEG file; a failure records its reason.
 fn save_jpeg(tensor: &TensorDyn, path: &str, quality: u8) -> Result<(), c_int> {
     use crate::error::refuse;
-    use edgefirst_tensor::{CpuAccess, PixelFormat};
+    use edgefirst_codec::{Codec, CodecError, Engine, ImageEncoder};
+    use edgefirst_tensor::PixelFormat;
 
     if tensor.dtype() != edgefirst_tensor::DType::U8 {
         return Err(refuse(
@@ -318,39 +335,38 @@ fn save_jpeg(tensor: &TensorDyn, path: &str, quality: u8) -> Result<(), c_int> {
     let Some(fmt) = tensor.format() else {
         return Err(refuse(libc::EINVAL, "the tensor is not an image"));
     };
-    let colour = match fmt {
-        PixelFormat::Rgb => jpeg_encoder::ColorType::Rgb,
-        PixelFormat::Rgba => jpeg_encoder::ColorType::Rgba,
-        _ => {
-            return Err(refuse(
-                libc::ENOTSUP,
-                &format!("JPEG is written from RGB or RGBA images, not {fmt:?}"),
-            ))
-        }
-    };
+    if !matches!(fmt, PixelFormat::Rgb | PixelFormat::Rgba) {
+        return Err(refuse(
+            libc::ENOTSUP,
+            &format!("JPEG is written from RGB or RGBA images, not {fmt:?}"),
+        ));
+    }
     let (Some(w), Some(h)) = (tensor.width(), tensor.height()) else {
         return Err(refuse(libc::EINVAL, "the image has no width or height"));
     };
-    let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else {
+    if u16::try_from(w).is_err() || u16::try_from(h).is_err() {
         return Err(refuse(
             libc::ENOTSUP,
             &format!("a {w}x{h} image is larger than JPEG allows (65535x65535)"),
         ));
-    };
-    let pin = tensor
-        .pin_host(CpuAccess::Read)
-        .map_err(|e| refuse(tensor_errno(&e), &e.to_string()))?;
-    let bytes = unsafe { pin.as_slice() };
-    let encoder = jpeg_encoder::Encoder::new_file(path, quality)
-        .map_err(|e| refuse(libc::EIO, &format!("{path}: {e}")))?;
+    }
+    let mut encoder = ImageEncoder::new(Codec::Jpeg).map_err(|e| fail(&e))?;
+    encoder.set_engine(Engine::Cpu);
+    encoder.set_quality(quality).map_err(|e| fail(&e))?;
+    let mut file = Vec::new();
     encoder
-        .encode(bytes, w16, h16, colour)
-        .map_err(|e| refuse(libc::EIO, &format!("{path}: {e}")))
+        .encode_into(tensor, &mut file)
+        .map_err(|e| match e {
+            CodecError::AllocationFailed { .. } | CodecError::Tensor(_) => fail(&e),
+            _ => refuse(libc::EIO, &format!("{}: {e}", echo(path))),
+        })?;
+    std::fs::write(path, &file).map_err(|e| refuse(libc::EIO, &format!("{}: {e}", echo(path))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{last_message, outcome};
 
     #[test]
     fn a_decoder_can_be_created_and_freed() {
@@ -365,32 +381,43 @@ mod tests {
         unsafe {
             let d = ef_image_decoder_new();
             assert_eq!(
-                ef_image_decoder_decode_into(d, std::ptr::null(), 0, std::ptr::null_mut()),
+                outcome(ef_image_decoder_decode_into(
+                    d,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut()
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_image_decoder_decode_file_into(d, std::ptr::null(), std::ptr::null_mut()),
+                outcome(ef_image_decoder_decode_file_into(
+                    d,
+                    std::ptr::null(),
+                    std::ptr::null_mut()
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_image_decoder_decode_into(
+                outcome(ef_image_decoder_decode_into(
                     std::ptr::null_mut(),
                     [0u8; 4].as_ptr(),
                     4,
                     std::ptr::null_mut()
-                ),
+                )),
                 libc::EINVAL
             );
+            for rc in [
+                ef_image_decoder_set_engine(std::ptr::null_mut(), 0),
+                ef_image_decoder_set_dct_method(std::ptr::null_mut(), 0),
+                ef_image_decoder_set_output_format(std::ptr::null_mut(), std::ptr::null()),
+                ef_image_decoder_reset_output_format(std::ptr::null_mut()),
+                ef_codec_colorimetry_from_v4l2(0, 0, 0, 0, 0, std::ptr::null_mut()),
+                ef_codec_save_jpeg(std::ptr::null(), std::ptr::null(), 80),
+            ] {
+                assert_eq!(outcome(rc), libc::EINVAL);
+            }
             ef_image_decoder_free(d);
         }
-    }
-
-    fn last_error() -> String {
-        let p = crate::error::ef_codec_last_error();
-        assert!(!p.is_null(), "a failed call left no message");
-        unsafe { std::ffi::CStr::from_ptr(p) }
-            .to_string_lossy()
-            .into_owned()
     }
 
     #[test]
@@ -409,24 +436,39 @@ mod tests {
             .unwrap()
             .into_raw();
             assert_eq!(
-                ef_image_decoder_decode_into(d, [0u8].as_ptr(), 0, dst),
+                outcome(ef_image_decoder_decode_into(d, [0u8].as_ptr(), 0, dst)),
                 libc::EINVAL
             );
-            assert!(last_error().contains("empty"));
-            assert_eq!(ef_image_decoder_set_dct_method(d, 9), libc::EINVAL);
-            assert!(last_error().contains("DCT method 9"));
+            assert!(last_message().contains("empty"));
+            assert_eq!(outcome(ef_image_decoder_set_dct_method(d, 9)), libc::EINVAL);
+            assert!(last_message().contains("DCT method 9"));
             let bogus = c"not-a-format";
             assert_eq!(
-                ef_image_decoder_set_output_format(d, bogus.as_ptr()),
+                outcome(ef_image_decoder_set_output_format(d, bogus.as_ptr())),
                 libc::EINVAL
             );
-            assert!(last_error().contains("not-a-format"));
+            assert!(last_message().contains("not-a-format"));
+            let long = std::ffi::CString::new("x".repeat(100_000)).unwrap();
+            assert_eq!(
+                outcome(ef_image_decoder_set_output_format(d, long.as_ptr())),
+                libc::EINVAL
+            );
+            assert!(
+                last_message().len() < 200,
+                "the message repeats a bounded part"
+            );
             let path = c"never-written.jpg";
-            assert_eq!(ef_codec_save_jpeg(dst, path.as_ptr(), 80), libc::ENOTSUP);
-            assert!(last_error().contains("RGB or RGBA"));
+            assert_eq!(
+                outcome(ef_codec_save_jpeg(dst, path.as_ptr(), 80)),
+                libc::ENOTSUP
+            );
+            assert!(last_message().contains("RGB or RGBA"));
             let mut out = 0;
             assert_eq!(ef_codec_colorimetry_from_v4l2(0, 0, 0, 0, 0, &mut out), 0);
-            assert!(crate::error::ef_codec_last_error().is_null());
+            assert!(
+                last_message().contains("RGB or RGBA"),
+                "a success leaves the last error"
+            );
             edgefirst_tensor_ffi::ef_tensor_free(dst);
             ef_image_decoder_free(d);
         }
@@ -456,7 +498,12 @@ mod tests {
             let d = ef_image_decoder_new();
             let read_only = image(CpuAccess::Read);
             assert_eq!(
-                ef_image_decoder_decode_into(d, jpeg.as_ptr(), jpeg.len(), read_only),
+                outcome(ef_image_decoder_decode_into(
+                    d,
+                    jpeg.as_ptr(),
+                    jpeg.len(),
+                    read_only
+                )),
                 libc::EACCES
             );
             let write_only = image(CpuAccess::Write);
@@ -465,7 +512,7 @@ mod tests {
                 0
             );
             assert_eq!(
-                ef_codec_save_jpeg(write_only, path.as_ptr(), 80),
+                outcome(ef_codec_save_jpeg(write_only, path.as_ptr(), 80)),
                 libc::ENOTSUP,
                 "a GREY image is refused before any access is checked"
             );
@@ -484,7 +531,10 @@ mod tests {
         .unwrap()
         .into_raw();
         unsafe {
-            assert_eq!(ef_codec_save_jpeg(rgb, path.as_ptr(), 80), libc::EACCES);
+            assert_eq!(
+                outcome(ef_codec_save_jpeg(rgb, path.as_ptr(), 80)),
+                libc::EACCES
+            );
             edgefirst_tensor_ffi::ef_tensor_free(rgb);
         }
     }
@@ -493,5 +543,89 @@ mod tests {
     fn the_availability_probes_do_not_crash_on_any_host() {
         assert!(matches!(ef_codec_v4l2_available(), 0 | 1));
         assert!(matches!(ef_codec_nvjpeg_available(), 0 | 1));
+    }
+
+    /// An RGB image of `w` x `h` pseudo-random bytes.
+    fn noise(w: usize, h: usize) -> *mut EfTensor {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorMemory};
+        let t = TensorDyn::image(
+            w,
+            h,
+            PixelFormat::Rgb,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let mut seed = 0x2545_f491_u32;
+        for b in t.map_bytes(CpuAccess::Write).unwrap().iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        t.into_raw()
+    }
+
+    #[test]
+    fn a_refused_jpeg_writes_no_file_and_a_retry_round_trips() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorMemory};
+        let dir = std::env::temp_dir().join(format!("ef-save-jpeg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("noise.jpg");
+        let _ = std::fs::remove_file(&file);
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        let (w, h) = (256, 1024);
+        let src = noise(w, h);
+        unsafe {
+            let refused = {
+                let _armed = crate::test_alloc::fail_from(64 * 1024);
+                ef_codec_save_jpeg(src, path.as_ptr(), 100)
+            };
+            assert_eq!(outcome(refused), libc::ENOMEM);
+            let bytes = crate::error::ef_codec_last_error_bytes();
+            assert!(
+                bytes > 32 * 1024 && bytes <= 64 * 1024,
+                "the output length reached when the growth past 64 KiB was refused: {bytes}"
+            );
+            assert!(!file.exists(), "a refused encode writes no file");
+
+            assert_eq!(ef_codec_save_jpeg(src, path.as_ptr(), 100), 0);
+            let jpeg = std::fs::read(&file).unwrap();
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+            let d = ef_image_decoder_new();
+            let dst = TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+            .into_raw();
+            assert_eq!(
+                ef_image_decoder_decode_into(d, jpeg.as_ptr(), jpeg.len(), dst),
+                0
+            );
+            ef_image_decoder_free(d);
+            edgefirst_tensor_ffi::ef_tensor_free(dst);
+            edgefirst_tensor_ffi::ef_tensor_free(src);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_path_is_eio_and_names_the_path() {
+        let src = noise(16, 16);
+        let path = c"/nonexistent-directory/out.jpg";
+        unsafe {
+            assert_eq!(
+                outcome(ef_codec_save_jpeg(src, path.as_ptr(), 0)),
+                libc::EIO
+            );
+            assert!(last_message().contains("/nonexistent-directory/out.jpg"));
+            edgefirst_tensor_ffi::ef_tensor_free(src);
+        }
     }
 }

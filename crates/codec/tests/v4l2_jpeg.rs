@@ -13,6 +13,7 @@
 //!
 //! The CPU references decode with [`Engine::Cpu`]; the hardware decodes use
 //! [`Engine::Auto`].
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "v4l2"))]
 
 #[path = "../../tensor/tests/support/dma_require.rs"]

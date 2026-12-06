@@ -22,6 +22,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_vec_filled, try_vec_with_capacity};
 use edgefirst_tensor::{Colorimetry, DType, PixelFormat, Region, Tensor, TensorDyn, TensorMemory};
 use edgefirst_v4l2::controls::{self, ControlInfo, ControlValue};
 use edgefirst_v4l2::events;
@@ -190,7 +191,7 @@ impl V4l2Decoder {
     /// Opens the first device that decodes H.264 to NV12.
     pub fn open(config: DecoderConfig) -> Result<Self> {
         let mut busy = None;
-        for path in candidates(ENV_DECODER) {
+        for path in candidates(ENV_DECODER)? {
             let device = match M2mDevice::try_open(&path) {
                 Ok(Some(device)) => device,
                 Ok(None) => continue,
@@ -209,6 +210,8 @@ impl V4l2Decoder {
                 log::debug!("{} does not decode to NV12", path.display());
                 continue;
             }
+            // ABORT: edgefirst-v4l2 `controls::query_all` collects the driver's
+            // controls and their menus, and aborts when that allocation fails.
             let controls = controls::query_all(&device.dev).map_err(device_error)?;
             let mut cmd = uapi::v4l2_decoder_cmd {
                 cmd: uapi::V4L2_DEC_CMD_STOP,
@@ -222,6 +225,10 @@ impl V4l2Decoder {
                 )
             }
             .is_ok();
+            let leases = match &config.output {
+                OutputPool::Provided(pool) => try_vec_filled(pool.len(), None)?,
+                _ => Vec::new(),
+            };
             log::info!("h264 decoder {}", path.display());
             return Ok(Self {
                 device,
@@ -234,7 +241,7 @@ impl V4l2Decoder {
                 generation: 0,
                 returns: Arc::default(),
                 pending: VecDeque::new(),
-                leases: Vec::new(),
+                leases,
                 next_seq: 1,
                 timestamps: BTreeMap::new(),
                 parameter_sets: Vec::new(),
@@ -269,6 +276,8 @@ impl V4l2Decoder {
         }
 
         let mut m2m = M2m::new(dev, self.device.multiplanar()).map_err(device_error)?;
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         let count = m2m
             .output_mut()
             .request(Memory::Mmap, BITSTREAM_BUFFERS)
@@ -279,8 +288,14 @@ impl V4l2Decoder {
                 self.path
             )));
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "one entry per bitstream buffer the driver grants"
+        )]
         let mut bitstream = Vec::with_capacity(count as usize);
         for index in 0..count {
+            // ABORT: edgefirst-v4l2 `Queue::map` collects a mapping per plane, and
+            // aborts when that allocation fails.
             let mut maps = m2m.output().map(index).map_err(device_error)?;
             if maps.is_empty() {
                 return Err(CodecError::NoDevice(format!(
@@ -388,6 +403,7 @@ impl V4l2Decoder {
         two_buffers: bool,
     ) -> (Layout, Option<Colorimetry>) {
         // SAFETY: the buffer type selects the union member.
+        #[allow(clippy::disallowed_macros, reason = "one plane")]
         let (w, h, strides, sizes, c) = unsafe {
             if self.device.multiplanar() {
                 let p = fmt.pix_mp();
@@ -605,11 +621,17 @@ impl V4l2Decoder {
         want: usize,
     ) -> Result<Vec<Slot>> {
         let stream = self.stream.as_mut().expect("streaming");
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         let count = stream
             .m2m
             .capture_mut()
             .request(Memory::DmaBuf, want as u32)
             .map_err(device_error)? as usize;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "one entry per CAPTURE buffer the driver grants"
+        )]
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
             let planes = layout
@@ -636,7 +658,7 @@ impl V4l2Decoder {
             unreachable!("called for a provided pool");
         };
         let invalid = |what: String| Err(CodecError::InvalidConfig(what));
-        let mut slots = Vec::with_capacity(want);
+        let mut slots = try_vec_with_capacity(want)?;
         for (i, t) in pool.iter().enumerate() {
             if t.plane_offset().unwrap_or(0) != 0 {
                 return invalid(format!("provided tensor {i} starts inside its DMA-BUF"));
@@ -664,6 +686,8 @@ impl V4l2Decoder {
             slots.push(import_slot(&planes, layout, colorimetry)?);
         }
         let stream = self.stream.as_mut().expect("streaming");
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         let count = stream
             .m2m
             .capture_mut()
@@ -686,9 +710,15 @@ impl V4l2Decoder {
     ) -> Result<Vec<Slot>> {
         let stream = self.stream.as_mut().expect("streaming");
         let queue = stream.m2m.capture_mut();
+        // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
+        // the driver grants, and aborts when that allocation fails.
         let count = queue
             .request(Memory::Mmap, want as u32)
             .map_err(device_error)?;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "one entry per CAPTURE buffer the driver grants"
+        )]
         let mut slots = Vec::with_capacity(count as usize);
         for index in 0..count {
             let fds = (0..queue.num_planes() as u32)
@@ -740,10 +770,9 @@ impl V4l2Decoder {
     /// Drops a CAPTURE pool, recording the provided buffers that frames
     /// still show, which a later pool over the same memory must not queue.
     fn retire(&mut self, capture: Capture) {
-        let OutputPool::Provided(pool) = &self.pool else {
+        if !matches!(self.pool, OutputPool::Provided(_)) {
             return;
-        };
-        self.leases.resize(pool.len(), None);
+        }
         for (lease, slot) in self.leases.iter_mut().zip(&capture.slots) {
             if Arc::strong_count(&slot.tensor) > 1 {
                 *lease = Some(Arc::downgrade(&slot.tensor));
@@ -842,6 +871,8 @@ impl V4l2Decoder {
     }
 
     fn handle_events(&mut self) -> Result<()> {
+        // ABORT: edgefirst-v4l2 `events::drain` collects up to `MAX_EVENTS`
+        // events, and aborts when that allocation fails.
         let evs = events::drain(&self.device.dev, MAX_EVENTS).map_err(device_error)?;
         for ev in evs {
             match ev.source_change() {
@@ -949,14 +980,17 @@ impl V4l2Decoder {
         if self.stream.is_none() {
             self.start()?;
         }
-        let data: Cow<'_, [u8]> =
-            if self.needs_headers && !AccessUnit::parse(access_unit).parameter_sets {
-                let mut d = self.parameter_sets.clone();
-                d.extend_from_slice(access_unit);
-                Cow::Owned(d)
-            } else {
-                Cow::Borrowed(access_unit)
-            };
+        let data: Cow<'_, [u8]> = if self.needs_headers
+            && !AccessUnit::parse(access_unit).parameter_sets
+        {
+            let mut d =
+                try_vec_with_capacity(self.parameter_sets.len().saturating_add(access_unit.len()))?;
+            try_extend_from_slice(&mut d, &self.parameter_sets)?;
+            try_extend_from_slice(&mut d, access_unit)?;
+            Cow::Owned(d)
+        } else {
+            Cow::Borrowed(access_unit)
+        };
 
         // One access unit is in the device at a time.
         let has_free = |s: &Self| {
@@ -1052,7 +1086,9 @@ fn import_slot<T: std::borrow::Borrow<TensorDyn>>(
     layout: &Layout,
     colorimetry: Option<Colorimetry>,
 ) -> Result<Slot> {
+    #[allow(clippy::disallowed_methods, reason = "at most two planes")]
     let mut frame_fds = Vec::with_capacity(planes.len());
+    #[allow(clippy::disallowed_methods, reason = "at most two planes")]
     let mut buffers = Vec::with_capacity(planes.len());
     for p in planes {
         let p = p.borrow();
@@ -1082,6 +1118,10 @@ fn enqueue_capture(m2m: &M2m, capture: &Capture, index: u32) -> Result<()> {
     let slot = &capture.slots[index as usize];
     match &slot.backing {
         Backing::Export => {
+            #[allow(
+                clippy::disallowed_macros,
+                reason = "one entry per plane of the format"
+            )]
             let planes = vec![Plane::mmap(); m2m.capture().num_planes().max(1)];
             m2m.capture().enqueue(index, &planes, None)
         }
@@ -1108,7 +1148,7 @@ impl DecoderBackend for V4l2Decoder {
             return Err(CodecError::InvalidInput("empty access unit".into()));
         }
         if AccessUnit::parse(access_unit).parameter_sets {
-            self.parameter_sets = h264::parameter_sets(access_unit);
+            self.parameter_sets = h264::parameter_sets(access_unit)?;
         }
         let result = self.submit(access_unit, pts).and_then(|()| {
             // Wait briefly for a result when there is none yet, then take

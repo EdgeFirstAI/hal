@@ -12,6 +12,7 @@
 //! Tests skip when `tflite_runtime` is not available or the fixture model
 //! files are missing.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #[macro_use]
 mod common;
 
@@ -972,7 +973,7 @@ stnp.save_file({{
     assert_eq!(tensors.len(), 2, "expected boxes_0 and scores_0");
     for t in &tensors {
         assert!(
-            t.quantization().is_some(),
+            t.quantization().unwrap().is_some(),
             "tensor must carry quantization (HAL would reject otherwise)"
         );
     }
@@ -1941,10 +1942,10 @@ fn tracker_regression_argmax_one_track_multilabel_spawns_extra() {
         .build::<MockDetection>();
 
     for ts in [1_000_000_u64, 2_000_000, 3_000_000] {
-        argmax_tracker.update(&argmax_dets, ts);
+        argmax_tracker.update(&argmax_dets, ts).unwrap();
     }
 
-    let argmax_tracks = argmax_tracker.get_active_tracks();
+    let argmax_tracks = argmax_tracker.get_active_tracks().unwrap();
     assert_eq!(
         argmax_tracks.len(),
         1,
@@ -1964,10 +1965,10 @@ fn tracker_regression_argmax_one_track_multilabel_spawns_extra() {
         .build::<MockDetection>();
 
     for ts in [1_000_000_u64, 2_000_000, 3_000_000] {
-        ml_tracker.update(&multilabel_dets, ts);
+        ml_tracker.update(&multilabel_dets, ts).unwrap();
     }
 
-    let ml_tracks = ml_tracker.get_active_tracks();
+    let ml_tracks = ml_tracker.get_active_tracks().unwrap();
     assert!(
         ml_tracks.len() > argmax_tracks.len(),
         "multi-label should produce more phantom tracks ({}) than argmax ({}); \

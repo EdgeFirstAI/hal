@@ -23,8 +23,8 @@ pub struct TensorDyn {
     handle: Handle,
     shape_cache: Vec<usize>,
     identity: BufferIdentity,
-    /// Quantization, read through `ef_tensor_quantization_{info,get}` on the
-    /// first [`Self::quantization`] call and cached. Replaced by
+    /// Quantization, read through `ef_tensor_quantization_{info,get}` by the
+    /// first successful [`Self::quantization`] call and cached. Replaced by
     /// [`Self::set_quantization`] and [`Self::clear_quantization`]. Each
     /// `TensorDyn` wrapping the same handle has its own cache.
     quantization_cache: std::sync::OnceLock<Option<crate::Quantization>>,
@@ -187,7 +187,7 @@ impl TensorDyn {
     /// Whether this handle is a two-allocation semi-planar tensor.
     pub fn is_multiplane(&self) -> bool {
         // SAFETY: `self.handle` is live.
-        unsafe { edgefirst_tensor_ffi::ef_tensor_is_multiplane(self.handle.as_ptr()) != 0 }
+        unsafe { edgefirst_tensor_ffi::ef_tensor_is_multiplane(self.handle.as_ptr()) == 1 }
     }
 
     /// Borrowed lens over the chroma plane, or `None` if this is not
@@ -258,9 +258,7 @@ impl TensorDyn {
         // SAFETY: `self.handle` is live.
         let rc = unsafe { edgefirst_tensor_ffi::ef_tensor_retain(self.handle.as_ptr()) };
         if rc != 0 {
-            return Err(Error::NotImplemented(format!(
-                "ef_tensor_retain failed: errno {rc}"
-            )));
+            return Err(ffi_failure("ef_tensor_retain", Error::NotImplemented));
         }
         // SAFETY: the reference taken above is owned by the new value.
         Ok(unsafe { Self::from_raw(self.handle.as_ptr()) })
@@ -316,16 +314,14 @@ impl TensorDyn {
         memory: Option<TensorMemory>,
         _name: Option<&str>,
     ) -> Result<Self> {
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         // SAFETY: every call below either takes a value or a pointer to data
         // this function owns for the call's duration.
         unsafe {
             let b = edgefirst_tensor_ffi::ef_tensor_builder_new();
             if b.is_null() {
-                return Err(Error::NotImplemented(
-                    "ef_tensor_builder_new: allocation failed".into(),
-                ));
+                return Err(ffi_failure("ef_tensor_builder_new", Error::NotImplemented));
             }
-            let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
             edgefirst_tensor_ffi::ef_tensor_builder_dtype(b, dtype.code());
             edgefirst_tensor_ffi::ef_tensor_builder_shape(b, dims.as_ptr(), dims.len() as u32);
             if let Some(mem) = memory {
@@ -356,17 +352,15 @@ impl TensorDyn {
         _name: Option<&str>,
     ) -> Result<Self> {
         use std::os::fd::{FromRawFd, IntoRawFd};
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         // SAFETY: every call below either takes a value or a pointer to data
         // this function owns for the call's duration; `raw_fd` is reclaimed
         // into an `OwnedFd` on every path that does not hand it to `wrap`.
         unsafe {
             let b = edgefirst_tensor_ffi::ef_tensor_builder_new();
             if b.is_null() {
-                return Err(Error::NotImplemented(
-                    "ef_tensor_builder_new: allocation failed".into(),
-                ));
+                return Err(ffi_failure("ef_tensor_builder_new", Error::NotImplemented));
             }
-            let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
             edgefirst_tensor_ffi::ef_tensor_builder_dtype(b, dtype.code());
             edgefirst_tensor_ffi::ef_tensor_builder_shape(b, dims.as_ptr(), dims.len() as u32);
             let raw_fd = fd.into_raw_fd();
@@ -378,9 +372,11 @@ impl TensorDyn {
                     // Close the fd `wrap` did not adopt.
                     drop(std::os::fd::OwnedFd::from_raw_fd(raw_fd));
                     let errno = edgefirst_tensor_ffi::ef_tensor_builder_error(b);
-                    Err(Error::NotImplemented(format!(
-                        "ef_tensor_builder_wrap failed: errno {errno}"
-                    )))
+                    Err(errno_error(errno, |errno, msg| {
+                        Error::NotImplemented(format!(
+                            "ef_tensor_builder_wrap failed: {msg} (errno {errno})"
+                        ))
+                    }))
                 }
             };
             edgefirst_tensor_ffi::ef_tensor_builder_free(b);
@@ -411,7 +407,7 @@ impl TensorDyn {
     /// [`set_logical_shape`](Self::set_logical_shape): marshals the dims and
     /// refreshes the shape cache.
     fn reshape_impl(&mut self, shape: &[usize], by_capacity: bool) -> Result<()> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         // SAFETY: `self.handle` is live; `dims` is a live local for the call.
         let rc = unsafe {
             if by_capacity {
@@ -429,12 +425,10 @@ impl TensorDyn {
             }
         };
         if rc != 0 {
-            let msg = ffi_last_error();
-            return Err(if rc == libc::ERANGE {
-                Error::ShapeMismatch(msg)
-            } else {
-                Error::InvalidShape(msg)
-            });
+            return Err(errno_error(ffi_errno(), |errno, msg| match errno {
+                libc::ERANGE => Error::ShapeMismatch(msg),
+                _ => Error::InvalidShape(msg),
+            }));
         }
         self.shape_cache = Self::query_shape(self.handle.ptr);
         Ok(())
@@ -462,15 +456,12 @@ impl TensorDyn {
         // SAFETY: `self.handle` is live for as long as `self` exists.
         let rc = unsafe { edgefirst_tensor_ffi::ef_tensor_clone_fd(self.handle.as_ptr()) };
         if rc < 0 {
-            let msg = ffi_last_error();
-            return Err(if -rc == libc::ENOTSUP {
-                Error::NotImplemented(msg)
-            } else {
-                Error::IoError(std::io::Error::other(format!(
-                    "clone_fd: {msg} (errno {})",
-                    -rc
-                )))
-            });
+            return Err(errno_error(ffi_errno(), |errno, msg| match errno {
+                libc::ENOTSUP => Error::NotImplemented(msg),
+                _ => Error::IoError(std::io::Error::other(format!(
+                    "clone_fd: {msg} (errno {errno})"
+                ))),
+            }));
         }
         // SAFETY: `ef_tensor_clone_fd` returned a freshly-`dup`'d fd whose
         // ownership it handed to this caller.
@@ -512,33 +503,33 @@ impl TensorDyn {
                 edgefirst_tensor_ffi::ef_tensor_map(self.handle.as_ptr(), code, &mut view)
             }
         };
-        if rc == libc::EAGAIN && non_blocking {
-            // The GPU copy this map depends on is in flight: report
-            // `WouldBlock`.
-            return Err(Error::IoError(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                ffi_last_error(),
-            )));
-        }
         if rc != 0 {
+            let errno = ffi_errno();
+            if errno == libc::EAGAIN && non_blocking {
+                // The GPU copy this map depends on is in flight: report
+                // `WouldBlock`.
+                return Err(Error::IoError(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    ffi_last_error(),
+                )));
+            }
             let what = if non_blocking {
                 "ef_tensor_try_map"
             } else {
                 "ef_tensor_map"
             };
-            return Err(Error::InvalidOperation(format!(
-                "{what} failed: errno {rc}"
-            )));
+            return Err(errno_error(errno, |errno, msg| {
+                Error::InvalidOperation(format!("{what} failed: {msg} (errno {errno})"))
+            }));
         }
         // Take the reference `MapKeepalive::drop` releases.
         // SAFETY: `self.handle` is live.
         let retain_rc = unsafe { edgefirst_tensor_ffi::ef_tensor_retain(self.handle.as_ptr()) };
         if retain_rc != 0 {
+            let e = ffi_failure("ef_tensor_retain", Error::NotImplemented);
             // SAFETY: undoes the successful map above.
             unsafe { edgefirst_tensor_ffi::ef_tensor_unmap(self.handle.as_ptr()) };
-            return Err(Error::NotImplemented(format!(
-                "ef_tensor_retain failed: errno {retain_rc}"
-            )));
+            return Err(e);
         }
         let keepalive: std::sync::Arc<dyn Send + Sync> =
             std::sync::Arc::new(MapKeepalive(self.handle.as_ptr()));
@@ -547,6 +538,7 @@ impl TensorDyn {
 
     /// Map this tensor's whole extent for CPU access, type-erased to raw bytes.
     /// Returns a `'static` view.
+    #[allow(clippy::disallowed_macros, reason = "one dimension")]
     pub fn map_bytes(&self, access: CpuAccess) -> Result<crate::view::HostView<'static, u8>> {
         let pin = self.map_pin(access)?;
         let len = pin.len();
@@ -558,6 +550,7 @@ impl TensorDyn {
     /// Drives `ef_tensor_try_map`, whose `EAGAIN` becomes
     /// `Error::IoError(WouldBlock)`. Only a Windows D3D11 texture can return
     /// it; every other backing behaves as [`map_bytes`](Self::map_bytes).
+    #[allow(clippy::disallowed_macros, reason = "one dimension")]
     pub fn try_map_bytes(&self, access: CpuAccess) -> Result<crate::view::HostView<'static, u8>> {
         let pin = self.map_pin_with(access, true)?;
         let len = pin.len();
@@ -713,7 +706,7 @@ impl TensorDyn {
     /// [`crate::Tensor::is_view`]). Drives `ef_tensor_is_view`.
     pub fn is_view(&self) -> bool {
         // SAFETY: `self.handle` is live for as long as `self` exists.
-        unsafe { edgefirst_tensor_ffi::ef_tensor_is_view(self.handle.as_ptr()) != 0 }
+        unsafe { edgefirst_tensor_ffi::ef_tensor_is_view(self.handle.as_ptr()) == 1 }
     }
 
     /// Record that this tensor addresses part of a larger buffer (see
@@ -796,8 +789,9 @@ impl TensorDyn {
                 desc.dtype().code(),
             );
             if d.is_null() {
-                return Err(Error::NotImplemented(
-                    "ef_tensor_image_desc_new: allocation failed".into(),
+                return Err(ffi_failure(
+                    "ef_tensor_image_desc_new",
+                    Error::NotImplemented,
                 ));
             }
             if let Some(m) = desc.memory() {
@@ -874,16 +868,18 @@ impl TensorDyn {
         };
         match NonNull::new(handle) {
             Some(h) => Ok(Self::from_handle(h)),
-            None => {
-                if ffi_last_error_class() == edgefirst_tensor_ffi::EfErrorClass::RegionOutOfBounds {
-                    Err(Error::RegionOutOfBounds {
-                        region,
-                        bounds: (self.width().unwrap_or(0), self.height().unwrap_or(0)),
-                    })
-                } else {
-                    Err(ffi_error(Error::InvalidShape))
-                }
-            }
+            None => Err(errno_error(
+                ffi_errno(),
+                |_, msg| match ffi_last_error_class() {
+                    edgefirst_tensor_ffi::EfErrorClass::RegionOutOfBounds => {
+                        Error::RegionOutOfBounds {
+                            region,
+                            bounds: (self.width().unwrap_or(0), self.height().unwrap_or(0)),
+                        }
+                    }
+                    class => class_error(class, msg, Error::InvalidShape),
+                },
+            )),
         }
     }
 
@@ -900,10 +896,7 @@ impl TensorDyn {
             edgefirst_tensor_ffi::ef_tensor_set_format(self.handle.as_ptr(), c_format.as_ptr())
         };
         if rc != 0 {
-            return Err(Error::InvalidArgument(format!(
-                "ef_tensor_set_format failed: {}",
-                ffi_last_error()
-            )));
+            return Err(ffi_failure("ef_tensor_set_format", Error::InvalidArgument));
         }
         Ok(())
     }
@@ -922,10 +915,10 @@ impl TensorDyn {
         let rc =
             unsafe { edgefirst_tensor_ffi::ef_tensor_set_row_stride(self.handle.as_ptr(), stride) };
         if rc != 0 {
-            return Err(Error::InvalidArgument(format!(
-                "ef_tensor_set_row_stride failed: {}",
-                ffi_last_error()
-            )));
+            return Err(ffi_failure(
+                "ef_tensor_set_row_stride",
+                Error::InvalidArgument,
+            ));
         }
         Ok(())
     }
@@ -954,10 +947,7 @@ impl TensorDyn {
         if rc == 0 {
             return Ok(());
         }
-        Err(Error::InvalidArgument(format!(
-            "ef_tensor_set_dtype failed: {} (errno {rc})",
-            ffi_last_error()
-        )))
+        Err(ffi_failure("ef_tensor_set_dtype", Error::InvalidArgument))
     }
 
     /// Set the byte offset within the DMA-BUF where image data starts. Drives
@@ -998,10 +988,10 @@ impl TensorDyn {
             )
         };
         if rc != 0 {
-            return Err(Error::InvalidArgument(format!(
-                "ef_tensor_configure_image failed: {}",
-                ffi_last_error()
-            )));
+            return Err(ffi_failure(
+                "ef_tensor_configure_image",
+                Error::InvalidArgument,
+            ));
         }
         self.shape_cache = Self::query_shape(self.handle.ptr);
         Ok(())
@@ -1009,32 +999,39 @@ impl TensorDyn {
 
     // --- Quantization.
 
-    /// Quantization metadata for this tensor (`None` for a tensor that carries
-    /// none, or a float-dtype tensor). Read through
-    /// `ef_tensor_quantization_info`/`ef_tensor_quantization_get` on the first
-    /// call and cached in [`Self::quantization_cache`].
-    pub fn quantization(&self) -> Option<&crate::Quantization> {
-        self.quantization_cache
-            .get_or_init(|| self.fetch_quantization())
-            .as_ref()
+    /// Quantization metadata for this tensor: `Ok(None)` for a tensor that
+    /// carries none, or a float-dtype tensor. Read through
+    /// `ef_tensor_quantization_info`/`ef_tensor_quantization_get` and cached in
+    /// [`Self::quantization_cache`] once a read succeeds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocationFailed`] when the scales or zero points cannot be
+    /// allocated; nothing is cached, so the next call reads again.
+    pub fn quantization(&self) -> Result<Option<&crate::Quantization>> {
+        if let Some(q) = self.quantization_cache.get() {
+            return Ok(q.as_ref());
+        }
+        let q = self.fetch_quantization()?;
+        Ok(self.quantization_cache.get_or_init(|| q).as_ref())
     }
 
     /// Fetch the quantization through `ef_tensor_quantization_{info,get}`,
     /// reconstructing the mode the producer attached (symmetric or not,
     /// per-tensor or per-channel). An all-zero `zero_point` array reads back as
     /// symmetric.
-    fn fetch_quantization(&self) -> Option<crate::Quantization> {
+    fn fetch_quantization(&self) -> Result<Option<crate::Quantization>> {
         let mut info = edgefirst_tensor_ffi::EfQuantizationInfo::default();
         // SAFETY: `self.handle` is live; `info` is a valid local out-param.
         let rc = unsafe {
             edgefirst_tensor_ffi::ef_tensor_quantization_info(self.handle.as_ptr(), &mut info)
         };
         if rc != 0 || info.has_quantization == 0 {
-            return None;
+            return Ok(None);
         }
         let n = info.count as usize;
-        let mut scales = vec![0f32; n];
-        let mut zps = vec![0i32; n];
+        let mut scales = crate::alloc::try_vec_filled(n, 0f32)?;
+        let mut zps = crate::alloc::try_vec_filled(n, 0i32)?;
         // SAFETY: `self.handle` is live; `scales`/`zps` are sized to `n`,
         // the count `ef_tensor_quantization_info` just reported.
         let rc = unsafe {
@@ -1046,15 +1043,15 @@ impl TensorDyn {
             )
         };
         if rc != 0 {
-            return None;
+            return Ok(None);
         }
         let symmetric = zps.iter().all(|&z| z == 0);
         if info.axis == -1 {
-            Some(if symmetric {
+            Ok(Some(if symmetric {
                 crate::Quantization::per_tensor_symmetric(scales[0])
             } else {
                 crate::Quantization::per_tensor(scales[0], zps[0])
-            })
+            }))
         } else {
             let axis = info.axis as usize;
             let q = if symmetric {
@@ -1062,7 +1059,7 @@ impl TensorDyn {
             } else {
                 crate::Quantization::per_channel(scales, zps, axis)
             };
-            q.ok()
+            Ok(q.ok())
         }
     }
 
@@ -1078,9 +1075,8 @@ impl TensorDyn {
         let axis = q.axis().map(|a| a as i32).unwrap_or(-1);
         let scales = q.scale();
         let n = scales.len() as u32;
-        let zps_owned = q.zero_point().map(|z| z.to_vec());
-        let zps_ptr = zps_owned
-            .as_ref()
+        let zps_ptr = q
+            .zero_point()
             .map(|z| z.as_ptr())
             .unwrap_or(std::ptr::null());
         // SAFETY: `self.handle` is live; `scales` points to `n` elements;
@@ -1096,10 +1092,10 @@ impl TensorDyn {
             )
         };
         if rc != 0 {
-            return Err(Error::InvalidArgument(format!(
-                "ef_tensor_quantization_set failed: {}",
-                ffi_last_error()
-            )));
+            return Err(ffi_failure(
+                "ef_tensor_quantization_set",
+                Error::InvalidArgument,
+            ));
         }
         self.quantization_cache = std::sync::OnceLock::new();
         let _ = self.quantization_cache.set(Some(q));
@@ -1235,13 +1231,10 @@ impl TensorDyn {
         if rc == 0 {
             return Ok(());
         }
-        let msg = ffi_last_error();
-        if rc == libc::ENOTSUP {
-            return Err(Error::NotImplemented(msg));
-        }
-        Err(Error::InvalidOperation(format!(
-            "{what}: {msg} (errno {rc})"
-        )))
+        Err(errno_error(ffi_errno(), |errno, msg| match errno {
+            libc::ENOTSUP => Error::NotImplemented(msg),
+            _ => Error::InvalidOperation(format!("{what}: {msg} (errno {errno})")),
+        }))
     }
 
     /// Borrow batch element `n` of a batched tensor (leading `N` dimension) as
@@ -1254,9 +1247,15 @@ impl TensorDyn {
         match NonNull::new(handle) {
             Some(h) => Ok(Self::from_handle(h)),
             None => {
+                let errno = ffi_errno();
                 let is_index = ffi_last_error_class()
                     == edgefirst_tensor_ffi::EfErrorClass::BatchIndexOutOfBounds;
-                Err(batch_error(n, self.shape().first().copied(), is_index))
+                Err(batch_error(
+                    n,
+                    self.shape().first().copied(),
+                    is_index,
+                    errno,
+                ))
             }
         }
     }
@@ -1447,7 +1446,7 @@ impl TensorDyn {
     /// Whether the library tensor carries a CUDA registration.
     pub fn is_cuda_attached(&self) -> bool {
         // SAFETY: `self.handle` is live.
-        unsafe { edgefirst_tensor_ffi::ef_tensor_cuda_attached(self.handle.as_ptr()) != 0 }
+        unsafe { edgefirst_tensor_ffi::ef_tensor_cuda_attached(self.handle.as_ptr()) == 1 }
     }
 
     /// Attach a GL-buffer CUDA registration on the library tensor.
@@ -1469,7 +1468,11 @@ impl TensorDyn {
                     )
                 };
                 if rc != 0 {
-                    log::debug!("ef_tensor_cuda_attach failed: {rc}");
+                    let errno = ffi_errno();
+                    log::debug!(
+                        "ef_tensor_cuda_attach failed: {} (errno {errno})",
+                        ffi_last_error()
+                    );
                 }
             }
             Err(e) => log::debug!("set_cuda_handle: {e}"),
@@ -1570,7 +1573,7 @@ impl TensorDyn {
         dtype: DType,
         _name: Option<&str>,
     ) -> Result<Self> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         // SAFETY: the caller upholds `ptr`'s validity (this function's own
         // contract); `dims` is a live local for the call's duration.
         let handle = unsafe {
@@ -1584,10 +1587,7 @@ impl TensorDyn {
         };
         match NonNull::new(handle) {
             Some(h) => Ok(Self::from_handle(h)),
-            None => Err(Error::InvalidArgument(format!(
-                "ef_tensor_wrap_host failed: {}",
-                ffi_last_error()
-            ))),
+            None => Err(ffi_failure("ef_tensor_wrap_host", Error::InvalidArgument)),
         }
     }
 
@@ -1730,7 +1730,7 @@ impl TensorDyn {
         dtype: DType,
         _name: Option<&str>,
     ) -> Result<Self> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims = crate::alloc::try_collect(shape.iter().map(|&d| d as u64))?;
         // SAFETY: `dims` is a live local for the call's duration.
         let handle = unsafe {
             edgefirst_tensor_ffi::ef_tensor_from_iosurface_id(
@@ -1742,10 +1742,10 @@ impl TensorDyn {
         };
         match NonNull::new(handle) {
             Some(h) => Ok(Self::from_handle(h)),
-            None => Err(Error::InvalidArgument(format!(
-                "ef_tensor_from_iosurface_id failed: {}",
-                ffi_last_error()
-            ))),
+            None => Err(ffi_failure(
+                "ef_tensor_from_iosurface_id",
+                Error::InvalidArgument,
+            )),
         }
     }
 
@@ -1856,7 +1856,7 @@ impl TensorDyn {
         shape: &[usize],
         dtype: DType,
     ) -> Result<TensorDyn> {
-        let dims: Vec<u64> = shape.iter().map(|d| *d as u64).collect();
+        let dims = crate::alloc::try_collect(shape.iter().map(|d| *d as u64))?;
         // SAFETY: `dims` is a live local for the call; the state and op
         // pointers carry this function's own contract into the library.
         let handle = unsafe {
@@ -2043,27 +2043,30 @@ impl TensorDyn {
 /// An out-of-range index with a known leading dimension becomes
 /// [`Error::BatchIndexOutOfBounds`] built from `n` and `leading`. Every other
 /// failure goes through [`ffi_error`].
-fn batch_error(n: usize, leading: Option<usize>, class_is_index: bool) -> Error {
+fn batch_error(
+    n: usize,
+    leading: Option<usize>,
+    class_is_index: bool,
+    errno: std::ffi::c_int,
+) -> Error {
     match leading {
         Some(batch) if class_is_index => Error::BatchIndexOutOfBounds { index: n, batch },
-        _ => ffi_error(Error::InvalidShape),
+        _ => ffi_error_from(errno, Error::InvalidShape),
     }
 }
 
 /// Turn a builder's sticky errno into a typed [`Error`] whose message is
 /// [`ffi_last_error`]'s text.
 fn builder_error(errno: std::ffi::c_int) -> Error {
-    let msg = ffi_last_error();
     // The inverse of `errno_for` in `tensor-capi/src/map.rs`.
-    match errno {
+    errno_error(errno, |errno, msg| match errno {
         libc::ENOTSUP => Error::NotImplemented(msg),
-        libc::ENOMEM => Error::IoError(std::io::Error::from_raw_os_error(libc::ENOMEM)),
         libc::ERANGE => Error::ShapeMismatch(msg),
         libc::EACCES => Error::InvalidOperation(msg),
         libc::EIO => Error::IoError(std::io::Error::other(msg)),
         libc::EINVAL => Error::InvalidArgument(msg),
         other => Error::InvalidArgument(format!("{msg} (errno {other})")),
-    }
+    })
 }
 
 /// Derive a [`BufferIdentity`] from an fd's `(st_dev, st_ino)`.
@@ -2129,6 +2132,39 @@ fn memory_code(memory: Option<TensorMemory>) -> (std::ffi::c_int, u32) {
     }
 }
 
+/// The `errno` the calling thread's last failing `ef_tensor_*` call set.
+/// Read before any other call that can change it.
+pub(crate) fn ffi_errno() -> std::ffi::c_int {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+/// The typed [`Error`] for a failing call that reported `errno`:
+/// [`Error::AllocationFailed`] sized by `ef_tensor_last_error_bytes` for
+/// `ENOMEM`, otherwise `other` applied to `errno` and the recorded message.
+/// Read `errno` before any other call that can change it.
+pub(crate) fn errno_error(
+    errno: std::ffi::c_int,
+    other: impl FnOnce(std::ffi::c_int, String) -> Error,
+) -> Error {
+    if errno == libc::ENOMEM {
+        // SAFETY: a plain thread-local read on the producing side; no pointers.
+        let bytes = unsafe { edgefirst_tensor_ffi::ef_tensor_last_error_bytes() };
+        return Error::AllocationFailed { bytes };
+    }
+    other(errno, ffi_last_error())
+}
+
+/// The typed [`Error`] for a failing call `what`, from the `errno` it set:
+/// [`Error::AllocationFailed`] for `ENOMEM`, otherwise `fallback` with the
+/// recorded message.
+pub(crate) fn ffi_failure(what: &str, fallback: fn(String) -> Error) -> Error {
+    errno_error(ffi_errno(), |_, msg| {
+        fallback(format!("{what} failed: {msg}"))
+    })
+}
+
 /// Read the calling thread's most recent `tensor-capi` failure message. The
 /// text is advisory, may be empty, and is valid until this thread's next call.
 pub(crate) fn ffi_last_error() -> String {
@@ -2175,9 +2211,25 @@ fn ffi_last_error_class() -> edgefirst_tensor_ffi::EfErrorClass {
 /// (`RegionOutOfBounds`, `BatchIndexOutOfBounds`, `InsufficientCapacity`) map
 /// to [`Error::ShapeMismatch`].
 pub(crate) fn ffi_error(fallback: fn(String) -> Error) -> Error {
+    ffi_error_from(ffi_errno(), fallback)
+}
+
+/// [`ffi_error`] for a failing call whose `errno` was already read.
+fn ffi_error_from(errno: std::ffi::c_int, fallback: fn(String) -> Error) -> Error {
+    errno_error(errno, |_, msg| {
+        class_error(ffi_last_error_class(), msg, fallback)
+    })
+}
+
+/// The typed [`Error`] for the failure class `class` with message `msg`;
+/// `fallback` for an `Unspecified` class.
+fn class_error(
+    class: edgefirst_tensor_ffi::EfErrorClass,
+    msg: String,
+    fallback: fn(String) -> Error,
+) -> Error {
     use edgefirst_tensor_ffi::EfErrorClass as C;
-    let msg = ffi_last_error();
-    match ffi_last_error_class() {
+    match class {
         C::InvalidArgument => Error::InvalidArgument(msg),
         C::InvalidShape => Error::InvalidShape(msg),
         C::InsufficientCapacity | C::BatchIndexOutOfBounds | C::RegionOutOfBounds => {

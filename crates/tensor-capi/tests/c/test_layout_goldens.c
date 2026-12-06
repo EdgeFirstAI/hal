@@ -60,4 +60,19 @@ _Static_assert(offsetof(ef_client_state, ctx) == 0, "");
 _Static_assert(offsetof(ef_client_state, retain) == 8, "");
 _Static_assert(offsetof(ef_client_state, release) == 16, "");
 
+/* Two pointers, a u32 padded to 8, then three 8-byte members. */
+_Static_assert(sizeof(ef_buffer_stats) == 48, "buffer stats frozen at 48");
+_Static_assert(offsetof(ef_buffer_stats, backend) == 0, "");
+_Static_assert(offsetof(ef_buffer_stats, name) == 8, "");
+_Static_assert(offsetof(ef_buffer_stats, memory) == 16, "");
+_Static_assert(offsetof(ef_buffer_stats, bytes) == 24, "");
+_Static_assert(offsetof(ef_buffer_stats, allocations) == 32, "");
+_Static_assert(offsetof(ef_buffer_stats, uses) == 40, "");
+_Static_assert(EF_BUFFER_MEMORY_HEAP == 0, "");
+_Static_assert(EF_BUFFER_MEMORY_SHM == 1, "");
+_Static_assert(EF_BUFFER_MEMORY_DMABUF == 2, "");
+_Static_assert(EF_BUFFER_MEMORY_GPU_TEXTURE == 3, "");
+_Static_assert(EF_BUFFER_MEMORY_DRIVER_MAPPED == 4, "");
+_Static_assert(EF_BUFFER_MEMORY_OTHER == 255, "");
+
 int main(void) { return 0; }

@@ -141,35 +141,35 @@ fn nms_matches_the_scalar_tier_on_every_tier() {
                         v.iter().copied().zip(0..).collect::<Vec<_>>()
                     };
                     same_on_every_tier(&format!("nms_float {what}"), || {
-                        let r = nms_float(iou, max_det, fb.clone());
+                        let r = nms_float(iou, max_det, fb.clone()).unwrap();
                         r.iter().map(|b| f(b, 0)).collect()
                     });
                     same_on_every_tier(&format!("nms_class_aware_float {what}"), || {
-                        let r = nms_class_aware_float(iou, max_det, fb.clone());
+                        let r = nms_class_aware_float(iou, max_det, fb.clone()).unwrap();
                         r.iter().map(|b| f(b, 0)).collect()
                     });
                     same_on_every_tier(&format!("nms_extra_float {what}"), || {
-                        let r = nms_extra_float(iou, max_det, indexed(&fb));
+                        let r = nms_extra_float(iou, max_det, indexed(&fb)).unwrap();
                         r.iter().map(|(b, e)| f(b, *e)).collect()
                     });
                     same_on_every_tier(&format!("nms_extra_class_aware_float {what}"), || {
-                        let r = nms_extra_class_aware_float(iou, max_det, indexed(&fb));
+                        let r = nms_extra_class_aware_float(iou, max_det, indexed(&fb)).unwrap();
                         r.iter().map(|(b, e)| f(b, *e)).collect()
                     });
                     same_on_every_tier(&format!("nms_int {what}"), || {
-                        let r = nms_int(iou, max_det, ib.clone());
+                        let r = nms_int(iou, max_det, ib.clone()).unwrap();
                         r.iter().map(|b| i(b, 0)).collect()
                     });
                     same_on_every_tier(&format!("nms_class_aware_int {what}"), || {
-                        let r = nms_class_aware_int(iou, max_det, ib.clone());
+                        let r = nms_class_aware_int(iou, max_det, ib.clone()).unwrap();
                         r.iter().map(|b| i(b, 0)).collect()
                     });
                     same_on_every_tier(&format!("nms_extra_int {what}"), || {
-                        let r = nms_extra_int(iou, max_det, indexed_i(&ib));
+                        let r = nms_extra_int(iou, max_det, indexed_i(&ib)).unwrap();
                         r.iter().map(|(b, e)| i(b, *e)).collect()
                     });
                     same_on_every_tier(&format!("nms_extra_class_aware_int {what}"), || {
-                        let r = nms_extra_class_aware_int(iou, max_det, indexed_i(&ib));
+                        let r = nms_extra_class_aware_int(iou, max_det, indexed_i(&ib)).unwrap();
                         r.iter().map(|(b, e)| i(b, *e)).collect()
                     });
                 }
@@ -198,6 +198,7 @@ fn every_neon_tier_runs_the_nms_kernel() {
                 0.5,
                 usize::MAX,
             )
+            .unwrap()
         };
         for boxes in [&small, &large] {
             for class_aware in [false, true] {
@@ -254,10 +255,54 @@ fn score_sort_is_the_stable_total_order_sort() {
             .collect();
         let mut want = boxes.clone();
         want.sort_by(|a, b| b.0.total_cmp(&a.0));
-        sort_by_score_desc(&mut boxes, |b| b.0);
+        sort_by_score_desc(&mut boxes, |b| b.0).unwrap();
         let bits = |v: &[(f32, usize)]| v.iter().map(|b| (b.0.to_bits(), b.1)).collect::<Vec<_>>();
         assert_eq!(bits(&boxes), bits(&want), "n {n}");
     }
+}
+
+/// `sort_by_int_score_desc` of `S` scores, drawn from a few values so most tie, is the stable
+/// descending sort.
+fn check_int_score_sort<S: num_traits::PrimInt + Send + std::fmt::Debug>(seed: u64) {
+    let mut rng = Rng(seed);
+    for n in [
+        0,
+        1,
+        2,
+        3,
+        17,
+        SMALL_NMS_BOXES,
+        SMALL_NMS_BOXES + 1,
+        300,
+        PAR_SORT_MIN_BOXES,
+        PAR_SORT_MIN_BOXES + 13,
+    ] {
+        let mut boxes: Vec<(S, usize)> = (0..n)
+            .map(|k| {
+                let score = match rng.next() % 8 {
+                    0 => S::min_value(),
+                    1 => S::max_value(),
+                    2 => S::zero(),
+                    v => S::from(v as i64 - 5).unwrap_or_else(S::one),
+                };
+                (score, k)
+            })
+            .collect();
+        let mut want = boxes.clone();
+        want.sort_by(|a, b| b.0.cmp(&a.0));
+        sort_by_int_score_desc(&mut boxes, |b| b.0).unwrap();
+        assert_eq!(boxes, want, "{} n {n}", std::any::type_name::<S>());
+    }
+}
+
+#[test]
+fn int_score_sort_is_the_stable_descending_sort() {
+    check_int_score_sort::<i8>(0x1234_5678);
+    check_int_score_sort::<u8>(0x2345_6789);
+    check_int_score_sort::<i16>(0x3456_789a);
+    check_int_score_sort::<u16>(0x4567_89ab);
+    check_int_score_sort::<i32>(0x5678_9abc);
+    check_int_score_sort::<u32>(0x6789_abcd);
 }
 
 /// FP16 overlap tests flag the boxes the f32 tests flag when no overlap is near the threshold.
@@ -282,7 +327,7 @@ fn f16_nms_agrees_with_f32_away_from_the_threshold() {
                     });
                 }
             }
-            sort_by_score_desc(&mut boxes, |b| b.score);
+            sort_by_score_desc(&mut boxes, |b| b.score).unwrap();
             for class_aware in [false, true] {
                 let run = |isa: Isa, boxes: &[DetectBox]| {
                     nms_dead(
@@ -296,6 +341,7 @@ fn f16_nms_agrees_with_f32_away_from_the_threshold() {
                         0.5,
                         usize::MAX,
                     )
+                    .unwrap()
                 };
                 let f32_dead = run(isa, &boxes);
                 assert_eq!(run(isa.with_f16_nms(), &boxes), f32_dead, "{name} {scale}");
@@ -348,6 +394,7 @@ fn f16_nms_keeps_small_boxes_far_from_the_origin() {
                         0.7,
                         usize::MAX,
                     )
+                    .unwrap()
                 };
                 let f32_dead = run(isa);
                 assert_eq!(run(isa.with_f16_nms()), f32_dead, "{name} {w}x{h}");
@@ -382,6 +429,7 @@ fn small_nms_runs_the_scalar_loop() {
                 0.5,
                 usize::MAX,
             )
+            .unwrap()
         };
         assert!(run(&boxes[1..]).is_none(), "{name}");
         assert_eq!(run(&boxes).is_some(), !isa.is_scalar(), "{name}");
@@ -400,10 +448,12 @@ fn nms_keeps_one_of_each_identical_class_cluster() {
         });
     }
     for (name, _) in tiers() {
-        let kept = forced_for_test::with(name, || nms_class_aware_float(0.5, None, boxes.clone()));
+        let kept = forced_for_test::with(name, || {
+            nms_class_aware_float(0.5, None, boxes.clone()).unwrap()
+        });
         let labels: Vec<usize> = kept.iter().map(|b| b.label).collect();
         assert_eq!(labels, [0, 1], "{name}");
-        let kept = forced_for_test::with(name, || nms_float(0.5, None, boxes.clone()));
+        let kept = forced_for_test::with(name, || nms_float(0.5, None, boxes.clone()).unwrap());
         assert_eq!(kept.len(), 1, "{name}");
     }
 }

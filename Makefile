@@ -50,6 +50,8 @@ DYNAMIC_LEAVES := $(addprefix crates/,$(CAPI_DYNAMIC_CRATES)) $(addprefix crates
 # Every library a shared-library leaf compiles in, checked under both backends.
 BACKEND_CHECK_CRATES := edgefirst-tensor edgefirst-codec edgefirst-image \
 	edgefirst-decoder edgefirst-tracker edgefirst-python-common
+# Every domain of edgefirst-python-common.
+PYTHON_COMMON_DOMAINS := tensor,codec,image,decoder,tracker,kernels
 BACKEND_CHECK_FEATURES := edgefirst-python-common/codec,edgefirst-python-common/image,edgefirst-python-common/decoder,edgefirst-python-common/tracker,edgefirst-python-common/kernels
 
 # The crates.io packages, each checked on its own as a dependent builds it, without workspace feature unification.
@@ -63,6 +65,9 @@ LLVM_COV_PROFILE := --cargo-profile profiling
 
 # Rust features (all except opencv)
 RUST_FEATURES := --features opengl,ndarray,edgefirst-decoder/model-files
+# The features clippy checks the workspace with: RUST_FEATURES and the image
+# crate's decoder and tracker wrappers.
+LINT_RUST_FEATURES := $(RUST_FEATURES),edgefirst-image/decode,edgefirst-image/tracker
 
 # The interpreter that runs this repository's helper scripts: the first of
 # python3 and python that executes.
@@ -171,7 +176,7 @@ format-capi-modular:
 # ===========================================================================
 
 .PHONY: lint
-lint: lint-rust lint-tensor-dynamic lint-python lint-python-abi3-py38 lint-capi-modular lint-backend-scope lint-known-issues
+lint: lint-rust lint-python-common lint-tensor-dynamic lint-python lint-python-abi3-py38 lint-capi-modular lint-backend-scope lint-known-issues lint-py-guard lint-abort-sites
 	@echo "✓ All linting complete"
 
 # Checks the known-issue tags against ISSUES.md, and lints the crates with the
@@ -185,13 +190,31 @@ lint-known-issues:
 		-- -D warnings
 	@echo "✓ Clippy passed with the known-issues feature"
 
+# Checks that every PyO3 method block and function runs under #[py_guard].
+.PHONY: lint-py-guard
+lint-py-guard:
+	@bash scripts/check-py-guard.sh
+
+# Checks every `// ABORT:` comment against its crate's ARCHITECTURE.md list.
+.PHONY: lint-abort-sites
+lint-abort-sites:
+	@bash scripts/check-abort-sites.sh
+
 .PHONY: lint-rust
 lint-rust:
 	@echo "Running clippy (strict mode)..."
-	@cargo clippy --workspace --all-targets $(RUST_FEATURES) \
+	@cargo clippy --workspace --all-targets $(LINT_RUST_FEATURES) \
 		$(foreach c,$(PYTHON_CRATE_NAMES),--exclude $(c)) \
 		-- -D warnings
 	@echo "✓ Clippy passed"
+
+# Lints the shared Python-bindings crate with every domain and its test hooks.
+.PHONY: lint-python-common
+lint-python-common:
+	@echo "Running clippy on edgefirst-python-common with test-hooks..."
+	@cargo clippy -p edgefirst-python-common --all-targets \
+		--features $(PYTHON_COMMON_DOMAINS),test-hooks -- -D warnings
+	@echo "✓ python-common clippy passed"
 
 # Lints the Python bindings under the abi3-py38 configuration, one crate at a
 # time.
@@ -437,7 +460,7 @@ wheel:
 # ===========================================================================
 
 .PHONY: test
-test: test-rust test-tensor-dynamic test-python test-capi-modular test-capi-link test-two-library-user
+test: test-rust test-tensor-dynamic test-python test-capi-modular test-capi-link test-two-library-user test-shm-full
 	@echo ""
 	@echo "=================================================="
 	@echo "✓ All tests passed"
@@ -461,6 +484,17 @@ test-rust:
 	@echo "Coverage report: target/rust-coverage.lcov"
 	@$(MAKE) --no-print-directory test-doc
 
+# Runs the SHM-full tensor test under a 1 MiB /dev/shm (Linux; skips elsewhere).
+.PHONY: test-shm-full
+test-shm-full:
+	@bash scripts/test-shm-full.sh
+
+# Runs the CMA-exhaustion tensor test on its own (Linux with a CMA heap; skips
+# elsewhere). Other CMA allocations on the system fail while it runs.
+.PHONY: test-dma-exhaustion
+test-dma-exhaustion:
+	@bash scripts/test-dma-exhaustion.sh
+
 # Runs the doctests of the Rust crates, which cargo-nextest does not run.
 # The PyO3 binding crates are excluded.
 .PHONY: test-doc
@@ -475,6 +509,10 @@ test-doc:
 # package. Narrow it with PYTHON_PACKAGES:
 #
 #   make install-python PYTHON_PACKAGES=tensor
+#
+# PYTHON_FEATURES lists extra cargo features for every package;
+# test-python sets it to test-hooks.
+PYTHON_FEATURES ?=
 .PHONY: install-python
 install-python:
 	@echo "  Installing Python bindings ($(PYTHON_PACKAGES))..."
@@ -485,15 +523,16 @@ install-python:
 	fi
 	@for c in $(PYTHON_CRATES); do \
 		if [ -f "venv/bin/activate" ]; then \
-			. venv/bin/activate && MATURIN_PEP517_ARGS="--auditwheel skip --profile profiling" \
+			. venv/bin/activate && MATURIN_PEP517_ARGS="--auditwheel skip --profile profiling$(if $(PYTHON_FEATURES), --features $(PYTHON_FEATURES))" \
 				pip install -q --no-deps --force-reinstall "$$c/" || exit 1; \
 		else \
-			MATURIN_PEP517_ARGS="--auditwheel skip --profile profiling" \
+			MATURIN_PEP517_ARGS="--auditwheel skip --profile profiling$(if $(PYTHON_FEATURES), --features $(PYTHON_FEATURES))" \
 				pip install -q --no-deps --force-reinstall "$$c/" || exit 1; \
 		fi; \
 	done
 
 .PHONY: test-python
+test-python: PYTHON_FEATURES = test-hooks
 test-python: install-python
 	@echo "  Running tests..."
 	@if [ -f "venv/bin/slipcover" ]; then \
@@ -523,7 +562,8 @@ test-capi-modular: capi-libs
 
 # Runs the named edgefirst-tensor test targets against the dynamic backend.
 DYNAMIC_TEST_TARGETS := dynamic_primitives protocol_roundtrip map_access \
-	identity scenarios no_global_state vocabulary logical_shape planar_iosurface
+	identity scenarios no_global_state vocabulary logical_shape planar_iosurface \
+	dynamic_alloc_failure
 
 .PHONY: test-tensor-dynamic
 test-tensor-dynamic: capi-libs
@@ -616,7 +656,7 @@ venv-static:
 	@$(DIFFERENTIAL_STATIC_VENV)/bin/pip install -q --upgrade pip
 	@$(DIFFERENTIAL_STATIC_VENV)/bin/pip install -q maturin $(DIFFERENTIAL_TEST_DEPS)
 	@for c in $(PYTHON_CRATES); do \
-		EDGEFIRST_TENSOR_STATIC_COMPARISON=1 $(DIFFERENTIAL_STATIC_VENV)/bin/maturin build --profile profiling --auditwheel skip \
+		EDGEFIRST_TENSOR_STATIC_COMPARISON=1 $(DIFFERENTIAL_STATIC_VENV)/bin/maturin build --profile profiling --auditwheel skip --features test-hooks \
 			-o target/differential-wheels-static \
 			-m "$$c/Cargo.toml" -i $(DIFFERENTIAL_STATIC_VENV)/bin/python || exit 1; \
 	done
@@ -635,7 +675,7 @@ venv-dynamic:
 	@$(DIFFERENTIAL_DYNAMIC_VENV)/bin/pip install -q --upgrade pip
 	@$(DIFFERENTIAL_DYNAMIC_VENV)/bin/pip install -q maturin $(DIFFERENTIAL_TEST_DEPS)
 	@for c in $(PYTHON_CRATES); do \
-		(cd "$$c" && $(DIFFERENTIAL_DYNAMIC_VENV)/bin/maturin build --profile profiling --auditwheel skip \
+		(cd "$$c" && $(DIFFERENTIAL_DYNAMIC_VENV)/bin/maturin build --profile profiling --auditwheel skip --features test-hooks \
 			-o $(CURDIR)/target/differential-wheels-dynamic \
 			-i $(DIFFERENTIAL_DYNAMIC_VENV)/bin/python) || exit 1; \
 	done

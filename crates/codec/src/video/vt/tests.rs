@@ -654,7 +654,7 @@ fn a_chroma_plane_must_start_after_the_luma_plane() {
 #[test]
 fn capabilities_list_the_h264_decoder() {
     let mut caps = Vec::new();
-    capabilities(&mut caps);
+    capabilities(&mut caps).unwrap();
     let decoders: Vec<_> = caps
         .iter()
         .filter(|c| c.direction == Direction::Decode)
@@ -1137,7 +1137,7 @@ fn yuyv_from_a_hal_tensor_is_copied() {
 #[test]
 fn capabilities_list_the_h264_encoders() {
     let mut caps = Vec::new();
-    capabilities(&mut caps);
+    capabilities(&mut caps).unwrap();
     let encoders: Vec<_> = caps
         .iter()
         .filter(|c| c.direction == Direction::Encode)

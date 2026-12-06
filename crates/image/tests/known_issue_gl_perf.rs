@@ -6,6 +6,7 @@
 //! Each probe runs one workload in the mode the process environment selects
 //! and prints its timing as `known-issue-metric` lines.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(
     any(
         target_os = "linux",

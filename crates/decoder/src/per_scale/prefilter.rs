@@ -21,7 +21,7 @@ use super::kernels::CpuFeatures;
 use super::outputs::LayoutScratch;
 use super::plan::{Layout, LevelPlan};
 use super::{Activation, DecodeDtype};
-use crate::{DecoderError, DecoderResult, Quantization};
+use crate::{alloc, DecoderError, DecoderResult, Quantization};
 use edgefirst_tensor::DType;
 use half::f16;
 
@@ -57,18 +57,18 @@ pub(crate) struct LevelScratch {
 }
 
 impl LevelScratch {
-    pub(crate) fn for_level(level: &LevelPlan) -> Self {
-        let n = level.h * level.w;
+    pub(crate) fn for_level(level: &LevelPlan) -> DecoderResult<Self> {
+        let n = alloc::mul(level.h, level.w)?;
         let body = n - n % PACK_ANCHORS;
-        Self {
+        Ok(Self {
             plan: LevelPlan {
                 stride: level.stride,
                 h: 1,
                 w: 0,
                 reg_max: level.reg_max,
                 anchor_offset: 0,
-                grid_x: vec![0.0; n].into_boxed_slice(),
-                grid_y: vec![0.0; n].into_boxed_slice(),
+                grid_x: alloc::try_vec_filled(n, 0.0)?.into_boxed_slice(),
+                grid_y: alloc::try_vec_filled(n, 0.0)?.into_boxed_slice(),
                 box_shape: level.box_shape.clone(),
                 score_shape: level.score_shape.clone(),
                 mc_shape: level.mc_shape.clone(),
@@ -81,21 +81,21 @@ impl LevelScratch {
                 w: n - body,
                 reg_max: level.reg_max,
                 anchor_offset: 0,
-                grid_x: level.grid_x[body..].into(),
-                grid_y: level.grid_y[body..].into(),
+                grid_x: alloc::try_to_vec(&level.grid_x[body..])?.into_boxed_slice(),
+                grid_y: alloc::try_to_vec(&level.grid_y[body..])?.into_boxed_slice(),
                 box_shape: level.box_shape.clone(),
                 score_shape: level.score_shape.clone(),
                 mc_shape: level.mc_shape.clone(),
                 layout: Layout::Nhwc,
             },
-            anchors: Vec::with_capacity(body),
+            anchors: alloc::try_vec_with_capacity(body)?,
             kept: 0,
             floor: None,
             frame_floor: (Quantization::identity(), i32::MAX),
             boxes: LayoutScratch::default(),
             scores: LayoutScratch::default(),
             mask_coefs: LayoutScratch::default(),
-        }
+        })
     }
 
     /// Pad the kept body anchors to a whole number of [`PACK_ANCHORS`]
@@ -103,23 +103,25 @@ impl LevelScratch {
     /// their grid cells in `level`. Returns the kept count before padding,
     /// also left in `kept`; the padded anchors' outputs are scratch that
     /// the tail or the next level overwrites.
-    pub(crate) fn pack(&mut self, level: &LevelPlan) -> usize {
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::AllocationFailed`] when the padded anchors cannot be
+    /// allocated.
+    pub(crate) fn pack(&mut self, level: &LevelPlan) -> DecoderResult<usize> {
         let kept = self.anchors.len();
         self.kept = kept;
         if let Some(&last) = self.anchors.last() {
-            self.anchors
-                .resize(kept.next_multiple_of(PACK_ANCHORS), last);
+            alloc::try_resize(&mut self.anchors, kept.next_multiple_of(PACK_ANCHORS), last)?;
         }
-        if self.plan.grid_x.len() < self.anchors.len() {
-            self.plan.grid_x = vec![0.0; self.anchors.len()].into_boxed_slice();
-            self.plan.grid_y = vec![0.0; self.anchors.len()].into_boxed_slice();
-        }
+        debug_assert!(self.anchors.len() <= self.plan.grid_x.len());
+        debug_assert!(self.anchors.len() <= self.plan.grid_y.len());
         self.plan.w = self.anchors.len();
         for (k, &a) in self.anchors.iter().enumerate() {
             self.plan.grid_x[k] = level.grid_x[a as usize];
             self.plan.grid_y[k] = level.grid_y[a as usize];
         }
-        kept
+        Ok(kept)
     }
 }
 
@@ -161,19 +163,19 @@ pub(crate) fn raw_score_floor(
     // Every raw value of `dtype`, in ascending order.
     let input = match dtype {
         DType::I8 => {
-            i8s = raws.map(|r| r as i8).collect();
+            i8s = alloc::try_collect(raws.map(|r| r as i8))?;
             InputView::I8(&i8s)
         }
         DType::U8 => {
-            u8s = raws.map(|r| r as u8).collect();
+            u8s = alloc::try_collect(raws.map(|r| r as u8))?;
             InputView::U8(&u8s)
         }
         DType::I16 => {
-            i16s = raws.map(|r| r as i16).collect();
+            i16s = alloc::try_collect(raws.map(|r| r as i16))?;
             InputView::I16(&i16s)
         }
         _ => {
-            u16s = raws.map(|r| r as u16).collect();
+            u16s = alloc::try_collect(raws.map(|r| r as u16))?;
             InputView::U16(&u16s)
         }
     };
@@ -182,7 +184,7 @@ pub(crate) fn raw_score_floor(
     let w = std::mem::replace(&mut scratch.plan.w, n);
     let first_pass = match out {
         DecodeDtype::F32 => {
-            let mut dst = vec![0.0_f32; n];
+            let mut dst = alloc::try_vec_filled(n, 0.0_f32)?;
             dispatch.run(
                 input,
                 q,
@@ -194,7 +196,7 @@ pub(crate) fn raw_score_floor(
             dst.iter().position(|&s| s >= threshold)
         }
         DecodeDtype::F16 => {
-            let mut dst = vec![f16::ZERO; n];
+            let mut dst = alloc::try_vec_filled(n, f16::ZERO)?;
             dispatch.run(
                 input,
                 q,
@@ -363,19 +365,20 @@ pub(crate) fn select_anchors(
         floor: i32,
         anchors: &mut Vec<u32>,
         features: &CpuFeatures,
-    ) {
+    ) -> DecoderResult<()> {
+        alloc::reserve_output(anchors, rows.len() / nc)?;
         let floor = match T::try_from(floor) {
             Ok(f) => f,
-            Err(_) if floor > 0 => return,
+            Err(_) if floor > 0 => return Ok(()),
             Err(_) => {
                 anchors.extend(0..(rows.len() / nc) as u32);
-                return;
+                return Ok(());
             }
         };
         #[cfg(target_arch = "aarch64")]
         if features.neon_baseline {
             scan_neon(rows, nc, floor, anchors);
-            return;
+            return Ok(());
         }
         #[cfg(not(target_arch = "aarch64"))]
         let _ = features;
@@ -387,6 +390,7 @@ pub(crate) fn select_anchors(
             let start = b * SCAN_BLOCK;
             next = examine(rows, nc, floor, (start, start + block.len()), next, anchors);
         }
+        Ok(())
     }
     #[cfg(target_arch = "aarch64")]
     fn scan_neon<T: RawScore>(rows: &[T], nc: usize, floor: T, anchors: &mut Vec<u32>) {
@@ -410,10 +414,10 @@ pub(crate) fn select_anchors(
         return Ok(());
     }
     match input {
-        InputView::I8(s) => scan(s, num_classes, floor, anchors, features),
-        InputView::U8(s) => scan(s, num_classes, floor, anchors, features),
-        InputView::I16(s) => scan(s, num_classes, floor, anchors, features),
-        InputView::U16(s) => scan(s, num_classes, floor, anchors, features),
+        InputView::I8(s) => scan(s, num_classes, floor, anchors, features)?,
+        InputView::U8(s) => scan(s, num_classes, floor, anchors, features)?,
+        InputView::I16(s) => scan(s, num_classes, floor, anchors, features)?,
+        InputView::U16(s) => scan(s, num_classes, floor, anchors, features)?,
         InputView::F16(_) | InputView::F32(_) => {
             return Err(DecoderError::Internal(
                 "score prefilter reached a float score tensor".into(),
@@ -458,15 +462,19 @@ fn copy_row<T: Copy>(dst: &mut [T], src: &[T]) {
 
 /// Copy the `row`-element rows of the kept `anchors` out of `input` into
 /// `scratch`, returning an `InputView` over the packed rows.
+///
+/// # Errors
+///
+/// [`DecoderError::AllocationFailed`] when the scratch cannot grow.
 pub(crate) fn gather_rows<'s>(
     input: &InputView<'_>,
     row: usize,
     anchors: &[u32],
     scratch: &'s mut LayoutScratch,
-) -> InputView<'s> {
+) -> DecoderResult<InputView<'s>> {
     macro_rules! gather {
         ($src:expr, $ensure:ident, $variant:ident) => {{
-            let dst = scratch.$ensure(anchors.len() * row);
+            let dst = scratch.$ensure(alloc::mul(anchors.len(), row)?)?;
             for (k, (out, &a)) in dst.chunks_exact_mut(row).zip(anchors).enumerate() {
                 if let Some(&ahead) = anchors.get(k + GATHER_AHEAD) {
                     let next = $src.as_ptr().wrapping_add(ahead as usize * row);
@@ -479,14 +487,14 @@ pub(crate) fn gather_rows<'s>(
             InputView::$variant(dst)
         }};
     }
-    match input {
+    Ok(match input {
         InputView::I8(s) => gather!(s, ensure_i8, I8),
         InputView::U8(s) => gather!(s, ensure_u8, U8),
         InputView::I16(s) => gather!(s, ensure_i16, I16),
         InputView::U16(s) => gather!(s, ensure_u16, U16),
         InputView::F16(s) => gather!(s, ensure_f16, F16),
         InputView::F32(s) => gather!(s, ensure_f32, F32),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -506,7 +514,8 @@ mod tests {
             score_shape: Box::new([1, 1, 16, 1]),
             mc_shape: None,
             layout: Layout::Nhwc,
-        });
+        })
+        .unwrap();
         s.plan.w = 16;
         s
     }
@@ -742,7 +751,7 @@ mod tests {
 
     #[test]
     fn pack_pads_to_whole_groups_with_the_last_anchor() {
-        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(8, 4);
+        let (gx, gy) = edgefirst_kernels::prim::grids::make_anchor_grid(8, 4).unwrap();
         let level = LevelPlan {
             stride: 8.0,
             h: 4,
@@ -756,9 +765,9 @@ mod tests {
             mc_shape: None,
             layout: Layout::Nhwc,
         };
-        let mut scratch = LevelScratch::for_level(&level);
+        let mut scratch = LevelScratch::for_level(&level).unwrap();
         scratch.anchors.extend([3, 9, 30]);
-        assert_eq!(scratch.pack(&level), 3);
+        assert_eq!(scratch.pack(&level).unwrap(), 3);
         assert_eq!(scratch.kept, 3);
         assert_eq!(scratch.anchors.len(), PACK_ANCHORS);
         assert!(scratch.anchors[3..].iter().all(|&a| a == 30));
@@ -767,7 +776,7 @@ mod tests {
         assert_eq!(scratch.plan.grid_y[2], level.grid_y[30]);
 
         scratch.anchors.clear();
-        assert_eq!(scratch.pack(&level), 0);
+        assert_eq!(scratch.pack(&level).unwrap(), 0);
         assert!(scratch.anchors.is_empty());
     }
 
@@ -775,7 +784,7 @@ mod tests {
     fn gather_packs_kept_rows_in_order() {
         let boxes: Vec<u8> = (0..12).collect();
         let mut scratch = LayoutScratch::default();
-        match gather_rows(&InputView::U8(&boxes), 3, &[1, 3], &mut scratch) {
+        match gather_rows(&InputView::U8(&boxes), 3, &[1, 3], &mut scratch).unwrap() {
             InputView::U8(v) => assert_eq!(v, &[3, 4, 5, 9, 10, 11]),
             other => panic!("unexpected view {other:?}"),
         }

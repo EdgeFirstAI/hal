@@ -10,6 +10,7 @@
 //! there as `<test>.h264`, with the source pictures of the first frame as
 //! `<test>.nv12`, for checking with an external decoder.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::time::{Duration, Instant};
 
 use edgefirst_codec::video::{

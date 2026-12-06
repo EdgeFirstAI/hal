@@ -39,14 +39,23 @@ ef_bytetrack *t = ef_bytetrack_new_default();
 
 /* detections from libedgefirst_decoder, or built by hand */
 const ef_detect_box *dets = ef_detect_box_list_data(boxes);
-uintptr_t n = ef_detect_box_list_len(boxes);
+size_t n = ef_detect_box_list_len(boxes);
 
 ef_track_info_list *tracks = ef_bytetrack_update(t, dets, n, timestamp_ns);
+if (tracks == NULL) {
+    /* errno is EINVAL or ENOMEM; the tracker is unchanged, so the frame
+     * may be submitted again. */
+    ef_bytetrack_free(t);
+    return 1;
+}
 
-for (uintptr_t i = 0; i < ef_track_info_list_len(tracks); i++) {
-    ef_track_info info = ef_track_info_list_get(tracks, i);
+for (size_t i = 0; i < ef_track_info_list_len(tracks); i++) {
+    ef_track_info info;
+    if (ef_track_info_list_get(tracks, i, &info) != 0) {
+        break; /* -1 with errno set */
+    }
     char uuid[37];
-    ef_uuid_to_string(info.id, uuid);
+    ef_uuid_to_string(info.uuid, uuid);
     /* ... */
 }
 

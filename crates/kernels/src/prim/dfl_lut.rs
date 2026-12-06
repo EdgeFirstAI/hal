@@ -667,7 +667,7 @@ mod tests {
     }
 
     fn level(w: usize, h: usize, reg_max: usize) -> Grid {
-        let (grid_x, grid_y) = make_anchor_grid(h, w);
+        let (grid_x, grid_y) = make_anchor_grid(h, w).unwrap();
         Grid {
             w,
             h,

@@ -13,6 +13,9 @@
  * Takes detections as a `(const ef_detect_box *, size_t)` pair, the view
  * `ef_detect_box_list_data()`/`_len()` give back. `ef_detect_box` is
  * declared in edgefirst/detect.h.
+ *
+ * A caught panic is EIO with the message "internal error", and its payload is
+ * logged at error level through the Rust `log` facade.
  */
 
 #include <stdarg.h>
@@ -42,6 +45,7 @@ typedef struct ef_track_info_list ef_track_info_list;
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -74,6 +78,9 @@ typedef struct ef_track_info {
 
 /**
  * ABI version of this library's C surface.
+ *
+ * It is bumped by any change to the layout of a C type and by any change to
+ * the meaning of a return value.
  */
 uint32_t ef_tracker_abi_version(void);
 
@@ -84,16 +91,24 @@ uint32_t ef_tracker_abi_version(void);
  *                      lower more responsive.
  * @param high_thresh   Confidence above which a detection can start a track.
  * @param match_thresh  IoU required to match a detection to a track.
+ * @return a tracker the caller must free with `ef_bytetrack_free`, or `NULL`
+ *         with `errno` set to `EIO` on an internal error.
  */
 ef_bytetrack *ef_bytetrack_new(float track_update, float high_thresh, float match_thresh);
 
 /**
  * Create a tracker with the library's defaults.
+ *
+ * @return a tracker the caller must free with `ef_bytetrack_free`, or `NULL`
+ *         with `errno` set to `EIO` on an internal error.
  */
 ef_bytetrack *ef_bytetrack_new_default(void);
 
 /**
  * Free a tracker. Freeing `NULL` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  * `t` must be `NULL` or have come from this library.
@@ -106,7 +121,12 @@ void ef_bytetrack_free(ef_bytetrack *t);
  * `timestamp` is in nanoseconds and must be monotonic; the tracker uses it for
  * track age and expiry.
  *
- * @return a track list the caller must free, or `NULL` on a null argument.
+ * @return a track list the caller must free with `ef_track_info_list_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a null tracker or a null
+ *         `detections` with a nonzero `count`; `ENOMEM` when the frame's
+ *         storage or its track list cannot be allocated, with the size in
+ *         `ef_tracker_last_error_bytes()`. On every failure the tracker is
+ *         unchanged, so the frame may be submitted again.
  *
  * # Safety
  * `detections` must point to `count` readable elements, or be `NULL` when
@@ -114,13 +134,16 @@ void ef_bytetrack_free(ef_bytetrack *t);
  */
 ef_track_info_list *ef_bytetrack_update(ef_bytetrack *t,
                                         const ef_detect_box *detections,
-                                        uintptr_t count,
+                                        size_t count,
                                         uint64_t timestamp);
 
 /**
  * Every track currently alive, without advancing the tracker.
  *
- * @return a track list the caller must free, or `NULL`.
+ * @return a track list the caller must free with `ef_track_info_list_free`, or
+ *         `NULL` with `errno` set: `EINVAL` for a null tracker; `ENOMEM` when
+ *         the list cannot be allocated, with the size in
+ *         `ef_tracker_last_error_bytes()`.
  *
  * # Safety
  * `t` must be live.
@@ -128,25 +151,33 @@ ef_track_info_list *ef_bytetrack_update(ef_bytetrack *t,
 ef_track_info_list *ef_bytetrack_active_tracks(const ef_bytetrack *t);
 
 /**
- * Number of tracks. Zero for a `NULL` list.
+ * Number of tracks.
+ *
+ * @return the count, or 0 with `errno` set to `EINVAL` for a `NULL` list.
+ *         Set `errno` to 0 before the call to tell a failure from an empty
+ *         list.
  *
  * # Safety
  * `l` must be `NULL` or valid.
  */
-uintptr_t ef_track_info_list_len(const ef_track_info_list *l);
+size_t ef_track_info_list_len(const ef_track_info_list *l);
 
 /**
  * Copy track `index` into `out`.
  *
- * @return 0 on success, `EINVAL` for a null argument or out-of-range index.
+ * @return 0 on success, or -1 with `errno` `EINVAL` for a null argument or an
+ *         out-of-range index.
  *
  * # Safety
  * `out` must be writable.
  */
-int ef_track_info_list_get(const ef_track_info_list *l, uintptr_t index, struct ef_track_info *out);
+int ef_track_info_list_get(const ef_track_info_list *l, size_t index, struct ef_track_info *out);
 
 /**
  * Free a track list. Freeing `NULL` is a no-op.
+ *
+ * Returns nothing. An internal error leaves the last error
+ * `"internal error"` and `errno` `EIO`.
  *
  * # Safety
  * `l` must be `NULL` or have come from this library.
@@ -158,12 +189,35 @@ void ef_track_info_list_free(ef_track_info_list *l);
  *
  * `out` must have room for 37 bytes.
  *
- * @return 0 on success, `EINVAL` on a null argument.
+ * @return 0 on success, or -1 with `errno` `EINVAL` on a null argument.
  *
  * # Safety
  * `uuid` must be 16 readable bytes; `out` must be 37 writable bytes.
  */
 int ef_uuid_to_string(const uint8_t *uuid, char *out);
+
+/**
+ * Message of the calling thread's last failed tracker call, `""` if none has failed.
+ *
+ * A successful call leaves it unchanged. The pointer is valid until the same thread's next
+ * failing tracker call; copy the text out if it must outlive that.
+ *
+ * @return A NUL-terminated string; never NULL. Sets no `errno`.
+ */
+const char *ef_tracker_last_error_message(void);
+
+/**
+ * The size in bytes of the allocation the calling thread's last failing tracker call could
+ * not make.
+ *
+ * A successful call leaves it unchanged. Read it immediately after the call that failed with
+ * `errno` `ENOMEM`, before making another.
+ *
+ * @return The byte count; `SIZE_MAX` when the size overflowed. 0 when nothing has failed,
+ *         when the last failure was not an allocation failure, or when it reported no size.
+ *         Sets no `errno`.
+ */
+size_t ef_tracker_last_error_bytes(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

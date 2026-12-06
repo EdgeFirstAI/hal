@@ -84,6 +84,7 @@ Additionally the TensorMemory used by default allocations can be controlled usin
 uses system memory. This disables the use of specialized memory regions for tensors
 and hardware acceleration.
 */
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 /// Installs the coverage flush-on-abort handler for this crate's
@@ -349,6 +350,22 @@ mod nv12_dst_tests;
 mod test_support;
 mod tiling;
 pub use tiling::{tile_grid, TilePlacement, TileSpec, TilingConfig};
+
+/// The items of `iter` in order, or the error of the first item that failed.
+///
+/// # Errors
+///
+/// The first item error, or [`Error::AllocationFailed`] when the output
+/// cannot be allocated.
+pub(crate) fn try_collect_results<T>(
+    iter: impl ExactSizeIterator<Item = Result<T>>,
+) -> Result<Vec<T>> {
+    let mut items = edgefirst_tensor::alloc::try_vec_with_capacity(iter.len())?;
+    for item in iter {
+        items.push(item?);
+    }
+    Ok(items)
+}
 
 // The discriminant of each image option vocabulary is the code every
 // surface uses (`code()`, the `EF_ROTATION_*` / `EF_FLIP_*` /
@@ -839,7 +856,7 @@ pub trait ImageProcessorTrait {
     /// to choose another, for example to keep a source's colorimetry through a
     /// resize. Tagging it with the source's colorimetry keeps a YUV-to-YUV
     /// resize on engines that cannot re-encode, and
-    /// [`ComputeBackend::G2d`](crate::ComputeBackend::G2d) writes the source's
+    /// [`ComputeBackend::G2d`] writes the source's
     /// colorimetry into an untagged destination and tags it with it.
     ///
     /// A YUV source converted to a YUV destination with no resize, crop,
@@ -881,6 +898,12 @@ pub trait ImageProcessorTrait {
     /// their own variants. A backend declining a pair is not an error while
     /// another remains in the chain;
     /// [`ImageProcessor::convert_fallback_count`] counts those.
+    ///
+    /// Intermediate buffers are kept between calls and only grow (see
+    /// [`ImageProcessor`]). With the OpenGL backend, a packed `Rgb`
+    /// destination smaller on either axis than the largest packed `Rgb`
+    /// destination converted since [`ImageProcessor::release_buffers`] can
+    /// take slightly longer to convert.
     fn convert(
         &mut self,
         src: &TensorDyn,
@@ -1060,17 +1083,17 @@ pub struct ImageProcessorConfig {
 
     /// Preferred compute backend.
     ///
-    /// When set to a specific backend (not [`ComputeBackend::Auto`]), the
-    /// processor initializes that backend with no fallback and returns an
-    /// error if the conversion is not supported. This takes precedence over
-    /// `EDGEFIRST_FORCE_BACKEND` and the `EDGEFIRST_DISABLE_*` environment
-    /// variables.
+    /// - [`ComputeBackend::Cpu`]: only the CPU runs.
+    /// - [`ComputeBackend::OpenGl`], [`ComputeBackend::G2d`]: that backend is
+    ///   preferred and the CPU runs what it declines or fails, so a convert
+    ///   returns the CPU's result.
+    /// - [`ComputeBackend::Auto`]: the environment variables select the
+    ///   backends.
     ///
-    /// - [`ComputeBackend::OpenGl`]: init OpenGL + CPU, skip G2D; it renders
-    ///   conversions that `Auto` leaves to the CPU for speed or exactness
-    /// - [`ComputeBackend::G2d`]: init G2D + CPU, skip OpenGL
-    /// - [`ComputeBackend::Cpu`]: init CPU only
-    /// - [`ComputeBackend::Auto`]: env-var-driven selection
+    /// A specific backend takes precedence over `EDGEFIRST_FORCE_BACKEND` and
+    /// the `EDGEFIRST_DISABLE_*` environment variables. Under
+    /// [`ComputeBackend::Auto`], `EDGEFIRST_FORCE_BACKEND` runs a single
+    /// backend with no fallback and returns its error.
     pub backend: ComputeBackend,
 
     /// How `convert()` resamples when the source (or source crop) and the
@@ -1229,11 +1252,10 @@ edgefirst_tensor::ef_vocabulary! {
     pub mod compute_backend_code;
 }
 
-/// Backend forced via the `EDGEFIRST_FORCE_BACKEND` environment variable
-/// or [`ImageProcessorConfig::backend`].
+/// Backend forced via the `EDGEFIRST_FORCE_BACKEND` environment variable.
 ///
 /// When set, the [`ImageProcessor`] only initializes and dispatches to the
-/// selected backend — no fallback chain is used.
+/// selected backend; no fallback chain is used and its errors are returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForcedBackend {
     Cpu,
@@ -1358,6 +1380,20 @@ pub(crate) fn float_pbo_eligible(dtype: DType, support: RenderDtypeSupport) -> b
 
 /// Image converter that uses available hardware acceleration or CPU as a
 /// fallback.
+///
+/// A processor keeps the intermediate buffers its converts need. Each grows
+/// to the largest width and the largest height requested of it and is then
+/// reused; [`Self::buffer_stats`] lists them and [`Self::release_buffers`]
+/// frees them.
+///
+/// The OpenGL backend renders a packed `Rgb` destination through an
+/// intermediate texture held at the largest width and height of the packed
+/// `Rgb` destinations converted so far. A convert whose destination is
+/// smaller than that texture on either axis can take slightly longer than one
+/// into a texture of its own size. A processor that converts to a single
+/// destination size, such as a model's input size, keeps the texture at that
+/// size. After converts to other sizes, [`Self::release_buffers`] followed by
+/// one convert sizes the texture to the new destination.
 #[derive(Debug)]
 pub struct ImageProcessor {
     /// CPU-based image converter as a fallback. This is only None if the
@@ -1445,6 +1481,77 @@ impl ImageProcessor {
     pub fn convert_fallback_count(&self) -> u64 {
         self.convert_fallbacks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Usage of every internal buffer the processor retains: the CPU
+    /// backend's entries, then the OpenGL backend's. G2D retains none, and a
+    /// backend that has not been created contributes nothing. Each entry
+    /// carries its backend, name, memory kind, current bytes, allocation count
+    /// and use count.
+    ///
+    /// A buffer grows to the largest width and the largest height a convert
+    /// path has requested of it, and is reused for any request within both.
+    /// To pre-allocate, the caller warms each convert path up with converts
+    /// at the largest destination size of the largest frame, of a crop offset
+    /// one pixel from the frame origin and one pixel short of the frame on
+    /// each axis, of a strict sub-region crop of near-full size, of a
+    /// full-width band and of a full-height column (for a `W`x`H` frame,
+    /// (1, 1, `W`-1, `H`-1), (8, 8, `W`-16, `H`-16), (0, 8, `W`, `H`-16) and
+    /// (8, 0, `W`-16, `H`)), and once with a destination the size of the
+    /// source; later converts of that frame size and smaller crops then grow
+    /// no retained buffer and reserve nothing, while the CPU resampler still
+    /// builds its coefficient tables on each call.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the OpenGL worker has exited or is shutting down, or
+    /// the worker's error after a panic poisoned it.
+    pub fn buffer_stats(&self) -> Result<Vec<edgefirst_tensor::BufferStats>> {
+        let mut stats = Vec::new();
+        if let Some(cpu) = self.cpu.as_ref() {
+            stats.extend(cpu.buffer_stats());
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "windows"
+        ))]
+        #[cfg(feature = "opengl")]
+        if let Some(opengl) = self.opengl.as_ref() {
+            stats.extend(opengl.buffer_stats()?);
+        }
+        Ok(stats)
+    }
+
+    /// Frees every internal buffer [`Self::buffer_stats`] lists, on every
+    /// backend. Allocation and use counts are kept, and the next convert
+    /// allocates the buffers it needs again.
+    ///
+    /// Every backend is released even when one fails; the first error is
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// `Internal` when the OpenGL worker has exited or is shutting down, or
+    /// the worker's error after a panic poisoned it.
+    pub fn release_buffers(&mut self) -> Result<()> {
+        if let Some(cpu) = self.cpu.as_mut() {
+            cpu.release_buffers();
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "windows"
+        ))]
+        #[cfg(feature = "opengl")]
+        if let Some(opengl) = self.opengl.as_mut() {
+            return opengl.release_buffers();
+        }
+        Ok(())
     }
 
     /// Number of [`Compression::Any`](edgefirst_tensor::Compression)
@@ -2703,7 +2810,7 @@ impl ImageProcessor {
 
     /// Import an external DMA-BUF image.
     ///
-    /// Each [`PlaneDescriptor`] owns an already-duped fd; this method
+    /// Each [`PlaneDescriptor`](edgefirst_tensor::PlaneDescriptor) owns an already-duped fd; this method
     /// consumes the descriptors and takes ownership of those fds whether
     /// the call succeeds or fails.
     ///
@@ -2918,7 +3025,7 @@ impl ImageProcessor {
         dst: &mut TensorDyn,
         overlay: MaskOverlay<'_>,
     ) -> Result<Vec<DetectBox>> {
-        let mut output_boxes = Vec::with_capacity(100);
+        let mut output_boxes = edgefirst_tensor::alloc::try_vec_with_capacity(100)?;
 
         // Tries the proto path first.
         let proto_result = decoder
@@ -2929,7 +3036,7 @@ impl ImageProcessor {
             self.draw_proto_masks(dst, &output_boxes, &proto_data, overlay)?;
         } else {
             // Detection-only or unsupported model: full decode + render
-            let mut output_masks = Vec::with_capacity(100);
+            let mut output_masks = edgefirst_tensor::alloc::try_vec_with_capacity(100)?;
             decoder
                 .decode(outputs, &mut output_boxes, &mut output_masks)
                 .map_err(|e| Error::Internal(format!("decode: {e:#?}")))?;
@@ -2955,7 +3062,7 @@ impl ImageProcessor {
         dst: &mut TensorDyn,
         overlay: MaskOverlay<'_>,
     ) -> Result<(Vec<DetectBox>, Vec<edgefirst_tracker::TrackInfo>)> {
-        let mut output_boxes = Vec::with_capacity(100);
+        let mut output_boxes = edgefirst_tensor::alloc::try_vec_with_capacity(100)?;
         let mut output_tracks = Vec::new();
 
         let proto_result = decoder
@@ -2973,7 +3080,7 @@ impl ImageProcessor {
         } else {
             // `decode_proto_tracked` returns `None` for detection-only and
             // ModelPack models without calling the tracker; this branch calls it.
-            let mut output_masks = Vec::with_capacity(100);
+            let mut output_masks = edgefirst_tensor::alloc::try_vec_with_capacity(100)?;
             decoder
                 .decode_tracked(
                     tracker,
@@ -3332,15 +3439,17 @@ impl ImageProcessorTrait for ImageProcessor {
         let lb_boxes: Vec<DetectBox>;
         let lb_segs: Vec<Segmentation>;
         let (detect, segmentation) = if let Some(lb) = overlay.content_region {
-            lb_boxes = detect.iter().map(|&d| unletter_bbox(d, lb)).collect();
+            lb_boxes =
+                edgefirst_tensor::alloc::try_collect(detect.iter().map(|&d| unletter_bbox(d, lb)))?;
             // With one segmentation per box, each segmentation takes its box's transformed bounds.
             if segmentation.len() == lb_boxes.len() {
                 // Copies the mask bytes and replaces the four bounds.
-                lb_segs = segmentation
-                    .iter()
-                    .zip(lb_boxes.iter())
-                    .map(|(s, d)| copy_segmentation(s, d.bbox.into()))
-                    .collect::<Result<Vec<_>>>()?;
+                lb_segs = try_collect_results(
+                    segmentation
+                        .iter()
+                        .zip(lb_boxes.iter())
+                        .map(|(s, d)| copy_segmentation(s, d.bbox.into())),
+                )?;
                 (lb_boxes.as_slice(), lb_segs.as_slice())
             } else {
                 // Otherwise the segmentation bounds are left as they are.
@@ -3470,7 +3579,8 @@ impl ImageProcessorTrait for ImageProcessor {
         // and `overlay.content_region`.
         let lb_boxes: Vec<DetectBox>;
         let render_detect = if let Some(lb) = overlay.content_region {
-            lb_boxes = detect.iter().map(|&d| unletter_bbox(d, lb)).collect();
+            lb_boxes =
+                edgefirst_tensor::alloc::try_collect(detect.iter().map(|&d| unletter_bbox(d, lb)))?;
             lb_boxes.as_slice()
         } else {
             detect
@@ -4232,7 +4342,7 @@ mod image_tests {
         let (fw, fh) = (96usize, 64usize);
         let src = gradient_frame(fw, fh);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0); // exact 3×2 tiling
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         assert_eq!(n, 6);
 
         let mut parent = proc
@@ -4310,7 +4420,7 @@ mod image_tests {
         let (fw, fh) = (96usize, 64usize);
         let src = gradient_frame(fw, fh);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
 
         let mut parent = proc
             .alloc_tile_batch(
@@ -4376,7 +4486,7 @@ mod image_tests {
         let (fw, fh) = (96usize, 64usize);
         let src = gradient_frame(fw, fh);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
 
         let Some(mut parent) = crate::test_support::dma_allocated(
             proc.alloc_tile_batch(
@@ -4473,7 +4583,7 @@ mod image_tests {
         };
         let (fw, fh) = (96usize, 64usize);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         let alloc = move |proc: &ImageProcessor| {
             crate::test_support::dma_allocated(
                 proc.alloc_tile_batch(
@@ -4595,6 +4705,7 @@ mod image_tests {
                     failures
                 })
             }));
+            drop(proc);
             let _ = done_tx.send(result);
         });
         match done_rx.recv_timeout(TIMEOUT) {
@@ -4758,7 +4869,7 @@ mod image_tests {
         assert!(diff <= 4.0, "fenced convert: mean diff {diff:.2}");
 
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         let Some(mut batch) = crate::test_support::dma_allocated(
             proc.alloc_tile_batch(
                 n,
@@ -4836,7 +4947,7 @@ mod image_tests {
             return;
         };
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         let stats = |proc: &ImageProcessor| proc.opengl.as_ref().unwrap().convert_stats().unwrap();
         for fenced in [false, true] {
             let Some(mut batch) = crate::test_support::gpu_buffer_allocated(
@@ -4935,7 +5046,7 @@ mod image_tests {
         let (fw, fh) = (96usize, 64usize);
         let src = gradient_frame(fw, fh);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         for memory in [TensorMemory::Mem, TensorMemory::DmaBuf] {
             let alloc = || {
                 let batch = proc.alloc_tile_batch(
@@ -4992,7 +5103,7 @@ mod image_tests {
         let (fw, fh) = (96usize, 64usize);
         let src = gradient_frame(fw, fh);
         let cfg = TilingConfig::new(32, 32).with_overlap(0.0);
-        let n = tile_grid(fh, fw, 32, 32, 0.0).len();
+        let n = tile_grid(fh, fw, 32, 32, 0.0).unwrap().len();
         let alloc = |proc: &ImageProcessor| {
             proc.alloc_tile_batch(
                 n,

@@ -59,6 +59,8 @@ pub(crate) fn decoder_for_architecture(arch: &str) -> Option<HfDecoder> {
 }
 
 fn object(text: &str) -> Option<Map<String, Value>> {
+    // ABORT: serde_json builds the document's `Value` tree with infallible allocations, and
+    // aborts when one fails.
     match serde_json::from_str(text) {
         Ok(Value::Object(m)) => Some(m),
         _ => None,
@@ -144,6 +146,7 @@ fn dense(
             return Err(invalid(file, field, format!("has index {i} beyond 65535")));
         }
         if slots.len() <= i {
+            #[allow(clippy::disallowed_methods, reason = "at most 65536 slots")]
             slots.resize(i + 1, None);
         }
         if slots[i].replace(name).is_some() {
@@ -243,21 +246,23 @@ fn size(file: &str, v: &Value) -> Result<(usize, usize), ModelConfigError> {
     Ok((n, n))
 }
 
+#[allow(clippy::disallowed_macros, reason = "one value")]
 fn mean_std(file: &str, field: &str, v: &Value) -> Result<Vec<f64>, ModelConfigError> {
     let values: Option<Vec<f64>> = match v {
         Value::Number(n) => n.as_f64().map(|x| vec![x]),
-        Value::Array(a) => a.iter().map(Value::as_f64).collect(),
+        Value::Array(a) if a.iter().all(|x| x.as_f64().is_some()) => {
+            if a.len() != 1 && a.len() != 3 {
+                return Err(invalid(
+                    file,
+                    field,
+                    format!("has {} values; expected 1 or 3", a.len()),
+                ));
+            }
+            a.iter().map(Value::as_f64).collect()
+        }
         _ => None,
     };
-    match values {
-        Some(v) if v.len() == 1 || v.len() == 3 => Ok(v),
-        Some(v) => Err(invalid(
-            file,
-            field,
-            format!("has {} values; expected 1 or 3", v.len()),
-        )),
-        None => Err(invalid(file, field, "is not a number or a list of numbers")),
-    }
+    values.ok_or_else(|| invalid(file, field, "is not a number or a list of numbers"))
 }
 
 fn flag(m: &Map<String, Value>, key: &str, default: bool) -> bool {
@@ -331,7 +336,9 @@ pub(crate) fn parse_hf_preprocessor(
             _ => (Vec::new(), Vec::new()),
         }
     } else {
-        (vec![0.0], vec![1.0])
+        #[allow(clippy::disallowed_macros, reason = "one value each")]
+        let identity = (vec![0.0], vec![1.0]);
+        identity
     };
     if !mean.is_empty() {
         let mean: Vec<f32> = mean.iter().map(|m| (m / rescale) as f32).collect();

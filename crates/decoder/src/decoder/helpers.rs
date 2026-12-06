@@ -15,8 +15,8 @@ impl Decoder {
         configs: &[configs::Detection],
         outputs: &'a [ArrayViewD<'b, T>],
     ) -> Result<(Vec<&'a ArrayViewD<'b, T>>, Vec<usize>), DecoderError> {
-        let mut matched = Vec::with_capacity(configs.len());
-        let mut indices = Vec::with_capacity(configs.len());
+        let mut matched = crate::alloc::try_vec_with_capacity(configs.len())?;
+        let mut indices = crate::alloc::try_vec_with_capacity(configs.len())?;
         for c in configs {
             let (output, index) = Self::find_outputs_with_shape(&c.shape, outputs, &indices)?;
             matched.push(output);
@@ -171,21 +171,21 @@ impl Decoder {
     pub(super) fn swap_axes_if_needed<'a, T, D: Dimension>(
         array: &ArrayView<'a, T, D>,
         config: ConfigOutputRef,
-    ) -> ArrayView<'a, T, D> {
+    ) -> Result<ArrayView<'a, T, D>, DecoderError> {
+        // ABORT: ndarray heap-allocates the dimension and stride storage of an `IxDyn` above four
+        // axes, and aborts when that allocation fails.
         let mut array = array.clone();
         if config.dshape().is_empty() {
-            return array;
+            return Ok(array);
         }
         // Sentinel for axes with no canonical index for this role: they sort
         // to the end.
         const TAIL: usize = usize::MAX;
-        let mut current_order: Vec<usize> = config
-            .dshape()
-            .iter()
-            .map(|(name, _)| Self::canonical_axis_index(config.clone(), *name).unwrap_or(TAIL))
-            .collect();
-
-        assert_eq!(array.shape().len(), current_order.len());
+        assert_eq!(array.ndim(), config.dshape().len());
+        let mut current_order: Vec<usize> =
+            crate::alloc::try_collect(config.dshape().iter().map(|(name, _)| {
+                Self::canonical_axis_index(config.clone(), *name).unwrap_or(TAIL)
+            }))?;
         // Bubble sort with `swap_axes`, which permutes the stride tuple.
         for i in 0..current_order.len() {
             let mut swapped = false;
@@ -200,7 +200,7 @@ impl Decoder {
                 break;
             }
         }
-        array
+        Ok(array)
     }
 
     /// [`match_outputs_to_detect`](Self::match_outputs_to_detect) for
@@ -209,8 +209,8 @@ impl Decoder {
         configs: &[configs::Detection],
         outputs: &'a [ArrayViewDQuantized<'b>],
     ) -> Result<(Vec<&'a ArrayViewDQuantized<'b>>, Vec<usize>), DecoderError> {
-        let mut matched = Vec::with_capacity(configs.len());
-        let mut indices = Vec::with_capacity(configs.len());
+        let mut matched = crate::alloc::try_vec_with_capacity(configs.len())?;
+        let mut indices = crate::alloc::try_vec_with_capacity(configs.len())?;
         for c in configs {
             let (output, index) =
                 Self::find_outputs_with_shape_quantized(&c.shape, outputs, &indices)?;

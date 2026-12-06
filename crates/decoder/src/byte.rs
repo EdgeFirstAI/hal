@@ -12,18 +12,16 @@
 //! `_extra` payload-carrying variants handle suppression. Boxes are
 //! dequantized only after suppression.
 
+use crate::alloc;
 use crate::float::jaccard;
 use crate::neon_dispatch::{
     column_argmax, column_hits, ge_indices_kernel, keep_unflagged, nms_dead, nms_isa, row_arg_max,
-    score_columns, Isa, Ran, ROWS_PER_TASK,
+    score_columns, sort_by_int_score_desc, Isa, Ran, ROWS_PER_TASK,
 };
 use crate::{
     BBoxTypeTrait, BoundingBox, DecoderError, DecoderResult, DetectBoxQuantized, Quantization,
 };
-use ndarray::{
-    parallel::prelude::{IntoParallelIterator, ParallelIterator as _},
-    ArrayView2, Zip,
-};
+use ndarray::ArrayView2;
 use num_traits::{AsPrimitive, PrimInt};
 use rayon::slice::ParallelSliceMut;
 
@@ -34,6 +32,9 @@ use rayon::slice::ParallelSliceMut;
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when the output cannot be allocated.
 #[doc(hidden)]
 pub fn postprocess_boxes_quant<
     B: BBoxTypeTrait,
@@ -44,7 +45,7 @@ pub fn postprocess_boxes_quant<
     boxes: ArrayView2<Boxes>,
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
-) -> Vec<DetectBoxQuantized<Scores>> {
+) -> DecoderResult<Vec<DetectBoxQuantized<Scores>>> {
     assert_eq!(scores.dim().0, boxes.dim().0);
     assert_eq!(boxes.dim().1, 4);
     let isa = Isa::current_or_scalar();
@@ -64,6 +65,9 @@ pub fn postprocess_boxes_quant<
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when the output cannot be allocated.
 #[doc(hidden)]
 pub fn postprocess_boxes_index_quant<
     B: BBoxTypeTrait,
@@ -74,7 +78,7 @@ pub fn postprocess_boxes_index_quant<
     boxes: ArrayView2<Boxes>,
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
-) -> Vec<(DetectBoxQuantized<Scores>, usize)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<Scores>, usize)>> {
     assert_eq!(scores.dim().0, boxes.dim().0);
     assert_eq!(boxes.dim().1, 4);
     argmax_candidates_quant::<B, _, _>(
@@ -97,7 +101,7 @@ pub(crate) fn argmax_candidates_quant<
     boxes: ArrayView2<Boxes>,
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
-) -> Vec<(DetectBoxQuantized<Scores>, usize)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<Scores>, usize)>> {
     argmax_candidates_quant_with::<B, _, _, _>(
         isa,
         threshold,
@@ -121,7 +125,7 @@ pub(crate) fn argmax_candidates_quant_with<
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
     emit: impl Fn(DetectBoxQuantized<Scores>, usize) -> O + Sync + Send,
-) -> Vec<O> {
+) -> DecoderResult<Vec<O>> {
     // Transposed C-contiguous layout (columns contiguous, rows not): take the
     // column-major path.
     if scores.strides()[0] == 1 && scores.as_slice().is_none() {
@@ -150,29 +154,30 @@ fn argmax_candidates_quant_rows<
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
     emit: impl Fn(DetectBoxQuantized<Scores>, usize) -> O + Sync + Send,
-) -> Vec<O> {
-    Zip::indexed(scores.rows())
-        .and(boxes.rows())
-        .into_par_iter()
-        .with_min_len(ROWS_PER_TASK)
-        .filter_map(|(index, score, bbox)| {
-            let (score_, label) = row_arg_max(isa, score);
+) -> DecoderResult<Vec<O>> {
+    alloc::par_ranges(scores.dim().0, ROWS_PER_TASK, |rows, out| {
+        for index in rows {
+            let (score_, label) = row_arg_max(isa, scores.row(index));
             if score_ < threshold {
-                return None;
+                continue;
             }
 
-            let bbox_quant = B::ndarray_to_xyxy_dequant(bbox.view(), quant_boxes);
+            let bbox_quant = B::ndarray_to_xyxy_dequant(boxes.row(index), quant_boxes);
 
-            Some(emit(
-                DetectBoxQuantized {
-                    label,
-                    score: score_,
-                    bbox: BoundingBox::from(bbox_quant),
-                },
-                index,
-            ))
-        })
-        .collect()
+            alloc::try_push(
+                out,
+                emit(
+                    DetectBoxQuantized {
+                        label,
+                        score: score_,
+                        bbox: BoundingBox::from(bbox_quant),
+                    },
+                    index,
+                ),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// The argmax or multi-label candidates of a decode on `isa`, each with its anchor index mapped
@@ -192,14 +197,15 @@ pub(crate) fn decode_candidates_quant<
     emit: impl Fn(DetectBoxQuantized<Scores>, usize) -> O + Sync + Send,
 ) -> DecoderResult<Vec<O>> {
     check_candidate_shapes(boxes.dim(), scores.dim())?;
-    Ok(if multi_label {
-        multilabel_candidates_quant::<B, _, _>(isa, threshold, boxes, scores, quant_boxes)
-            .into_iter()
-            .map(|(b, i)| emit(b, i))
-            .collect()
+    if multi_label {
+        alloc::try_collect(
+            multilabel_candidates_quant::<B, _, _>(isa, threshold, boxes, scores, quant_boxes)?
+                .into_iter()
+                .map(|(b, i)| emit(b, i)),
+        )
     } else {
         argmax_candidates_quant_with::<B, _, _, _>(isa, threshold, boxes, scores, quant_boxes, emit)
-    })
+    }
 }
 
 /// Multi-label variant of [`postprocess_boxes_index_quant`]: one entry per
@@ -209,7 +215,8 @@ pub(crate) fn decode_candidates_quant<
 /// code, which gives the same result.
 ///
 /// # Errors
-/// [`DecoderError::InvalidShape`] unless boxes are `[N, 4]` and scores `[N, C]`.
+/// [`DecoderError::InvalidShape`] unless boxes are `[N, 4]` and scores `[N, C]`;
+/// [`DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn postprocess_boxes_multilabel_index_quant<
     B: BBoxTypeTrait,
     Boxes: PrimInt + AsPrimitive<f32> + Send + Sync,
@@ -221,13 +228,13 @@ pub fn postprocess_boxes_multilabel_index_quant<
     quant_boxes: Quantization,
 ) -> DecoderResult<Vec<(DetectBoxQuantized<Scores>, usize)>> {
     check_candidate_shapes(boxes.dim(), scores.dim())?;
-    Ok(multilabel_candidates_quant::<B, _, _>(
+    multilabel_candidates_quant::<B, _, _>(
         Isa::current_or_scalar(),
         threshold,
         boxes,
         scores,
         quant_boxes,
-    ))
+    )
 }
 
 /// [`postprocess_boxes_multilabel_index_quant`] on `isa`, shapes already checked.
@@ -241,7 +248,7 @@ pub(crate) fn multilabel_candidates_quant<
     boxes: ArrayView2<Boxes>,
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
-) -> Vec<(DetectBoxQuantized<Scores>, usize)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<Scores>, usize)>> {
     if scores.strides()[0] == 1 && scores.as_slice().is_none() {
         return multilabel_candidates_quant_column_major::<B, _, _>(
             isa,
@@ -251,37 +258,42 @@ pub(crate) fn multilabel_candidates_quant<
             quant_boxes,
         );
     }
-    Zip::indexed(scores.rows())
-        .and(boxes.rows())
-        .into_par_iter()
-        .with_min_len(ROWS_PER_TASK)
-        .flat_map(|(anchor_idx, score_row, bbox_row)| {
-            let mut classes = Vec::new();
+    alloc::par_ranges(scores.dim().0, ROWS_PER_TASK, |rows, out| {
+        let mut classes = Vec::new();
+        for anchor_idx in rows {
+            let score_row = scores.row(anchor_idx);
+            classes.clear();
+            let mut failed = Ok(());
             let ran = score_row.as_slice().map_or(Ran::Scalar, |r| {
-                ge_indices_kernel(isa, r, threshold, |c| classes.push(c))
+                ge_indices_kernel(isa, r, threshold, |c| {
+                    if failed.is_ok() {
+                        failed = alloc::try_push(&mut classes, c);
+                    }
+                })
             });
+            failed?;
             if ran == Ran::Scalar {
-                classes.extend(
-                    score_row
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, &s)| s >= threshold)
-                        .map(|(c, _)| c),
-                );
+                for (c, &s) in score_row.iter().enumerate() {
+                    if s >= threshold {
+                        alloc::try_push(&mut classes, c)?;
+                    }
+                }
             }
             if classes.is_empty() {
-                return Vec::new();
+                continue;
             }
-            let bbox = BoundingBox::from(B::ndarray_to_xyxy_dequant(bbox_row.view(), quant_boxes));
-            classes
-                .into_iter()
-                .filter_map(|label| {
-                    let &score = score_row.get(label)?;
-                    Some((DetectBoxQuantized { label, score, bbox }, anchor_idx))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+            let bbox = BoundingBox::from(B::ndarray_to_xyxy_dequant(
+                boxes.row(anchor_idx),
+                quant_boxes,
+            ));
+            for &label in &classes {
+                if let Some(&score) = score_row.get(label) {
+                    alloc::try_push(out, (DetectBoxQuantized { label, score, bbox }, anchor_idx))?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// [`postprocess_boxes_multilabel_index_quant`] without anchor indices.
@@ -290,7 +302,8 @@ pub(crate) fn multilabel_candidates_quant<
 /// code, which gives the same result.
 ///
 /// # Errors
-/// [`DecoderError::InvalidShape`] unless boxes are `[N, 4]` and scores `[N, C]`.
+/// [`DecoderError::InvalidShape`] unless boxes are `[N, 4]` and scores `[N, C]`;
+/// [`DecoderError::AllocationFailed`] when the output cannot be allocated.
 pub fn postprocess_boxes_multilabel_quant<
     B: BBoxTypeTrait,
     Boxes: PrimInt + AsPrimitive<f32> + Send + Sync,
@@ -301,11 +314,10 @@ pub fn postprocess_boxes_multilabel_quant<
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
 ) -> DecoderResult<Vec<DetectBoxQuantized<Scores>>> {
-    Ok(
+    alloc::try_collect(
         postprocess_boxes_multilabel_index_quant::<B, _, _>(threshold, boxes, scores, quant_boxes)?
             .into_iter()
-            .map(|(b, _)| b)
-            .collect(),
+            .map(|(b, _)| b),
     )
 }
 
@@ -324,39 +336,39 @@ fn multilabel_candidates_quant_column_major<
     boxes: ArrayView2<Boxes>,
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
-) -> Vec<(DetectBoxQuantized<Scores>, usize)> {
-    let neon = (!isa.is_scalar())
+) -> DecoderResult<Vec<(DetectBoxQuantized<Scores>, usize)>> {
+    let neon = match (!isa.is_scalar())
         .then(|| score_columns(&scores))
+        .transpose()?
         .flatten()
-        .and_then(|cols| column_hits(isa, &cols, threshold));
+    {
+        Some(cols) => column_hits(isa, &cols, threshold)?,
+        None => None,
+    };
     let hits: Vec<(usize, usize, Scores)> = match neon {
-        Some(hits) => hits
-            .into_iter()
-            .filter_map(|(a, c)| scores.get((a, c)).map(|&s| (a, c, s)))
-            .collect(),
+        Some(hits) => alloc::try_collect(
+            hits.into_iter()
+                .filter_map(|(a, c)| scores.get((a, c)).map(|&s| (a, c, s))),
+        )?,
         None => {
-            let mut hits: Vec<(usize, usize, Scores)> = (0..scores.dim().1)
-                .into_par_iter()
-                .flat_map_iter(|class_idx| {
-                    let col = scores.column(class_idx);
-                    let above =
-                        |(i, &s): (usize, &Scores)| (s >= threshold).then_some((i, class_idx, s));
-                    match col.as_slice() {
-                        Some(slice) => slice
-                            .iter()
-                            .enumerate()
-                            .filter_map(above)
-                            .collect::<Vec<_>>(),
-                        None => col.iter().enumerate().filter_map(above).collect(),
+            let mut hits: Vec<(usize, usize, Scores)> =
+                alloc::par_ranges(scores.dim().1, 1, |classes, out| {
+                    for class_idx in classes {
+                        let col = scores.column(class_idx);
+                        for (i, &s) in col.iter().enumerate() {
+                            if s >= threshold {
+                                alloc::try_push(out, (i, class_idx, s))?;
+                            }
+                        }
                     }
-                })
-                .collect();
+                    Ok(())
+                })?;
             hits.par_sort_unstable_by_key(|&(anchor, class, _)| (anchor, class));
             hits
         }
     };
 
-    let mut out = Vec::with_capacity(hits.len());
+    let mut out = alloc::try_vec_with_capacity(hits.len())?;
     let mut current: Option<(usize, BoundingBox)> = None;
     for (anchor, label, score) in hits {
         let bbox = match current {
@@ -370,7 +382,7 @@ fn multilabel_candidates_quant_column_major<
         };
         out.push((DetectBoxQuantized { label, score, bbox }, anchor));
     }
-    out
+    Ok(out)
 }
 
 /// Candidate generators need `[N, 4]` boxes and `[N, C]` scores.
@@ -405,17 +417,23 @@ fn argmax_candidates_quant_column_major<
     scores: ArrayView2<Scores>,
     quant_boxes: Quantization,
     emit: impl Fn(DetectBoxQuantized<Scores>, usize) -> O + Sync + Send,
-) -> Vec<O> {
+) -> DecoderResult<Vec<O>> {
     let (n_candidates, n_classes) = scores.dim();
 
     // Step 1: the anchors that pass, with their best class.
-    let columns = (!isa.is_scalar()).then(|| score_columns(&scores)).flatten();
-    let neon = columns.and_then(|cols| column_argmax(isa, &cols, threshold));
-    let mut kept: Vec<(usize, usize, Scores)> = neon
-        .iter()
-        .flatten()
-        .filter_map(|&(i, c)| scores.get((i, c)).map(|&s| (i, c, s)))
-        .collect();
+    let columns = (!isa.is_scalar())
+        .then(|| score_columns(&scores))
+        .transpose()?
+        .flatten();
+    let neon = match columns {
+        Some(cols) => column_argmax(isa, &cols, threshold)?,
+        None => None,
+    };
+    let mut kept: Vec<(usize, usize, Scores)> = alloc::try_collect(
+        neon.iter()
+            .flatten()
+            .filter_map(|&(i, c)| scores.get((i, c)).map(|&s| (i, c, s))),
+    )?;
     if neon.is_none() {
         // u8 class indices; beyond 255 classes the row-major scan runs instead.
         if n_classes > 255 {
@@ -428,8 +446,8 @@ fn argmax_candidates_quant_column_major<
                 emit,
             );
         }
-        let mut max_scores = vec![Scores::min_value(); n_candidates];
-        let mut max_classes = vec![0u8; n_candidates];
+        let mut max_scores = alloc::try_vec_filled(n_candidates, Scores::min_value())?;
+        let mut max_classes = alloc::try_vec_filled(n_candidates, 0u8)?;
         for class_idx in 0..n_classes {
             let col = scores.column(class_idx);
             if let Some(slice) = col.as_slice() {
@@ -448,10 +466,11 @@ fn argmax_candidates_quant_column_major<
                 }
             }
         }
-        kept = (0..n_candidates)
-            .filter(|&i| max_scores[i] >= threshold)
-            .map(|i| (i, usize::from(max_classes[i]), max_scores[i]))
-            .collect();
+        kept = alloc::try_collect(
+            (0..n_candidates)
+                .filter(|&i| max_scores[i] >= threshold)
+                .map(|i| (i, usize::from(max_classes[i]), max_scores[i])),
+        )?;
     }
 
     // Step 2: copy boxes column-by-column into contiguous heap buffers when
@@ -459,10 +478,10 @@ fn argmax_candidates_quant_column_major<
     let copy = !kept.is_empty() && boxes.strides()[0] == 1 && boxes.as_slice().is_none();
     let boxes_buf: [Vec<Boxes>; 4] = if copy {
         let mut cols: [Vec<Boxes>; 4] = [
-            vec![Boxes::zero(); n_candidates],
-            vec![Boxes::zero(); n_candidates],
-            vec![Boxes::zero(); n_candidates],
-            vec![Boxes::zero(); n_candidates],
+            alloc::try_vec_filled(n_candidates, Boxes::zero())?,
+            alloc::try_vec_filled(n_candidates, Boxes::zero())?,
+            alloc::try_vec_filled(n_candidates, Boxes::zero())?,
+            alloc::try_vec_filled(n_candidates, Boxes::zero())?,
         ];
         for (dim, col_buf) in cols.iter_mut().enumerate() {
             let col = boxes.column(dim);
@@ -477,12 +496,12 @@ fn argmax_candidates_quant_column_major<
         cols
     } else {
         // Boxes are contiguous or differently strided — read per-candidate below.
-        [vec![], vec![], vec![], vec![]]
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()]
     };
     let boxes_copied = !boxes_buf[0].is_empty();
 
     // Step 3: build the candidates that pass.
-    let mut result = Vec::with_capacity(kept.len());
+    let mut result = alloc::try_vec_with_capacity(kept.len())?;
     for (i, label, score) in kept {
         let bbox_quant = if boxes_copied {
             let raw = [
@@ -505,7 +524,7 @@ fn argmax_candidates_quant_column_major<
         ));
     }
 
-    result
+    Ok(result)
 }
 
 /// Uses NMS to filter boxes based on the score and iou. Sorts boxes by score,
@@ -513,38 +532,34 @@ fn argmax_candidates_quant_column_major<
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 #[doc(hidden)]
-#[must_use]
 pub fn nms_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<DetectBoxQuantized<SCORE>>,
-) -> Vec<DetectBoxQuantized<SCORE>> {
+) -> DecoderResult<Vec<DetectBoxQuantized<SCORE>>> {
     nms_int_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_int`] on `isa`.
-#[must_use]
 pub(crate) fn nms_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<DetectBoxQuantized<SCORE>>,
-) -> Vec<DetectBoxQuantized<SCORE>> {
-    // Sort boxes by score in descending order.
-
-    boxes.par_sort_by(|a, b| b.score.cmp(&a.score));
+) -> DecoderResult<Vec<DetectBoxQuantized<SCORE>>> {
+    sort_by_int_score_desc(&mut boxes, |b| b.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let min_val = SCORE::min_value();
@@ -559,8 +574,8 @@ pub(crate) fn nms_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
         |b| b.score > min_val,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.score > min_val, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.score > min_val, cap));
     }
     let mut survivors: usize = 0;
     // Outer loop over all boxes.
@@ -588,11 +603,9 @@ pub(crate) fn nms_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
         }
     }
     // Filter out suppressed boxes and cap at `max_det`.
-    boxes
-        .into_iter()
-        .filter(|b| b.score > min_val)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.score > min_val);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Uses NMS to filter boxes based on the score and iou. Sorts boxes by score,
@@ -603,37 +616,34 @@ pub(crate) fn nms_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 #[doc(hidden)]
-#[must_use]
 pub fn nms_extra_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, E: Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBoxQuantized<SCORE>, E)>,
-) -> Vec<(DetectBoxQuantized<SCORE>, E)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<SCORE>, E)>> {
     nms_extra_int_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_extra_int`] on `isa`.
-#[must_use]
 pub(crate) fn nms_extra_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, E: Send + Sync>(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<(DetectBoxQuantized<SCORE>, E)>,
-) -> Vec<(DetectBoxQuantized<SCORE>, E)> {
-    // Sort boxes by score in descending order.
-    boxes.par_sort_by(|a, b| b.0.score.cmp(&a.0.score));
+) -> DecoderResult<Vec<(DetectBoxQuantized<SCORE>, E)>> {
+    sort_by_int_score_desc(&mut boxes, |b| b.0.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let min_val = SCORE::min_value();
@@ -648,8 +658,8 @@ pub(crate) fn nms_extra_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, 
         |b| b.0.score > min_val,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.0.score > min_val, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.0.score > min_val, cap));
     }
     let mut survivors: usize = 0;
     // Outer loop over all boxes.
@@ -677,11 +687,9 @@ pub(crate) fn nms_extra_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, 
     }
 
     // Filter out boxes that were suppressed; cap at `max_det`.
-    boxes
-        .into_iter()
-        .filter(|b| b.0.score > min_val)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.0.score > min_val);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Class-aware NMS for quantized boxes: only suppress boxes with the same
@@ -693,36 +701,34 @@ pub(crate) fn nms_extra_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync, 
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 #[doc(hidden)]
-#[must_use]
 pub fn nms_class_aware_int<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<DetectBoxQuantized<SCORE>>,
-) -> Vec<DetectBoxQuantized<SCORE>> {
+) -> DecoderResult<Vec<DetectBoxQuantized<SCORE>>> {
     nms_class_aware_int_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_class_aware_int`] on `isa`.
-#[must_use]
 pub(crate) fn nms_class_aware_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + Sync>(
     isa: Isa,
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<DetectBoxQuantized<SCORE>>,
-) -> Vec<DetectBoxQuantized<SCORE>> {
-    boxes.par_sort_by(|a, b| b.score.cmp(&a.score));
+) -> DecoderResult<Vec<DetectBoxQuantized<SCORE>>> {
+    sort_by_int_score_desc(&mut boxes, |b| b.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let min_val = SCORE::min_value();
@@ -737,8 +743,8 @@ pub(crate) fn nms_class_aware_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + 
         |b| b.score > min_val,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.score > min_val, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.score > min_val, cap));
     }
     let mut survivors: usize = 0;
     for i in 0..boxes.len() {
@@ -758,11 +764,9 @@ pub(crate) fn nms_class_aware_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + 
             break;
         }
     }
-    boxes
-        .into_iter()
-        .filter(|b| b.score > min_val)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.score > min_val);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Class-aware NMS for quantized boxes with extra data: only suppress boxes
@@ -773,8 +777,10 @@ pub(crate) fn nms_class_aware_int_on<SCORE: PrimInt + AsPrimitive<f32> + Send + 
 ///
 /// An unavailable or unknown tier forced by `EDGEFIRST_DECODER_FORCE_KERNEL` runs the scalar
 /// code, which gives the same result.
+///
+/// # Errors
+/// [`DecoderError::AllocationFailed`] when a working buffer cannot be allocated.
 #[doc(hidden)]
-#[must_use]
 pub fn nms_extra_class_aware_int<
     SCORE: PrimInt + AsPrimitive<f32> + Send + Sync,
     E: Send + Sync,
@@ -782,12 +788,11 @@ pub fn nms_extra_class_aware_int<
     iou: f32,
     max_det: Option<usize>,
     boxes: Vec<(DetectBoxQuantized<SCORE>, E)>,
-) -> Vec<(DetectBoxQuantized<SCORE>, E)> {
+) -> DecoderResult<Vec<(DetectBoxQuantized<SCORE>, E)>> {
     nms_extra_class_aware_int_on(nms_isa(boxes.len()), iou, max_det, boxes)
 }
 
 /// [`nms_extra_class_aware_int`] on `isa`.
-#[must_use]
 pub(crate) fn nms_extra_class_aware_int_on<
     SCORE: PrimInt + AsPrimitive<f32> + Send + Sync,
     E: Send + Sync,
@@ -796,19 +801,16 @@ pub(crate) fn nms_extra_class_aware_int_on<
     iou: f32,
     max_det: Option<usize>,
     mut boxes: Vec<(DetectBoxQuantized<SCORE>, E)>,
-) -> Vec<(DetectBoxQuantized<SCORE>, E)> {
-    boxes.par_sort_by(|a, b| b.0.score.cmp(&a.0.score));
+) -> DecoderResult<Vec<(DetectBoxQuantized<SCORE>, E)>> {
+    sort_by_int_score_desc(&mut boxes, |b| b.0.score)?;
 
     // An iou of 1.0 or larger suppresses nothing: return the boxes, capped
     // at `max_det`.
     if iou >= 1.0 {
-        return match max_det {
-            Some(n) => {
-                boxes.truncate(n);
-                boxes
-            }
-            None => boxes,
-        };
+        if let Some(n) = max_det {
+            boxes.truncate(n);
+        }
+        return Ok(boxes);
     }
 
     let min_val = SCORE::min_value();
@@ -823,8 +825,8 @@ pub(crate) fn nms_extra_class_aware_int_on<
         |b| b.0.score > min_val,
         iou,
         cap,
-    ) {
-        return keep_unflagged(boxes, dead, |b| b.0.score > min_val, cap);
+    )? {
+        return Ok(keep_unflagged(boxes, dead, |b| b.0.score > min_val, cap));
     }
     let mut survivors: usize = 0;
     for i in 0..boxes.len() {
@@ -846,11 +848,9 @@ pub(crate) fn nms_extra_class_aware_int_on<
             break;
         }
     }
-    boxes
-        .into_iter()
-        .filter(|b| b.0.score > min_val)
-        .take(cap)
-        .collect()
+    boxes.retain(|b| b.0.score > min_val);
+    boxes.truncate(cap);
+    Ok(boxes)
 }
 
 /// Quantizes a score from f32 to the given integer type, using the following
@@ -1091,7 +1091,8 @@ mod tests {
             boxes_contiguous.view(),
             scores_contiguous.view(),
             quant,
-        );
+        )
+        .unwrap();
 
         // Column-major path: non-contiguous reversed view
         let scores_view = scores_physical.view().reversed_axes();
@@ -1099,7 +1100,8 @@ mod tests {
         assert!(scores_view.as_slice().is_none(), "should be non-contiguous");
         assert_eq!(scores_view.strides()[0], 1);
         let col_result =
-            postprocess_boxes_index_quant::<XYWH, _, _>(threshold, boxes_view, scores_view, quant);
+            postprocess_boxes_index_quant::<XYWH, _, _>(threshold, boxes_view, scores_view, quant)
+                .unwrap();
 
         assert_eq!(
             row_result.len(),
@@ -1153,12 +1155,14 @@ mod tests {
             boxes_contiguous.view(),
             scores_contiguous.view(),
             quant,
-        );
+        )
+        .unwrap();
 
         let scores_view = scores_physical.view().reversed_axes();
         let boxes_view = boxes_physical.view().reversed_axes();
         let col_result =
-            postprocess_boxes_index_quant::<XYWH, _, _>(threshold, boxes_view, scores_view, quant);
+            postprocess_boxes_index_quant::<XYWH, _, _>(threshold, boxes_view, scores_view, quant)
+                .unwrap();
 
         assert_eq!(row_result.len(), col_result.len());
         for (i, (row, col)) in row_result.iter().zip(col_result.iter()).enumerate() {
@@ -1214,7 +1218,8 @@ mod tests {
             boxes.view(),
             scores.view(),
             probe_quant(),
-        );
+        )
+        .unwrap();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].score, 200);
 
@@ -1223,7 +1228,8 @@ mod tests {
             boxes.view(),
             scores.view(),
             probe_quant(),
-        );
+        )
+        .unwrap();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(kept[0].1, 0);
     }
@@ -1246,7 +1252,8 @@ mod tests {
                 scores.view(),
                 probe_quant(),
                 |b, i| (b, i),
-            );
+            )
+            .unwrap();
             assert_eq!(kept.len(), 1, "{isa:?} {kept:?}");
             assert_eq!(kept[0].0.label, 260, "{isa:?}");
             assert_eq!(kept[0].0.score, 200, "{isa:?}");
@@ -1271,7 +1278,8 @@ mod tests {
                 scores.view(),
                 probe_quant(),
                 |b, i| (b, i),
-            );
+            )
+            .unwrap();
             assert_eq!(kept.len(), 2, "{isa:?} {kept:?}");
             assert_eq!((kept[0].0.label, kept[0].0.score), (1, 90));
             assert_eq!((kept[1].0.label, kept[1].0.score), (3, 200));
@@ -1325,7 +1333,7 @@ mod tests {
 
     #[test]
     fn nms_class_aware_int_suppresses_same_class_without_a_cap() {
-        let result = nms_class_aware_int(0.5, None, overlapping_pair_int());
+        let result = nms_class_aware_int(0.5, None, overlapping_pair_int()).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].score, 200);
     }
@@ -1334,13 +1342,13 @@ mod tests {
     fn nms_class_aware_int_keeps_overlapping_boxes_of_other_classes() {
         let mut boxes = overlapping_pair_int();
         boxes[1].label = 1;
-        let result = nms_class_aware_int(0.5, None, boxes);
+        let result = nms_class_aware_int(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
     }
 
     #[test]
     fn nms_class_aware_int_does_not_suppress_on_behalf_of_a_suppressed_box() {
-        let result = nms_class_aware_int(0.5, None, suppression_chain_int());
+        let result = nms_class_aware_int(0.5, None, suppression_chain_int()).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].score, 200);
         assert_eq!(result[1].score, 160);
@@ -1361,7 +1369,7 @@ mod tests {
             label: 0,
             score: u8::MIN,
         });
-        let result = nms_class_aware_int(0.5, None, boxes);
+        let result = nms_class_aware_int(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].score, 200);
     }
@@ -1387,7 +1395,7 @@ mod tests {
 
     #[test]
     fn nms_class_aware_int_keeps_suppressing_after_the_first_survivor() {
-        let result = nms_class_aware_int(0.5, None, isolated_then_overlapping_pair_int());
+        let result = nms_class_aware_int(0.5, None, isolated_then_overlapping_pair_int()).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].score, 200);
         assert_eq!(result[1].score, 180);
@@ -1403,14 +1411,16 @@ mod tests {
             0.5,
             None,
             with_index_int(isolated_then_overlapping_pair_int()),
-        );
+        )
+        .unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[1].1, 1);
     }
 
     #[test]
     fn nms_extra_class_aware_int_suppresses_same_class_without_a_cap() {
-        let result = nms_extra_class_aware_int(0.5, None, with_index_int(overlapping_pair_int()));
+        let result =
+            nms_extra_class_aware_int(0.5, None, with_index_int(overlapping_pair_int())).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].0.score, 200);
         assert_eq!(result[0].1, 0, "the surviving box keeps its extra data");
@@ -1420,13 +1430,14 @@ mod tests {
     fn nms_extra_class_aware_int_keeps_overlapping_boxes_of_other_classes() {
         let mut boxes = overlapping_pair_int();
         boxes[1].label = 1;
-        let result = nms_extra_class_aware_int(0.5, None, with_index_int(boxes));
+        let result = nms_extra_class_aware_int(0.5, None, with_index_int(boxes)).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
     }
 
     #[test]
     fn nms_extra_class_aware_int_does_not_suppress_on_behalf_of_a_suppressed_box() {
-        let result = nms_extra_class_aware_int(0.5, None, with_index_int(suppression_chain_int()));
+        let result =
+            nms_extra_class_aware_int(0.5, None, with_index_int(suppression_chain_int())).unwrap();
         assert_eq!(result.len(), 2, "{result:?}");
         assert_eq!(result[0].1, 0);
         assert_eq!(result[1].1, 2);
@@ -1445,7 +1456,7 @@ mod tests {
             label: 0,
             score: u8::MIN,
         });
-        let result = nms_extra_class_aware_int(0.5, None, with_index_int(boxes));
+        let result = nms_extra_class_aware_int(0.5, None, with_index_int(boxes)).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].0.score, 200);
     }
@@ -1454,7 +1465,7 @@ mod tests {
     #[test]
     fn nms_extra_class_aware_int_keeps_a_lone_box() {
         let boxes = with_index_int(vec![overlapping_pair_int().remove(0)]);
-        let result = nms_extra_class_aware_int(0.5, None, boxes);
+        let result = nms_extra_class_aware_int(0.5, None, boxes).unwrap();
         assert_eq!(result.len(), 1, "{result:?}");
         assert_eq!(result[0].0.score, 200);
     }
@@ -1463,8 +1474,8 @@ mod tests {
     fn nms_int_max_det_matches_full_truncated() {
         let boxes = make_nms_boxes_int(20);
         let n = 5;
-        let full = nms_int(0.5, None, boxes.clone());
-        let capped = nms_int(0.5, Some(n), boxes);
+        let full = nms_int(0.5, None, boxes.clone()).unwrap();
+        let capped = nms_int(0.5, Some(n), boxes).unwrap();
         assert_eq!(capped.len(), n);
         assert_eq!(&full[..n], &capped[..]);
     }
@@ -1472,14 +1483,14 @@ mod tests {
     #[test]
     fn nms_int_max_det_zero_returns_empty() {
         let boxes = make_nms_boxes_int(10);
-        let result = nms_int(0.5, Some(0), boxes);
+        let result = nms_int(0.5, Some(0), boxes).unwrap();
         assert!(result.is_empty());
     }
 
     #[test]
     fn nms_int_max_det_iou_ge_1_returns_sorted_truncated() {
         let boxes = make_nms_boxes_int(10);
-        let result = nms_int(1.0, Some(3), boxes);
+        let result = nms_int(1.0, Some(3), boxes).unwrap();
         assert_eq!(result.len(), 3);
         // Scores are in descending order.
         assert!(result[0].score >= result[1].score);
@@ -1489,8 +1500,8 @@ mod tests {
     #[test]
     fn nms_int_max_det_larger_than_input() {
         let boxes = make_nms_boxes_int(5);
-        let full = nms_int(0.5, None, boxes.clone());
-        let capped = nms_int(0.5, Some(100), boxes);
+        let full = nms_int(0.5, None, boxes.clone()).unwrap();
+        let capped = nms_int(0.5, Some(100), boxes).unwrap();
         assert_eq!(full.len(), capped.len());
     }
 }

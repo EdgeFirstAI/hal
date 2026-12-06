@@ -37,6 +37,7 @@
 //!   }
 //! };
 //! ```
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #![allow(non_upper_case_globals)]
 #![allow(non_snake_case)]
 // Vendored upstream FFI bindings: the `# Safety` docs and explicit transmute
@@ -524,7 +525,8 @@ mod egl1_0 {
         /// let count = egl.matching_config_count(display, &attrib_list)?;
         ///
         /// // Get the matching configurations.
-        /// let mut configs = Vec::with_capacity(count);
+        /// let mut configs = Vec::new();
+        /// configs.try_reserve_exact(count).map_err(|_| egl::Error::BadAlloc)?;
         /// egl.choose_config(display, &attrib_list, &mut configs)?;
         /// # Ok(())
         /// # }
@@ -580,7 +582,8 @@ mod egl1_0 {
         /// # let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.unwrap();
         /// # egl.initialize(display)?;
         /// # let attrib_list = [egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8, egl::NONE];
-        /// let mut configs = Vec::with_capacity(1);
+        /// let mut configs = Vec::new();
+        /// configs.try_reserve_exact(1).map_err(|_| egl::Error::BadAlloc)?;
         /// egl.choose_config(display, &attrib_list, &mut configs)?;
         /// configs.first();
         /// # Ok(())
@@ -591,6 +594,7 @@ mod egl1_0 {
             display: Display,
             attrib_list: &[Int],
         ) -> Result<Option<Config>, Error> {
+            #[allow(clippy::disallowed_methods, reason = "one config")]
             let mut configs = Vec::with_capacity(1);
             self.choose_config(display, attrib_list, &mut configs)?;
             Ok(configs.first().copied())
@@ -810,8 +814,11 @@ mod egl1_0 {
         /// # let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required_from(lib) }.unwrap();
         /// # let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.unwrap();
         /// # egl.initialize(display)?;
-        /// let mut configs = Vec::with_capacity(egl.get_config_count(display)?);
-        /// egl.get_configs(display, &mut configs);
+        /// let mut configs = Vec::new();
+        /// configs
+        ///     .try_reserve_exact(egl.get_config_count(display)?)
+        ///     .map_err(|_| egl::Error::BadAlloc)?;
+        /// egl.get_configs(display, &mut configs)?;
         /// assert!(configs.len() > 0);
         /// # Ok(())
         /// # }
@@ -846,8 +853,11 @@ mod egl1_0 {
         /// # let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required_from(lib) }.unwrap();
         /// # let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.unwrap();
         /// # egl.initialize(display)?;
-        /// let mut configs = Vec::with_capacity(egl.get_config_count(display)?);
-        /// egl.get_configs(display, &mut configs);
+        /// let mut configs = Vec::new();
+        /// configs
+        ///     .try_reserve_exact(egl.get_config_count(display)?)
+        ///     .map_err(|_| egl::Error::BadAlloc)?;
+        /// egl.get_configs(display, &mut configs)?;
         /// # Ok(())
         /// # }
         /// ```
@@ -950,10 +960,13 @@ mod egl1_0 {
             }
         }
 
-        /// Return a GL or an EGL extension function.
+        /// Return a GL or an EGL extension function; `None` when no function has
+        /// that name or `procname` contains a NUL byte.
         pub fn get_proc_address(&self, procname: &str) -> Option<extern "system" fn()> {
             unsafe {
-                let string = CString::new(procname).unwrap();
+                let Ok(string) = CString::new(procname) else {
+                    return None;
+                };
 
                 let addr = self.api.eglGetProcAddress(string.as_ptr());
                 // `eglGetProcAddress` returns a null pointer for unknown names even

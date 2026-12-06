@@ -127,6 +127,7 @@ fn semi_planar_geometry(
 
 /// The image dimensions of a packed or planar texture, found by re-running the
 /// layout table over the repackings that could have produced this grid.
+#[allow(clippy::disallowed_macros, reason = "one or two candidate heights")]
 fn packed_or_planar_geometry(
     format: PixelFormat,
     tex_w: usize,

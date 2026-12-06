@@ -6,6 +6,7 @@
 //! for the same input: the post-NMS bbox is not replaced by the
 //! proto-grid-snapped roi that `protobox` returns.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{
     configs::{self, DecoderType, DimName, QuantTuple},
     ConfigOutput, DecoderBuilder, DetectBox,

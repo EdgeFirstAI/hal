@@ -4,6 +4,7 @@
 //! A V4L2 JPEG decoder reconfigured for each image's geometry and
 //! subsampling keeps its file descriptor count steady. Where no V4L2 JPEG
 //! decoder is present the decodes run on the CPU.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "v4l2"))]
 
 use edgefirst_codec::{ImageDecoder, ImageLoad};

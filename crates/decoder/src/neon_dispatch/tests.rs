@@ -215,17 +215,18 @@ where
         for (layout, boxes, scores) in layouts(&out, &rows) {
             for &thr in &thresholds[..thresholds.len().min(if n * nc > 1 << 16 { 2 } else { 8 })] {
                 let thr = convert(thr);
-                let reference = argmax_candidates::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores);
+                let reference =
+                    argmax_candidates::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores).unwrap();
                 let reference_ml =
-                    multilabel_candidates::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores);
+                    multilabel_candidates::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores).unwrap();
                 for (name, isa) in tiers() {
-                    let got = argmax_candidates::<XYWH, _, _>(isa, thr, boxes, scores);
+                    let got = argmax_candidates::<XYWH, _, _>(isa, thr, boxes, scores).unwrap();
                     assert_eq!(
                         got.iter().map(float_key).collect::<Vec<_>>(),
                         reference.iter().map(float_key).collect::<Vec<_>>(),
                         "argmax {name} {layout} n={n} nc={nc}"
                     );
-                    let got = multilabel_candidates::<XYWH, _, _>(isa, thr, boxes, scores);
+                    let got = multilabel_candidates::<XYWH, _, _>(isa, thr, boxes, scores).unwrap();
                     assert_eq!(
                         got.iter().map(float_key).collect::<Vec<_>>(),
                         reference_ml.iter().map(float_key).collect::<Vec<_>>(),
@@ -275,17 +276,21 @@ where
         for (layout, boxes, scores) in layouts(&out, &rows) {
             for &thr in &thresholds[..thresholds.len().min(if n * nc > 1 << 16 { 2 } else { 8 })] {
                 let reference =
-                    argmax_candidates_quant::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores, q);
+                    argmax_candidates_quant::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores, q)
+                        .unwrap();
                 let reference_ml =
-                    multilabel_candidates_quant::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores, q);
+                    multilabel_candidates_quant::<XYWH, _, _>(Isa::SCALAR, thr, boxes, scores, q)
+                        .unwrap();
                 for (name, isa) in tiers() {
-                    let got = argmax_candidates_quant::<XYWH, _, _>(isa, thr, boxes, scores, q);
+                    let got =
+                        argmax_candidates_quant::<XYWH, _, _>(isa, thr, boxes, scores, q).unwrap();
                     assert_eq!(
                         got.iter().map(quant_key).collect::<Vec<_>>(),
                         reference.iter().map(quant_key).collect::<Vec<_>>(),
                         "argmax {name} {layout} n={n} nc={nc}"
                     );
-                    let got = multilabel_candidates_quant::<XYWH, _, _>(isa, thr, boxes, scores, q);
+                    let got = multilabel_candidates_quant::<XYWH, _, _>(isa, thr, boxes, scores, q)
+                        .unwrap();
                     assert_eq!(
                         got.iter().map(quant_key).collect::<Vec<_>>(),
                         reference_ml.iter().map(quant_key).collect::<Vec<_>>(),
@@ -385,7 +390,7 @@ fn dequantize_matches_the_generic_formula_on_every_tier() {
             ("rev", a.slice(ndarray::s![..;-1, ..])),
         ] {
             let reference = view.mapv(|d| d as f32 * scale + -(q.zero_point as f32) * q.scale);
-            match scale_bias_array(isa, &view, scale, bias) {
+            match scale_bias_array(isa, &view, scale, bias).unwrap() {
                 Some(got) => {
                     assert_eq!(got, reference, "{layout} on {name}");
                     assert_eq!(got.strides(), reference.strides(), "{layout} on {name}");
@@ -527,20 +532,22 @@ fn public_helpers_fall_back_to_scalar_on_an_unavailable_forced_tier() {
     let scores = Array2::from_shape_fn((40, 3), |(i, c)| ((i * 7 + c) % 11) as f32 / 10.0);
     let boxes = Array2::from_elem((40, 4), 0.5f32);
     let kept =
-        crate::float::postprocess_boxes_float::<XYWH, _, _>(0.5, boxes.view(), scores.view());
+        crate::float::postprocess_boxes_float::<XYWH, _, _>(0.5, boxes.view(), scores.view())
+            .unwrap();
     for tier in unavailable_tiers() {
         forced_for_test::with(tier, || {
             let mut got = vec![0.0f32; src.len()];
             crate::dequantize_cpu(&src, q, &mut got);
             assert_eq!(got, want, "{tier}");
             let arr = ndarray::Array1::from(src.clone());
-            let nd: ndarray::Array1<f32> = crate::dequantize_ndarray(arr.view(), q);
+            let nd: ndarray::Array1<f32> = crate::dequantize_ndarray(arr.view(), q).unwrap();
             assert_eq!(nd.to_vec(), want, "{tier}");
             let again = crate::float::postprocess_boxes_float::<XYWH, _, _>(
                 0.5,
                 boxes.view(),
                 scores.view(),
-            );
+            )
+            .unwrap();
             assert_eq!(again, kept, "{tier}");
         });
     }
@@ -554,8 +561,8 @@ fn column_argmax_is_independent_of_the_thread_count() {
     let out = output(&mut rng, 8400, 80, float_score, |v| v * 640.0);
     let scores = out.slice(ndarray::s![4.., ..]).reversed_axes();
     let boxes = out.slice(ndarray::s![..4, ..]).reversed_axes();
-    let cols = score_columns(&scores).unwrap();
-    let reference = argmax_candidates::<XYWH, _, _>(Isa::SCALAR, 0.5, boxes, scores);
+    let cols = score_columns(&scores).unwrap().unwrap();
+    let reference = argmax_candidates::<XYWH, _, _>(Isa::SCALAR, 0.5, boxes, scores).unwrap();
     let reference: Vec<(usize, usize)> = reference.iter().map(|(b, i)| (*i, b.label)).collect();
     for (name, isa) in tiers().into_iter().filter(|(_, isa)| !isa.is_scalar()) {
         let mut runs = Vec::new();
@@ -564,7 +571,10 @@ fn column_argmax_is_independent_of_the_thread_count() {
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            runs.push(pool.install(|| column_argmax(isa, &cols, 0.5f32)).unwrap());
+            runs.push(
+                pool.install(|| column_argmax(isa, &cols, 0.5f32).unwrap())
+                    .unwrap(),
+            );
         }
         assert_eq!(runs[0], runs[1], "{name}");
         assert_eq!(runs[0], reference, "{name}");

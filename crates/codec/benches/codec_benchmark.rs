@@ -15,6 +15,7 @@
 //! cargo bench -p edgefirst-codec --bench codec_benchmark -- --json results.json
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_bench::{run_bench, BenchSuite};
 use edgefirst_codec::{ImageDecoder, ImageLoad};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory};

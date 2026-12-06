@@ -52,15 +52,59 @@ pub fn finish() {
 }
 
 /// Return a string describing the current GL connection.
+///
+/// # Errors
+///
+/// The GL error when `glGetString` returns null, or `GL_OUT_OF_MEMORY` when
+/// the copy of the string cannot be allocated.
 pub fn get_string(name: GLenum) -> Result<String, Error> {
     unsafe {
         let name: *const GLchar = gl::GetString(name) as *const GLchar;
         if name.is_null() {
             Err(Error::new())
         } else {
-            Ok(CStr::from_ptr(name).to_string_lossy().into_owned())
+            owned_string(CStr::from_ptr(name))
         }
     }
+}
+
+/// Byte length of the GL string `name`; `0` when GL returns none.
+pub fn get_string_bytes(name: GLenum) -> usize {
+    unsafe {
+        let name: *const GLchar = gl::GetString(name) as *const GLchar;
+        if name.is_null() {
+            0
+        } else {
+            CStr::from_ptr(name).to_bytes().len()
+        }
+    }
+}
+
+/// `text` as an owned `String`, each invalid UTF-8 sequence replaced by
+/// U+FFFD; `GL_OUT_OF_MEMORY` when the copy cannot be allocated.
+fn owned_string(text: &CStr) -> Result<String, Error> {
+    const REPLACEMENT: &str = "\u{fffd}";
+    let chunks = || text.to_bytes().utf8_chunks();
+    let len = chunks().fold(0usize, |len, chunk| {
+        let replaced = if chunk.invalid().is_empty() {
+            0
+        } else {
+            REPLACEMENT.len()
+        };
+        len.saturating_add(chunk.valid().len())
+            .saturating_add(replaced)
+    });
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(len)
+        .map_err(|_| Error::out_of_memory())?;
+    for chunk in chunks() {
+        owned.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            owned.push_str(REPLACEMENT);
+        }
+    }
+    Ok(owned)
 }
 
 /// Specify a two-dimensional texture image.
@@ -142,5 +186,38 @@ pub fn tex_parameteri(target: GLenum, pname: GLenum, param: GLint) {
 pub fn use_program(program: GLuint) {
     unsafe {
         gl::UseProgram(program);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_string_copies_and_replaces_invalid_utf8() {
+        assert_eq!(owned_string(c"OpenGL ES 3.1").unwrap(), "OpenGL ES 3.1");
+        assert_eq!(owned_string(c"a\xffb").unwrap(), "a\u{fffd}b");
+        assert_eq!(owned_string(c"").unwrap(), "");
+    }
+
+    #[test]
+    fn owned_string_replaces_like_to_string_lossy() {
+        for text in [
+            c"\xf0\x9f\x98x\xff\xfe end",
+            c"\xe2\x82",
+            c"ok \xc3\xa9 \xed\xa0\x80",
+        ] {
+            let owned = owned_string(text).unwrap();
+            assert_eq!(owned, text.to_string_lossy());
+            assert_eq!(owned.capacity(), owned.len());
+        }
+    }
+
+    #[test]
+    fn out_of_memory_is_the_gl_error() {
+        assert_eq!(
+            Error::out_of_memory().to_str(),
+            "There is not enough memory left to execute the command"
+        );
     }
 }

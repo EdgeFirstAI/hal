@@ -22,6 +22,7 @@
 //! cargo bench -p edgefirst-image --bench opencv_benchmark --features opencv -- --bench
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{calculate_letterbox, get_test_data, run_bench, BenchConfig, BenchSuite};

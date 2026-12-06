@@ -289,7 +289,12 @@ pub(crate) fn output_map_for(
         }
         return Ok(None);
     }
-    let map = OutputMap::resolve(&options.normalization, dst.dtype(), fmt, dst.quantization())?;
+    let map = OutputMap::resolve(
+        &options.normalization,
+        dst.dtype(),
+        fmt,
+        dst.quantization()?,
+    )?;
     if map.is_default && pad_output.is_none() {
         return Ok(None);
     }

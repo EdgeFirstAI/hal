@@ -6,6 +6,7 @@
 //!
 //! Each axis is optional; `None` means "undefined".
 
+use edgefirst_py_guard::py_guard;
 use edgefirst_tensor::{
     ColorEncoding, ColorRange, ColorSpace, ColorTransfer, Colorimetry as RsColorimetry,
 };
@@ -69,6 +70,7 @@ macro_rules! bridge_enum {
         }
 
         /// Cross-package `__eq__`/`__ne__`, and `__hash__`.
+        #[py_guard]
         #[pymethods]
         impl $py {
             fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -152,6 +154,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyColorimetry {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyColorimetry {
     #[new]

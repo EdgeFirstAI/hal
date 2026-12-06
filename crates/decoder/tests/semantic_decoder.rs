@@ -4,6 +4,7 @@
 //! Semantic segmentation decoder: PyTorch goldens, a naive reference across
 //! layouts and dtypes, thresholding, class maps, letterbox and errors.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use edgefirst_decoder::schema::{Activation, DecodeMode, Upsample, UpsampleMethod};

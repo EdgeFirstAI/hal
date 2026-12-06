@@ -18,6 +18,7 @@ pub(crate) struct Plane {
 
 /// The bytes per row and the rows of each plane of a `width` x `height`
 /// picture in `format`, or `None` for a format the codecs do not carry.
+#[allow(clippy::disallowed_macros, reason = "at most two planes")]
 pub(crate) fn plane_shapes(
     format: PixelFormat,
     width: usize,
@@ -43,6 +44,7 @@ pub(crate) fn plane_shapes(
     )),
     allow(dead_code)
 )]
+#[allow(clippy::disallowed_macros, reason = "at most two planes")]
 pub(crate) fn contiguous(format: PixelFormat, pitch: usize, rows: usize) -> Vec<Plane> {
     let luma = Plane { offset: 0, pitch };
     match format {

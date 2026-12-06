@@ -6,6 +6,7 @@
 //! Produces `ef_detect_box_list`. `ef_detect_box_list_data()`/`_len()` give a
 //! plain `(ef_detect_box *, size_t)` view of a list.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #[cfg(not(edgefirst_tensor_dynamic))]
 compile_error!(
     "edgefirst-decoder-capi links libedgefirst_tensor and must be built with the dynamic tensor backend: \
@@ -15,6 +16,7 @@ compile_error!(
 pub mod codes;
 pub mod decode;
 pub mod infer;
+pub mod last_error;
 pub mod model_config;
 pub mod semantic;
 pub mod tiling;
@@ -23,9 +25,11 @@ pub mod tiling;
 mod test_alloc;
 
 /// ABI version of this library's C surface.
+///
+/// @return the version; this call cannot fail.
 #[no_mangle]
 pub extern "C" fn ef_decoder_abi_version() -> u32 {
-    4
+    last_error::shield_value(5, || Ok(5))
 }
 
 #[cfg(test)]
@@ -107,7 +111,7 @@ mod tests {
 
     #[test]
     fn the_abi_probe_reports_the_current_version() {
-        assert_eq!(super::ef_decoder_abi_version(), 4);
+        assert_eq!(super::ef_decoder_abi_version(), 5);
     }
 
     #[test]

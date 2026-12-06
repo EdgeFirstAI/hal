@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 const FIXTURES: &[(&str, usize)] = &[

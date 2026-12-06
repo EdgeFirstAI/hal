@@ -628,7 +628,7 @@ mod tests {
             0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 19, 31, 32, 33, 47, 60, 61, 100,
         ] {
             let src: Vec<T> = values.iter().copied().cycle().take(n * 4).collect();
-            let (gx, gy) = make_anchor_grid(1, n.max(1));
+            let (gx, gy) = make_anchor_grid(1, n.max(1)).unwrap();
             for &q in quants {
                 for xyxy in [false, true] {
                     let mut want = composition(&src, q, &gx, &gy, 16.0);
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn mismatched_lengths_write_nothing() {
-        let (gx, gy) = make_anchor_grid(1, 4);
+        let (gx, gy) = make_anchor_grid(1, 4).unwrap();
         let src = [1i8; 16];
         let mut dst = [7.0f32; 12];
         // SAFETY: NEON is part of the aarch64 baseline.

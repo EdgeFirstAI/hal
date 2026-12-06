@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::alloc::{memory_error_or, try_to_vec, try_vec_with_capacity, AllocationFailure, SeqArg};
+use edgefirst_py_guard::py_guard;
 use edgefirst_tensor::{
     self as tensor, DType, PixelFormat, Region, TensorDyn, TensorMapTrait, TensorMemory,
     TensorTrait,
@@ -76,10 +78,16 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<PyErr> for Error {
+    fn from(err: PyErr) -> Self {
+        Error::Py(err)
+    }
+}
+
 #[cfg(feature = "image")]
 impl From<edgefirst_image::Error> for Error {
     fn from(err: edgefirst_image::Error) -> Self {
-        if err.cpu_access_denied().is_some() {
+        if err.cpu_access_denied().is_some() || err.allocation_bytes().is_some() {
             return Error::Image(err);
         }
         Error::Format(format!("{err:?}"))
@@ -90,8 +98,16 @@ impl From<edgefirst_image::Error> for Error {
 impl From<crate::image::Error> for Error {
     fn from(err: crate::image::Error) -> Self {
         match err {
-            crate::image::Error::Image(e) if e.cpu_access_denied().is_some() => Error::Image(e),
-            crate::image::Error::Tensor(e) if e.cpu_access_denied().is_some() => Error::Tensor(e),
+            crate::image::Error::Image(e)
+                if e.cpu_access_denied().is_some() || e.allocation_bytes().is_some() =>
+            {
+                Error::Image(e)
+            }
+            crate::image::Error::Tensor(e)
+                if e.cpu_access_denied().is_some() || e.allocation_bytes().is_some() =>
+            {
+                Error::Tensor(e)
+            }
             crate::image::Error::Py(e) => Error::Py(e),
             err => Error::Format(format!("{err}")),
         }
@@ -112,14 +128,27 @@ impl Error {
     }
 }
 
+impl AllocationFailure for Error {
+    fn allocation_bytes(&self) -> Option<usize> {
+        match self {
+            Error::Tensor(e) => e.allocation_bytes(),
+            #[cfg(feature = "image")]
+            Error::Image(e) => e.allocation_bytes(),
+            #[cfg(feature = "codec")]
+            Error::Codec(e) => e.allocation_bytes(),
+            _ => None,
+        }
+    }
+}
+
 impl From<Error> for PyErr {
     fn from(err: Error) -> PyErr {
-        match err {
+        memory_error_or(err, |err| match err {
             Error::Py(e) => e,
             #[cfg(feature = "codec")]
             Error::Codec(e) => crate::codec::to_pyerr(e),
             other => runtime_or_permission_error(other.is_cpu_access_denied(), other.to_string()),
-        }
+        })
     }
 }
 
@@ -179,6 +208,7 @@ impl From<PyDctMethod> for edgefirst_codec::DctMethod {
 /// Args:
 ///     method: IDCT kernel class.
 #[cfg(feature = "codec")]
+#[py_guard]
 #[pyo3::pyfunction]
 pub fn set_dct_method(method: PyDctMethod) {
     DECODER.with(|cell| cell.borrow_mut().set_dct_method(method.into()));
@@ -203,6 +233,7 @@ pub fn set_dct_method(method: PyDctMethod) {
 ///     format: Requested fused output format, or ``None`` to restore native
 ///         output.
 #[cfg(feature = "codec")]
+#[py_guard]
 #[pyo3::pyfunction]
 #[pyo3(signature = (format=None))]
 pub fn set_output_format(format: Option<PyPixelFormat>) {
@@ -216,9 +247,30 @@ pub fn set_output_format(format: Option<PyPixelFormat>) {
 /// Opens and closes the device once. Always ``False`` on platforms without
 /// V4L2 hardware decode support.
 #[cfg(feature = "codec")]
+#[py_guard]
 #[pyo3::pyfunction]
 pub fn is_v4l2_available() -> bool {
     edgefirst_codec::v4l2_available()
+}
+
+/// The size and usage of every internal buffer of the calling thread's
+/// image decoder, the one :meth:`Tensor.decode_image` and :func:`decode_into`
+/// use.
+#[cfg(feature = "codec")]
+#[py_guard]
+#[pyo3::pyfunction]
+pub fn buffer_stats() -> PyResult<Vec<crate::buffer_stats::PyCodecBufferStats>> {
+    crate::buffer_stats::to_py(DECODER.with(|cell| cell.borrow().buffer_stats()))
+}
+
+/// Frees every internal buffer of the calling thread's image decoder.
+/// Allocation and use counts are kept, and the next decode allocates the
+/// buffers it needs again.
+#[cfg(feature = "codec")]
+#[py_guard]
+#[pyo3::pyfunction]
+pub fn release_buffers() {
+    DECODER.with(|cell| cell.borrow_mut().release_buffers());
 }
 
 /// Shared decode body for ``Tensor.decode_image`` and the cross-package
@@ -271,12 +323,13 @@ fn write_back_decode(dst: &mut TensorDyn, tensor: &TensorDyn, info: &PyImageInfo
 ///         package (anything implementing ``__edgefirst_tensor__``).
 ///     data: Raw JPEG or PNG bytes.
 #[cfg(feature = "codec")]
+#[py_guard]
 #[pyo3::pyfunction]
 pub fn decode_into(tensor: &Bound<'_, PyAny>, data: &[u8]) -> PyResult<PyImageInfo> {
     let py = tensor.py();
     let arg = crate::interop::TensorArg::extract_mut(tensor, None)?;
     // Copy the input while the GIL is held.
-    let data = data.to_vec();
+    let data = try_to_vec(data)?;
     let (info, colorimetry) = if arg.can_detach() {
         // Decode into a `TensorDyn` reconstructed from `tensor`'s descriptor, with
         // the GIL released.
@@ -324,6 +377,7 @@ pub fn decode_into(tensor: &Bound<'_, PyAny>, data: &[u8]) -> PyResult<PyImageIn
 ///         package (anything implementing ``__edgefirst_tensor__``).
 ///     filename: Path to the image file.
 #[cfg(feature = "codec")]
+#[py_guard]
 #[pyo3::pyfunction]
 pub fn decode_file_into(tensor: &Bound<'_, PyAny>, filename: &str) -> PyResult<PyImageInfo> {
     let data = std::fs::read(filename).map_err(Error::Io)?;
@@ -355,6 +409,7 @@ pub struct PyImageInfo {
     pub flip_horizontal: bool,
 }
 
+#[py_guard]
 #[pymethods]
 #[cfg(feature = "codec")]
 impl PyImageInfo {
@@ -432,6 +487,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyTensorMemory {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyTensorMemory {
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1153,7 +1209,7 @@ fn copy_numpy_noncontiguous<
     }
 
     if contig_elems > 1 && contig_elems < tensor_len {
-        copy_numpy_strided_rows(
+        return copy_numpy_strided_rows(
             py,
             src_view,
             dst,
@@ -1161,7 +1217,6 @@ fn copy_numpy_noncontiguous<
             (shape, strides),
             parallel,
         );
-        return Ok(());
     }
 
     copy_numpy_via_contiguous_array(py, src, dst, tensor_len, min_chunk, parallel)
@@ -1174,7 +1229,7 @@ fn copy_numpy_strided_rows<T: Copy + Send + Sync>(
     contig: (usize, usize, usize, usize),
     layout: (&[usize], &[isize]),
     parallel: bool,
-) {
+) -> Result<()> {
     let (tensor_len, contig_elems, contig_dims, ndim) = contig;
     let (shape, strides) = layout;
     // Path 2: strided outer, contiguous inner rows. Row byte offsets are
@@ -1191,7 +1246,7 @@ fn copy_numpy_strided_rows<T: Copy + Send + Sync>(
     // Compute the signed byte offset for each row by decomposing
     // the row index into a multi-index over the outer dimensions
     // and taking the dot product with their byte strides.
-    let mut row_offsets: Vec<isize> = Vec::with_capacity(n_rows);
+    let mut row_offsets: Vec<isize> = try_vec_with_capacity(n_rows)?;
     for row_idx in 0..n_rows {
         let mut remaining = row_idx;
         let mut byte_off: isize = 0;
@@ -1225,6 +1280,7 @@ fn copy_numpy_strided_rows<T: Copy + Send + Sync>(
             }
         }
     });
+    Ok(())
 }
 
 fn copy_numpy_via_contiguous_array<T: numpy::Element + Copy + Send + Sync>(
@@ -1242,9 +1298,13 @@ fn copy_numpy_via_contiguous_array<T: numpy::Element + Copy + Send + Sync>(
     let np = py
         .import("numpy")
         .map_err(|e| Error::Format(format!("failed to import numpy: {e}")))?;
-    let contig_obj = np
-        .call_method1("ascontiguousarray", (src,))
-        .map_err(|e| Error::Format(format!("np.ascontiguousarray failed: {e}")))?;
+    let contig_obj = np.call_method1("ascontiguousarray", (src,)).map_err(|e| {
+        if e.is_instance_of::<pyo3::exceptions::PyMemoryError>(py) {
+            Error::Py(e)
+        } else {
+            Error::Format(format!("np.ascontiguousarray failed: {e}"))
+        }
+    })?;
     let contig_arr = contig_obj
         .cast::<numpy::PyArrayDyn<T>>()
         .map_err(|_| Error::Format("np.ascontiguousarray returned the wrong dtype".to_string()))?;
@@ -1285,12 +1345,13 @@ impl Display for PyTensor {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyTensor {
     #[new]
     #[pyo3(signature = (shape, dtype = "float32", mem = None, name = None))]
     fn __init__(
-        shape: Vec<usize>,
+        shape: SeqArg<usize>,
         dtype: &str,
         mem: Option<PyTensorMemory>,
         name: Option<&str>,
@@ -1317,7 +1378,7 @@ impl PyTensor {
     #[cfg(unix)]
     #[staticmethod]
     #[pyo3(signature = (fd, shape, dtype = "float32", name = None))]
-    fn from_fd(fd: RawFd, shape: Vec<usize>, dtype: &str, name: Option<&str>) -> Result<Self> {
+    fn from_fd(fd: RawFd, shape: SeqArg<usize>, dtype: &str, name: Option<&str>) -> Result<Self> {
         use std::os::fd::BorrowedFd;
         if fd < 0 {
             return Err(Error::Io(std::io::Error::new(
@@ -1349,7 +1410,7 @@ impl PyTensor {
     #[pyo3(signature = (surface_ref, shape, dtype = "uint8", name = None))]
     fn from_iosurface(
         surface_ref: usize,
-        shape: Vec<usize>,
+        shape: SeqArg<usize>,
         dtype: &str,
         name: Option<&str>,
     ) -> Result<Self> {
@@ -1419,8 +1480,8 @@ impl PyTensor {
     }
 
     #[getter]
-    fn shape(&self) -> Vec<usize> {
-        self.0.shape().to_vec()
+    fn shape(&self) -> PyResult<Vec<usize>> {
+        try_to_vec(self.0.shape())
     }
 
     /// A duplicate of the file descriptor backing the tensor's memory.
@@ -1436,7 +1497,7 @@ impl PyTensor {
         Ok(owned.into_raw_fd())
     }
 
-    fn reshape(&mut self, shape: Vec<usize>) -> Result<()> {
+    fn reshape(&mut self, shape: SeqArg<usize>) -> Result<()> {
         Ok(self.0.reshape(&shape)?)
     }
 
@@ -1655,7 +1716,7 @@ impl PyTensor {
     #[pyo3(signature = (texture, shape, dtype, format, access = "readwrite", name = None))]
     fn from_d3d11_texture(
         texture: usize,
-        shape: Vec<usize>,
+        shape: SeqArg<usize>,
         dtype: &str,
         format: PyPixelFormat,
         access: &str,
@@ -1713,7 +1774,7 @@ impl PyTensor {
     #[pyo3(signature = (handle, shape, dtype, format, access = "readwrite", completion = None, name = None))]
     fn from_d3d11_shared_handle(
         handle: usize,
-        shape: Vec<usize>,
+        shape: SeqArg<usize>,
         dtype: &str,
         format: PyPixelFormat,
         access: &str,
@@ -1799,7 +1860,12 @@ impl PyTensor {
         // The capsule owns the descriptor, the pin, the PBO keepalive and an
         // `Arc` of the quantization that `quant` borrows; dropping the capsule
         // releases them.
-        let quant_keepalive = self.0.quantization().cloned().map(std::sync::Arc::new);
+        let quant_keepalive = self
+            .0
+            .quantization()
+            .and_then(|q| q.map(edgefirst_tensor::Quantization::try_clone).transpose())
+            .map_err(Error::from)?
+            .map(std::sync::Arc::new);
         let payload = crate::interop::TensorCapsulePayload {
             desc,
             quant: quant_keepalive
@@ -2108,7 +2174,7 @@ impl PyTensor {
     fn decode_image<'py>(mut self_: PyRefMut<'py, Self>, data: &[u8]) -> Result<PyImageInfo> {
         let py = self_.py();
         // Copy the input while the GIL is held.
-        let data = data.to_vec();
+        let data = try_to_vec(data)?;
         if self_.0.memory() == TensorMemory::Pbo {
             // A PBO-backed tensor is decoded in place with the GIL held.
             return decode_image_into(&mut self_.0, &data);
@@ -2243,10 +2309,16 @@ impl PyTensor {
     }
 
     /// Quantization metadata, or ``None`` for float tensors and
-    /// integer tensors without quantization attached.
+    /// integer tensors without quantization attached. Raises when the
+    /// quantization cannot be read.
     #[getter]
-    fn quantization(&self) -> Option<PyQuantization> {
-        self.0.quantization().cloned().map(PyQuantization)
+    fn quantization(&self) -> Result<Option<PyQuantization>> {
+        Ok(self
+            .0
+            .quantization()?
+            .map(edgefirst_tensor::Quantization::try_clone)
+            .transpose()?
+            .map(PyQuantization))
     }
 
     /// Attach per-tensor asymmetric quantization. Integer tensors only.
@@ -2265,21 +2337,21 @@ impl PyTensor {
     /// Raises on ``len(scales) != len(zero_points)`` or invalid ``axis``.
     fn set_quantization_per_channel(
         &mut self,
-        scales: Vec<f32>,
-        zero_points: Vec<i32>,
+        scales: SeqArg<f32>,
+        zero_points: SeqArg<i32>,
         axis: usize,
     ) -> Result<()> {
-        let q = edgefirst_tensor::Quantization::per_channel(scales, zero_points, axis)?;
+        let q = edgefirst_tensor::Quantization::per_channel(scales.0, zero_points.0, axis)?;
         Ok(self.0.set_quantization(q)?)
     }
 
     /// Attach per-channel symmetric quantization. Integer tensors only.
     fn set_quantization_per_channel_symmetric(
         &mut self,
-        scales: Vec<f32>,
+        scales: SeqArg<f32>,
         axis: usize,
     ) -> Result<()> {
-        let q = edgefirst_tensor::Quantization::per_channel_symmetric(scales, axis)?;
+        let q = edgefirst_tensor::Quantization::per_channel_symmetric(scales.0, axis)?;
         Ok(self.0.set_quantization(q)?)
     }
 
@@ -2342,6 +2414,7 @@ impl Display for PyQuantization {
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyQuantization {
     /// Construct per-tensor asymmetric quantization: single scale + zero point.
@@ -2361,32 +2434,32 @@ impl PyQuantization {
     /// Construct per-channel asymmetric quantization. Raises on length
     /// mismatch between ``scales`` and ``zero_points``, or empty inputs.
     #[staticmethod]
-    fn per_channel(scales: Vec<f32>, zero_points: Vec<i32>, axis: usize) -> Result<Self> {
+    fn per_channel(scales: SeqArg<f32>, zero_points: SeqArg<i32>, axis: usize) -> Result<Self> {
         Ok(Self(edgefirst_tensor::Quantization::per_channel(
-            scales,
-            zero_points,
+            scales.0,
+            zero_points.0,
             axis,
         )?))
     }
 
     /// Construct per-channel symmetric quantization. Raises on empty scales.
     #[staticmethod]
-    fn per_channel_symmetric(scales: Vec<f32>, axis: usize) -> Result<Self> {
+    fn per_channel_symmetric(scales: SeqArg<f32>, axis: usize) -> Result<Self> {
         Ok(Self(edgefirst_tensor::Quantization::per_channel_symmetric(
-            scales, axis,
+            scales.0, axis,
         )?))
     }
 
     /// List of scale factors (length 1 for per-tensor, N for per-channel).
     #[getter]
-    fn scale(&self) -> Vec<f32> {
-        self.0.scale().to_vec()
+    fn scale(&self) -> PyResult<Vec<f32>> {
+        try_to_vec(self.0.scale())
     }
 
     /// List of zero points, or ``None`` for symmetric quantization.
     #[getter]
-    fn zero_point(&self) -> Option<Vec<i32>> {
-        self.0.zero_point().map(<[i32]>::to_vec)
+    fn zero_point(&self) -> PyResult<Option<Vec<i32>>> {
+        self.0.zero_point().map(try_to_vec).transpose()
     }
 
     /// Channel axis for per-channel quantization, or ``None`` for per-tensor.
@@ -2454,6 +2527,7 @@ impl From<edgefirst_tensor::d3d11_layout::D3d11ImageLayout> for PyD3d11Layout {
 }
 
 #[cfg(target_os = "windows")]
+#[py_guard]
 #[pymethods]
 impl PyD3d11Layout {
     fn __repr__(&self) -> String {
@@ -2486,6 +2560,7 @@ pub struct PyCudaMap {
 unsafe impl Send for PyCudaMap {}
 unsafe impl Sync for PyCudaMap {}
 
+#[py_guard]
 #[pymethods]
 impl PyCudaMap {
     /// Raw CUDA device pointer (as an integer) to the mapped buffer.
@@ -2504,7 +2579,7 @@ impl PyCudaMap {
     }
 
     fn __len__(&self) -> usize {
-        self.size()
+        self.map.as_ref().map_or(0, |m| m.len())
     }
 
     /// Release the CUDA mapping (idempotent). Called on ``with`` exit; may also
@@ -2517,8 +2592,13 @@ impl PyCudaMap {
         slf
     }
 
-    fn __exit__(&mut self, _exc_type: Py<PyAny>, _exc_value: Py<PyAny>, _traceback: Py<PyAny>) {
-        self.release();
+    fn __exit__(
+        &mut self,
+        _exc_type: Py<PyAny>,
+        _exc_value: Py<PyAny>,
+        _traceback: Py<PyAny>,
+    ) -> PyResult<()> {
+        self.release()
     }
 }
 
@@ -2538,6 +2618,7 @@ pub struct PyHostPin {
     pub(crate) _owner: Option<Py<PyAny>>,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyHostPin {
     /// The pinned address as an integer, for ``ctypes`` / delegate handoff.
@@ -2574,8 +2655,8 @@ impl PyHostPin {
         slf
     }
 
-    fn __exit__(&mut self, _t: Py<PyAny>, _v: Py<PyAny>, _tb: Py<PyAny>) {
-        self.release();
+    fn __exit__(&mut self, _t: Py<PyAny>, _v: Py<PyAny>, _tb: Py<PyAny>) -> PyResult<()> {
+        self.release()
     }
 
     fn __repr__(&self) -> String {
@@ -2601,6 +2682,7 @@ pub struct PyCpuAccessGuard {
     active: bool,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyCpuAccessGuard {
     fn __enter__(mut slf: PyRefMut<'_, Self>) -> Result<PyRefMut<'_, Self>> {
@@ -2663,28 +2745,30 @@ impl PyTensorMap {
     /// stride convention the descriptor, the blob and the C API share
     /// (`edgefirst_tensor::protocol::c_byte_strides`). A padded image spans
     /// its padded rows; a tight buffer keeps C-contiguous strides.
-    fn buffer_geometry(&self, mapped: &TensorMapT) -> (Vec<isize>, usize) {
+    fn buffer_geometry(&self, mapped: &TensorMapT) -> Result<(Vec<isize>, usize), Error> {
         let shape = mapped.shape();
         let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
         let itemsize = mapped.element_size() as i64;
-        let tight = tensor::protocol::c_byte_strides(&dims, itemsize, self.layout, None);
+        let tight = tensor::protocol::c_byte_strides(&dims, itemsize, self.layout, None)?;
         let tight_len = mapped.size();
         // The padded strides apply when they differ from the tight ones and the
         // rows they describe lie inside the mapping.
         let padded = self
             .row_stride
             .map(|rs| tensor::protocol::c_byte_strides(&dims, itemsize, self.layout, Some(rs)))
+            .transpose()?
             .filter(|p| *p != tight);
-        match (padded, shape.first()) {
+        Ok(match (padded, shape.first()) {
             (Some(p), Some(&outer)) if p[0] as usize * outer <= mapped.mapped_bytes() => {
                 let len = p[0] as usize * outer;
                 (p.into_iter().map(|s| s as isize).collect(), len)
             }
             _ => (tight.into_iter().map(|s| s as isize).collect(), tight_len),
-        }
+        })
     }
 }
 
+#[py_guard]
 #[pymethods]
 impl PyTensorMap {
     fn unmap(&mut self) {
@@ -2762,7 +2846,7 @@ impl PyTensorMap {
         let ndim = shape.len();
 
         // A row-padded image backing is exposed with its padded strides.
-        let (strides, buf_len) = slf2.buffer_geometry(mapped);
+        let (strides, buf_len) = slf2.buffer_geometry(mapped)?;
         let buf_len = buf_len as isize;
         let itemsize = mapped.element_size() as isize;
 
@@ -2843,8 +2927,8 @@ impl PyTensorMap {
             use std::os::raw::c_char;
             let borrow = slf.borrow();
             let mapped = borrow.mapped.as_ref().unwrap();
-            let shape: Vec<usize> = mapped.shape().to_vec();
-            let (strides, buf_len) = borrow.buffer_geometry(mapped);
+            let shape: Vec<usize> = try_to_vec(mapped.shape())?;
+            let (strides, buf_len) = borrow.buffer_geometry(mapped)?;
             let ptr = mapped.data_ptr() as *mut c_char;
             let flag = if borrow.readonly {
                 0x100 // PyBUF_READ
@@ -2899,6 +2983,7 @@ const _: () = assert!(PyPixelFormat::PlanarRgb as u32 == PixelFormat::PlanarRgb.
 const _: () = assert!(PyPixelFormat::PlanarRgba as u32 == PixelFormat::PlanarRgba.code());
 const _: () = assert!(PyPixelFormat::Nv24 as u32 == PixelFormat::Nv24.code());
 
+#[py_guard]
 #[pymethods]
 impl PyPixelFormat {
     #[new]
@@ -3014,6 +3099,7 @@ pub struct PyRegion {
     pub height: usize,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyRegion {
     #[new]

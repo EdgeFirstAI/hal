@@ -19,8 +19,11 @@ default = ["tracing"]
 tracing = ["edgefirst-tensor/tracing"]
 abi3-py38 = ["pyo3/abi3-py38", "edgefirst-python-common/abi3-py38"]
 abi3-py311 = ["pyo3/abi3-py311", "edgefirst-python-common/abi3-py311"]
+# Adds the underscore-prefixed test hooks the Python test suite calls.
+test-hooks = ["edgefirst-python-common/test-hooks"]
 
 [dependencies]
+edgefirst-py-guard = { workspace = true }
 edgefirst-python-common = { path = "../python-common", default-features = false, features = ["image"] }
 edgefirst-tensor = { workspace = true, default-features = false }
 numpy = { workspace = true }

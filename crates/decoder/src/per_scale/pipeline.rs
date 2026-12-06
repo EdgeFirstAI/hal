@@ -5,7 +5,7 @@
 //! reading from `TensorDyn`.
 
 use crate::per_scale::plan::PerScalePlan;
-use crate::{DecoderError, DecoderResult, Quantization};
+use crate::{alloc, DecoderError, DecoderResult, Quantization};
 use edgefirst_tensor::{DType, TensorDyn};
 
 #[derive(Debug)]
@@ -42,7 +42,7 @@ pub(crate) fn quant_from_tensor(
         ($ty:ty, $dtype:ident) => {
             t.as_typed::<$ty>()
                 .expect("dtype checked")
-                .quantization()
+                .quantization()?
                 .map(convert_quant)
                 .ok_or(DecoderError::QuantMissing {
                     dtype: DType::$dtype,
@@ -88,7 +88,7 @@ pub(crate) fn box_per_channel_quant_from_tensor(
     }
     macro_rules! quant {
         ($ty:ty, $dtype:ident) => {
-            match t.as_typed::<$ty>().expect("dtype checked").quantization() {
+            match t.as_typed::<$ty>().expect("dtype checked").quantization()? {
                 Some(q) => Ok(extract(q)),
                 None => Err(DecoderError::QuantMissing {
                     dtype: DType::$dtype,
@@ -141,8 +141,8 @@ pub(crate) fn resolve_bindings<'a>(
     plan: &PerScalePlan,
     inputs: &'a [&'a TensorDyn],
 ) -> DecoderResult<FrameBindings<'a>> {
-    let mut used = vec![false; inputs.len()];
-    let mut levels = Vec::with_capacity(plan.levels.len());
+    let mut used = alloc::try_vec_filled(inputs.len(), false)?;
+    let mut levels = alloc::try_vec_with_capacity(plan.levels.len())?;
     for (li, lvl) in plan.levels.iter().enumerate() {
         let boxes = bind_one(inputs, &mut used, &lvl.box_shape, "boxes", li)?;
         let scores = bind_one(inputs, &mut used, &lvl.score_shape, "scores", li)?;
@@ -302,7 +302,7 @@ fn update_dfl_tables(
         }
         match tables.get_mut(li) {
             Some(t) => t.update(scale),
-            None => tables.push(DflExpTable::new(scale)),
+            None => alloc::try_push(tables, DflExpTable::new(scale))?,
         }
     }
     Ok(())
@@ -321,6 +321,7 @@ fn update_score_tables(
     bind: &FrameBindings<'_>,
     tables: &mut Vec<ScoreTable>,
 ) -> DecoderResult<()> {
+    alloc::reserve_output(tables, bind.levels.len())?;
     tables.resize_with(bind.levels.len(), ScoreTable::default);
     for (li, (lvl_bind, table)) in bind.levels.iter().zip(tables.iter_mut()).enumerate() {
         let dtype = lvl_bind.scores.dtype();
@@ -400,7 +401,8 @@ fn run_levels_prefiltered(
     threshold: f32,
 ) -> DecoderResult<Option<usize>> {
     if buffers.prefilter.len() != plan.levels.len() {
-        buffers.prefilter = plan.levels.iter().map(LevelScratch::for_level).collect();
+        buffers.prefilter =
+            alloc::try_collect_results(plan.levels.iter().map(LevelScratch::for_level))?;
     }
     for (li, lvl_bind) in bind.levels.iter().enumerate() {
         let dtype = lvl_bind.scores.dtype();
@@ -482,9 +484,9 @@ fn run_levels_prefiltered(
                     &mut scratch.anchors,
                     &plan.cpu_features,
                 )?;
-                let kept = scratch.pack(lvl);
+                let kept = scratch.pack(lvl)?;
                 if kept > 0 {
-                    let packed = gather_rows(&input, nc, &scratch.anchors, &mut scratch.scores);
+                    let packed = gather_rows(&input, nc, &scratch.anchors, &mut scratch.scores)?;
                     let dst = scores_level_slice_of(scores, offset, scratch.anchors.len(), nc);
                     let table = tables.score.get(li);
                     run_score_kernel(plan, table, packed, score_q, &scratch.plan, dst)?;
@@ -520,7 +522,7 @@ fn run_levels_prefiltered(
             |input| {
                 if kept > 0 {
                     let packed =
-                        gather_rows(&input, box_channels, &scratch.anchors, &mut scratch.boxes);
+                        gather_rows(&input, box_channels, &scratch.anchors, &mut scratch.boxes)?;
                     let dst = boxes_level_slice_of(boxes, offset, packed_len);
                     let table = tables.dfl.get(li);
                     run_box_kernel(plan, &scratch.plan, lvl_bind.boxes, li, table, packed, dst)?;
@@ -553,7 +555,7 @@ fn run_levels_prefiltered(
                     |input| {
                         if kept > 0 {
                             let packed =
-                                gather_rows(&input, nm, &scratch.anchors, &mut scratch.mask_coefs);
+                                gather_rows(&input, nm, &scratch.anchors, &mut scratch.mask_coefs)?;
                             let dst = mask_coefs_level_slice_of(mc_buf, offset, packed_len, nm);
                             mc_dispatch.run(packed, q, nm, &scratch.plan, dst)?;
                         }
@@ -732,7 +734,11 @@ pub(crate) struct Piece {
 /// The pieces of every level for `threads` rayon threads, in anchor order.
 /// Each level is cut into pieces of about `total / (2 * threads)` anchors;
 /// a single thread takes each level whole.
-pub(crate) fn split_into_pieces(plan: &PerScalePlan, threads: usize) -> Vec<Piece> {
+///
+/// # Errors
+///
+/// [`DecoderError::AllocationFailed`] when the pieces cannot be allocated.
+pub(crate) fn split_into_pieces(plan: &PerScalePlan, threads: usize) -> DecoderResult<Vec<Piece>> {
     let target = plan
         .total_anchors
         .div_ceil(2 * threads.max(1))
@@ -749,27 +755,30 @@ pub(crate) fn split_into_pieces(plan: &PerScalePlan, threads: usize) -> Vec<Piec
         let mut start = 0;
         while start < n {
             let end = (start + len).min(n);
-            pieces.push(Piece {
-                level: li,
-                start,
-                plan: crate::per_scale::plan::LevelPlan {
-                    stride: lvl.stride,
-                    h: 1,
-                    w: end - start,
-                    reg_max: lvl.reg_max,
-                    anchor_offset: lvl.anchor_offset + start,
-                    grid_x: lvl.grid_x[start..end].into(),
-                    grid_y: lvl.grid_y[start..end].into(),
-                    box_shape: lvl.box_shape.clone(),
-                    score_shape: lvl.score_shape.clone(),
-                    mc_shape: lvl.mc_shape.clone(),
-                    layout: Layout::Nhwc,
+            alloc::try_push(
+                &mut pieces,
+                Piece {
+                    level: li,
+                    start,
+                    plan: crate::per_scale::plan::LevelPlan {
+                        stride: lvl.stride,
+                        h: 1,
+                        w: end - start,
+                        reg_max: lvl.reg_max,
+                        anchor_offset: lvl.anchor_offset + start,
+                        grid_x: alloc::try_to_vec(&lvl.grid_x[start..end])?.into_boxed_slice(),
+                        grid_y: alloc::try_to_vec(&lvl.grid_y[start..end])?.into_boxed_slice(),
+                        box_shape: lvl.box_shape.clone(),
+                        score_shape: lvl.score_shape.clone(),
+                        mc_shape: lvl.mc_shape.clone(),
+                        layout: Layout::Nhwc,
+                    },
                 },
-            });
+            )?;
             start = end;
         }
     }
-    pieces
+    Ok(pieces)
 }
 
 /// One level's inputs, mapped for the duration of a frame.
@@ -802,23 +811,18 @@ fn run_levels_parallel(
         rayon::current_num_threads()
     };
     if buffers.pieces.0 != threads {
-        buffers.pieces = (threads, split_into_pieces(plan, threads));
+        buffers.pieces = (threads, split_into_pieces(plan, threads)?);
     }
-    let maps = bind
-        .levels
-        .iter()
-        .enumerate()
-        .map(|(li, lvl_bind)| {
-            Ok(LevelMaps {
-                boxes: map_input(lvl_bind.boxes, "boxes", li)?,
-                scores: map_input(lvl_bind.scores, "scores", li)?,
-                mask_coefs: match (lvl_bind.mask_coefs, plan.num_mask_coefs) {
-                    (Some(mc), nm) if nm > 0 => Some(map_input(mc, "mask_coefs", li)?),
-                    _ => None,
-                },
-            })
+    let maps = alloc::try_collect_results(bind.levels.iter().enumerate().map(|(li, lvl_bind)| {
+        Ok(LevelMaps {
+            boxes: map_input(lvl_bind.boxes, "boxes", li)?,
+            scores: map_input(lvl_bind.scores, "scores", li)?,
+            mask_coefs: match (lvl_bind.mask_coefs, plan.num_mask_coefs) {
+                (Some(mc), nm) if nm > 0 => Some(map_input(mc, "mask_coefs", li)?),
+                _ => None,
+            },
         })
-        .collect::<DecoderResult<Vec<_>>>()?;
+    }))?;
 
     let DecodedOutputBuffers {
         boxes,
@@ -828,35 +832,39 @@ fn run_levels_parallel(
         ..
     } = buffers;
     let pieces = &pieces.1;
-    let spans = |per_anchor: usize| -> Vec<(usize, usize)> {
-        pieces
-            .iter()
-            .map(|p| (p.plan.anchor_offset * per_anchor, p.plan.w * per_anchor))
-            .collect()
+    let spans = |per_anchor: usize| -> DecoderResult<Vec<(usize, usize)>> {
+        alloc::try_collect(
+            pieces
+                .iter()
+                .map(|p| (p.plan.anchor_offset * per_anchor, p.plan.w * per_anchor)),
+        )
     };
     let nm = plan.num_mask_coefs;
-    let box_dsts = split_buffer_into_levels(boxes, &spans(4));
-    let score_dsts = split_buffer_into_levels(scores, &spans(plan.num_classes));
+    let box_dsts = split_buffer_into_levels(boxes, &spans(4)?)?;
+    let score_dsts = split_buffer_into_levels(scores, &spans(plan.num_classes)?)?;
     let mut mc_dsts = match mask_coefs.as_mut() {
-        Some(mc) if nm > 0 => split_buffer_into_levels(mc, &spans(nm))
-            .into_iter()
-            .map(Some)
-            .collect(),
+        Some(mc) if nm > 0 => alloc::try_collect(
+            split_buffer_into_levels(mc, &spans(nm)?)?
+                .into_iter()
+                .map(Some),
+        )?,
         _ => Vec::new(),
     };
+    alloc::reserve_output(&mut mc_dsts, pieces.len())?;
     mc_dsts.resize_with(pieces.len(), || None);
-    let work: Vec<PieceWork<'_, '_>> = pieces
-        .iter()
-        .zip(box_dsts)
-        .zip(score_dsts)
-        .zip(mc_dsts)
-        .map(|(((piece, boxes), scores), mask_coefs)| PieceWork {
-            piece,
-            boxes,
-            scores,
-            mask_coefs,
-        })
-        .collect();
+    let work: Vec<PieceWork<'_, '_>> = alloc::try_collect(
+        pieces
+            .iter()
+            .zip(box_dsts)
+            .zip(score_dsts)
+            .zip(mc_dsts)
+            .map(|(((piece, boxes), scores), mask_coefs)| PieceWork {
+                piece,
+                boxes,
+                scores,
+                mask_coefs,
+            }),
+    )?;
 
     let run = |w: PieceWork<'_, '_>| {
         let li = w.piece.level;
@@ -930,10 +938,10 @@ fn decode_piece(
 fn split_buffer_into_levels<'a>(
     buf: &'a mut crate::per_scale::outputs::Buffer,
     spans: &[(usize, usize)],
-) -> Vec<crate::per_scale::kernels::dispatch::DstSliceMut<'a>> {
+) -> DecoderResult<Vec<crate::per_scale::kernels::dispatch::DstSliceMut<'a>>> {
     use crate::per_scale::kernels::dispatch::DstSliceMut;
     use crate::per_scale::outputs::Buffer;
-    let mut out = Vec::with_capacity(spans.len());
+    let mut out = alloc::try_vec_with_capacity(spans.len())?;
     match buf {
         Buffer::F32(v) => {
             let mut remaining: &mut [f32] = v.as_mut_slice();
@@ -960,7 +968,7 @@ fn split_buffer_into_levels<'a>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compute box-channel count for a level for the transpose dispatcher.
@@ -1001,7 +1009,7 @@ where
     // NCHW path: read source bytes via TensorMap, transpose into the
     // per-dtype scratch, and pass an InputView over the scratch.
     reject_padded_input(t, role, level)?;
-    let n = h * w * c;
+    let n = alloc::mul(alloc::mul(h, w)?, c)?;
     let map_fail = |e: edgefirst_tensor::Error| map_failure(e, role, level);
     macro_rules! nchw {
         ($ty:ty, $ensure:ident, $variant:ident) => {{
@@ -1014,7 +1022,7 @@ where
                     src.len()
                 )));
             }
-            let dst = scratch.$ensure(n);
+            let dst = scratch.$ensure(n)?;
             transpose.run(src, h, w, c, dst);
             f(InputView::$variant(dst))
         }};
@@ -1236,7 +1244,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let decoder = PerScaleDecoder::new(plan);
+        let decoder = PerScaleDecoder::new(plan).unwrap();
         match &decoder.buffers.boxes {
             crate::per_scale::outputs::Buffer::F32(v) => {
                 assert_eq!(
@@ -1290,7 +1298,7 @@ mod tests {
         }
         let inputs: Vec<&TensorDyn> = inputs_owned.iter().collect();
 
-        let mut decoder = PerScaleDecoder::new(plan);
+        let mut decoder = PerScaleDecoder::new(plan).unwrap();
         let result = decoder.run(&inputs, None);
         assert!(
             result.is_ok(),
@@ -1334,7 +1342,7 @@ mod tests {
             .unwrap();
         assert_eq!(plan.total_anchors, 10710);
         for threads in [1, 2, 6, 8] {
-            let pieces = split_into_pieces(&plan, threads);
+            let pieces = split_into_pieces(&plan, threads).unwrap();
             let mut next = 0;
             for p in &pieces {
                 let lvl = &plan.levels[p.level];

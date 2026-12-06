@@ -203,7 +203,7 @@ impl ImageEncoder {
             })?,
         };
         out.clear();
-        out.extend_from_slice(&frame.data);
+        edgefirst_tensor::alloc::try_extend_from_slice(out, &frame.data)?;
         Ok(())
     }
 }
@@ -255,12 +255,15 @@ fn encode_jpeg_cpu(src: &TensorDyn, quality: u8, out: &mut Vec<u8>) -> Result<()
         )));
     }
     out.clear();
-    let mut encoder = Encoder::new(&mut *out, quality);
+    let mut file = JpegFile { out, refused: None };
+    let mut encoder = Encoder::new(&mut file, quality);
     match format {
         PixelFormat::Nv12 => encoder.set_sampling_factor(SamplingFactor::F_2_2),
         PixelFormat::Nv16 | PixelFormat::Yuyv => encoder.set_sampling_factor(SamplingFactor::F_2_1),
         _ => {}
     }
+    // ABORT: jpeg-encoder `encode` and `encode_image` allocate a buffer per
+    // component of up to 16 image rows, and abort when that allocation fails.
     let encoded = match format {
         PixelFormat::Rgb | PixelFormat::Rgba if stride == w * format.channels() => {
             let colour = if format == PixelFormat::Rgb {
@@ -272,7 +275,38 @@ fn encode_jpeg_cpu(src: &TensorDyn, quality: u8, out: &mut Vec<u8>) -> Result<()
         }
         _ => encoder.encode_image(image),
     };
+    if let Some(bytes) = file.refused {
+        return Err(CodecError::AllocationFailed { bytes });
+    }
     encoded.map_err(|e| CodecError::InvalidInput(format!("JPEG encode: {e}")))
+}
+
+/// The bytes of a JPEG file, appended to `out`, which grows fallibly. A write
+/// that cannot grow `out` fails, and `refused` holds the length it needed.
+struct JpegFile<'a> {
+    out: &'a mut Vec<u8>,
+    refused: Option<usize>,
+}
+
+impl std::io::Write for JpegFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        if self.out.try_reserve(buf.len()).is_err() {
+            self.refused = Some(self.out.len().saturating_add(buf.len()));
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        #[allow(clippy::disallowed_methods, reason = "capacity reserved above")]
+        self.out.extend_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Maps limited-range samples to full range, or leaves them.

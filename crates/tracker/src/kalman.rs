@@ -11,9 +11,10 @@
 //! [`crate::bytetrack::ByteTrack`] matches detections against, and the
 //! smoothed box reported as [`crate::TrackInfo::tracked_location`].
 
+use crate::{alloc, TrackerError};
 use nalgebra::{
-    allocator::Allocator, convert, dimension::U4, DVector, DefaultAllocator, Dyn, OMatrix,
-    RealField, SVector, U1, U8,
+    allocator::Allocator, convert, dimension::U4, DefaultAllocator, Dyn, OMatrix, RealField,
+    SMatrix, SVector, U1, U8,
 };
 
 /// Constant-velocity Kalman filter for tracking a bounding box in XYAH space.
@@ -69,6 +70,7 @@ where
 
 /// Distance metric used by [`ConstantVelocityXYAHModel2::gating_distance`].
 #[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatingDistanceMetric {
     /// Squared Euclidean distance (no covariance weighting).
     Gaussian,
@@ -222,52 +224,177 @@ where
 
     /// Compute per-measurement gating distances from the current state.
     ///
-    /// Returns a vector of one scalar per row in `measurements`.  Each scalar
-    /// is either the squared Euclidean distance ([`GatingDistanceMetric::Gaussian`])
-    /// or the Mahalanobis distance ([`GatingDistanceMetric::Mahalanobis`]) from
-    /// the projected state mean to that measurement.
+    /// Returns one scalar per row in `measurements`.  Each scalar is either
+    /// the squared Euclidean distance ([`GatingDistanceMetric::Gaussian`]) or
+    /// the Mahalanobis distance ([`GatingDistanceMetric::Mahalanobis`]) from
+    /// the projected state mean to that measurement. Every Mahalanobis
+    /// distance is zero when the projected covariance has no Cholesky
+    /// factorization.
     ///
     /// `only_position` restricts the comparison to the first two components
     /// (`x`, `y`), ignoring aspect and height.
+    ///
+    /// # Errors
+    ///
+    /// [`TrackerError::AllocationFailed`] when the result cannot be allocated.
     #[allow(dead_code)]
     pub fn gating_distance(
         &self,
         measurements: &OMatrix<R, Dyn, U4>,
         only_position: bool,
         metric: GatingDistanceMetric,
-    ) -> DVector<R> {
-        let (m, cov) = self.project();
+    ) -> Result<Vec<R>, TrackerError> {
+        let (mean, covariance) = self.project();
+        if only_position {
+            distances::<R, 2>(
+                mean.fixed_rows::<2>(0).into_owned(),
+                covariance.fixed_view::<2, 2>(0, 0).into_owned(),
+                measurements,
+                metric,
+            )
+        } else {
+            distances::<R, 4>(mean, covariance, measurements, metric)
+        }
+    }
+}
+
+/// The `metric` distance from `mean` under `covariance` of the first `D`
+/// components of each row of `measurements`.
+fn distances<R: RealField + Copy, const D: usize>(
+    mean: SVector<R, D>,
+    covariance: SMatrix<R, D, D>,
+    measurements: &OMatrix<R, Dyn, U4>,
+    metric: GatingDistanceMetric,
+) -> Result<Vec<R>, TrackerError> {
+    let rows = measurements.nrows();
+    let mut out = alloc::try_vec_with_capacity(rows)?;
+    let diff = |r: usize| SVector::<R, D>::from_fn(|i, _| measurements[(r, i)]) - mean;
+    let sum_of_squares = |v: SVector<R, D>| v.iter().fold(R::zero(), |acc, &x| acc + x * x);
+    match metric {
+        GatingDistanceMetric::Gaussian => {
+            out.extend((0..rows).map(|r| sum_of_squares(diff(r))));
+        }
+        GatingDistanceMetric::Mahalanobis => match covariance.cholesky() {
+            None => out.extend(std::iter::repeat_n(R::zero(), rows)),
+            Some(factor) => {
+                out.extend((0..rows).map(|r| sum_of_squares(factor.solve(&diff(r)))));
+            }
+        },
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use nalgebra::{DVector, Dyn, OMatrix, U4};
+
+    use super::{ConstantVelocityXYAHModel2, GatingDistanceMetric};
+
+    /// The gating distances computed with dynamically sized nalgebra matrices.
+    fn dynamic_gating_distance(
+        t: &ConstantVelocityXYAHModel2<f32>,
+        measurements: &OMatrix<f32, Dyn, U4>,
+        only_position: bool,
+        metric: GatingDistanceMetric,
+    ) -> Vec<f32> {
+        let (m, cov) = t.project();
         let ndims = if only_position { 2 } else { 4 };
         let mean = m.transpose();
         let mean = mean.columns_range(0..ndims);
         let covariance = cov.view_range(0..ndims, 0..ndims);
         let measurements = measurements.columns_range(0..ndims);
-
         let mut mean_broadcast =
-            OMatrix::<R, Dyn, U4>::from_element(measurements.shape().0, convert(0.0));
-        for mut col in mean_broadcast.row_iter_mut() {
-            col.copy_from(&mean);
+            OMatrix::<f32, Dyn, Dyn>::from_element(measurements.nrows(), ndims, 0.0);
+        for mut row in mean_broadcast.row_iter_mut() {
+            row.copy_from(&mean);
         }
         let d = measurements - mean_broadcast;
-        match metric {
+        let dist: DVector<f32> = match metric {
             GatingDistanceMetric::Gaussian => d.component_mul(&d).column_sum(),
-            GatingDistanceMetric::Mahalanobis => {
-                let cho_factor = match covariance.cholesky() {
-                    None => return DVector::<R>::zeros(measurements.shape().0),
-                    Some(v) => v,
-                };
-                let z = cho_factor.solve(&d.transpose());
-                z.component_mul(&z).row_sum_tr()
+            GatingDistanceMetric::Mahalanobis => match covariance.cholesky() {
+                None => DVector::zeros(measurements.nrows()),
+                Some(factor) => {
+                    let z = factor.solve(&d.transpose());
+                    z.component_mul(&z).row_sum_tr()
+                }
+            },
+        };
+        dist.as_slice().to_vec()
+    }
+
+    fn tracked_filter() -> ConstantVelocityXYAHModel2<f32> {
+        let mut t = ConstantVelocityXYAHModel2::new(&[0.5, 0.5, 1.0, 0.5], 0.25);
+        for x in [0.49, 0.47, 0.44, 0.40] {
+            t.predict();
+            t.update(&[x, 0.52, 1.1, 0.48]);
+        }
+        t.predict();
+        t
+    }
+
+    fn measurement_rows() -> OMatrix<f32, Dyn, U4> {
+        let rows: [[f32; 4]; 5] = [
+            [0.3, 0.5, 1.0, 0.5],
+            [0.38, 0.52, 1.1, 0.48],
+            [5.0, 5.0, 1.0, 0.5],
+            [-2.0, 0.1, 0.5, 3.0],
+            [0.4, 0.4, 2.0, 0.1],
+        ];
+        OMatrix::<f32, Dyn, U4>::from_fn(rows.len(), |r, c| rows[r][c])
+    }
+
+    #[test]
+    fn gating_distance_matches_the_dynamic_computation() {
+        let t = tracked_filter();
+        let measurements = measurement_rows();
+        for only_position in [false, true] {
+            for metric in [
+                GatingDistanceMetric::Gaussian,
+                GatingDistanceMetric::Mahalanobis,
+            ] {
+                let got = t
+                    .gating_distance(&measurements, only_position, metric)
+                    .unwrap();
+                let want = dynamic_gating_distance(&t, &measurements, only_position, metric);
+                assert_eq!(got, want, "only_position={only_position} {metric:?}");
             }
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use nalgebra::{Dyn, OMatrix, U4};
+    #[test]
+    fn gating_distance_is_zero_without_a_cholesky_factor() {
+        let mut t = tracked_filter();
+        t.covariance.fill(0.0);
+        t.std_weight_position = 0.0;
+        let measurements = measurement_rows();
+        for only_position in [false, true] {
+            let got = t
+                .gating_distance(
+                    &measurements,
+                    only_position,
+                    GatingDistanceMetric::Mahalanobis,
+                )
+                .unwrap();
+            let want = dynamic_gating_distance(
+                &t,
+                &measurements,
+                only_position,
+                GatingDistanceMetric::Mahalanobis,
+            );
+            assert_eq!(got, vec![0.0; measurements.nrows()]);
+            assert_eq!(got, want);
+        }
+    }
 
-    use super::{ConstantVelocityXYAHModel2, GatingDistanceMetric};
+    #[test]
+    fn gating_distance_of_no_measurements_is_empty() {
+        let t = tracked_filter();
+        let none = OMatrix::<f32, Dyn, U4>::zeros(0);
+        assert!(t
+            .gating_distance(&none, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap()
+            .is_empty());
+    }
     #[test]
     fn filter() {
         let mut t = ConstantVelocityXYAHModel2::new(&[0.5, 0.5, 1.0, 0.5], 0.25);
@@ -317,14 +444,20 @@ mod tests {
 
         let mut distances = OMatrix::<f32, Dyn, Dyn>::from_element(1, 1, 0.0);
         for mut column in distances.column_iter_mut() {
-            let dist = t.gating_distance(&measurements, false, GatingDistanceMetric::Gaussian);
-            column.copy_from(&dist);
+            let dist = t
+                .gating_distance(&measurements, false, GatingDistanceMetric::Gaussian)
+                .unwrap();
+            column.copy_from_slice(&dist);
         }
-        let dist = t.gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis);
-        println!("Dist(false, maha): {dist}");
+        let dist = t
+            .gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap();
+        println!("Dist(false, maha): {dist:?}");
 
-        let dist = t.gating_distance(&measurements, false, GatingDistanceMetric::Gaussian);
-        println!("Dist(false, gaussian): {dist}");
+        let dist = t
+            .gating_distance(&measurements, false, GatingDistanceMetric::Gaussian)
+            .unwrap();
+        println!("Dist(false, gaussian): {dist:?}");
     }
 
     #[test]
@@ -406,7 +539,9 @@ mod tests {
             .row_mut(0)
             .copy_from_slice(projected_mean.as_slice());
 
-        let dist_close = t.gating_distance(&meas_close, false, GatingDistanceMetric::Mahalanobis);
+        let dist_close = t
+            .gating_distance(&meas_close, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap();
         assert!(
             dist_close[0].is_finite(),
             "Close-measurement distance should be finite"
@@ -421,7 +556,9 @@ mod tests {
         let mut meas_far = OMatrix::<f32, Dyn, U4>::from_element(1, 0.0);
         meas_far.copy_from_slice(&[10.0, 10.0, 5.0, 10.0]);
 
-        let dist_far = t.gating_distance(&meas_far, false, GatingDistanceMetric::Mahalanobis);
+        let dist_far = t
+            .gating_distance(&meas_far, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap();
         assert!(
             dist_far[0].is_finite(),
             "Far-measurement distance should be finite"
@@ -508,8 +645,12 @@ mod tests {
         let mut measurements = OMatrix::<f32, Dyn, U4>::from_element(1, 0.0);
         measurements.copy_from_slice(&[0.6, 0.5, 1.0, 0.5]);
 
-        let dist_gauss = t.gating_distance(&measurements, false, GatingDistanceMetric::Gaussian);
-        let dist_maha = t.gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis);
+        let dist_gauss = t
+            .gating_distance(&measurements, false, GatingDistanceMetric::Gaussian)
+            .unwrap();
+        let dist_maha = t
+            .gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap();
 
         assert!(dist_gauss[0].is_finite());
         assert!(dist_maha[0].is_finite());
@@ -540,7 +681,9 @@ mod tests {
             .row_mut(1)
             .copy_from_slice(&[5.0, 5.0, 1.0, 0.5]); // far
 
-        let dists = t.gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis);
+        let dists = t
+            .gating_distance(&measurements, false, GatingDistanceMetric::Mahalanobis)
+            .unwrap();
         assert_eq!(dists.len(), 2, "Should return one distance per measurement");
         assert!(dists[0].is_finite());
         assert!(dists[1].is_finite());

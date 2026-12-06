@@ -5,6 +5,7 @@
 //! `crates/tensor/tests/support/cuda_require.rs` that gates the D3D11 CUDA
 //! interop tests under `HAL_TEST_REQUIRE_CUDA=1`.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 /// The Windows guard's own module, included whole.
 #[path = "support/cuda_require.rs"]
 #[allow(dead_code)]

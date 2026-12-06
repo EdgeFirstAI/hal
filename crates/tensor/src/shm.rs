@@ -86,6 +86,36 @@ where
         ))
     }
 
+    /// Size the segment behind `fd` to `bytes` and, on Linux, reserve its
+    /// pages.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocationFailed`] when the segment cannot hold `bytes`.
+    fn size_segment(fd: &OwnedFd, bytes: usize) -> Result<()> {
+        let refused = |e: nix::errno::Errno| match e {
+            nix::errno::Errno::ENOSPC | nix::errno::Errno::ENOMEM | nix::errno::Errno::EFBIG => {
+                Error::AllocationFailed { bytes }
+            }
+            e => Error::NixError(e),
+        };
+        let len = i64::try_from(bytes).map_err(|_| Error::AllocationFailed { bytes })?;
+        // ABORT: outside Linux `ftruncate` reserves no pages, so a write through
+        // a mapping of the segment raises SIGBUS when the system cannot back the
+        // page.
+        ftruncate(fd, len).map_err(refused)?;
+        #[cfg(target_os = "linux")]
+        if len > 0 {
+            loop {
+                match nix::fcntl::posix_fallocate(fd, 0, len) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    r => break r.map_err(refused)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Create a shared-memory tensor with a logical `shape` but a physical
     /// allocation of `byte_size` bytes (which must be `>= shape.product() *
     /// sizeof(T)`).
@@ -94,14 +124,14 @@ where
         byte_size: usize,
         name: Option<&str>,
     ) -> Result<Self> {
-        let elem = std::mem::size_of::<T>();
-        let logical = shape.iter().product::<usize>() * elem;
+        let logical = crate::alloc::shape_bytes::<T>(shape)?;
         if byte_size < logical {
             return Err(Error::InsufficientCapacity {
                 needed: logical,
                 capacity: byte_size,
             });
         }
+        let shape = crate::alloc::try_to_vec(shape)?;
         let name = match name {
             Some(n) => n.to_owned(),
             None => {
@@ -110,13 +140,13 @@ where
             }
         };
         let shm_fd = Self::alloc_anon_fd(name.as_str())?;
-        ftruncate(&shm_fd, byte_size as i64)?;
+        Self::size_segment(&shm_fd, byte_size)?;
         let stat = fstat(&shm_fd)?;
         let identity = identity_from_stat(&shm_fd, &stat);
         Ok(ShmTensor::<T> {
             name,
             fd: shm_fd,
-            shape: shape.to_vec(),
+            shape,
             offset: 0,
             byte_len: byte_size,
             _marker: std::marker::PhantomData,
@@ -200,7 +230,8 @@ where
     T: Num + Clone + fmt::Debug + Send + Sync,
 {
     fn new(shape: &[usize], name: Option<&str>) -> Result<Self> {
-        let size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let size = crate::alloc::shape_bytes::<T>(shape)?;
+        let shape = crate::alloc::try_to_vec(shape)?;
         let name = match name {
             Some(name) => name.to_owned(),
             None => {
@@ -213,7 +244,7 @@ where
 
         trace!("Creating shared memory: {name}");
 
-        ftruncate(&shm_fd, size as i64)?;
+        Self::size_segment(&shm_fd, size)?;
         let stat = fstat(&shm_fd)?;
         debug!("Shared memory stat: {stat:?}");
         let identity = identity_from_stat(&shm_fd, &stat);
@@ -221,7 +252,7 @@ where
         Ok(ShmTensor::<T> {
             name: name.to_owned(),
             fd: shm_fd,
-            shape: shape.to_vec(),
+            shape,
             offset: 0,
             byte_len: size,
             _marker: std::marker::PhantomData,
@@ -234,7 +265,7 @@ where
             return Err(Error::InvalidSize(0));
         }
 
-        let size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let size = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if size == 0 {
             return Err(Error::InvalidSize(0));
         }
@@ -247,7 +278,7 @@ where
         Ok(ShmTensor {
             name: name.unwrap_or("").to_owned(),
             fd,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             offset: 0,
             byte_len,
             _marker: std::marker::PhantomData,
@@ -276,7 +307,7 @@ where
             return Err(Error::InvalidSize(0));
         }
 
-        let new_size = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let new_size = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         if new_size != self.size() {
             return Err(Error::ShapeMismatch(format!(
                 "Cannot reshape incompatible shape: {:?} to {:?}",
@@ -284,7 +315,7 @@ where
             )));
         }
 
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -309,12 +340,12 @@ where
         if shape.is_empty() {
             return Err(Error::InvalidSize(0));
         }
-        let needed = shape.iter().product::<usize>() * std::mem::size_of::<T>();
+        let needed = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         let capacity = self.capacity_bytes();
         if needed > capacity {
             return Err(Error::InsufficientCapacity { needed, capacity });
         }
-        self.shape = shape.to_vec();
+        self.shape = crate::alloc::try_to_vec(shape)?;
         Ok(())
     }
 
@@ -331,7 +362,6 @@ where
     ///   `align_of::<T>()`.
     /// - [`Error::InsufficientCapacity`] if the window exceeds the segment.
     fn view(&self, offset_bytes: usize, shape: &[usize]) -> Result<Self> {
-        let elem = std::mem::size_of::<T>();
         if !offset_bytes.is_multiple_of(std::mem::align_of::<T>()) {
             return Err(Error::InvalidOperation(format!(
                 "ShmTensor::view: offset {offset_bytes} not aligned to align_of::<T>()={}",
@@ -342,7 +372,7 @@ where
             .offset
             .checked_add(offset_bytes)
             .ok_or(Error::InvalidSize(offset_bytes))?;
-        let logical = shape.iter().product::<usize>() * elem;
+        let logical = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(shape)?;
         // Bound against the segment's logical byte length, not the physical
         // `capacity_bytes()`.
         let capacity = self.byte_len;
@@ -355,7 +385,7 @@ where
         Ok(ShmTensor {
             name: self.name.clone(),
             fd: self.fd.try_clone()?,
-            shape: shape.to_vec(),
+            shape: crate::alloc::try_to_vec(shape)?,
             offset: abs_offset,
             byte_len: self.byte_len,
             _marker: std::marker::PhantomData,
@@ -524,6 +554,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn a_segment_size_beyond_off_t_is_an_allocation_failure() {
+        if !shm_or_skip("a_segment_size_beyond_off_t_is_an_allocation_failure") {
+            return;
+        }
+        let t = ShmTensor::<u8>::new(&[64], None).unwrap();
+        match ShmTensor::<u8>::size_segment(&t.fd, usize::MAX) {
+            Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, usize::MAX),
+            other => panic!("expected AllocationFailed, got {other:?}"),
+        }
+        assert_eq!(t.capacity_bytes(), 64);
+    }
+
+    #[test]
     fn new_with_byte_size_needs_room_for_the_shape_in_bytes() {
         match ShmTensor::<u32>::new_with_byte_size(&[4], 8, None) {
             Err(Error::InsufficientCapacity { needed, capacity }) => {
@@ -580,6 +624,14 @@ mod tests {
         let t = ShmTensor::<u32>::from_fd(dev_null(), &[1], Some("n")).expect("one u32");
         assert_eq!(t.name(), "n");
         assert_eq!(t.shape(), &[1]);
+    }
+
+    #[test]
+    fn from_fd_refuses_a_shape_whose_byte_size_overflows() {
+        assert!(matches!(
+            ShmTensor::<u8>::from_fd(dev_null(), &[usize::MAX / 2 + 9, 2], None),
+            Err(Error::InvalidShape(_))
+        ));
     }
 
     #[test]

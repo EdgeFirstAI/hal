@@ -84,16 +84,21 @@ pub(crate) struct PerScaleDecoder {
 
 impl PerScaleDecoder {
     /// Build a decoder from a plan, allocating output buffers.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::DecoderError::AllocationFailed`] when the output buffers
+    /// cannot be allocated.
     #[allow(dead_code)]
-    pub(crate) fn new(plan: PerScalePlan) -> Self {
+    pub(crate) fn new(plan: PerScalePlan) -> crate::DecoderResult<Self> {
         let buffers = DecodedOutputBuffers::new(
             plan.out_dtype,
             plan.total_anchors,
             plan.num_classes,
             plan.num_mask_coefs,
             plan.proto_nhwc_shape.as_deref(),
-        );
-        Self { plan, buffers }
+        )?;
+        Ok(Self { plan, buffers })
     }
 
     /// Decode one frame's worth of inputs.
@@ -147,6 +152,7 @@ pub mod bench {
     impl DflKernel {
         /// Every kernel this CPU can run.
         pub fn available() -> Vec<Self> {
+            #[allow(clippy::disallowed_macros, reason = "two kernels")]
             let v = vec![Self::Softmax, Self::Lut];
             #[cfg(target_arch = "aarch64")]
             let v = {
@@ -169,9 +175,16 @@ pub mod bench {
     }
 
     impl DflLevel {
-        pub fn new(w: usize, h: usize, stride: f32, scale: f32, zero_point: i32) -> Self {
-            let (grid_x, grid_y) = make_anchor_grid(h, w);
-            Self {
+        #[allow(clippy::disallowed_macros, reason = "four-dimensional shapes")]
+        pub fn new(
+            w: usize,
+            h: usize,
+            stride: f32,
+            scale: f32,
+            zero_point: i32,
+        ) -> DecoderResult<Self> {
+            let (grid_x, grid_y) = make_anchor_grid(h, w)?;
+            Ok(Self {
                 plan: LevelPlan {
                     stride,
                     h,
@@ -187,7 +200,7 @@ pub mod bench {
                 },
                 q: Quantization::new(scale, zero_point),
                 table: DflExpTable::new(scale),
-            }
+            })
         }
 
         pub fn anchors(&self) -> usize {
@@ -321,6 +334,7 @@ pub mod bench {
     }
 
     impl Cell {
+        #[allow(clippy::disallowed_macros, reason = "four-dimensional shapes")]
         pub fn new(
             kind: CellKind,
             input: DType,
@@ -339,7 +353,7 @@ pub mod bench {
                 }
                 CellKind::Protos => CellDispatch::Protos(ProtoDispatch::select(input, output, &f)?),
             };
-            let (grid_x, grid_y) = make_anchor_grid(1, anchors);
+            let (grid_x, grid_y) = make_anchor_grid(1, anchors)?;
             Ok(Self {
                 kind,
                 dispatch,
@@ -444,6 +458,7 @@ pub mod bench {
         /// A cell for `kind` boxes with `reg_max` bins per side (ignored for LTRB), whose exp
         /// table (8-bit DFL) is built for `scale`.
         #[allow(clippy::too_many_arguments)]
+        #[allow(clippy::disallowed_macros, reason = "four-dimensional shapes")]
         pub fn new(
             kind: BoxKind,
             input: DType,
@@ -463,7 +478,7 @@ pub mod bench {
             };
             let dispatch = BoxLevelDispatch::select(encoding, input, output, &f)?;
             let per_channel = DflPerChannelDispatch::select(output, &f);
-            let (grid_x, grid_y) = make_anchor_grid(h, w);
+            let (grid_x, grid_y) = make_anchor_grid(h, w)?;
             Ok(Self {
                 kind,
                 dispatch,
@@ -625,7 +640,7 @@ mod bench_tests {
     /// Every DFL kernel hook given a short `input` or `dst` fails with `InvalidShape` and writes nothing.
     #[test]
     fn dfl_level_rejects_mismatched_lengths_before_writing() {
-        let level = DflLevel::new(5, 4, 8.0, 0.1, 2);
+        let level = DflLevel::new(5, 4, 8.0, 0.1, 2).unwrap();
         let n = level.anchors();
         let input = vec![3i8; n * 64];
         for kernel in DflKernel::available() {

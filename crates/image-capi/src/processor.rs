@@ -4,7 +4,6 @@
 //! The image processor: its lifecycle and the tensors it allocates.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_decoder_abi::EfPreprocessSpec;
 use edgefirst_image::{
@@ -20,43 +19,116 @@ use edgefirst_tensor_ffi::{
     EfImageDescView, EfTensorImageDesc,
 };
 
+use crate::last_error::{
+    echo, fail, fail_or, invalid, shield_ptr, shield_status, shield_value, shield_void,
+};
+
 /// An opaque image processor.
 pub struct EfImageProcessor {
     pub(crate) inner: ImageProcessor,
 }
 
-/// Create a processor, probing the platform's converters. `NULL` on failure.
+/// The processor behind `p`, or `EINVAL` for `NULL`.
+///
+/// # Safety
+/// `p` must be `NULL` or a live processor not otherwise borrowed for `'a`.
+pub(crate) unsafe fn processor_mut<'a>(
+    p: *mut EfImageProcessor,
+    what: &str,
+) -> Result<&'a mut ImageProcessor, c_int> {
+    // SAFETY: the caller's contract.
+    match unsafe { p.as_mut() } {
+        Some(p) => Ok(&mut p.inner),
+        None => Err(invalid(&format!("{what}: the processor is NULL"))),
+    }
+}
+
+/// The processor behind `p`, read-only, or `EINVAL` for `NULL`.
+///
+/// # Safety
+/// `p` must be `NULL` or a live processor not mutably borrowed for `'a`.
+pub(crate) unsafe fn processor_ref<'a>(
+    p: *const EfImageProcessor,
+    what: &str,
+) -> Result<&'a ImageProcessor, c_int> {
+    // SAFETY: the caller's contract.
+    match unsafe { p.as_ref() } {
+        Some(p) => Ok(&p.inner),
+        None => Err(invalid(&format!("{what}: the processor is NULL"))),
+    }
+}
+
+/// Box `inner` as a processor handle.
+fn new_handle(inner: ImageProcessor) -> *mut EfImageProcessor {
+    Box::into_raw(Box::new(EfImageProcessor { inner }))
+}
+
+/// Create a processor, probing the platform's converters.
+///
+/// @return a processor to free with [`ef_image_processor_free`], or `NULL`
+/// with `errno` set: `ENOMEM` when an allocation fails, `ENOTSUP` when no
+/// converter is available, `EIO` on any other failure or an internal error.
 #[no_mangle]
 pub extern "C" fn ef_image_processor_new() -> *mut EfImageProcessor {
-    catch_unwind(|| match ImageProcessor::new() {
-        Ok(inner) => Box::into_raw(Box::new(EfImageProcessor { inner })),
-        Err(_) => std::ptr::null_mut(),
+    shield_ptr(|| {
+        ImageProcessor::new()
+            .map(new_handle)
+            .map_err(|e| fail("ef_image_processor_new", &e))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Free a processor. `NULL` is a no-op.
 ///
+/// A failure sets `errno` to `EIO` and records `"internal error"`.
+///
 /// # Safety
-/// `p` must be `NULL` or have come from [`ef_image_processor_new`].
+/// `p` must be `NULL` or have come from [`ef_image_processor_new`] or
+/// [`ef_image_processor_new_with_backend`], and must not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_free(p: *mut EfImageProcessor) {
-    unsafe {
-        if p.is_null() {
-            return;
+    shield_void(|| {
+        if !p.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(p) });
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(p))));
-    }
+    });
 }
 
-/// Read a C string, rejecting `NULL` and invalid UTF-8.
-unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
-    unsafe {
-        if p.is_null() {
-            return None;
-        }
-        CStr::from_ptr(p).to_str().ok()
+/// Read a C string argument named `name`: `EINVAL` for `NULL` or invalid
+/// UTF-8.
+///
+/// # Safety
+/// `p` must be `NULL` or a NUL-terminated string that outlives `'a`.
+pub(crate) unsafe fn cstr<'a>(p: *const c_char, what: &str, name: &str) -> Result<&'a str, c_int> {
+    if p.is_null() {
+        return Err(invalid(&format!("{what}: {name} is NULL")));
     }
+    // SAFETY: the caller's contract.
+    unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| invalid(&format!("{what}: {name} is not UTF-8")))
+}
+
+/// The pixel format a wire code names: `EINVAL` for `NULL` or an unknown
+/// code.
+///
+/// # Safety
+/// `p` must be `NULL` or a NUL-terminated string.
+pub(crate) unsafe fn pixel_format_arg(p: *const c_char, what: &str) -> Result<PixelFormat, c_int> {
+    // SAFETY: the caller's contract.
+    let s = unsafe { cstr(p, what, "format") }?;
+    PixelFormat::from_str_code(s)
+        .ok_or_else(|| invalid(&format!("{what}: unknown format {:?}", echo(s))))
+}
+
+/// The dtype a code names: `EINVAL` for an unknown code.
+pub(crate) fn dtype_arg(code: u32, what: &str) -> Result<DType, c_int> {
+    DType::from_code(code).ok_or_else(|| invalid(&format!("{what}: unknown dtype {code}")))
+}
+
+/// The CPU access a code names: `EINVAL` for an unknown code.
+pub(crate) fn access_arg(code: u32, what: &str) -> Result<CpuAccess, c_int> {
+    cpu_access_from_code(code).ok_or_else(|| invalid(&format!("{what}: unknown access {code}")))
 }
 
 /// Allocate an image, returning a tensor.
@@ -108,10 +180,15 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
 /// ef_tensor_map(overlay, EF_CPU_ACCESS_WRITE, &v); // EF_CPU_ACCESS_READ fails: EACCES
 /// ```
 ///
-/// @return a tensor the caller owns, or `NULL`.
+/// @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+/// for a `NULL` processor, a zero size, or a `NULL` or unknown `format`,
+/// `dtype` or `access`; `ENOMEM` when an allocation fails; `ENOTSUP` for an
+/// image this platform cannot allocate; `EIO` on any other failure or an
+/// internal error.
 ///
 /// # Safety
-/// `format` must be `NULL` or a NUL-terminated string.
+/// `p` must be `NULL` or a live processor; `format` must be `NULL` or a
+/// NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_create_image(
     p: *mut EfImageProcessor,
@@ -122,33 +199,23 @@ pub unsafe extern "C" fn ef_image_processor_create_image(
     storage: u32,
     access: u32,
 ) -> *mut EfTensor {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || width == 0 || height == 0 {
-                return std::ptr::null_mut();
-            }
-            let (Some(f), Some(fmt)) = (
-                cstr(format),
-                cstr(format).and_then(PixelFormat::from_str_code),
-            ) else {
-                return std::ptr::null_mut();
-            };
-            let _ = f;
-            let Some(dt) = DType::from_code(dtype) else {
-                return std::ptr::null_mut();
-            };
-            let Some(acc) = cpu_access_from_code(access) else {
-                return std::ptr::null_mut();
-            };
-            // `None` lets the allocator choose the storage.
-            let mem = TensorMemory::from_code(storage);
-            match (*p).inner.create_image(width, height, fmt, dt, mem, acc) {
-                Ok(t) => t.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    const WHAT: &str = "ef_image_processor_create_image";
+    shield_ptr(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        if width == 0 || height == 0 {
+            return Err(invalid(&format!("{WHAT}: zero size {width}x{height}")));
+        }
+        // SAFETY: the caller's contract.
+        let fmt = unsafe { pixel_format_arg(format, WHAT) }?;
+        let dt = dtype_arg(dtype, WHAT)?;
+        let acc = access_arg(access, WHAT)?;
+        // `None` lets the allocator choose the storage.
+        let mem = TensorMemory::from_code(storage);
+        proc.create_image(width, height, fmt, dt, mem, acc)
+            .map(TensorDyn::into_raw)
+            .map_err(|e| fail(WHAT, &e))
+    })
 }
 
 /// Rebuild an `ImageDesc` from the scalar view `ef_tensor_image_desc_get`
@@ -178,37 +245,47 @@ fn image_desc_from_view(v: &EfImageDescView) -> Option<ImageDesc> {
 /// The declared access is widened as for `ef_image_processor_create_image`,
 /// except for a compression request, which keeps `EF_CPU_ACCESS_NONE`.
 ///
-/// @return a tensor the caller owns, or `NULL`.
+/// @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+/// for a `NULL` argument, an unrecognized code in the request, or a
+/// compression request other than `EF_COMPRESSION_REQUEST_ANY`; the codes
+/// [`ef_image_processor_create_image`] sets otherwise.
 ///
 /// # Safety
-/// `p` and `d` must be live.
+/// `p` and `d` must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_create_image_desc(
     p: *mut EfImageProcessor,
     d: *const EfTensorImageDesc,
 ) -> *mut EfTensor {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || d.is_null() {
-                return std::ptr::null_mut();
-            }
-            let mut view = EfImageDescView::default();
-            if ef_tensor_image_desc_get(d, &mut view) != 0 {
-                return std::ptr::null_mut();
-            }
-            let Some(mut desc) = image_desc_from_view(&view) else {
-                return std::ptr::null_mut();
-            };
-            if ef_tensor_image_desc_contiguous(d) == 1 {
-                desc = desc.with_contiguous(true);
-            }
-            match (*p).inner.create_image_desc(&desc) {
-                Ok(t) => t.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    const WHAT: &str = "ef_image_processor_create_image_desc";
+    shield_ptr(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        if d.is_null() {
+            return Err(invalid(&format!("{WHAT}: the request is NULL")));
+        }
+        let mut view = EfImageDescView::default();
+        // SAFETY: `d` is live per the caller's contract; `view` is writable.
+        if unsafe { ef_tensor_image_desc_get(d, &mut view) } != 0 {
+            let code = errno::errno().0;
+            crate::last_error::set_last_error(&format!(
+                "{WHAT}: the request could not be read (errno {code})"
+            ));
+            return Err(code);
+        }
+        let Some(mut desc) = image_desc_from_view(&view) else {
+            return Err(invalid(&format!(
+                "{WHAT}: the request holds an unrecognized code"
+            )));
+        };
+        // SAFETY: `d` is live per the caller's contract.
+        if unsafe { ef_tensor_image_desc_contiguous(d) } == 1 {
+            desc = desc.with_contiguous(true);
+        }
+        proc.create_image_desc(&desc)
+            .map(TensorDyn::into_raw)
+            .map_err(|e| fail(WHAT, &e))
+    })
 }
 
 /// Map a `CpuAccess` code, `None` (0) included.
@@ -217,34 +294,59 @@ pub(crate) fn cpu_access_from_code(code: u32) -> Option<CpuAccess> {
 }
 
 /// Borrow the `TensorDyn` behind a handle without taking ownership of it.
+/// `EINVAL` for `NULL`, recorded as `what` naming `name`.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle from an EdgeFirst library.
 pub(crate) unsafe fn with_tensor<R>(
     t: *const EfTensor,
+    what: &str,
+    name: &str,
     f: impl FnOnce(&TensorDyn) -> R,
 ) -> Result<R, c_int> {
-    unsafe {
-        if t.is_null() {
-            return Err(libc::EINVAL);
-        }
-        Ok(TensorDyn::with_raw(t as *mut EfTensor, |td| f(td)))
+    if t.is_null() {
+        return Err(invalid(&format!("{what}: {name} is NULL")));
     }
+    // SAFETY: the caller's contract; `t` is non-null.
+    Ok(unsafe { TensorDyn::with_raw(t as *mut EfTensor, |td| f(td)) })
 }
 
-/// Borrow the `TensorDyn` behind a destination handle for mutation.
+/// Borrow the `TensorDyn` behind a destination handle for mutation. `EINVAL`
+/// for `NULL`, recorded as `what` naming `name`.
 ///
 /// # Safety
 /// `t` must be `NULL` or a live handle from an EdgeFirst library.
 pub(crate) unsafe fn with_tensor_mut<R>(
     t: *mut EfTensor,
+    what: &str,
+    name: &str,
     f: impl FnOnce(&mut TensorDyn) -> R,
 ) -> Result<R, c_int> {
+    if t.is_null() {
+        return Err(invalid(&format!("{what}: {name} is NULL")));
+    }
+    // SAFETY: the caller's contract; `t` is non-null.
+    Ok(unsafe { TensorDyn::with_raw(t, f) })
+}
+
+/// Run `f` on the processor, `src` and `dst`, recording a failure as `what`.
+///
+/// # Safety
+/// `p`, `src` and `dst` must be `NULL` or live.
+pub(crate) unsafe fn with_src_dst<R>(
+    what: &str,
+    p: *mut EfImageProcessor,
+    src: *const EfTensor,
+    dst: *mut EfTensor,
+    f: impl FnOnce(&mut ImageProcessor, &TensorDyn, &mut TensorDyn) -> edgefirst_image::Result<R>,
+) -> Result<R, c_int> {
+    // SAFETY: the caller's contract.
     unsafe {
-        if t.is_null() {
-            return Err(libc::EINVAL);
-        }
-        Ok(TensorDyn::with_raw(t, f))
+        let proc = processor_mut(p, what)?;
+        with_tensor(src, what, "src", |s| {
+            with_tensor_mut(dst, what, "dst", |d| f(proc, s, d))
+        })??
+        .map_err(|e| fail(what, &e))
     }
 }
 
@@ -264,57 +366,60 @@ pub(crate) unsafe fn options_from(o: *const EfConvertOptions) -> Option<ConvertO
     unsafe { o.as_ref() }.map(|o| o.inner)
 }
 
-/// Apply `f` to a live options handle; `EINVAL` for `NULL`.
+/// Apply `f` to a live options handle, guarded. `EINVAL` for `NULL` or when
+/// `f` returns `None`; the options are unchanged on failure.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
 unsafe fn update(
     o: *mut EfConvertOptions,
+    what: &str,
     f: impl FnOnce(ConvertOptions) -> Option<ConvertOptions>,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_status(|| {
         // SAFETY: the caller's contract.
         let Some(o) = (unsafe { o.as_mut() }) else {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{what}: the options are NULL")));
         };
-        match f(o.inner) {
-            Some(next) => {
-                o.inner = next;
-                0
-            }
-            None => libc::EINVAL,
-        }
-    }))
-    .unwrap_or(libc::EINVAL)
+        let next = f(o.inner).ok_or_else(|| invalid(&format!("{what}: invalid value")))?;
+        o.inner = next;
+        Ok(())
+    })
 }
 
-/// New default convert options. `NULL` on allocation failure. Free with
-/// [`ef_convert_options_free`].
+/// New default convert options. Free with [`ef_convert_options_free`].
+///
+/// @return the options, or `NULL` with `errno` `EIO` on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_convert_options_new() -> *mut EfConvertOptions {
-    catch_unwind(|| {
-        Box::into_raw(Box::new(EfConvertOptions {
+    shield_ptr(|| {
+        Ok(Box::into_raw(Box::new(EfConvertOptions {
             inner: ConvertOptions::new(),
-        }))
+        })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
-/// Free options from [`ef_convert_options_new`]. `NULL` is a no-op.
+/// Free options from [`ef_convert_options_new`] or
+/// [`ef_convert_options_from_spec`]. `NULL` is a no-op.
+///
+/// A failure sets `errno` to `EIO` and records `"internal error"`.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle, not used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ef_convert_options_free(o: *mut EfConvertOptions) {
-    if !o.is_null() {
-        // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
-        drop(unsafe { Box::from_raw(o) });
-    }
+    shield_void(|| {
+        if !o.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(o) });
+        }
+    });
 }
 
 /// Rotate the output: an `EF_ROTATION_*` code.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -323,24 +428,34 @@ pub unsafe extern "C" fn ef_convert_options_set_rotation(
     o: *mut EfConvertOptions,
     rotation: u32,
 ) -> c_int {
-    unsafe { update(o, |c| Some(c.rotation(Rotation::from_code(rotation)?))) }
+    unsafe {
+        update(o, "ef_convert_options_set_rotation", |c| {
+            Some(c.rotation(Rotation::from_code(rotation)?))
+        })
+    }
 }
 
 /// Flip the output: an `EF_FLIP_*` code.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
 #[no_mangle]
 pub unsafe extern "C" fn ef_convert_options_set_flip(o: *mut EfConvertOptions, flip: u32) -> c_int {
-    unsafe { update(o, |c| Some(c.flip(Flip::from_code(flip)?))) }
+    unsafe {
+        update(o, "ef_convert_options_set_flip", |c| {
+            Some(c.flip(Flip::from_code(flip)?))
+        })
+    }
 }
 
 /// Sample only this rectangle of the source, in pixels. A zero `width` or
 /// `height` samples the whole source.
 ///
-/// @return 0, or `EINVAL` for `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for `NULL`, or `EIO` on an
+/// internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -355,13 +470,18 @@ pub unsafe extern "C" fn ef_convert_options_set_source(
     let region = (width != 0 && height != 0).then(|| {
         edgefirst_tensor::Region::new(x as usize, y as usize, width as usize, height as usize)
     });
-    unsafe { update(o, |c| Some(c.source(region))) }
+    unsafe {
+        update(o, "ef_convert_options_set_source", |c| {
+            Some(c.source(region))
+        })
+    }
 }
 
 /// Letterbox: keep the source aspect ratio and pad the rest with the RGBA
 /// pixel `pad`, mapped like the image. `NULL` stretches instead.
 ///
-/// @return 0, or `EINVAL` for a `NULL` handle.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle, or `EIO` on an
+/// internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle; `pad` `NULL` or four bytes.
@@ -370,10 +490,10 @@ pub unsafe extern "C" fn ef_convert_options_set_letterbox(
     o: *mut EfConvertOptions,
     pad: *const u8,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let pad = unsafe { pad.cast::<[u8; 4]>().as_ref() }.copied();
     unsafe {
-        update(o, |c| {
+        update(o, "ef_convert_options_set_letterbox", |c| {
+            // SAFETY: the caller's contract.
+            let pad = pad.cast::<[u8; 4]>().as_ref().copied();
             Some(match pad {
                 Some(pad) => c.letterbox(pad),
                 None => c.crop(Crop {
@@ -387,7 +507,8 @@ pub unsafe extern "C" fn ef_convert_options_set_letterbox(
 
 /// Where a letterboxed image sits: an `EF_LETTERBOX_PLACEMENT_*` code.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -397,7 +518,7 @@ pub unsafe extern "C" fn ef_convert_options_set_letterbox_placement(
     placement: u32,
 ) -> c_int {
     unsafe {
-        update(o, |c| {
+        update(o, "ef_convert_options_set_letterbox_placement", |c| {
             Some(c.placement(LetterboxPlacement::from_code(placement)?))
         })
     }
@@ -407,25 +528,29 @@ pub unsafe extern "C" fn ef_convert_options_set_letterbox_placement(
 /// (after normalization; quantized for integer destinations) instead of
 /// mapping the pixel pad.
 ///
-/// @return 0, or `EINVAL` for `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle or `pad`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
-/// `o` must be `NULL` or a live handle; `pad` must be four floats.
+/// `o` must be `NULL` or a live handle; `pad` must be `NULL` or four floats.
 #[no_mangle]
 pub unsafe extern "C" fn ef_convert_options_set_pad_output(
     o: *mut EfConvertOptions,
     pad: *const f32,
 ) -> c_int {
-    // SAFETY: the caller's contract.
-    let Some(pad) = (unsafe { pad.cast::<[f32; 4]>().as_ref() }).copied() else {
-        return libc::EINVAL;
-    };
-    unsafe { update(o, |c| Some(c.pad_output(pad))) }
+    unsafe {
+        update(o, "ef_convert_options_set_pad_output", |c| {
+            // SAFETY: the caller's contract.
+            let pad = pad.cast::<[f32; 4]>().as_ref().copied()?;
+            Some(c.pad_output(pad))
+        })
+    }
 }
 
 /// Normalize with a preset: an `EF_NORMALIZATION_*` code.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -435,7 +560,7 @@ pub unsafe extern "C" fn ef_convert_options_set_normalization_preset(
     preset: u32,
 ) -> c_int {
     unsafe {
-        update(o, |c| {
+        update(o, "ef_convert_options_set_normalization_preset", |c| {
             Some(c.normalization(NormalizationPreset::from_code(preset)?))
         })
     }
@@ -444,11 +569,13 @@ pub unsafe extern "C" fn ef_convert_options_set_normalization_preset(
 /// Normalize as `(x - mean) / std` on 0-255 values, `n` values each: 1 for
 /// every channel or 3 for RGB.
 ///
-/// @return 0, or `EINVAL` for `NULL`, another `n`, a non-finite mean or a
-/// zero or non-finite std.
+/// @return 0, or -1 with `errno` `EINVAL` for `NULL`, another `n`, a
+/// non-finite mean or a zero or non-finite std, or `EIO` on an internal
+/// error.
 ///
 /// # Safety
-/// `o` must be `NULL` or a live handle; `mean` and `std` must hold `n` floats.
+/// `o` must be `NULL` or a live handle; `mean` and `std` must be `NULL` or
+/// hold `n` floats.
 #[no_mangle]
 pub unsafe extern "C" fn ef_convert_options_set_normalization(
     o: *mut EfConvertOptions,
@@ -456,20 +583,19 @@ pub unsafe extern "C" fn ef_convert_options_set_normalization(
     std: *const f32,
     n: usize,
 ) -> c_int {
-    if mean.is_null() || std.is_null() {
-        return libc::EINVAL;
+    unsafe {
+        update(o, "ef_convert_options_set_normalization", |c| {
+            if mean.is_null() || std.is_null() || !matches!(n, 1 | 3) {
+                return None;
+            }
+            // SAFETY: the caller's contract; both checked non-null.
+            let (mean, std) = (
+                std::slice::from_raw_parts(mean, n),
+                std::slice::from_raw_parts(std, n),
+            );
+            Some(c.normalization(Normalization::mean_std(mean, std).ok()?))
+        })
     }
-    // SAFETY: the caller's contract; both checked non-null.
-    let (mean, std) = unsafe {
-        (
-            std::slice::from_raw_parts(mean, n),
-            std::slice::from_raw_parts(std, n),
-        )
-    };
-    let Ok(norm) = Normalization::mean_std(mean, std) else {
-        return libc::EINVAL;
-    };
-    unsafe { update(o, |c| Some(c.normalization(norm))) }
 }
 
 /// Resample with this interpolation when a convert with `o` resizes, instead
@@ -478,7 +604,8 @@ pub unsafe extern "C" fn ef_convert_options_set_normalization(
 /// `EF_INTERPOLATION_AREA` run as bilinear, logged once per mode. The
 /// `EDGEFIRST_INTERPOLATION` environment variable, when set, overrides it.
 ///
-/// @return 0, or `EINVAL` for an unknown code or `NULL`.
+/// @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+/// `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or a live handle.
@@ -488,28 +615,29 @@ pub unsafe extern "C" fn ef_convert_options_set_interpolation(
     mode: u32,
 ) -> c_int {
     unsafe {
-        update(o, |c| {
+        update(o, "ef_convert_options_set_interpolation", |c| {
             Some(c.interpolation(Interpolation::from_code(mode)?))
         })
     }
 }
 
-/// Read a caller's `ef_preprocess_spec`.
+/// Read a caller's `ef_preprocess_spec`. `None` for `NULL` or an invalid
+/// field.
 ///
 /// # Safety
 /// `spec` must be `NULL` or valid for reads.
-pub(crate) unsafe fn spec_from_c(spec: *const EfPreprocessSpec) -> Result<PreprocessSpec, c_int> {
+pub(crate) unsafe fn spec_from_c(spec: *const EfPreprocessSpec) -> Option<PreprocessSpec> {
     // SAFETY: the caller's contract.
-    let c = unsafe { spec.as_ref() }.ok_or(libc::EINVAL)?;
+    let c = unsafe { spec.as_ref() }?;
     let mut out = PreprocessSpec::new();
-    out.fit = FitMode::from_code(c.fit).ok_or(libc::EINVAL)?;
-    out.placement = LetterboxPlacement::from_code(c.placement).ok_or(libc::EINVAL)?;
-    out.pad_space = PadSpace::from_code(c.pad_space).ok_or(libc::EINVAL)?;
-    out.interpolation = Interpolation::from_code(c.interpolation).ok_or(libc::EINVAL)?;
-    out.normalization = Normalization::mean_std(&c.mean, &c.std).map_err(|_| libc::EINVAL)?;
+    out.fit = FitMode::from_code(c.fit)?;
+    out.placement = LetterboxPlacement::from_code(c.placement)?;
+    out.pad_space = PadSpace::from_code(c.pad_space)?;
+    out.interpolation = Interpolation::from_code(c.interpolation)?;
+    out.normalization = Normalization::mean_std(&c.mean, &c.std).ok()?;
     out.pad = c.pad;
     out.size = (c.width != 0 && c.height != 0).then_some((c.width as usize, c.height as usize));
-    Ok(out)
+    Some(out)
 }
 
 /// Options that apply a model's preprocessing: its normalization, fit,
@@ -518,8 +646,9 @@ pub(crate) unsafe fn spec_from_c(spec: *const EfPreprocessSpec) -> Result<Prepro
 /// `ef_model_config_preprocessing`.
 ///
 /// @return options to free with [`ef_convert_options_free`], or `NULL` with
-/// `errno` `EINVAL` for a `NULL` spec, an unknown code, a zero or non-finite
-/// `std`, or a pad outside 0-255 in pixel space.
+/// `errno` set: `EINVAL` for a `NULL` spec, an unknown code, a zero or
+/// non-finite `std`, or a pad outside 0-255 in pixel space; `EIO` on an
+/// internal error.
 ///
 /// # Safety
 /// `spec` must be `NULL` or valid for reads.
@@ -527,22 +656,14 @@ pub(crate) unsafe fn spec_from_c(spec: *const EfPreprocessSpec) -> Result<Prepro
 pub unsafe extern "C" fn ef_convert_options_from_spec(
     spec: *const EfPreprocessSpec,
 ) -> *mut EfConvertOptions {
-    let fail = |code: c_int| {
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    catch_unwind(AssertUnwindSafe(|| {
+    const WHAT: &str = "ef_convert_options_from_spec";
+    shield_ptr(|| {
         // SAFETY: the caller's contract.
-        let spec = match unsafe { spec_from_c(spec) } {
-            Ok(s) => s,
-            Err(code) => return fail(code),
-        };
-        match ConvertOptions::from_spec(&spec) {
-            Ok(inner) => Box::into_raw(Box::new(EfConvertOptions { inner })),
-            Err(e) => fail(image_errno(&e)),
-        }
-    }))
-    .unwrap_or_else(|_| fail(libc::EINVAL))
+        let spec = unsafe { spec_from_c(spec) }
+            .ok_or_else(|| invalid(&format!("{WHAT}: the spec is NULL or invalid")))?;
+        let inner = ConvertOptions::from_spec(&spec).map_err(|e| fail(WHAT, &e))?;
+        Ok(Box::into_raw(Box::new(EfConvertOptions { inner })))
+    })
 }
 
 /// Where a convert with `o` puts the image content in a `dst_w`x`dst_h`
@@ -555,8 +676,8 @@ pub unsafe extern "C" fn ef_convert_options_from_spec(
 /// destination pixels; `normalized_out` (`NULL` to skip) receives
 /// `[xmin, ymin, xmax, ymax]` normalized by the destination size.
 ///
-/// @return 0, or `EINVAL` for a `NULL` handle, a zero size, or a source
-/// crop outside the source.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` handle, a zero
+/// size, or a source crop outside the source; `EIO` on an internal error.
 ///
 /// # Safety
 /// `o` must be `NULL` or live; `pixels_out` and `normalized_out` `NULL` or
@@ -571,18 +692,19 @@ pub unsafe extern "C" fn ef_convert_options_content_region(
     pixels_out: *mut u32,
     normalized_out: *mut f32,
 ) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    const WHAT: &str = "ef_convert_options_content_region";
+    shield_status(|| {
         // SAFETY: the caller's contract.
         let Some(o) = (unsafe { o.as_ref() }) else {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: the options are NULL")));
         };
         if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-            return libc::EINVAL;
+            return Err(invalid(&format!("{WHAT}: a size is zero")));
         }
-        let region = match o.inner.content_region(src_w, src_h, dst_w, dst_h) {
-            Ok(r) => r,
-            Err(e) => return image_errno(&e),
-        };
+        let region = o
+            .inner
+            .content_region(src_w, src_h, dst_w, dst_h)
+            .map_err(|e| fail(WHAT, &e))?;
         let r = region.pixels;
         let pixels = [r.x, r.y, r.width, r.height].map(|v| u32::try_from(v).unwrap_or(u32::MAX));
         // SAFETY: the caller's contract: four writable elements when non-null.
@@ -594,29 +716,40 @@ pub unsafe extern "C" fn ef_convert_options_content_region(
                 *n = region.normalized;
             }
         }
-        0
-    }))
-    .unwrap_or(libc::EINVAL)
+        Ok(())
+    })
 }
 
 /// The errno for a failed image operation: `EACCES` for a tensor whose
-/// declared CPU access does not cover the work, `EINVAL` for arguments that
-/// cannot apply, `ENOTSUP` for work no backend supports, `EIO` otherwise.
+/// declared CPU access does not cover the work, `ENOMEM` for an allocation
+/// failure, `EINVAL` for arguments that cannot apply, `ENOTSUP` for work no
+/// backend supports, `EIO` otherwise.
 pub(crate) fn image_errno(e: &edgefirst_image::Error) -> c_int {
     use edgefirst_image::Error as E;
+    use edgefirst_tensor::Error as T;
     if e.cpu_access_denied().is_some() {
         return libc::EACCES;
     }
     match e {
+        E::AllocationFailed { .. } | E::Tensor(T::AllocationFailed { .. }) => libc::ENOMEM,
         E::InvalidOptions(_)
         | E::CropInvalid(_)
         | E::InvalidShape(_)
         | E::NotAnImage
-        | E::AliasedBuffers(_) => libc::EINVAL,
-        E::UnsupportedFormat(_) | E::NotSupported(_) | E::NotImplemented(_) | E::NoConverter => {
-            libc::ENOTSUP
-        }
-        E::Io(io) => io.raw_os_error().unwrap_or(libc::EIO),
+        | E::AliasedBuffers(_)
+        | E::Tensor(
+            T::InvalidArgument(_) | T::InvalidSize(_) | T::InvalidShape(_) | T::ShapeMismatch(_),
+        ) => libc::EINVAL,
+        E::UnsupportedFormat(_)
+        | E::NotSupported(_)
+        | E::NotImplemented(_)
+        | E::NoConverter
+        | E::ForcedBackendUnavailable(_)
+        | E::Tensor(T::NotImplemented(_)) => libc::ENOTSUP,
+        E::Io(io) => match io.raw_os_error() {
+            Some(code) if code > 0 => code,
+            _ => libc::EIO,
+        },
         _ => libc::EIO,
     }
 }
@@ -626,16 +759,26 @@ pub(crate) fn image_errno(e: &edgefirst_image::Error) -> c_int {
 /// `src` and `dst` may come from any EdgeFirst library. `options` may be
 /// `NULL` for the defaults.
 ///
-/// @return 0 on success; `EINVAL` for options that cannot apply to `dst`
-/// (such as a normalization on an integer destination without quantization),
-/// an invalid crop or shape, or a tensor with no pixel format; `ENOTSUP`
-/// when no backend supports the conversion; `EACCES` when a tensor's
-/// declared `ef_cpu_access` does not cover the CPU pass, including when
-/// GL/G2D declined the convert and the CPU fallback was refused; otherwise
+/// The processor keeps the intermediate buffers its converts need, each
+/// grown to the largest width and height requested of it and then reused;
+/// `ef_image_processor_release_buffers` frees them. With the OpenGL backend,
+/// a packed RGB destination smaller on either axis than the largest packed
+/// RGB destination converted since that release can take slightly longer to
+/// convert; a processor that converts to a single destination size does
+/// not incur it.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
+/// options that cannot apply to `dst` (such as a normalization on an
+/// integer destination without quantization), an invalid crop or shape, or
+/// a tensor with no pixel format; `ENOTSUP` when no backend supports the
+/// conversion; `EACCES` when a tensor's declared `ef_cpu_access` does not
+/// cover the CPU pass, including when GL/G2D declined the convert and the
+/// CPU fallback was refused; `ENOMEM` when an allocation fails; otherwise
 /// `EIO` or the backend's errno.
 ///
 /// # Safety
-/// `p`, `src` and `dst` must be live handles.
+/// `p`, `src` and `dst` must be `NULL` or live handles; `options` `NULL` or
+/// live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_convert(
     p: *mut EfImageProcessor,
@@ -643,31 +786,22 @@ pub unsafe extern "C" fn ef_image_processor_convert(
     dst: *mut EfTensor,
     options: *const EfConvertOptions,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            use edgefirst_image::ImageProcessorTrait as _;
-            let result = with_tensor(src, |s| {
-                with_tensor_mut(dst, |d| (*p).inner.convert(s, d, options_from(options)))
-            });
-            match result {
-                Ok(Ok(Ok(()))) => 0,
-                Ok(Ok(Err(e))) => image_errno(&e),
-                Ok(Err(e)) | Err(e) => e,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    use edgefirst_image::ImageProcessorTrait as _;
+    shield_status(|| unsafe {
+        with_src_dst("ef_image_processor_convert", p, src, dst, |proc, s, d| {
+            proc.convert(s, d, options_from(options))
+        })
+    })
 }
 
 /// Like [`ef_image_processor_convert`], but does not wait for the GPU.
 ///
-/// @return the codes [`ef_image_processor_convert`] returns.
+/// @return 0, or -1 with the `errno` values [`ef_image_processor_convert`]
+/// sets.
 ///
 /// # Safety
-/// `p`, `src` and `dst` must be live handles.
+/// `p`, `src` and `dst` must be `NULL` or live handles; `options` `NULL` or
+/// live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_convert_deferred(
     p: *mut EfImageProcessor,
@@ -675,67 +809,65 @@ pub unsafe extern "C" fn ef_image_processor_convert_deferred(
     dst: *mut EfTensor,
     options: *const EfConvertOptions,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            use edgefirst_image::ImageProcessorTrait as _;
-            let result = with_tensor(src, |s| {
-                with_tensor_mut(dst, |d| {
-                    (*p).inner.convert_deferred(s, d, options_from(options))
-                })
-            });
-            match result {
-                Ok(Ok(Ok(()))) => 0,
-                Ok(Ok(Err(e))) => image_errno(&e),
-                Ok(Err(e)) | Err(e) => e,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    use edgefirst_image::ImageProcessorTrait as _;
+    shield_status(|| unsafe {
+        with_src_dst(
+            "ef_image_processor_convert_deferred",
+            p,
+            src,
+            dst,
+            |proc, s, d| proc.convert_deferred(s, d, options_from(options)),
+        )
+    })
 }
 
 /// DMA-BUF row pitch alignment the GL backend requires, in bytes.
+///
+/// @return the alignment, or 0 with `errno` `EIO` on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_gpu_dma_buf_pitch_alignment_bytes() -> usize {
-    edgefirst_image::GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES
+    shield_value(0, || Ok(edgefirst_image::GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES))
 }
 
-/// Round `width` up so `width * bpp` meets the GPU pitch alignment.
+/// Round `width` up so `width * bpp` meets the GPU pitch alignment. A zero
+/// `width` or `bpp` returns `width`.
+///
+/// @return the aligned width, or 0 with `errno` `EIO` on an internal error.
+/// A zero `width` also returns 0: set `errno` to 0 before the call to tell
+/// the two apart.
 #[no_mangle]
 pub extern "C" fn ef_align_width_for_gpu_pitch(width: usize, bpp: usize) -> usize {
-    edgefirst_image::align_width_for_gpu_pitch(width, bpp)
+    shield_value(0, || {
+        Ok(edgefirst_image::align_width_for_gpu_pitch(width, bpp))
+    })
 }
 
-/// Align `width` for `format` (`"NV12"`, `"rgba8"`, …) and `dtype`.
+/// Align `width` for `format` (`"NV12"`, `"rgba8"`, …) and `dtype`. A
+/// format with no primary plane returns `width`.
+///
+/// @return the aligned width, or 0 with `errno` set: `EINVAL` for a `NULL`
+/// or unknown `format` or an unknown `dtype`, `EIO` on an internal error. A
+/// zero `width` returns 0 and leaves `errno` unchanged: set `errno` to 0
+/// before the call to tell the two apart.
 ///
 /// # Safety
-/// `format` must be a NUL-terminated string.
+/// `format` must be `NULL` or a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn ef_align_width_for_pixel_format(
     width: usize,
     format: *const c_char,
     dtype: u32,
 ) -> usize {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            let Some(s) = cstr(format) else {
-                return width;
-            };
-            let Some(fmt) = PixelFormat::from_str_code(s) else {
-                return width;
-            };
-            let Some(dt) = DType::from_code(dtype) else {
-                return width;
-            };
-            match edgefirst_image::primary_plane_bpp(fmt, dt.size()) {
-                Some(bpp) => edgefirst_image::align_width_for_gpu_pitch(width, bpp),
-                None => width,
-            }
-        }))
-        .unwrap_or(width)
-    }
+    const WHAT: &str = "ef_align_width_for_pixel_format";
+    shield_value(0, || {
+        // SAFETY: the caller's contract.
+        let fmt = unsafe { pixel_format_arg(format, WHAT) }?;
+        let dt = dtype_arg(dtype, WHAT)?;
+        Ok(match edgefirst_image::primary_plane_bpp(fmt, dt.size()) {
+            Some(bpp) => edgefirst_image::align_width_for_gpu_pitch(width, bpp),
+            None => width,
+        })
+    })
 }
 
 /// Create a processor forced to one backend.
@@ -743,24 +875,25 @@ pub unsafe extern "C" fn ef_align_width_for_pixel_format(
 /// `backend` is an `EF_COMPUTE_BACKEND_*` code. A forced backend disables the
 /// fallback chain: the call fails when the backend is unavailable.
 ///
-/// @return `NULL` when the backend is unknown or unavailable here.
+/// @return a processor to free with [`ef_image_processor_free`], or `NULL`
+/// with `errno` set: `EINVAL` for an unknown code, `ENOTSUP` when the
+/// backend is unavailable here, `ENOMEM` when an allocation fails, `EIO` on
+/// any other failure or an internal error.
 #[no_mangle]
 pub extern "C" fn ef_image_processor_new_with_backend(backend: u32) -> *mut EfImageProcessor {
-    catch_unwind(|| {
-        let Some(b) = edgefirst_image::ComputeBackend::from_code(backend) else {
-            return std::ptr::null_mut();
-        };
+    const WHAT: &str = "ef_image_processor_new_with_backend";
+    shield_ptr(|| {
+        let b = edgefirst_image::ComputeBackend::from_code(backend)
+            .ok_or_else(|| invalid(&format!("{WHAT}: unknown backend {backend}")))?;
         #[allow(clippy::needless_update)]
         let config = edgefirst_image::ImageProcessorConfig {
             backend: b,
             ..Default::default()
         };
-        match edgefirst_image::ImageProcessor::with_config(config) {
-            Ok(inner) => Box::into_raw(Box::new(EfImageProcessor { inner })),
-            Err(_) => std::ptr::null_mut(),
-        }
+        ImageProcessor::with_config(config)
+            .map(new_handle)
+            .map_err(|e| fail(WHAT, &e))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Set the RGBA palette used when drawing class masks and boxes.
@@ -772,30 +905,31 @@ pub extern "C" fn ef_image_processor_new_with_backend(backend: u32) -> *mut EfIm
 /// draw's `opacity`, so `255` draws opaque boxes and lower values translucent
 /// ones. The destination's alpha channel is left as the base layer set it.
 ///
-/// @return 0 on success, `EINVAL` for a null argument or zero colours.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, zero
+/// colours, or a palette a backend refuses; `EIO` on an internal error.
 ///
 /// # Safety
-/// `colors` must point to `count` RGBA quads.
+/// `p` must be `NULL` or a live processor; `colors` must be `NULL` or point
+/// to `count` RGBA quads.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_set_class_colors(
     p: *mut EfImageProcessor,
     colors: *const [u8; 4],
     count: usize,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || colors.is_null() || count == 0 {
-                return libc::EINVAL;
-            }
-            let slice = std::slice::from_raw_parts(colors, count);
-            use edgefirst_image::ImageProcessorTrait as _;
-            match (*p).inner.set_class_colors(slice) {
-                Ok(()) => 0,
-                Err(_) => libc::EINVAL,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_image_processor_set_class_colors";
+    use edgefirst_image::ImageProcessorTrait as _;
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        if colors.is_null() || count == 0 {
+            return Err(invalid(&format!("{WHAT}: no colours")));
+        }
+        // SAFETY: the caller's contract; `colors` is non-null.
+        let slice = unsafe { std::slice::from_raw_parts(colors, count) };
+        proc.set_class_colors(slice)
+            .map_err(|e| fail_or(WHAT, &e, libc::EINVAL))
+    })
 }
 
 /// Set the thickness, in `dst` pixels, of the box outlines drawn by
@@ -806,29 +940,24 @@ pub unsafe extern "C" fn ef_image_processor_set_class_colors(
 /// border. The default is 3. Applies to every drawing backend the processor
 /// holds.
 ///
-/// @return 0 on success, `EINVAL` for a null processor or a zero `width`,
-/// `ENOTSUP` when the processor's backend does not draw (G2D).
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or a
+/// zero `width`, `ENOTSUP` when the processor's backend does not draw (G2D),
+/// `EIO` on an internal error.
 ///
 /// # Safety
-/// `p` must be a processor from `ef_image_processor_new*` or `NULL`.
+/// `p` must be `NULL` or a live processor.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_set_box_line_width(
     p: *mut EfImageProcessor,
     width: u32,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            use edgefirst_image::ImageProcessorTrait as _;
-            match (*p).inner.set_box_line_width(width) {
-                Ok(()) => 0,
-                Err(e) => image_errno(&e),
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_image_processor_set_box_line_width";
+    use edgefirst_image::ImageProcessorTrait as _;
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        proc.set_box_line_width(width).map_err(|e| fail(WHAT, &e))
+    })
 }
 
 /// Set how `ef_image_processor_convert` resamples when it resizes, for
@@ -843,54 +972,44 @@ pub unsafe extern "C" fn ef_image_processor_set_box_line_width(
 /// `EDGEFIRST_INTERPOLATION` environment variable (`nearest` | `bilinear`),
 /// read when the processor is created, overrides it.
 ///
-/// @return 0 on success, `EINVAL` for a null processor or unknown mode,
-/// `EIO` when a backend cannot apply the mode.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+/// unknown mode, `EIO` when a backend cannot apply the mode or on an
+/// internal error.
 ///
 /// # Safety
-/// `p` must be a live processor.
+/// `p` must be `NULL` or a live processor.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_set_interpolation(
     p: *mut EfImageProcessor,
     mode: u32,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            let Some(mode) = Interpolation::from_code(mode) else {
-                return libc::EINVAL;
-            };
-            match (*p).inner.set_interpolation(mode) {
-                Ok(()) => 0,
-                Err(_) => libc::EIO,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_image_processor_set_interpolation";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        let mode = Interpolation::from_code(mode)
+            .ok_or_else(|| invalid(&format!("{WHAT}: unknown mode {mode}")))?;
+        proc.set_interpolation(mode)
+            .map_err(|e| fail_or(WHAT, &e, libc::EIO))
+    })
 }
 
 /// Flush any queued GPU work and wait for it.
 ///
-/// @return 0 on success, otherwise an errno.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor, `EIO`
+/// when the flush fails or on an internal error.
 ///
 /// # Safety
-/// `p` must be a live processor.
+/// `p` must be `NULL` or a live processor.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_flush(p: *mut EfImageProcessor) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() {
-                return libc::EINVAL;
-            }
-            use edgefirst_image::ImageProcessorTrait as _;
-            match (*p).inner.flush() {
-                Ok(()) => 0,
-                Err(_) => libc::EIO,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_image_processor_flush";
+    use edgefirst_image::ImageProcessorTrait as _;
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        proc.flush().map_err(|e| fail_or(WHAT, &e, libc::EIO))
+    })
 }
 
 /// Platforms: Linux, macOS, iOS, Android.
@@ -908,11 +1027,13 @@ pub unsafe extern "C" fn ef_image_processor_flush(p: *mut EfImageProcessor) -> c
 ///
 /// `options` as for [`ef_image_processor_convert`].
 ///
-/// @return the codes [`ef_image_processor_convert`] returns, and `ENOTSUP`
-/// off Unix.
+/// @return 0, or -1 with `errno` set: the values
+/// [`ef_image_processor_convert`] sets, `EINVAL` for a `NULL` `fence_fd`,
+/// and `ENOTSUP` off Unix. `*fence_fd` is `-1` on failure.
 ///
 /// # Safety
-/// `p`, `src`, `dst` must be live handles; `fence_fd` must be writable.
+/// `p`, `src`, `dst` must be `NULL` or live handles; `fence_fd` must be
+/// `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_convert_fence(
     p: *mut EfImageProcessor,
@@ -921,39 +1042,34 @@ pub unsafe extern "C" fn ef_image_processor_convert_fence(
     options: *const EfConvertOptions,
     fence_fd: *mut c_int,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || fence_fd.is_null() {
-                return libc::EINVAL;
-            }
+    const WHAT: &str = "ef_image_processor_convert_fence";
+    shield_status(|| unsafe {
+        if !fence_fd.is_null() {
             *fence_fd = -1;
-            #[cfg(not(unix))]
-            {
-                let _ = (p, src, dst, options);
-                libc::ENOTSUP
+        }
+        processor_mut(p, WHAT)?;
+        if fence_fd.is_null() {
+            return Err(invalid(&format!("{WHAT}: fence_fd is NULL")));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (src, dst, options);
+            crate::last_error::set_last_error(&format!("{WHAT}: not supported off Unix"));
+            Err(libc::ENOTSUP)
+        }
+        #[cfg(unix)]
+        {
+            let fence = with_src_dst(WHAT, p, src, dst, |proc, s, d| {
+                proc.convert_with_fence(s, d, options_from(options))
+            })?;
+            // `None`: no native fence, the convert completed synchronously.
+            if let Some(owned) = fence {
+                use std::os::fd::IntoRawFd;
+                *fence_fd = owned.into_raw_fd();
             }
-            #[cfg(unix)]
-            {
-                let result = with_tensor(src, |s| {
-                    with_tensor_mut(dst, |d| {
-                        (*p).inner.convert_with_fence(s, d, options_from(options))
-                    })
-                });
-                match result {
-                    Ok(Ok(Ok(Some(owned)))) => {
-                        use std::os::fd::IntoRawFd;
-                        *fence_fd = owned.into_raw_fd();
-                        0
-                    }
-                    // No native fence: the convert completed synchronously.
-                    Ok(Ok(Ok(None))) => 0,
-                    Ok(Ok(Err(e))) => image_errno(&e),
-                    Ok(Err(e)) | Err(e) => e,
-                }
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+            Ok(())
+        }
+    })
 }
 
 /// Platforms: Windows.
@@ -969,11 +1085,13 @@ pub unsafe extern "C" fn ef_image_processor_convert_fence(
 ///
 /// `options` as for [`ef_image_processor_convert`].
 ///
-/// @return the codes [`ef_image_processor_convert`] returns, and `ENOTSUP`
-/// off Windows.
+/// @return 0, or -1 with `errno` set: the values
+/// [`ef_image_processor_convert`] sets, `EINVAL` for a `NULL` `fence`, and
+/// `ENOTSUP` off Windows. `*fence` is `NULL` on failure.
 ///
 /// # Safety
-/// `p`, `src`, `dst` must be live handles; `fence` must be writable.
+/// `p`, `src`, `dst` must be `NULL` or live handles; `fence` must be `NULL`
+/// or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_convert_fence_handle(
     p: *mut EfImageProcessor,
@@ -982,44 +1100,40 @@ pub unsafe extern "C" fn ef_image_processor_convert_fence_handle(
     options: *const EfConvertOptions,
     fence: *mut *mut c_void,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || fence.is_null() {
-                return libc::EINVAL;
-            }
+    const WHAT: &str = "ef_image_processor_convert_fence_handle";
+    shield_status(|| unsafe {
+        if !fence.is_null() {
             *fence = std::ptr::null_mut();
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = (src, dst, options);
-                libc::ENOTSUP
+        }
+        processor_mut(p, WHAT)?;
+        if fence.is_null() {
+            return Err(invalid(&format!("{WHAT}: fence is NULL")));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (src, dst, options);
+            crate::last_error::set_last_error(&format!("{WHAT}: not supported off Windows"));
+            Err(libc::ENOTSUP)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::io::IntoRawHandle;
+            let event = with_src_dst(WHAT, p, src, dst, |proc, s, d| {
+                proc.convert_with_fence(s, d, options_from(options))
+            })?;
+            // `None`: no fence on this display, the convert completed synchronously.
+            if let Some(owned) = event {
+                *fence = owned.into_raw_handle();
             }
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::io::IntoRawHandle;
-                let result = with_tensor(src, |s| {
-                    with_tensor_mut(dst, |d| {
-                        (*p).inner.convert_with_fence(s, d, options_from(options))
-                    })
-                });
-                match result {
-                    Ok(Ok(Ok(Some(owned)))) => {
-                        *fence = owned.into_raw_handle();
-                        0
-                    }
-                    // No fence on this display: the convert completed synchronously.
-                    Ok(Ok(Ok(None))) => 0,
-                    Ok(Ok(Err(e))) => image_errno(&e),
-                    Ok(Err(e)) | Err(e) => e,
-                }
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
 
     fn processor() -> *mut EfImageProcessor {
         let p = ef_image_processor_new();
@@ -1045,6 +1159,87 @@ mod tests {
     }
 
     #[test]
+    fn align_width_for_pixel_format_follows_its_contract() {
+        let rgba = std::ffi::CString::new("rgba8").unwrap();
+        let bogus = std::ffi::CString::new("bogus").unwrap();
+        unsafe {
+            errno::set_errno(errno::Errno(libc::EEXIST));
+            assert_eq!(
+                ef_align_width_for_pixel_format(100, rgba.as_ptr(), 0),
+                ef_align_width_for_gpu_pitch(100, 4)
+            );
+            assert_eq!(ef_align_width_for_pixel_format(0, rgba.as_ptr(), 0), 0);
+            assert_eq!(errno::errno().0, libc::EEXIST, "success leaves errno");
+            for (format, dtype) in [
+                (std::ptr::null(), 0),
+                (bogus.as_ptr(), 0),
+                (rgba.as_ptr(), 999),
+            ] {
+                errno::set_errno(errno::Errno(0));
+                assert_eq!(ef_align_width_for_pixel_format(100, format, dtype), 0);
+                assert_eq!(errno::errno().0, libc::EINVAL);
+            }
+        }
+    }
+
+    #[test]
+    fn image_errors_map_to_their_errno() {
+        use edgefirst_image::Error as E;
+        use edgefirst_tensor::Error as T;
+        let s = || String::from("x");
+        let cases = [
+            (E::AllocationFailed { bytes: 1 }, libc::ENOMEM),
+            (E::Tensor(T::AllocationFailed { bytes: 1 }), libc::ENOMEM),
+            (E::InvalidOptions(s()), libc::EINVAL),
+            (E::CropInvalid(s()), libc::EINVAL),
+            (E::InvalidShape(s()), libc::EINVAL),
+            (E::NotAnImage, libc::EINVAL),
+            (E::AliasedBuffers(s()), libc::EINVAL),
+            (E::Tensor(T::InvalidArgument(s())), libc::EINVAL),
+            (E::Tensor(T::InvalidSize(0)), libc::EINVAL),
+            (E::Tensor(T::InvalidShape(s())), libc::EINVAL),
+            (E::Tensor(T::ShapeMismatch(s())), libc::EINVAL),
+            (E::UnsupportedFormat(s()), libc::ENOTSUP),
+            (E::NotSupported(s()), libc::ENOTSUP),
+            (E::NotImplemented(s()), libc::ENOTSUP),
+            (E::NoConverter, libc::ENOTSUP),
+            (E::ForcedBackendUnavailable(s()), libc::ENOTSUP),
+            (E::Tensor(T::NotImplemented(s())), libc::ENOTSUP),
+            (
+                E::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+                libc::ENOSPC,
+            ),
+            (E::Io(std::io::Error::from_raw_os_error(0)), libc::EIO),
+            (E::Io(std::io::ErrorKind::Other.into()), libc::EIO),
+            (E::Internal(s()), libc::EIO),
+            (
+                E::Tensor(T::CpuAccessDenied {
+                    declared: CpuAccess::Read,
+                    requested: CpuAccess::Write,
+                }),
+                libc::EACCES,
+            ),
+        ];
+        for (e, code) in cases {
+            assert_eq!(image_errno(&e), code, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_format_is_echoed_in_at_most_64_bytes() {
+        let long = std::ffi::CString::new("x".repeat(4096)).unwrap();
+        errno::set_errno(errno::Errno(0));
+        assert_eq!(
+            unsafe { ef_align_width_for_pixel_format(64, long.as_ptr(), 0) },
+            0
+        );
+        assert_eq!(errno::errno().0, libc::EINVAL);
+        let msg = crate::last_error::last_message();
+        assert!(msg.contains(&"x".repeat(64)), "{msg}");
+        assert!(!msg.contains(&"x".repeat(65)), "{msg}");
+    }
+
+    #[test]
     fn an_unknown_backend_is_refused_rather_than_falling_back() {
         assert!(ef_image_processor_new_with_backend(99).is_null());
         let p = ef_image_processor_new_with_backend(0);
@@ -1056,11 +1251,17 @@ mod tests {
     fn box_line_width_is_validated() {
         unsafe {
             assert_eq!(
-                ef_image_processor_set_box_line_width(std::ptr::null_mut(), 3),
+                outcome(ef_image_processor_set_box_line_width(
+                    std::ptr::null_mut(),
+                    3
+                )),
                 libc::EINVAL
             );
             let p = processor();
-            assert_eq!(ef_image_processor_set_box_line_width(p, 0), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_image_processor_set_box_line_width(p, 0)),
+                libc::EINVAL
+            );
             assert_eq!(ef_image_processor_set_box_line_width(p, 5), 0);
             ef_image_processor_free(p);
         }
@@ -1079,12 +1280,12 @@ mod tests {
                 );
             }
             assert_eq!(
-                ef_image_processor_set_class_colors(p, std::ptr::null(), 2),
+                outcome(ef_image_processor_set_class_colors(p, std::ptr::null(), 2)),
                 libc::EINVAL
             );
             let one = [[1u8, 2, 3, 4]];
             assert_eq!(
-                ef_image_processor_set_class_colors(p, one.as_ptr(), 0),
+                outcome(ef_image_processor_set_class_colors(p, one.as_ptr(), 0)),
                 libc::EINVAL,
                 "an empty palette is a caller bug, not a reset"
             );
@@ -1096,18 +1297,21 @@ mod tests {
     fn an_unknown_option_code_is_refused() {
         unsafe {
             let o = ef_convert_options_new();
-            assert_eq!(ef_convert_options_set_rotation(o, 99), libc::EINVAL);
-            assert_eq!(ef_convert_options_set_flip(o, 99), libc::EINVAL);
             assert_eq!(
-                ef_convert_options_set_letterbox_placement(o, 2),
+                outcome(ef_convert_options_set_rotation(o, 99)),
+                libc::EINVAL
+            );
+            assert_eq!(outcome(ef_convert_options_set_flip(o, 99)), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_convert_options_set_letterbox_placement(o, 2)),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_convert_options_set_normalization_preset(o, 4),
+                outcome(ef_convert_options_set_normalization_preset(o, 4)),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_convert_options_set_rotation(std::ptr::null_mut(), 0),
+                outcome(ef_convert_options_set_rotation(std::ptr::null_mut(), 0)),
                 libc::EINVAL
             );
             assert_eq!(
@@ -1152,11 +1356,21 @@ mod tests {
             assert_eq!((*o).inner, want);
             let (mean, std) = ([0.0f32, 1.0], [1.0f32, 1.0]);
             assert_eq!(
-                ef_convert_options_set_normalization(o, mean.as_ptr(), std.as_ptr(), 2),
+                outcome(ef_convert_options_set_normalization(
+                    o,
+                    mean.as_ptr(),
+                    std.as_ptr(),
+                    2
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_convert_options_set_normalization(o, mean.as_ptr(), [0.0f32].as_ptr(), 1),
+                outcome(ef_convert_options_set_normalization(
+                    o,
+                    mean.as_ptr(),
+                    [0.0f32].as_ptr(),
+                    1
+                )),
                 libc::EINVAL
             );
             assert_eq!(ef_convert_options_set_letterbox(o, std::ptr::null()), 0);
@@ -1186,7 +1400,7 @@ mod tests {
         let mut want = PreprocessSpec::new();
         want.normalization = Normalization::imagenet();
         want.size = Some((640, 640));
-        assert_eq!(unsafe { spec_from_c(&c) }, Ok(want));
+        assert_eq!(unsafe { spec_from_c(&c) }, Some(want));
         unsafe {
             let o = ef_convert_options_from_spec(&c);
             assert!(!o.is_null());
@@ -1235,14 +1449,20 @@ mod tests {
                 assert_eq!(ef_convert_options_set_interpolation(o, mode.code()), 0);
                 assert_eq!((*o).inner.get_interpolation(), Some(mode));
             }
-            assert_eq!(ef_convert_options_set_interpolation(o, 4), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_convert_options_set_interpolation(o, 4)),
+                libc::EINVAL
+            );
             assert_eq!(
                 (*o).inner.get_interpolation(),
                 Some(Interpolation::Area),
                 "a refused code leaves the options unchanged"
             );
             assert_eq!(
-                ef_convert_options_set_interpolation(std::ptr::null_mut(), 0),
+                outcome(ef_convert_options_set_interpolation(
+                    std::ptr::null_mut(),
+                    0
+                )),
                 libc::EINVAL
             );
             ef_convert_options_free(o);
@@ -1257,9 +1477,15 @@ mod tests {
             for &mode in Interpolation::all() {
                 assert_eq!(ef_image_processor_set_interpolation(p, mode.code()), 0);
             }
-            assert_eq!(ef_image_processor_set_interpolation(p, 4), libc::EINVAL);
             assert_eq!(
-                ef_image_processor_set_interpolation(std::ptr::null_mut(), 0),
+                outcome(ef_image_processor_set_interpolation(p, 4)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_processor_set_interpolation(
+                    std::ptr::null_mut(),
+                    0
+                )),
                 libc::EINVAL
             );
             ef_image_processor_free(p);
@@ -1301,7 +1527,7 @@ mod tests {
                 0
             );
             assert_eq!(
-                ef_convert_options_content_region(
+                outcome(ef_convert_options_content_region(
                     o,
                     0,
                     1080,
@@ -1309,12 +1535,12 @@ mod tests {
                     640,
                     px.as_mut_ptr(),
                     std::ptr::null_mut()
-                ),
+                )),
                 libc::EINVAL
             );
             assert_eq!(ef_convert_options_set_source(o, 1900, 0, 100, 100), 0);
             assert_eq!(
-                ef_convert_options_content_region(
+                outcome(ef_convert_options_content_region(
                     o,
                     1920,
                     1080,
@@ -1322,7 +1548,7 @@ mod tests {
                     640,
                     px.as_mut_ptr(),
                     std::ptr::null_mut()
-                ),
+                )),
                 libc::EINVAL,
                 "a crop outside the source"
             );
@@ -1343,7 +1569,7 @@ mod tests {
             assert_eq!((px, norm), ([0, 0, 640, 640], [0.0, 0.0, 1.0, 1.0]));
             ef_convert_options_free(stretch);
             assert_eq!(
-                ef_convert_options_content_region(
+                outcome(ef_convert_options_content_region(
                     std::ptr::null(),
                     1,
                     1,
@@ -1351,7 +1577,7 @@ mod tests {
                     1,
                     px.as_mut_ptr(),
                     norm.as_mut_ptr()
-                ),
+                )),
                 libc::EINVAL
             );
         }
@@ -1369,7 +1595,10 @@ mod tests {
             assert!(!src.is_null() && !dst.is_null());
             let o = ef_convert_options_new();
             assert_eq!(ef_convert_options_set_normalization_preset(o, 3), 0);
-            assert_eq!(ef_image_processor_convert(p, src, dst, o), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_image_processor_convert(p, src, dst, o)),
+                libc::EINVAL
+            );
             ef_convert_options_free(o);
             edgefirst_tensor_ffi::ef_tensor_free(src);
             edgefirst_tensor_ffi::ef_tensor_free(dst);
@@ -1393,11 +1622,16 @@ mod tests {
             let read_only = image(PixelFormat::Rgb, CpuAccess::Read);
             let write_only = image(PixelFormat::Rgba, CpuAccess::Write);
             assert_eq!(
-                ef_image_processor_convert(p, src, read_only, std::ptr::null()),
+                outcome(ef_image_processor_convert(
+                    p,
+                    src,
+                    read_only,
+                    std::ptr::null()
+                )),
                 libc::EACCES
             );
             assert_eq!(
-                crate::draw::ef_image_processor_draw_decoded_masks(
+                outcome(crate::draw::ef_image_processor_draw_decoded_masks(
                     p,
                     write_only,
                     std::ptr::null(),
@@ -1408,7 +1642,7 @@ mod tests {
                     1.0,
                     std::ptr::null(),
                     0,
-                ),
+                )),
                 libc::EACCES
             );
             edgefirst_tensor_ffi::ef_tensor_free(src);
@@ -1658,28 +1892,60 @@ mod tests {
 
     /// A `NULL` processor or fence is `EINVAL`.
     #[test]
-    fn convert_fence_handle_refuses_a_null_processor_or_fence() {
-        let mut fence: *mut c_void = std::ptr::null_mut();
+    fn convert_fence_refuses_a_null_processor_or_fence_and_clears_the_fence() {
+        let mut fd: c_int = 7;
         unsafe {
             assert_eq!(
-                ef_image_processor_convert_fence_handle(
+                outcome(ef_image_processor_convert_fence(
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
-                    &mut fence,
-                ),
+                    &mut fd,
+                )),
                 libc::EINVAL
             );
+            assert_eq!(fd, -1, "a refused call clears the fence");
             let p = processor();
             assert_eq!(
-                ef_image_processor_convert_fence_handle(
+                outcome(ef_image_processor_convert_fence(
                     p,
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     std::ptr::null_mut(),
-                ),
+                )),
+                libc::EINVAL
+            );
+            ef_image_processor_free(p);
+        }
+    }
+
+    /// A `NULL` processor or fence is `EINVAL`.
+    #[test]
+    fn convert_fence_handle_refuses_a_null_processor_or_fence() {
+        let mut fence: *mut c_void = std::ptr::dangling_mut();
+        unsafe {
+            assert_eq!(
+                outcome(ef_image_processor_convert_fence_handle(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut fence,
+                )),
+                libc::EINVAL
+            );
+            assert!(fence.is_null(), "a refused call clears the fence");
+            let p = processor();
+            assert_eq!(
+                outcome(ef_image_processor_convert_fence_handle(
+                    p,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )),
                 libc::EINVAL,
                 "a null fence out-param must be refused before it is written"
             );

@@ -17,11 +17,15 @@ use edgefirst_codec::video::{
     Bitrate, DecodeEvent, DecodedFrame, DecoderConfig, EncodedFrame, EncoderConfig, FrameOptions,
     H264Level, H264Profile, OutputMemory, OutputPool, StreamInfo, VideoDecoder, VideoEncoder,
 };
+use edgefirst_tensor::alloc::try_vec_with_capacity;
 use edgefirst_tensor::{PixelFormat, Region, TensorDyn};
 use edgefirst_tensor_ffi::EfTensor;
 
 use crate::engine::{codec_arg, engine_arg, engine_code, transfer_code};
-use crate::error::{fail, guard, guard_new, guard_ptr, invalid};
+use crate::error::{
+    echo, fail, fail_alloc, fail_tensor, guard, guard_const_ptr, guard_new, guard_ptr, guard_value,
+    guard_void, invalid, try_cstring,
+};
 
 /// Encode the frame as a key frame (an IDR picture); a flag of
 /// [`ef_video_encoder_encode`].
@@ -103,8 +107,136 @@ unsafe fn format_arg(format: *const c_char) -> Result<PixelFormat, c_int> {
     if format.is_null() {
         return Err(invalid("the pixel format is NULL"));
     }
-    let s = unsafe { CStr::from_ptr(format) }.to_string_lossy();
-    PixelFormat::from_str_code(&s).ok_or_else(|| invalid(&format!("{s:?} is not a pixel format")))
+    let Ok(s) = unsafe { CStr::from_ptr(format) }.to_str() else {
+        return Err(invalid("the pixel format is not UTF-8"));
+    };
+    PixelFormat::from_str_code(s)
+        .ok_or_else(|| invalid(&format!("{:?} is not a pixel format", echo(s))))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of upcoming queue reservations on this thread to refuse.
+    static REFUSE_RESERVATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Reserves room in `items` for `extra` more results, or returns the bytes
+/// the grown queue needs.
+fn grow<T>(items: &mut VecDeque<T>, extra: usize) -> Result<(), usize> {
+    let bytes = items
+        .len()
+        .saturating_add(extra)
+        .saturating_mul(std::mem::size_of::<T>());
+    #[cfg(test)]
+    if REFUSE_RESERVATIONS.with(|r| r.replace(r.get().saturating_sub(1))) > 0 {
+        return Err(bytes);
+    }
+    items.try_reserve(extra).map_err(|_| bytes)
+}
+
+/// Results a codec produced that the caller has not pulled yet, in order:
+/// `items`, then `pending`.
+struct Queue<T> {
+    items: VecDeque<T>,
+    /// A batch `items` had no room for.
+    pending: Option<Vec<T>>,
+}
+
+impl<T> Queue<T> {
+    const fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+            pending: None,
+        }
+    }
+
+    /// Appends `batch` to an empty `items` in whichever of the two
+    /// allocations is larger.
+    fn adopt(&mut self, batch: Vec<T>) {
+        if batch.capacity() > self.items.capacity() {
+            self.items = VecDeque::from(batch);
+        } else {
+            self.items.extend(batch);
+        }
+    }
+
+    /// Appends `batch`, or parks it in `pending` when `items` cannot grow.
+    /// `pending` must be empty.
+    fn push(&mut self, batch: Vec<T>) {
+        if batch.is_empty() {
+            return;
+        }
+        if self.items.is_empty() {
+            self.adopt(batch);
+        } else if grow(&mut self.items, batch.len()).is_ok() {
+            self.items.extend(batch);
+        } else {
+            self.pending = Some(batch);
+        }
+    }
+
+    /// Moves `pending` into `items`; `ENOMEM` recorded, with `pending`
+    /// kept, when `items` cannot grow.
+    fn settle(&mut self) -> Result<(), c_int> {
+        let Some(batch) = self.pending.take() else {
+            return Ok(());
+        };
+        if self.items.is_empty() {
+            self.adopt(batch);
+            return Ok(());
+        }
+        match grow(&mut self.items, batch.len()) {
+            Ok(()) => {
+                self.items.extend(batch);
+                Ok(())
+            }
+            Err(bytes) => {
+                self.pending = Some(batch);
+                Err(fail_alloc("the queue", bytes))
+            }
+        }
+    }
+
+    /// Runs `produce` and queues its results. When `pending` cannot be moved
+    /// into `items`, returns `ENOMEM` without running `produce`. Returns 0
+    /// or the `errno` to fail with.
+    fn run(&mut self, produce: impl FnOnce() -> Result<Vec<T>, c_int>) -> c_int {
+        if let Err(code) = self.settle() {
+            return code;
+        }
+        match produce() {
+            Ok(batch) => {
+                self.push(batch);
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
+    /// Makes room for one result; `ENOMEM` recorded when there is none.
+    fn reserve_one(&mut self) -> Result<(), c_int> {
+        self.settle()?;
+        grow(&mut self.items, 1).map_err(|bytes| fail_alloc("the queue", bytes))
+    }
+
+    /// Moves `pending` into an empty `items`.
+    fn refill(&mut self) {
+        if self.items.is_empty() {
+            if let Some(batch) = self.pending.take() {
+                self.adopt(batch);
+            }
+        }
+    }
+
+    fn front(&mut self) -> Option<&T> {
+        self.refill();
+        self.items.front()
+    }
+
+    fn pop_front(&mut self) -> Option<T> {
+        self.refill();
+        self.items.pop_front()
+    }
 }
 
 /// The level `code` names: the level number times ten, 9 for level 1b.
@@ -135,11 +267,6 @@ fn level_from(code: u32) -> Option<H264Level> {
     })
 }
 
-/// A CString of `s`, with any NUL replaced.
-fn c_string(s: &str) -> CString {
-    CString::new(s.replace('\0', "?")).unwrap_or_default()
-}
-
 /// The configuration of a video encoder.
 pub struct EfVideoEncoderConfig {
     inner: EncoderConfig,
@@ -153,10 +280,11 @@ pub struct EfVideoEncoderConfig {
 ///
 /// @return the configuration, freed with
 ///         [`ef_video_encoder_config_free`]; `NULL` with `errno` `EINVAL`
-///         for a value outside `ef_codec` or an unknown pixel format.
+///         for a value outside `ef_codec`, a `NULL` format or an unknown
+///         pixel format.
 ///
 /// # Safety
-/// `format` must be a NUL-terminated string.
+/// `format` must be `NULL` or a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_new(
     codec: u32,
@@ -180,9 +308,11 @@ pub unsafe extern "C" fn ef_video_encoder_config_new(
 /// `c` must be `NULL` or have come from [`ef_video_encoder_config_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_free(c: *mut EfVideoEncoderConfig) {
-    if !c.is_null() {
-        drop(unsafe { Box::from_raw(c) });
-    }
+    guard_void(|| {
+        if !c.is_null() {
+            drop(unsafe { Box::from_raw(c) });
+        }
+    })
 }
 
 /// Applies `set` to the configuration behind `c`.
@@ -201,10 +331,11 @@ unsafe fn with_config(
 
 /// Selects the engine, an `ef_codec_engine`.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+///         value outside `ef_codec_engine`.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_engine(
     c: *mut EfVideoEncoderConfig,
@@ -221,10 +352,10 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_engine(
 /// Sets a constant target bitrate in bits per second; 0 chooses one from
 /// the frame size and rate (0.16 bits per pixel, within 1 to 100 Mbps).
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_bitrate(
     c: *mut EfVideoEncoderConfig,
@@ -245,10 +376,10 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_bitrate(
 /// Sets the frames from one key frame to the next; 0 keeps the device
 /// default.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_gop(
     c: *mut EfVideoEncoderConfig,
@@ -265,10 +396,10 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_gop(
 /// Whether to emit the parameter sets with every key frame (on by default).
 /// The first frame always carries them.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_repeat_headers(
     c: *mut EfVideoEncoderConfig,
@@ -284,10 +415,11 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_repeat_headers(
 
 /// Sets the H.264 profile, an `ef_h264_profile`.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+///         value outside `ef_h264_profile`.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_h264_profile(
     c: *mut EfVideoEncoderConfig,
@@ -312,10 +444,11 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_h264_profile(
 /// for level 1b, or 0 for the lowest level that covers the size, frame
 /// rate and bitrate.
 ///
-/// @return 0, or `EINVAL` for a level H.264 does not define.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+///         level H.264 does not define.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_h264_level(
     c: *mut EfVideoEncoderConfig,
@@ -337,10 +470,11 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_h264_level(
 /// Sets the JPEG quality of MJPEG pictures, 1 (smallest) to 100 (best);
 /// 0 uses the default, 85.
 ///
-/// @return 0, or `EINVAL` above 100.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
+///         quality above 100.
 ///
 /// # Safety
-/// `c` must be a live configuration.
+/// `c` must be `NULL` or a live configuration.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_config_set_quality(
     c: *mut EfVideoEncoderConfig,
@@ -400,7 +534,7 @@ pub struct EfVideoEncoderInfo {
 /// An opaque video encoder.
 pub struct EfVideoEncoder {
     inner: VideoEncoder,
-    ready: VecDeque<EncodedFrame>,
+    ready: Queue<EncodedFrame>,
     /// The access unit [`ef_video_encoder_next_packet`] last returned.
     current: Option<EncodedFrame>,
     packet: EfVideoPacket,
@@ -424,12 +558,14 @@ pub struct EfVideoEncoder {
 /// encoder where there is one and Apple's software encoder otherwise.
 ///
 /// @return the encoder, freed with [`ef_video_encoder_free`]; `NULL` with
-///         `errno` `EINVAL` for an invalid configuration or one the device
-///         rejects, `ENOTSUP` when no engine here encodes the codec or takes
-///         the input format, or `ENODEV` when there is no encoder.
+///         `errno` `EINVAL` for a `NULL` or invalid configuration or one the
+///         device rejects, `ENOTSUP` when no engine here encodes the codec or
+///         takes the input format, `ENODEV` when there is no encoder,
+///         `ENOMEM` when an allocation fails, otherwise `EIO` or the device's
+///         `errno`.
 ///
 /// # Safety
-/// `c` must be a live configuration; it is not kept.
+/// `c` must be `NULL` or a live configuration; it is not kept.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_new(
     c: *const EfVideoEncoderConfig,
@@ -439,7 +575,7 @@ pub unsafe extern "C" fn ef_video_encoder_new(
         let inner = VideoEncoder::new(c.inner.clone()).map_err(|e| fail(&e))?;
         Ok(EfVideoEncoder {
             inner,
-            ready: VecDeque::new(),
+            ready: Queue::new(),
             current: None,
             packet: EfVideoPacket {
                 data: std::ptr::null(),
@@ -465,9 +601,11 @@ pub unsafe extern "C" fn ef_video_encoder_new(
 /// `e` must be `NULL` or have come from [`ef_video_encoder_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_free(e: *mut EfVideoEncoder) {
-    if !e.is_null() {
-        drop(unsafe { Box::from_raw(e) });
-    }
+    guard_void(|| {
+        if !e.is_null() {
+            drop(unsafe { Box::from_raw(e) });
+        }
+    })
 }
 
 /// Encodes `src`, queueing any access unit that is ready.
@@ -496,16 +634,19 @@ pub unsafe extern "C" fn ef_video_encoder_free(e: *mut EfVideoEncoder) {
 ///
 /// Platforms: Linux, Windows, macOS and iOS.
 ///
-/// @return 0; `EINVAL` for a source that does not match the configuration;
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, unknown
+///         flags, or a source that does not match the configuration;
 ///         `ETIMEDOUT` when the device does not finish in time, and on
 ///         VideoToolbox when the frame was not accepted because the encoder
 ///         holds too many frames (8 read in place, or 8 copied and not yet
-///         submitted): submit it again later; otherwise an errno, with the
-///         reason in `ef_codec_last_error`.
+///         submitted): submit it again later; `ENOMEM` when an allocation
+///         fails, before the frame is encoded: pull access units with
+///         [`ef_video_encoder_next_packet`], then encode it again; otherwise
+///         `EIO` or the device's `errno`. The reason is in `ef_codec_last_error_message`.
 ///
 /// # Safety
-/// `e` must be a live encoder, `src` a live tensor handle, and `crop`
-/// `NULL` or readable.
+/// `e` must be `NULL` or a live encoder, `src` `NULL` or a live tensor
+/// handle, and `crop` `NULL` or readable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_encode(
     e: *mut EfVideoEncoder,
@@ -537,9 +678,12 @@ pub unsafe extern "C" fn ef_video_encoder_encode(
             keyframe: flags & EF_VIDEO_ENCODE_KEYFRAME != 0,
         };
         let EfVideoEncoder { inner, ready, .. } = e;
+        if let Err(code) = ready.reserve_one() {
+            return code;
+        }
         match unsafe { TensorDyn::with_raw(src as *mut EfTensor, |t| inner.encode(t, &opts)) } {
             Ok(au) => {
-                ready.extend(au);
+                ready.items.extend(au);
                 0
             }
             Err(err) => fail(&err),
@@ -565,8 +709,9 @@ pub unsafe extern "C" fn ef_video_encoder_encode(
 ///
 /// @return a tensor the caller owns, freed with `ef_tensor_free`; `NULL`
 ///         with `errno` `EINVAL` for a `NULL` encoder, `ENODEV` when there
-///         is no GPU buffer allocator, or `EIO` when the image cannot be
-///         allocated or the device does not report its layout.
+///         is no GPU buffer allocator, `ENOMEM` when an allocation fails, or
+///         `EIO` when the image cannot be allocated or the device does not
+///         report its layout.
 ///
 /// # Safety
 /// `e` must be `NULL` or a live encoder.
@@ -584,29 +729,34 @@ pub unsafe extern "C" fn ef_video_encoder_create_source(e: *const EfVideoEncoder
 /// Drains the encoder, queueing every access unit not yet queued. The
 /// encoder accepts new frames afterwards.
 ///
-/// @return 0, or an errno.
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` encoder;
+///         `ENOMEM` when an allocation fails, and before the encoder is
+///         drained when access units an earlier call queued cannot be moved
+///         into the queue: pull access units with
+///         [`ef_video_encoder_next_packet`], then flush again; otherwise
+///         `EIO` or the device's `errno`. A call that returns 0 has queued
+///         every access unit it drained.
 ///
 /// # Safety
-/// `e` must be a live encoder.
+/// `e` must be `NULL` or a live encoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_encoder_flush(e: *mut EfVideoEncoder) -> c_int {
     guard(|| {
         let Some(e) = (unsafe { e.as_mut() }) else {
             return invalid("the encoder is NULL");
         };
-        match e.inner.flush() {
-            Ok(aus) => {
-                e.ready.extend(aus);
-                0
-            }
-            Err(err) => fail(&err),
-        }
+        let EfVideoEncoder { inner, ready, .. } = e;
+        ready.run(|| inner.flush().map_err(|err| fail(&err)))
     })
 }
 
-/// The next queued access unit, in decode order, or `NULL` when none is
-/// queued. It belongs to the encoder and stays valid until the next call of
-/// this function or until the encoder is freed.
+/// The next queued access unit, in decode order. It belongs to the encoder
+/// and stays valid until the next call of this function or until the
+/// encoder is freed.
+///
+/// @return the access unit; `NULL` with `errno` unchanged when none is
+///         queued, or `NULL` with `errno` `EINVAL` for a `NULL` encoder. Set
+///         `errno` to 0 before the call to tell the two apart.
 ///
 /// # Safety
 /// `e` must be `NULL` or a live encoder.
@@ -614,27 +764,29 @@ pub unsafe extern "C" fn ef_video_encoder_flush(e: *mut EfVideoEncoder) -> c_int
 pub unsafe extern "C" fn ef_video_encoder_next_packet(
     e: *mut EfVideoEncoder,
 ) -> *const EfVideoPacket {
-    let Some(e) = (unsafe { e.as_mut() }) else {
-        return std::ptr::null();
-    };
-    e.current = e.ready.pop_front();
-    match &e.current {
-        Some(au) => {
-            e.packet = EfVideoPacket {
-                data: au.data.as_ptr(),
-                len: au.data.len(),
-                pts: au.pts,
-                keyframe: au.keyframe,
-            };
-            &e.packet
-        }
-        None => std::ptr::null(),
-    }
+    guard_const_ptr(|| {
+        let e = unsafe { e.as_mut() }.ok_or_else(|| invalid("the encoder is NULL"))?;
+        e.current = e.ready.pop_front();
+        Ok(match &e.current {
+            Some(au) => {
+                e.packet = EfVideoPacket {
+                    data: au.data.as_ptr(),
+                    len: au.data.len(),
+                    pts: au.pts,
+                    keyframe: au.keyframe,
+                };
+                &e.packet
+            }
+            None => std::ptr::null(),
+        })
+    })
 }
 
 /// The engine and device that encode, and how sources reach them, valid
-/// until the next call of this function or until the encoder is freed;
-/// `NULL` for a `NULL` encoder.
+/// until the next call of this function or until the encoder is freed.
+///
+/// @return the information; `NULL` with `errno` `EINVAL` for a `NULL`
+///         encoder or `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `e` must be `NULL` or a live encoder.
@@ -642,18 +794,18 @@ pub unsafe extern "C" fn ef_video_encoder_next_packet(
 pub unsafe extern "C" fn ef_video_encoder_get_info(
     e: *mut EfVideoEncoder,
 ) -> *const EfVideoEncoderInfo {
-    let Some(e) = (unsafe { e.as_mut() }) else {
-        return std::ptr::null();
-    };
-    let info = e.inner.info();
-    e.device = c_string(&info.device);
-    e.info = EfVideoEncoderInfo {
-        engine: engine_code(info.engine),
-        transfer: transfer_code(info.transfer),
-        hardware: info.hardware,
-        device: e.device.as_ptr(),
-    };
-    &e.info
+    guard_const_ptr(|| {
+        let e = unsafe { e.as_mut() }.ok_or_else(|| invalid("the encoder is NULL"))?;
+        let info = e.inner.info();
+        e.device = try_cstring("the device name", &info.device)?;
+        e.info = EfVideoEncoderInfo {
+            engine: engine_code(info.engine),
+            transfer: transfer_code(info.transfer),
+            hardware: info.hardware,
+            device: e.device.as_ptr(),
+        };
+        Ok(&e.info as *const EfVideoEncoderInfo)
+    })
 }
 
 /// Geometry and format of a stream's decoded pictures.
@@ -693,10 +845,11 @@ struct StreamInfoC {
 }
 
 impl StreamInfoC {
-    fn from(s: &StreamInfo) -> Box<Self> {
+    /// The C form of `s`; `ENOMEM` recorded when an allocation fails.
+    fn from(s: &StreamInfo) -> Result<Box<Self>, c_int> {
         let c = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-        let format = c_string(s.format.as_str());
-        Box::new(Self {
+        let format = try_cstring("the pixel format name", s.format.as_str())?;
+        Ok(Box::new(Self {
             info: EfVideoStreamInfo {
                 width: c(s.width),
                 height: c(s.height),
@@ -714,14 +867,14 @@ impl StreamInfoC {
                 transfer: transfer_code(s.transfer),
             },
             _format: format,
-        })
+        }))
     }
 }
 
 /// An opaque video decoder.
 pub struct EfVideoDecoder {
     inner: VideoDecoder,
-    events: VecDeque<DecodeEvent>,
+    events: Queue<DecodeEvent>,
     /// The stream info of the last `EF_VIDEO_EVENT_RECONFIGURED` returned.
     info: Option<Box<StreamInfoC>>,
 }
@@ -734,7 +887,7 @@ pub struct EfVideoFrame {
 fn open_decoder(config: DecoderConfig) -> Result<EfVideoDecoder, c_int> {
     Ok(EfVideoDecoder {
         inner: VideoDecoder::new(config).map_err(|e| fail(&e))?,
-        events: VecDeque::new(),
+        events: Queue::new(),
         info: None,
     })
 }
@@ -759,7 +912,9 @@ fn open_decoder(config: DecoderConfig) -> Result<EfVideoDecoder, c_int> {
 ///
 /// @return the decoder, freed with [`ef_video_decoder_free`]; `NULL` with
 ///         `errno` `ENOTSUP` when no engine here decodes the codec, `ENODEV`
-///         when there is no decoder, or `EINVAL`.
+///         when there is no decoder, `EINVAL` for a value outside `ef_codec`
+///         or `ef_codec_engine`, `ENOMEM` when an allocation fails, otherwise
+///         `EIO` or the device's `errno`.
 #[no_mangle]
 pub extern "C" fn ef_video_decoder_new(
     codec: u32,
@@ -797,10 +952,12 @@ pub extern "C" fn ef_video_decoder_new(
 ///
 /// Platforms: Linux, Windows, macOS and iOS.
 ///
-/// @return as [`ef_video_decoder_new`].
+/// @return as [`ef_video_decoder_new`], and `NULL` with `errno` `EINVAL` for
+///         an empty pool, a `NULL` tensor, or a tensor that holds the same
+///         buffer as another.
 ///
 /// # Safety
-/// `pool` must point to `count` live tensor handles.
+/// `pool` must be `NULL` or point to `count` live tensor handles.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_decoder_new_with_pool(
     codec: u32,
@@ -819,7 +976,7 @@ pub unsafe extern "C" fn ef_video_decoder_new_with_pool(
             return Err(invalid("a pool tensor is NULL"));
         }
         // Take the decoder's references; the caller's are released on success.
-        let mut tensors = Vec::with_capacity(count);
+        let mut tensors = try_vec_with_capacity(count).map_err(|e| fail_tensor(&e))?;
         for &raw in raws {
             if unsafe { edgefirst_tensor_ffi::ef_tensor_retain(raw) } != 0 {
                 return Err(invalid("a pool tensor could not be retained"));
@@ -845,9 +1002,11 @@ pub unsafe extern "C" fn ef_video_decoder_new_with_pool(
 /// [`ef_video_decoder_new_with_pool`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_decoder_free(d: *mut EfVideoDecoder) {
-    if !d.is_null() {
-        drop(unsafe { Box::from_raw(d) });
-    }
+    guard_void(|| {
+        if !d.is_null() {
+            drop(unsafe { Box::from_raw(d) });
+        }
+    })
 }
 
 /// Decodes one access unit, queueing every frame and format change that is
@@ -859,15 +1018,20 @@ pub unsafe extern "C" fn ef_video_decoder_free(d: *mut EfVideoDecoder) {
 ///
 /// Platforms: Linux, Windows, macOS and iOS.
 ///
-/// @return 0; `EAGAIN` when the caller holds every frame of the pool (free
-///         some, then decode the same access unit again); `EBADMSG` for data
-///         the decoder cannot parse; `EINVAL` for a provided pool that does
-///         not fit the stream; `ETIMEDOUT` when the device does not finish
-///         in time; otherwise an errno, with the reason in
-///         `ef_codec_last_error`.
+/// @return 0, or -1 with `errno` set: `EAGAIN` when the caller holds every
+///         frame of the pool (free some, then decode the same access unit
+///         again); `EBADMSG` for data the decoder cannot parse; `EINVAL` for
+///         a `NULL` decoder, empty data, or a provided pool that does not fit
+///         the stream; `ETIMEDOUT` when the device does not finish in time;
+///         `ENOMEM` when an allocation fails, and before the access unit is
+///         decoded when events an earlier call queued cannot be moved into
+///         the queue: pull events with [`ef_video_decoder_next_event`], then
+///         decode the same access unit again; otherwise `EIO` or the device's
+///         `errno`. The reason is in `ef_codec_last_error_message`. A call
+///         that returns 0 has queued every event the access unit produced.
 ///
 /// # Safety
-/// `d` must be a live decoder and `data` readable for `len` bytes.
+/// `d` must be `NULL` or a live decoder and `data` readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_decoder_decode(
     d: *mut EfVideoDecoder,
@@ -883,13 +1047,8 @@ pub unsafe extern "C" fn ef_video_decoder_decode(
             return invalid("the access unit is empty");
         }
         let au = unsafe { std::slice::from_raw_parts(data, len) };
-        match d.inner.decode(au, pts) {
-            Ok(events) => {
-                d.events.extend(events);
-                0
-            }
-            Err(err) => fail(&err),
-        }
+        let EfVideoDecoder { inner, events, .. } = d;
+        events.run(|| inner.decode(au, pts).map_err(|err| fail(&err)))
     })
 }
 
@@ -899,28 +1058,29 @@ pub unsafe extern "C" fn ef_video_decoder_decode(
 /// On macOS and iOS a drain into a pool from
 /// [`ef_video_decoder_new_with_pool`] queues every waiting frame or none.
 ///
-/// @return 0; `EAGAIN` when the caller holds frames the drain needs (free
-///         some, then flush again); `EINVAL` on Windows, macOS and iOS when a
-///         pool from [`ef_video_decoder_new_with_pool`] holds fewer tensors
-///         than the frames the drain releases; `ETIMEDOUT` when the device
-///         does not finish draining; otherwise an errno, with the reason in
-///         `ef_codec_last_error`.
+/// @return 0, or -1 with `errno` set: `EAGAIN` when the caller holds frames
+///         the drain needs (free some, then flush again); `EINVAL` for a
+///         `NULL` decoder, and on Windows, macOS and iOS when a pool from
+///         [`ef_video_decoder_new_with_pool`] holds fewer tensors than the
+///         frames the drain releases; `ETIMEDOUT` when the device does not
+///         finish draining; `ENOMEM` when an allocation fails, and before the
+///         decoder is drained when events an earlier call queued cannot be
+///         moved into the queue: pull events with
+///         [`ef_video_decoder_next_event`], then flush again; otherwise `EIO`
+///         or the device's `errno`. The reason is in
+///         `ef_codec_last_error_message`. A call that returns 0 has queued
+///         every event the drain produced.
 ///
 /// # Safety
-/// `d` must be a live decoder.
+/// `d` must be `NULL` or a live decoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_decoder_flush(d: *mut EfVideoDecoder) -> c_int {
     guard(|| {
         let Some(d) = (unsafe { d.as_mut() }) else {
             return invalid("the decoder is NULL");
         };
-        match d.inner.flush() {
-            Ok(events) => {
-                d.events.extend(events);
-                0
-            }
-            Err(err) => fail(&err),
-        }
+        let EfVideoDecoder { inner, events, .. } = d;
+        events.run(|| inner.flush().map_err(|err| fail(&err)))
     })
 }
 
@@ -932,10 +1092,12 @@ pub unsafe extern "C" fn ef_video_decoder_flush(d: *mut EfVideoDecoder) -> c_int
 /// [`ef_video_decoder_stream_info`] now describes the frames that follow.
 /// `EF_VIDEO_EVENT_NONE` means the queue is empty.
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` argument, or
+///         `ENOMEM` when an allocation fails (the event stays queued).
 ///
 /// # Safety
-/// `d` must be a live decoder; `kind` and `frame` writable.
+/// `d` must be `NULL` or a live decoder; `kind` and `frame` `NULL` or
+/// writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_decoder_next_event(
     d: *mut EfVideoDecoder,
@@ -953,13 +1115,18 @@ pub unsafe extern "C" fn ef_video_decoder_next_event(
         let Some(d) = (unsafe { d.as_mut() }) else {
             return invalid("the decoder is NULL");
         };
+        if let Some(DecodeEvent::Reconfigured(info)) = d.events.front() {
+            match StreamInfoC::from(info) {
+                Ok(c) => d.info = Some(c),
+                Err(rc) => return rc,
+            }
+        }
         match d.events.pop_front() {
             Some(DecodeEvent::Frame(f)) => unsafe {
                 *kind = EfVideoEvent::Frame as u32;
                 *frame = Box::into_raw(Box::new(EfVideoFrame { inner: f }));
             },
-            Some(DecodeEvent::Reconfigured(info)) => {
-                d.info = Some(StreamInfoC::from(&info));
+            Some(DecodeEvent::Reconfigured(_)) => {
                 unsafe { *kind = EfVideoEvent::Reconfigured as u32 };
             }
             None => {}
@@ -970,7 +1137,12 @@ pub unsafe extern "C" fn ef_video_decoder_next_event(
 
 /// The stream's geometry and format as of the last
 /// `EF_VIDEO_EVENT_RECONFIGURED` pulled, valid until the next one is pulled
-/// or the decoder is freed; `NULL` before the first.
+/// or the decoder is freed.
+///
+/// @return the information; `NULL` with `errno` unchanged before the first
+///         `EF_VIDEO_EVENT_RECONFIGURED`, or `NULL` with `errno` `EINVAL`
+///         for a `NULL` decoder. Set `errno` to 0 before the call to tell the
+///         two apart.
 ///
 /// # Safety
 /// `d` must be `NULL` or a live decoder.
@@ -978,13 +1150,13 @@ pub unsafe extern "C" fn ef_video_decoder_next_event(
 pub unsafe extern "C" fn ef_video_decoder_stream_info(
     d: *const EfVideoDecoder,
 ) -> *const EfVideoStreamInfo {
-    unsafe { d.as_ref() }
-        .and_then(|d| d.info.as_deref())
-        .map_or(std::ptr::null(), |i| &i.info)
+    guard_const_ptr(|| {
+        let d = unsafe { d.as_ref() }.ok_or_else(|| invalid("the decoder is NULL"))?;
+        Ok(d.info.as_deref().map_or(std::ptr::null(), |i| &i.info))
+    })
 }
 
-/// The decoded picture: an image tensor of the visible size, `NULL` for a
-/// `NULL` frame.
+/// The decoded picture: an image tensor of the visible size.
 ///
 /// The handle belongs to the frame and is valid until the frame is freed;
 /// do not free it, or change its shape or format. Pass it to any EdgeFirst
@@ -992,30 +1164,52 @@ pub unsafe extern "C" fn ef_video_decoder_stream_info(
 /// reference with `ef_tensor_retain`, but the pool may decode a later
 /// picture into the same memory once the frame is freed.
 ///
+/// @return the tensor; `NULL` with `errno` `EINVAL` for a `NULL` frame.
+///
 /// # Safety
 /// `f` must be `NULL` or a live frame.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_frame_tensor(f: *const EfVideoFrame) -> *mut EfTensor {
-    unsafe { f.as_ref() }.map_or(std::ptr::null_mut(), |f| f.inner.tensor().as_raw())
+    guard_ptr(|| {
+        unsafe { f.as_ref() }
+            .map(|f| f.inner.tensor().as_raw())
+            .ok_or_else(|| invalid("the frame is NULL"))
+    })
 }
 
-/// The `pts` passed with the frame's access unit; 0 for `NULL`.
+/// The `pts` passed with the frame's access unit.
+///
+/// @return the `pts`; 0 with `errno` `EINVAL` for a `NULL` frame. A `pts`
+///         of 0 is also returned for a frame passed 0: set `errno` to 0
+///         before the call to tell the two apart.
 ///
 /// # Safety
 /// `f` must be `NULL` or a live frame.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_frame_pts(f: *const EfVideoFrame) -> u64 {
-    unsafe { f.as_ref() }.map_or(0, |f| f.inner.pts())
+    guard_value(0, || {
+        unsafe { f.as_ref() }
+            .map(|f| f.inner.pts())
+            .ok_or_else(|| invalid("the frame is NULL"))
+    })
 }
 
 /// Whether the device reported an error decoding this picture, so it may be
 /// partly wrong (a missing reference, a damaged slice).
 ///
+/// @return `true` when it did; `false` when it did not, or with `errno`
+///         `EINVAL` for a `NULL` frame. Set `errno` to 0 before the call to
+///         tell the two apart.
+///
 /// # Safety
 /// `f` must be `NULL` or a live frame.
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_frame_corrupted(f: *const EfVideoFrame) -> bool {
-    unsafe { f.as_ref() }.is_some_and(|f| f.inner.corrupted())
+    guard_value(false, || {
+        unsafe { f.as_ref() }
+            .map(|f| f.inner.corrupted())
+            .ok_or_else(|| invalid("the frame is NULL"))
+    })
 }
 
 /// Frees a frame, giving its buffer back to the decoder's pool. Freeing
@@ -1025,15 +1219,18 @@ pub unsafe extern "C" fn ef_video_frame_corrupted(f: *const EfVideoFrame) -> boo
 /// `f` must be `NULL` or have come from [`ef_video_decoder_next_event`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_video_frame_free(f: *mut EfVideoFrame) {
-    if !f.is_null() {
-        drop(unsafe { Box::from_raw(f) });
-    }
+    guard_void(|| {
+        if !f.is_null() {
+            drop(unsafe { Box::from_raw(f) });
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{EfCodec, EfCodecEngine};
+    use crate::error::{last_message, outcome};
 
     /// `EfCodecRegion` is four `uint32_t`.
     #[test]
@@ -1046,8 +1243,8 @@ mod tests {
     fn a_null_encoder_makes_no_source() {
         assert!(unsafe { ef_video_encoder_create_source(std::ptr::null()) }.is_null());
         assert_eq!(errno::errno().0, libc::EINVAL);
-        let why = unsafe { std::ffi::CStr::from_ptr(crate::error::ef_codec_last_error()) };
-        assert!(why.to_string_lossy().contains("NULL"), "{why:?}");
+        let why = last_message();
+        assert!(why.contains("NULL"), "{why:?}");
     }
 
     #[test]
@@ -1068,7 +1265,10 @@ mod tests {
             let c =
                 ef_video_encoder_config_new(EfCodec::H264 as u32, 64, 64, c"NV12".as_ptr(), 30.0);
             assert!(!c.is_null());
-            assert_eq!(ef_video_encoder_config_set_engine(c, 9), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_video_encoder_config_set_engine(c, 9)),
+                libc::EINVAL
+            );
             assert_eq!(
                 ef_video_encoder_config_set_engine(c, EfCodecEngine::V4l2 as u32),
                 0
@@ -1077,10 +1277,19 @@ mod tests {
             assert_eq!(ef_video_encoder_config_set_gop(c, 30), 0);
             assert_eq!(ef_video_encoder_config_set_repeat_headers(c, false), 0);
             assert_eq!(ef_video_encoder_config_set_h264_profile(c, 3), 0);
-            assert_eq!(ef_video_encoder_config_set_h264_profile(c, 5), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_video_encoder_config_set_h264_profile(c, 5)),
+                libc::EINVAL
+            );
             assert_eq!(ef_video_encoder_config_set_h264_level(c, 41), 0);
-            assert_eq!(ef_video_encoder_config_set_h264_level(c, 43), libc::EINVAL);
-            assert_eq!(ef_video_encoder_config_set_quality(c, 101), libc::EINVAL);
+            assert_eq!(
+                outcome(ef_video_encoder_config_set_h264_level(c, 43)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_video_encoder_config_set_quality(c, 101)),
+                libc::EINVAL
+            );
             assert_eq!(ef_video_encoder_config_set_quality(c, 70), 0);
             let inner = &(*c).inner;
             assert_eq!(inner.engine, edgefirst_codec::Engine::V4l2);
@@ -1095,6 +1304,22 @@ mod tests {
             assert!(ef_video_encoder_config_new(2, 64, 64, c"NV99".as_ptr(), 30.0).is_null());
             assert_eq!(errno::errno().0, libc::EINVAL);
             assert!(ef_video_encoder_config_new(2, 64, 64, std::ptr::null(), 30.0).is_null());
+            let long = std::ffi::CString::new("N".repeat(100_000)).unwrap();
+            assert!(ef_video_encoder_config_new(2, 64, 64, long.as_ptr(), 30.0).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert!(last_message().len() < 200);
+            for rc in [
+                ef_video_encoder_config_set_engine(std::ptr::null_mut(), 0),
+                ef_video_encoder_config_set_bitrate(std::ptr::null_mut(), 0),
+                ef_video_encoder_config_set_gop(std::ptr::null_mut(), 0),
+                ef_video_encoder_config_set_repeat_headers(std::ptr::null_mut(), true),
+                ef_video_encoder_config_set_h264_profile(std::ptr::null_mut(), 0),
+                ef_video_encoder_config_set_h264_level(std::ptr::null_mut(), 0),
+                ef_video_encoder_config_set_quality(std::ptr::null_mut(), 0),
+            ] {
+                assert_eq!(outcome(rc), libc::EINVAL);
+            }
+            ef_video_encoder_config_free(std::ptr::null_mut());
         }
     }
 
@@ -1104,7 +1329,7 @@ mod tests {
         let d = ef_video_decoder_new(EfCodec::Av1 as u32, EfCodecEngine::Auto as u32, 0);
         assert!(d.is_null());
         assert!(matches!(errno::errno().0, libc::ENOTSUP | libc::ENODEV));
-        assert!(!crate::error::ef_codec_last_error().is_null());
+        assert!(!last_message().is_empty());
         unsafe {
             let c =
                 ef_video_encoder_config_new(EfCodec::Vp9 as u32, 64, 64, c"NV12".as_ptr(), 30.0);
@@ -1120,32 +1345,54 @@ mod tests {
             let mut kind = 7;
             let mut frame = std::ptr::NonNull::dangling().as_ptr();
             assert_eq!(
-                ef_video_decoder_next_event(std::ptr::null_mut(), &mut kind, &mut frame),
+                outcome(ef_video_decoder_next_event(
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    &mut frame
+                )),
                 libc::EINVAL
             );
             assert_eq!(kind, EfVideoEvent::None as u32);
             assert!(frame.is_null());
             assert_eq!(
-                ef_video_decoder_decode(std::ptr::null_mut(), [0u8].as_ptr(), 1, 0),
+                outcome(ef_video_decoder_decode(
+                    std::ptr::null_mut(),
+                    [0u8].as_ptr(),
+                    1,
+                    0
+                )),
                 libc::EINVAL
             );
-            assert_eq!(ef_video_decoder_flush(std::ptr::null_mut()), libc::EINVAL);
-            assert!(ef_video_decoder_stream_info(std::ptr::null()).is_null());
-            assert!(ef_video_encoder_next_packet(std::ptr::null_mut()).is_null());
-            assert!(ef_video_encoder_get_info(std::ptr::null_mut()).is_null());
             assert_eq!(
-                ef_video_encoder_encode(
+                outcome(ef_video_decoder_flush(std::ptr::null_mut())),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_video_encoder_flush(std::ptr::null_mut())),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_video_encoder_encode(
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     0,
                     0,
                     std::ptr::null()
-                ),
+                )),
                 libc::EINVAL
             );
-            assert!(ef_video_frame_tensor(std::ptr::null()).is_null());
-            assert_eq!(ef_video_frame_pts(std::ptr::null()), 0);
-            assert!(!ef_video_frame_corrupted(std::ptr::null()));
+            let null_is_einval = |null: bool| {
+                assert!(null);
+                assert_eq!(errno::errno().0, libc::EINVAL);
+                errno::set_errno(errno::Errno(0));
+            };
+            errno::set_errno(errno::Errno(0));
+            null_is_einval(ef_video_decoder_stream_info(std::ptr::null()).is_null());
+            null_is_einval(ef_video_encoder_next_packet(std::ptr::null_mut()).is_null());
+            null_is_einval(ef_video_encoder_get_info(std::ptr::null_mut()).is_null());
+            null_is_einval(ef_video_frame_tensor(std::ptr::null()).is_null());
+            null_is_einval(ef_video_frame_pts(std::ptr::null()) == 0);
+            null_is_einval(!ef_video_frame_corrupted(std::ptr::null()));
             ef_video_frame_free(std::ptr::null_mut());
             ef_video_decoder_free(std::ptr::null_mut());
             ef_video_encoder_free(std::ptr::null_mut());
@@ -1178,8 +1425,8 @@ mod tests {
             );
             assert!(d.is_null());
             assert_eq!(errno::errno().0, libc::EINVAL);
-            let msg = std::ffi::CStr::from_ptr(crate::error::ef_codec_last_error());
-            assert!(msg.to_str().unwrap().contains("same buffer"), "{msg:?}");
+            let msg = last_message();
+            assert!(msg.contains("same buffer"), "{msg:?}");
             // A CPU write map is refused while the caller holds two references.
             assert!(!TensorDyn::with_raw(t, |t| t
                 .map_bytes(CpuAccess::Write)
@@ -1190,5 +1437,94 @@ mod tests {
                 .is_ok()));
             edgefirst_tensor_ffi::ef_tensor_free(t);
         }
+    }
+
+    fn refuse_reservations(n: u32) {
+        REFUSE_RESERVATIONS.with(|r| r.set(n));
+    }
+
+    fn drain(q: &mut Queue<u32>) -> Vec<u32> {
+        std::iter::from_fn(|| q.pop_front()).collect()
+    }
+
+    #[test]
+    fn a_queue_takes_a_batch_whole_or_appends_it() {
+        let mut q = Queue::new();
+        assert_eq!(q.run(|| Ok(vec![1, 2])), 0);
+        assert_eq!(q.run(|| Ok(vec![3])), 0);
+        assert_eq!(q.run(|| Ok(Vec::new())), 0);
+        assert_eq!(drain(&mut q), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_refused_reservation_parks_the_batch_and_loses_nothing() {
+        let mut q = Queue::new();
+        assert_eq!(q.run(|| Ok(vec![1])), 0);
+        refuse_reservations(1);
+        assert_eq!(q.run(|| Ok(vec![2, 3])), 0);
+        assert_eq!(q.pending.as_deref(), Some(&[2, 3][..]));
+        assert_eq!(drain(&mut q), [1, 2, 3]);
+        assert!(q.pending.is_none());
+    }
+
+    #[test]
+    fn a_parked_batch_that_still_has_no_room_fails_before_the_codec_runs() {
+        let mut q = Queue::new();
+        assert_eq!(q.run(|| Ok(vec![1])), 0);
+        refuse_reservations(1);
+        assert_eq!(q.run(|| Ok(vec![2])), 0);
+
+        refuse_reservations(1);
+        let mut ran = false;
+        let rc = q.run(|| {
+            ran = true;
+            Ok(vec![3])
+        });
+        assert_eq!(rc, libc::ENOMEM);
+        assert!(!ran);
+        assert!(crate::error::last_message().contains("the queue"));
+        assert!(unsafe { crate::error::ef_codec_last_error_bytes() } > 0);
+        assert_eq!(q.pending.as_deref(), Some(&[2][..]));
+
+        refuse_reservations(1);
+        assert_eq!(q.reserve_one(), Err(libc::ENOMEM));
+        assert_eq!(q.pending.as_deref(), Some(&[2][..]));
+    }
+
+    #[test]
+    fn draining_then_retrying_delivers_every_result_in_order() {
+        let mut q = Queue::new();
+        assert_eq!(q.run(|| Ok(vec![1])), 0);
+        refuse_reservations(1);
+        assert_eq!(q.run(|| Ok(vec![2, 3])), 0);
+        refuse_reservations(1);
+        assert_eq!(q.run(|| Ok(vec![4])), libc::ENOMEM);
+        assert_eq!(drain(&mut q), [1, 2, 3]);
+        assert_eq!(q.run(|| Ok(vec![4])), 0);
+        assert_eq!(drain(&mut q), [4]);
+
+        assert_eq!(q.run(|| Ok(vec![5])), 0);
+        refuse_reservations(1);
+        assert_eq!(q.run(|| Ok(vec![6])), 0);
+        assert_eq!(q.run(|| Ok(vec![7, 8])), 0);
+        assert!(q.pending.is_none());
+        assert_eq!(q.front(), Some(&5));
+        assert_eq!(drain(&mut q), [5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn an_empty_queue_keeps_the_larger_allocation() {
+        let mut q: Queue<u32> = Queue::new();
+        assert_eq!(q.run(|| Ok((0..64).collect())), 0);
+        let grown = q.items.capacity();
+        assert_eq!(drain(&mut q).len(), 64);
+        assert_eq!(q.run(|| Ok(vec![1])), 0);
+        assert_eq!(q.items.capacity(), grown);
+
+        let big: Vec<u32> = (0..4 * grown as u32).collect();
+        let big_capacity = big.capacity();
+        assert_eq!(drain(&mut q), [1]);
+        assert_eq!(q.run(move || Ok(big)), 0);
+        assert_eq!(q.items.capacity(), big_capacity);
     }
 }

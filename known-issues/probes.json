@@ -951,6 +951,32 @@
       "timeout_s": 120,
       "hang_risk": false,
       "needs": []
+    },
+    {
+      "issue": 365,
+      "id": "llvmpipe-dmabuf-destination-bounds",
+      "kind": "probe",
+      "boards": ["linux-x86_64"],
+      "command": ["bin/known_issue_gl_import", "--exact", "known_issue_software_raster_dmabuf_destination", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json", "LIBGL_ALWAYS_SOFTWARE": "1", "EDGEFIRST_ALLOW_SOFTWARE_GL": "1"}},
+      "bug": {"outcome": "crash"},
+      "repeat": 1,
+      "timeout_s": 120,
+      "hang_risk": false,
+      "needs": ["gpu", "dma"]
+    },
+    {
+      "issue": 365,
+      "id": "llvmpipe-float-dmabuf-destination-bounds",
+      "kind": "probe",
+      "boards": ["linux-x86_64"],
+      "command": ["bin/known_issue_gl_import", "--exact", "known_issue_software_raster_float_destination", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json", "LIBGL_ALWAYS_SOFTWARE": "1", "EDGEFIRST_ALLOW_SOFTWARE_GL": "1"}},
+      "bug": {"outcome": "crash"},
+      "repeat": 1,
+      "timeout_s": 120,
+      "hang_risk": false,
+      "needs": ["gpu", "dma"]
     }
   ],
   "board_facts": {

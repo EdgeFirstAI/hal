@@ -15,6 +15,7 @@ pub(super) const EGL_D3D11_TEXTURE_PLANE_ANGLE: egl::Attrib = 0x3492;
 /// Assemble the `eglCreateImage` attribute list for an `ID3D11Texture2D`
 /// client buffer: internal format, an optional plane index, terminated by
 /// `EGL_NONE`.
+#[allow(clippy::disallowed_macros, reason = "at most five attributes")]
 pub(super) fn d3d11_image_attribs(gl_internal_format: u32, plane: Option<u32>) -> Vec<egl::Attrib> {
     let mut a = vec![
         EGL_TEXTURE_INTERNAL_FORMAT_ANGLE,

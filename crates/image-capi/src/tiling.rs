@@ -3,17 +3,17 @@
 
 //! SAHI-style input tiling: grid, plan, and GPU blit.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{c_char, c_int, c_void};
 
 use edgefirst_decoder_abi::{EfTilePlacement, TilePlacement};
 use edgefirst_image::{tile_grid, TileSpec, TilingConfig};
-use edgefirst_tensor::{DType, PixelFormat, TensorMemory};
+use edgefirst_tensor::TensorMemory;
 use edgefirst_tensor_ffi::EfTensor;
 
+use crate::last_error::{fail, invalid, shield_ptr, shield_status, shield_value, shield_void};
 use crate::processor::{
-    cpu_access_from_code, image_errno, options_from, with_tensor, with_tensor_mut,
-    EfConvertOptions, EfImageProcessor,
+    access_arg, dtype_arg, options_from, pixel_format_arg, processor_mut, processor_ref,
+    with_src_dst, EfConvertOptions, EfImageProcessor,
 };
 
 /// Static tiling geometry. Seed with [`ef_tiling_config_default`].
@@ -30,20 +30,25 @@ pub struct EfTilingConfig {
 }
 
 /// The Rust config: `c`'s geometry converted with `o`, or the default
-/// options for `NULL`. `Err` carries the errno for an invalid config.
+/// options for `NULL`. `EINVAL` for a `NULL` config or an invalid one.
 ///
 /// # Safety
-/// `o` must be `NULL` or a live handle.
+/// `c` must be `NULL` or readable; `o` must be `NULL` or a live handle.
 unsafe fn tiling_config_from(
-    c: &EfTilingConfig,
+    c: *const EfTilingConfig,
     o: *const EfConvertOptions,
+    what: &str,
 ) -> Result<TilingConfig, c_int> {
+    // SAFETY: the caller's contract.
+    let Some(c) = (unsafe { c.as_ref() }) else {
+        return Err(invalid(&format!("{what}: the config is NULL")));
+    };
     let mut cfg = TilingConfig::new(c.tile_w, c.tile_h).with_overlap(c.overlap_ratio);
     // SAFETY: the caller's contract.
     if let Some(options) = unsafe { options_from(o) } {
         cfg = cfg.with_options(options);
     }
-    cfg.validate().map_err(|e| image_errno(&e))?;
+    cfg.validate().map_err(|e| fail(what, &e))?;
     Ok(cfg)
 }
 
@@ -84,18 +89,37 @@ pub struct EfTilePlacementList {
     placements: Vec<TilePlacement>,
 }
 
+/// Box `placements` as a list handle.
+fn placement_list(placements: Vec<TilePlacement>) -> *mut EfTilePlacementList {
+    Box::into_raw(Box::new(EfTilePlacementList { placements }))
+}
+
 /// Deploy defaults: tile size = model input, overlap 0.2.
+///
+/// @return the config, or an all-zero config with `errno` `EIO` on an
+/// internal error.
 #[no_mangle]
 pub extern "C" fn ef_tiling_config_default(tile_w: usize, tile_h: usize) -> EfTilingConfig {
-    let cfg = TilingConfig::new(tile_w, tile_h);
-    EfTilingConfig {
-        tile_w: cfg.tile_w,
-        tile_h: cfg.tile_h,
-        overlap_ratio: cfg.overlap_ratio,
-    }
+    let zero = EfTilingConfig {
+        tile_w: 0,
+        tile_h: 0,
+        overlap_ratio: 0.0,
+    };
+    shield_value(zero, || {
+        let cfg = TilingConfig::new(tile_w, tile_h);
+        Ok(EfTilingConfig {
+            tile_w: cfg.tile_w,
+            tile_h: cfg.tile_h,
+            overlap_ratio: cfg.overlap_ratio,
+        })
+    })
 }
 
 /// EvenDist tile grid. Free with [`ef_tile_spec_list_free`].
+///
+/// @return the list, or `NULL` with `errno` set: `EINVAL` for a zero tile
+/// size or an overlap outside `[0, 1)`, `ENOMEM` when the grid cannot be
+/// allocated, `EIO` on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_tile_grid(
     frame_h: usize,
@@ -104,127 +128,143 @@ pub extern "C" fn ef_tile_grid(
     tile_w: usize,
     overlap_ratio: f32,
 ) -> *mut EfTileSpecList {
-    catch_unwind(|| {
+    const WHAT: &str = "ef_tile_grid";
+    shield_ptr(|| {
         if tile_w == 0 || tile_h == 0 || !(0.0..1.0).contains(&overlap_ratio) {
-            return std::ptr::null_mut();
+            return Err(invalid(&format!(
+                "{WHAT}: tile {tile_w}x{tile_h} with overlap {overlap_ratio}"
+            )));
         }
-        Box::into_raw(Box::new(EfTileSpecList {
-            specs: tile_grid(frame_h, frame_w, tile_h, tile_w, overlap_ratio),
-        }))
+        let specs = tile_grid(frame_h, frame_w, tile_h, tile_w, overlap_ratio)
+            .map_err(|e| fail(WHAT, &e))?;
+        Ok(Box::into_raw(Box::new(EfTileSpecList { specs })))
     })
-    .unwrap_or(std::ptr::null_mut())
 }
 
-/// Number of tile specs. Zero for NULL.
+/// Number of tile specs.
+///
+/// @return the count, or 0 with `errno` set: `EINVAL` for `NULL`, `EIO` on
+/// an internal error. 0 is also a count: set `errno` to 0 before the call
+/// to tell the two apart.
 ///
 /// # Safety
 /// `list` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_spec_list_len(list: *const EfTileSpecList) -> usize {
-    unsafe {
-        if list.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| (*list).specs.len())).unwrap_or(0)
-    }
+    shield_value(0, || {
+        // SAFETY: the caller's contract.
+        unsafe { list.as_ref() }
+            .map(|l| l.specs.len())
+            .ok_or_else(|| invalid("ef_tile_spec_list_len: the list is NULL"))
+    })
 }
 
-/// Copy one tile spec into `out`. Returns 0 on success.
+/// Copy one tile spec into `out`.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument or an
+/// `index` past the end, `EIO` on an internal error.
 ///
 /// # Safety
-/// `list` and `out` must be live or NULL as documented.
+/// `list` must be `NULL` or live; `out` `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_spec_list_get(
     list: *const EfTileSpecList,
     index: usize,
     out: *mut EfTileSpec,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if list.is_null() || out.is_null() {
-                return libc::EINVAL;
-            }
-            let specs = &(*list).specs;
-            match specs.get(index) {
-                Some(s) => {
-                    *out = EfTileSpec::from(s);
-                    0
-                }
-                None => libc::EINVAL,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_tile_spec_list_get";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let (Some(list), Some(out)) = (unsafe { list.as_ref() }, unsafe { out.as_mut() }) else {
+            return Err(invalid(&format!("{WHAT}: the list or out is NULL")));
+        };
+        let spec = list
+            .specs
+            .get(index)
+            .ok_or_else(|| invalid(&format!("{WHAT}: index {index} is past the end")))?;
+        *out = EfTileSpec::from(spec);
+        Ok(())
+    })
 }
 
-/// Free a tile-spec list. NULL is a no-op.
+/// Free a tile-spec list. `NULL` is a no-op.
+///
+/// A failure sets `errno` to `EIO` and records `"internal error"`.
 ///
 /// # Safety
-/// `list` must be `NULL` or have come from this library.
+/// `list` must be `NULL` or have come from this library, and must not be
+/// used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_spec_list_free(list: *mut EfTileSpecList) {
-    unsafe {
-        if list.is_null() {
-            return;
+    shield_void(|| {
+        if !list.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(list) });
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(list))));
-    }
+    });
 }
 
-/// Number of tile placements. Zero for NULL.
+/// Number of tile placements.
+///
+/// @return the count, or 0 with `errno` set: `EINVAL` for `NULL`, `EIO` on
+/// an internal error. 0 is also a count: set `errno` to 0 before the call
+/// to tell the two apart.
 ///
 /// # Safety
 /// `list` must be `NULL` or a live handle from this library.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_placement_list_len(list: *const EfTilePlacementList) -> usize {
-    unsafe {
-        if list.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| (*list).placements.len())).unwrap_or(0)
-    }
+    shield_value(0, || {
+        // SAFETY: the caller's contract.
+        unsafe { list.as_ref() }
+            .map(|l| l.placements.len())
+            .ok_or_else(|| invalid("ef_tile_placement_list_len: the list is NULL"))
+    })
 }
 
-/// Copy one tile placement into `out`. Returns 0 on success.
+/// Copy one tile placement into `out`.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument or an
+/// `index` past the end, `EIO` on an internal error.
 ///
 /// # Safety
-/// `list` and `out` must be live or NULL as documented.
+/// `list` must be `NULL` or live; `out` `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_placement_list_get(
     list: *const EfTilePlacementList,
     index: usize,
     out: *mut EfTilePlacement,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if list.is_null() || out.is_null() {
-                return libc::EINVAL;
-            }
-            let placements = &(*list).placements;
-            match placements.get(index) {
-                Some(p) => {
-                    *out = EfTilePlacement::from(p);
-                    0
-                }
-                None => libc::EINVAL,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_tile_placement_list_get";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let (Some(list), Some(out)) = (unsafe { list.as_ref() }, unsafe { out.as_mut() }) else {
+            return Err(invalid(&format!("{WHAT}: the list or out is NULL")));
+        };
+        let placement = list
+            .placements
+            .get(index)
+            .ok_or_else(|| invalid(&format!("{WHAT}: index {index} is past the end")))?;
+        *out = EfTilePlacement::from(placement);
+        Ok(())
+    })
 }
 
-/// Free a tile-placement list. NULL is a no-op.
+/// Free a tile-placement list. `NULL` is a no-op.
+///
+/// A failure sets `errno` to `EIO` and records `"internal error"`.
 ///
 /// # Safety
-/// `list` must be `NULL` or have come from this library.
+/// `list` must be `NULL` or have come from this library, and must not be
+/// used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tile_placement_list_free(list: *mut EfTilePlacementList) {
-    unsafe {
-        if list.is_null() {
-            return;
+    shield_void(|| {
+        if !list.is_null() {
+            // SAFETY: the caller's contract; the handle came from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(list) });
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(list))));
-    }
+    });
 }
 
 /// Allocate a tall packed batch that stacks `n` tiles.
@@ -232,8 +272,14 @@ pub unsafe extern "C" fn ef_tile_placement_list_free(list: *mut EfTilePlacementL
 /// The declared access is widened as for `ef_image_processor_create_image`;
 /// any predicted CPU write is added as `EF_CPU_ACCESS_READ_WRITE`.
 ///
+/// @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+/// for a `NULL` argument, an unknown `format`, `dtype` or `access`, or an
+/// invalid config; the codes `ef_image_processor_create_image` sets
+/// otherwise.
+///
 /// # Safety
-/// `format` is a NUL-terminated wire code.
+/// `p` and `config` must be `NULL` or live; `format` `NULL` or a
+/// NUL-terminated wire code.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_alloc_tile_batch(
     p: *mut EfImageProcessor,
@@ -244,34 +290,18 @@ pub unsafe extern "C" fn ef_image_processor_alloc_tile_batch(
     storage: u32,
     access: u32,
 ) -> *mut EfTensor {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || config.is_null() || format.is_null() {
-                return std::ptr::null_mut();
-            }
-            let Ok(s) = CStr::from_ptr(format).to_str() else {
-                return std::ptr::null_mut();
-            };
-            let Some(fmt) = PixelFormat::from_str_code(s) else {
-                return std::ptr::null_mut();
-            };
-            let Some(dt) = DType::from_code(dtype) else {
-                return std::ptr::null_mut();
-            };
-            let Some(acc) = cpu_access_from_code(access) else {
-                return std::ptr::null_mut();
-            };
-            let Ok(cfg) = tiling_config_from(&*config, std::ptr::null()) else {
-                return std::ptr::null_mut();
-            };
-            let mem = TensorMemory::from_code(storage);
-            match (*p).inner.alloc_tile_batch(n, &cfg, fmt, dt, mem, acc) {
-                Ok(t) => t.into_raw(),
-                Err(_) => std::ptr::null_mut(),
-            }
-        }))
-        .unwrap_or(std::ptr::null_mut())
-    }
+    const WHAT: &str = "ef_image_processor_alloc_tile_batch";
+    shield_ptr(|| unsafe {
+        let proc = processor_mut(p, WHAT)?;
+        let cfg = tiling_config_from(config, std::ptr::null(), WHAT)?;
+        let fmt = pixel_format_arg(format, WHAT)?;
+        let dt = dtype_arg(dtype, WHAT)?;
+        let acc = access_arg(access, WHAT)?;
+        let mem = TensorMemory::from_code(storage);
+        proc.alloc_tile_batch(n, &cfg, fmt, dt, mem, acc)
+            .map(edgefirst_tensor::TensorDyn::into_raw)
+            .map_err(|e| fail(WHAT, &e))
+    })
 }
 
 /// Plan tile placements for a frame. Free with [`ef_tile_placement_list_free`].
@@ -281,13 +311,13 @@ pub unsafe extern "C" fn ef_image_processor_alloc_tile_batch(
 /// region. Pass the same options to [`ef_image_processor_tile_into`] or
 /// [`ef_image_processor_tile_one`].
 ///
-/// @return the list, or `NULL` with `errno` `EINVAL` for a `NULL` argument,
-/// a zero tile size, an overlap outside `[0, 1)`, or options that rotate or
-/// flip.
+/// @return the list, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+/// argument, a zero tile size, an overlap outside `[0, 1)`, or options that
+/// rotate or flip; `ENOMEM` when an allocation fails; `EIO` on an internal
+/// error.
 ///
 /// # Safety
-/// `p` and `config` must be live or NULL as documented; `options` `NULL` or
-/// live.
+/// `p` and `config` must be `NULL` or live; `options` `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_plan_tiles(
     p: *mut EfImageProcessor,
@@ -296,26 +326,14 @@ pub unsafe extern "C" fn ef_image_processor_plan_tiles(
     config: *const EfTilingConfig,
     options: *const EfConvertOptions,
 ) -> *mut EfTilePlacementList {
-    let fail = |code: c_int| {
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || config.is_null() {
-                return fail(libc::EINVAL);
-            }
-            let cfg = match tiling_config_from(&*config, options) {
-                Ok(cfg) => cfg,
-                Err(code) => return fail(code),
-            };
-            match (*p).inner.plan_tiles(src_w, src_h, &cfg) {
-                Ok(placements) => Box::into_raw(Box::new(EfTilePlacementList { placements })),
-                Err(e) => fail(image_errno(&e)),
-            }
-        }))
-        .unwrap_or_else(|_| fail(libc::EINVAL))
-    }
+    const WHAT: &str = "ef_image_processor_plan_tiles";
+    shield_ptr(|| unsafe {
+        let proc = processor_ref(p, WHAT)?;
+        let cfg = tiling_config_from(config, options, WHAT)?;
+        proc.plan_tiles(src_w, src_h, &cfg)
+            .map(placement_list)
+            .map_err(|e| fail(WHAT, &e))
+    })
 }
 
 /// Render every tile of `src` into `dst`, each converted with `options`
@@ -324,10 +342,10 @@ pub unsafe extern "C" fn ef_image_processor_plan_tiles(
 /// @return a placement list to free with [`ef_tile_placement_list_free`], or
 /// `NULL` with `errno` set: `EINVAL` for bad arguments or options that rotate
 /// or flip, `EACCES` when a tensor's declared CPU access does not cover the
-/// CPU pass, otherwise the codes `ef_image_processor_convert` returns.
+/// CPU pass, otherwise the values `ef_image_processor_convert` sets.
 ///
 /// # Safety
-/// Pointers must be live or NULL as documented.
+/// Pointers must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_tile_into(
     p: *mut EfImageProcessor,
@@ -336,32 +354,12 @@ pub unsafe extern "C" fn ef_image_processor_tile_into(
     config: *const EfTilingConfig,
     options: *const EfConvertOptions,
 ) -> *mut EfTilePlacementList {
-    let fail = |code: c_int| {
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || config.is_null() {
-                return fail(libc::EINVAL);
-            }
-            let cfg = match tiling_config_from(&*config, options) {
-                Ok(cfg) => cfg,
-                Err(code) => return fail(code),
-            };
-            let result = with_tensor(src, |s| {
-                with_tensor_mut(dst, |d| (*p).inner.tile_into(s, d, &cfg))
-            });
-            match result {
-                Ok(Ok(Ok(placements))) => {
-                    Box::into_raw(Box::new(EfTilePlacementList { placements }))
-                }
-                Ok(Ok(Err(e))) => fail(image_errno(&e)),
-                Ok(Err(code)) | Err(code) => fail(code),
-            }
-        }))
-        .unwrap_or_else(|_| fail(libc::EINVAL))
-    }
+    const WHAT: &str = "ef_image_processor_tile_into";
+    shield_ptr(|| unsafe {
+        processor_mut(p, WHAT)?;
+        let cfg = tiling_config_from(config, options, WHAT)?;
+        with_src_dst(WHAT, p, src, dst, |proc, s, d| proc.tile_into(s, d, &cfg)).map(placement_list)
+    })
 }
 
 /// Platforms: Linux, macOS, iOS, Android.
@@ -379,11 +377,12 @@ pub unsafe extern "C" fn ef_image_processor_tile_into(
 /// capture queue, for example), until the fence signals.
 ///
 /// @return a placement list to free with [`ef_tile_placement_list_free`], or
-/// `NULL` with `errno` set: the codes [`ef_image_processor_tile_into`] sets,
-/// `EINVAL` for a `NULL` `fence_fd`, and `ENOTSUP` off Unix.
+/// `NULL` with `errno` set: the values [`ef_image_processor_tile_into`]
+/// sets, `EINVAL` for a `NULL` `fence_fd`, and `ENOTSUP` off Unix.
+/// `*fence_fd` is `-1` on failure.
 ///
 /// # Safety
-/// Pointers must be live or NULL as documented; `fence_fd` must be writable.
+/// Pointers must be `NULL` or live; `fence_fd` must be `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_tile_into_fence(
     p: *mut EfImageProcessor,
@@ -393,45 +392,34 @@ pub unsafe extern "C" fn ef_image_processor_tile_into_fence(
     options: *const EfConvertOptions,
     fence_fd: *mut c_int,
 ) -> *mut EfTilePlacementList {
-    let fail = |code: c_int| {
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || config.is_null() || fence_fd.is_null() {
-                return fail(libc::EINVAL);
-            }
+    const WHAT: &str = "ef_image_processor_tile_into_fence";
+    shield_ptr(|| unsafe {
+        if !fence_fd.is_null() {
             *fence_fd = -1;
-            #[cfg(not(unix))]
-            {
-                let _ = (src, dst, options);
-                fail(libc::ENOTSUP)
+        }
+        processor_mut(p, WHAT)?;
+        if config.is_null() || fence_fd.is_null() {
+            return Err(invalid(&format!("{WHAT}: config or fence_fd is NULL")));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (src, dst, options);
+            crate::last_error::set_last_error(&format!("{WHAT}: not supported off Unix"));
+            Err(libc::ENOTSUP)
+        }
+        #[cfg(unix)]
+        {
+            let cfg = tiling_config_from(config, options, WHAT)?;
+            let (placements, fence) = with_src_dst(WHAT, p, src, dst, |proc, s, d| {
+                proc.tile_into_with_fence(s, d, &cfg)
+            })?;
+            if let Some(owned) = fence {
+                use std::os::fd::IntoRawFd;
+                *fence_fd = owned.into_raw_fd();
             }
-            #[cfg(unix)]
-            {
-                let cfg = match tiling_config_from(&*config, options) {
-                    Ok(cfg) => cfg,
-                    Err(code) => return fail(code),
-                };
-                let result = with_tensor(src, |s| {
-                    with_tensor_mut(dst, |d| (*p).inner.tile_into_with_fence(s, d, &cfg))
-                });
-                match result {
-                    Ok(Ok(Ok((placements, fence)))) => {
-                        if let Some(owned) = fence {
-                            use std::os::fd::IntoRawFd;
-                            *fence_fd = owned.into_raw_fd();
-                        }
-                        Box::into_raw(Box::new(EfTilePlacementList { placements }))
-                    }
-                    Ok(Ok(Err(e))) => fail(image_errno(&e)),
-                    Ok(Err(code)) | Err(code) => fail(code),
-                }
-            }
-        }))
-        .unwrap_or_else(|_| fail(libc::EINVAL))
-    }
+            Ok(placement_list(placements))
+        }
+    })
 }
 
 /// Platforms: Windows.
@@ -447,11 +435,12 @@ pub unsafe extern "C" fn ef_image_processor_tile_into_fence(
 /// capture queue, for example), until the fence signals.
 ///
 /// @return a placement list to free with [`ef_tile_placement_list_free`], or
-/// `NULL` with `errno` set: the codes [`ef_image_processor_tile_into`] sets,
-/// `EINVAL` for a `NULL` `fence`, and `ENOTSUP` off Windows.
+/// `NULL` with `errno` set: the values [`ef_image_processor_tile_into`]
+/// sets, `EINVAL` for a `NULL` `fence`, and `ENOTSUP` off Windows. `*fence`
+/// is `NULL` on failure.
 ///
 /// # Safety
-/// Pointers must be live or NULL as documented; `fence` must be writable.
+/// Pointers must be `NULL` or live; `fence` must be `NULL` or writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_tile_into_fence_handle(
     p: *mut EfImageProcessor,
@@ -461,56 +450,45 @@ pub unsafe extern "C" fn ef_image_processor_tile_into_fence_handle(
     options: *const EfConvertOptions,
     fence: *mut *mut c_void,
 ) -> *mut EfTilePlacementList {
-    let fail = |code: c_int| {
-        errno::set_errno(errno::Errno(code));
-        std::ptr::null_mut()
-    };
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || config.is_null() || fence.is_null() {
-                return fail(libc::EINVAL);
-            }
+    const WHAT: &str = "ef_image_processor_tile_into_fence_handle";
+    shield_ptr(|| unsafe {
+        if !fence.is_null() {
             *fence = std::ptr::null_mut();
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = (src, dst, options);
-                fail(libc::ENOTSUP)
+        }
+        processor_mut(p, WHAT)?;
+        if config.is_null() || fence.is_null() {
+            return Err(invalid(&format!("{WHAT}: config or fence is NULL")));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (src, dst, options);
+            crate::last_error::set_last_error(&format!("{WHAT}: not supported off Windows"));
+            Err(libc::ENOTSUP)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cfg = tiling_config_from(config, options, WHAT)?;
+            let (placements, event) = with_src_dst(WHAT, p, src, dst, |proc, s, d| {
+                proc.tile_into_with_fence(s, d, &cfg)
+            })?;
+            if let Some(owned) = event {
+                use std::os::windows::io::IntoRawHandle;
+                *fence = owned.into_raw_handle();
             }
-            #[cfg(target_os = "windows")]
-            {
-                let cfg = match tiling_config_from(&*config, options) {
-                    Ok(cfg) => cfg,
-                    Err(code) => return fail(code),
-                };
-                let result = with_tensor(src, |s| {
-                    with_tensor_mut(dst, |d| (*p).inner.tile_into_with_fence(s, d, &cfg))
-                });
-                match result {
-                    Ok(Ok(Ok((placements, event)))) => {
-                        if let Some(owned) = event {
-                            use std::os::windows::io::IntoRawHandle;
-                            *fence = owned.into_raw_handle();
-                        }
-                        Box::into_raw(Box::new(EfTilePlacementList { placements }))
-                    }
-                    Ok(Ok(Err(e))) => fail(image_errno(&e)),
-                    Ok(Err(code)) | Err(code) => fail(code),
-                }
-            }
-        }))
-        .unwrap_or_else(|_| fail(libc::EINVAL))
-    }
+            Ok(placement_list(placements))
+        }
+    })
 }
 
 /// Render one planned tile of `src` into `dst`, converted with `options`
 /// (`NULL` for a plain stretch) sampling the tile's crop.
 ///
-/// @return 0 on success, `EINVAL` for bad arguments or options that rotate
-/// or flip, otherwise the codes `ef_image_processor_convert` returns
-/// (`EACCES` for a refused CPU access).
+/// @return 0, or -1 with `errno` set: `EINVAL` for bad arguments or options
+/// that rotate or flip, otherwise the values `ef_image_processor_convert`
+/// sets (`EACCES` for a refused CPU access).
 ///
 /// # Safety
-/// Pointers must be live or NULL as documented.
+/// Pointers must be `NULL` or live.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_processor_tile_one(
     p: *mut EfImageProcessor,
@@ -520,27 +498,18 @@ pub unsafe extern "C" fn ef_image_processor_tile_one(
     config: *const EfTilingConfig,
     options: *const EfConvertOptions,
 ) -> c_int {
-    unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if p.is_null() || placement.is_null() || config.is_null() {
-                return libc::EINVAL;
-            }
-            let cfg = match tiling_config_from(&*config, options) {
-                Ok(cfg) => cfg,
-                Err(code) => return code,
-            };
-            let place: TilePlacement = (&*placement).into();
-            let result = with_tensor(src, |s| {
-                with_tensor_mut(dst, |d| (*p).inner.tile_one(s, d, &place, &cfg))
-            });
-            match result {
-                Ok(Ok(Ok(()))) => 0,
-                Ok(Ok(Err(e))) => image_errno(&e),
-                Ok(Err(e)) | Err(e) => e,
-            }
-        }))
-        .unwrap_or(libc::EINVAL)
-    }
+    const WHAT: &str = "ef_image_processor_tile_one";
+    shield_status(|| unsafe {
+        processor_mut(p, WHAT)?;
+        let Some(placement) = placement.as_ref() else {
+            return Err(invalid(&format!("{WHAT}: the placement is NULL")));
+        };
+        let cfg = tiling_config_from(config, options, WHAT)?;
+        let place: TilePlacement = placement.into();
+        with_src_dst(WHAT, p, src, dst, |proc, s, d| {
+            proc.tile_one(s, d, &place, &cfg)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -551,6 +520,7 @@ mod tests {
         ef_convert_options_set_letterbox_placement, ef_convert_options_set_rotation,
         ef_image_processor_free, ef_image_processor_new_with_backend,
     };
+    use edgefirst_tensor::{DType, PixelFormat};
 
     #[test]
     fn the_default_config_is_the_rust_default() {
@@ -624,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_into_fence_refuses_null_arguments_before_writing_the_fence() {
+    fn tile_into_fence_refuses_null_arguments_and_clears_the_fence() {
         let cfg = ef_tiling_config_default(16, 16);
         unsafe {
             let mut fd: c_int = 7;
@@ -639,7 +609,7 @@ mod tests {
             )
             .is_null());
             assert_eq!(errno::errno().0, libc::EINVAL);
-            assert_eq!(fd, 7, "a refused call leaves the fence untouched");
+            assert_eq!(fd, -1, "a refused call clears the fence");
 
             let p = ef_image_processor_new_with_backend(1);
             assert!(!p.is_null(), "the CPU backend exists everywhere");
@@ -667,6 +637,7 @@ mod tests {
             )
             .is_null());
             assert_eq!(errno::errno().0, libc::EINVAL);
+            assert!(fence.is_null(), "a refused call clears the fence");
             errno::set_errno(errno::Errno(0));
             assert!(ef_image_processor_tile_into_fence_handle(
                 p,

@@ -6,6 +6,8 @@
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::Once;
 
+use crate::last_error::{invalid, set_last_error, shield_int};
+
 /// Log severity. Maps 1:1 to Rust `log::Level`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,8 +134,10 @@ impl log::Log for EfLogger {
 
 static INIT: Once = Once::new();
 
+/// Install `logger` as the process logger. Returns 0, or `EALREADY` when a
+/// logger is already installed.
 fn install_logger(logger: EfLogger) -> c_int {
-    let mut result: c_int = -1;
+    let mut result: c_int = libc::EALREADY;
     INIT.call_once(|| {
         let max_level = logger.max_level;
         let leaked: &'static EfLogger = Box::leak(Box::new(logger));
@@ -144,32 +148,40 @@ fn install_logger(logger: EfLogger) -> c_int {
         result = 0;
     });
     if result != 0 {
-        errno::set_errno(errno::Errno(libc::EALREADY));
+        set_last_error("log_init: a logger is already installed");
     }
     result
 }
 
-/// Initialise logging to a `FILE*`. First successful call wins (`EALREADY` after).
+/// Initialise logging to a `FILE*`. First successful call wins.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         `stream` or an unknown `max_level`; `EALREADY` after the first
+///         successful call; `EIO` on an internal error.
 ///
 /// # Safety
 /// `stream` must remain valid for the process lifetime.
 #[no_mangle]
 pub unsafe extern "C" fn ef_log_init_file(stream: *mut libc::FILE, max_level: u32) -> c_int {
-    if stream.is_null() {
-        errno::set_errno(errno::Errno(libc::EINVAL));
-        return -1;
-    }
-    let Some(level) = EfLogLevel::from_code(max_level) else {
-        errno::set_errno(errno::Errno(libc::EINVAL));
-        return -1;
-    };
-    install_logger(EfLogger {
-        kind: LoggerKind::File { stream },
-        max_level: level.to_log_level_filter(),
+    shield_int(|| {
+        if stream.is_null() {
+            return invalid("log_init_file: null stream");
+        }
+        let Some(level) = EfLogLevel::from_code(max_level) else {
+            return invalid(&format!("log_init_file: unknown level {max_level}"));
+        };
+        install_logger(EfLogger {
+            kind: LoggerKind::File { stream },
+            max_level: level.to_log_level_filter(),
+        })
     })
 }
 
 /// Initialise logging with a callback. First successful call wins.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL` `cb`
+///         or an unknown `max_level`; `EALREADY` after the first successful
+///         call; `EIO` on an internal error.
 ///
 /// # Safety
 /// `cb` must remain valid for the process lifetime.
@@ -179,16 +191,16 @@ pub unsafe extern "C" fn ef_log_init_callback(
     userdata: *mut c_void,
     max_level: u32,
 ) -> c_int {
-    let Some(cb) = cb else {
-        errno::set_errno(errno::Errno(libc::EINVAL));
-        return -1;
-    };
-    let Some(level) = EfLogLevel::from_code(max_level) else {
-        errno::set_errno(errno::Errno(libc::EINVAL));
-        return -1;
-    };
-    install_logger(EfLogger {
-        kind: LoggerKind::Callback { cb, userdata },
-        max_level: level.to_log_level_filter(),
+    shield_int(|| {
+        let Some(cb) = cb else {
+            return invalid("log_init_callback: null callback");
+        };
+        let Some(level) = EfLogLevel::from_code(max_level) else {
+            return invalid(&format!("log_init_callback: unknown level {max_level}"));
+        };
+        install_logger(EfLogger {
+            kind: LoggerKind::Callback { cb, userdata },
+            max_level: level.to_log_level_filter(),
+        })
     })
 }

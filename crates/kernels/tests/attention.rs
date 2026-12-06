@@ -5,6 +5,7 @@
 //! `BATCH_MATMUL` fixtures and the crate's own chain of single-op plans, its limits, scratch
 //! and views, and the plan contract.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::Graph;

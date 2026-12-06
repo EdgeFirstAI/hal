@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::alloc::{
+    memory_error_or, try_collect_results, try_vec_filled, AllocationFailure, SeqArg,
+};
 use crate::detect_boxes::{convert_seg_mask, numpy_to_detect_boxes};
 use crate::tensor::PyTensor;
 pub use crate::tensor::{PyPixelFormat, PyRegion};
 use edgefirst_image::{
     self as image, Flip, ImageProcessorConfig, ImageProcessorTrait, MaskResolution, Rotation,
 };
+use edgefirst_py_guard::py_guard;
 use edgefirst_tensor::Segmentation;
 use edgefirst_tensor::{self as tensor, PixelFormat, TensorDyn, TensorMapTrait, TensorTrait};
 
@@ -91,15 +95,25 @@ impl Error {
     }
 }
 
+impl AllocationFailure for Error {
+    fn allocation_bytes(&self) -> Option<usize> {
+        match self {
+            Error::Image(e) => e.allocation_bytes(),
+            Error::Tensor(e) => e.allocation_bytes(),
+            _ => None,
+        }
+    }
+}
+
 impl From<Error> for PyErr {
     fn from(err: Error) -> PyErr {
-        match err {
+        memory_error_or(err, |err| match err {
             Error::Py(e) => e,
             other => crate::tensor::runtime_or_permission_error(
                 other.is_cpu_access_denied(),
                 other.to_string(),
             ),
-        }
+        })
     }
 }
 
@@ -173,8 +187,8 @@ pub(crate) fn normalize_tensor_to_numpy(
         ImageDest3::Float16(dst) => dst.shape(),
         ImageDest3::Float32(dst) => dst.shape(),
         ImageDest3::Float64(dst) => dst.shape(),
-    }
-    .to_vec();
+    };
+    let dst_shape = [dst_shape[0], dst_shape[1], dst_shape[2]];
 
     if dst_shape[..2] != shape[..2] {
         return Err(Error::Format(format!(
@@ -534,7 +548,7 @@ fn normalize_to_float_16<'py>(
 
     if is_rgba && dst_shape[2] == 3 && tight {
         if let Some(dst) = dst.as_slice_mut() {
-            let mut tmp = vec![0.0; dst.len()];
+            let mut tmp = try_vec_filled(dst.len(), 0.0)?;
             let tmp_ = tmp.as_chunks_mut::<3>().0;
             let src = data.as_chunks::<4>().0;
 
@@ -788,6 +802,7 @@ pub enum PyEglDisplayKind {
     Default,
 }
 
+#[py_guard]
 #[pymethods]
 impl PyEglDisplayKind {
     fn __hash__(&self) -> isize {
@@ -825,6 +840,7 @@ pub struct PyEglDisplayInfo {
 }
 
 #[cfg(target_os = "linux")]
+#[py_guard]
 #[pymethods]
 impl PyEglDisplayInfo {
     #[getter]
@@ -847,6 +863,7 @@ impl PyEglDisplayInfo {
 
 /// Probe for available EGL displays supporting headless OpenGL ES 3.0.
 #[cfg(target_os = "linux")]
+#[py_guard]
 #[pyfunction]
 pub fn probe_egl_displays() -> Result<Vec<PyEglDisplayInfo>> {
     let displays = image::probe_egl_displays()?;
@@ -881,6 +898,7 @@ pub fn probe_egl_displays() -> Result<Vec<PyEglDisplayInfo>> {
 ///     # Round up to 3008 → 12032 bytes pitch (64-aligned).
 ///     aligned = align_width_for_gpu_pitch(3004, 4)
 ///     assert aligned == 3008
+#[py_guard]
 #[pyfunction]
 pub fn align_width_for_gpu_pitch(width: usize, bpp: usize) -> usize {
     image::align_width_for_gpu_pitch(width, bpp)
@@ -896,6 +914,7 @@ pub fn align_width_for_gpu_pitch(width: usize, bpp: usize) -> usize {
 ///                the HAL Python API — ``"uint8"``, ``"int8"``, ``"uint16"``,
 ///                ``"int16"``, ``"float16"``, ``"float32"``, etc.
 /// :return:       Aligned width in pixels (always >= ``width``)
+#[py_guard]
 #[pyfunction]
 #[pyo3(signature = (width, format, dtype = "uint8"))]
 pub fn align_width_for_pixel_format(
@@ -917,6 +936,7 @@ pub fn align_width_for_pixel_format(
 /// this value.
 ///
 /// :return: Required pitch alignment in bytes (64)
+#[py_guard]
 #[pyfunction]
 pub fn gpu_dma_buf_pitch_alignment_bytes() -> usize {
     image::GPU_DMA_BUF_PITCH_ALIGNMENT_BYTES
@@ -975,6 +995,7 @@ pub struct PyImageProcessor(pub(crate) Mutex<image::ImageProcessor>);
 unsafe impl Send for PyImageProcessor {}
 unsafe impl Sync for PyImageProcessor {}
 
+#[py_guard]
 #[pymethods]
 impl PyImageProcessor {
     #[new]
@@ -1265,6 +1286,42 @@ impl PyImageProcessor {
         Ok(())
     }
 
+    /// The size and usage of every internal buffer: the CPU backend's, then
+    /// the OpenGL backend's.
+    ///
+    /// Raises:
+    ///     RuntimeError: the OpenGL worker has exited.
+    pub fn buffer_stats(
+        &self,
+        py: Python<'_>,
+    ) -> Result<Vec<crate::buffer_stats::PyImageBufferStats>> {
+        let stats = py.detach(|| -> Result<Vec<tensor::BufferStats>> {
+            Ok(self
+                .0
+                .lock()
+                .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
+                .buffer_stats()?)
+        })?;
+        Ok(crate::buffer_stats::to_py(stats)?)
+    }
+
+    /// Frees every internal buffer :meth:`buffer_stats` lists, on every
+    /// backend. Allocation and use counts are kept, and the next convert
+    /// allocates the buffers it needs again.
+    ///
+    /// Raises:
+    ///     RuntimeError: the OpenGL worker has exited; the other backends are
+    ///         still released.
+    pub fn release_buffers(&self, py: Python<'_>) -> Result<()> {
+        py.detach(|| -> Result<()> {
+            self.0
+                .lock()
+                .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
+                .release_buffers()?;
+            Ok(())
+        })
+    }
+
     /// Draw detection boxes and optional segmentation masks onto ``dst``.
     ///
     /// ``dst`` is always fully overwritten: ``background`` plus the masks
@@ -1276,14 +1333,14 @@ impl PyImageProcessor {
     ///
     /// A ``BGRA`` ``background=`` onto a GPU-backed destination raises.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (dst, bbox, scores, classes, seg=vec![], background=None, opacity=1.0, content_region=None, color_mode=PyColorMode::Class))]
+    #[pyo3(signature = (dst, bbox, scores, classes, seg=SeqArg::default(), background=None, opacity=1.0, content_region=None, color_mode=PyColorMode::Class))]
     pub fn draw_decoded_masks<'py>(
         &mut self,
         dst: &Bound<'py, PyAny>,
         bbox: PyReadonlyArray2<f32>,
         scores: PyReadonlyArray1<f32>,
         classes: PyReadonlyArray1<usize>,
-        seg: Vec<PyReadonlyArray3<u8>>,
+        seg: SeqArg<PyReadonlyArray3<u8>>,
         background: Option<&Bound<'py, PyAny>>,
         opacity: f32,
         content_region: Option<crate::content_region::ContentRegionArg>,
@@ -1313,10 +1370,8 @@ impl PyImageProcessor {
             ));
         }
 
-        let seg = seg
-            .into_iter()
-            .enumerate()
-            .map(|(ind, s)| {
+        let seg = try_collect_results(seg.into_iter().enumerate().map(
+            |(ind, s)| -> Result<Segmentation> {
                 let arr: ArrayView3<u8> = s.as_array();
                 let (xmin, ymin, xmax, ymax) = if arr.shape()[2] == 1 {
                     (
@@ -1328,17 +1383,15 @@ impl PyImageProcessor {
                 } else {
                     (0.0, 0.0, 1.0, 1.0)
                 };
-                Segmentation {
+                Ok(Segmentation {
                     xmin,
                     ymin,
                     xmax,
                     ymax,
-                    segmentation: edgefirst_tensor::Tensor::from_arrayview3(arr)
-                        .expect("mask -> TensorDyn")
-                        .into(),
-                }
-            })
-            .collect::<Vec<_>>();
+                    segmentation: edgefirst_tensor::Tensor::from_arrayview3(arr)?.into(),
+                })
+            },
+        ))?;
         let mut l = self
             .0
             .lock()
@@ -1427,7 +1480,7 @@ impl PyImageProcessor {
                 .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?;
             l.materialize_masks(&detect, proto_data.as_ref(), content_region, resolution)?
         };
-        Ok(convert_seg_mask(py, &masks))
+        Ok(convert_seg_mask(py, &masks)?)
     }
 
     /// Draw prototype masks onto ``dst`` without materialising per-instance
@@ -1840,7 +1893,7 @@ impl PyImageProcessor {
     ///
     /// Raises:
     ///     RuntimeError: If the backend rejects the palette.
-    pub fn set_class_colors(&mut self, colors: Vec<[u8; 4]>) -> Result<()> {
+    pub fn set_class_colors(&mut self, colors: SeqArg<[u8; 4]>) -> Result<()> {
         self.0
             .lock()
             .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
@@ -1943,16 +1996,19 @@ const _: () = {
     assert!(PyRotation::CounterClockwise90 as u32 == Rotation::CounterClockwise90.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyRotation {
     #[staticmethod]
-    pub fn degrees_clockwise(angle: usize) -> PyRotation {
+    pub fn degrees_clockwise(angle: usize) -> PyResult<PyRotation> {
         match angle.rem_euclid(360) {
-            0 => PyRotation::Rotate0,
-            90 => PyRotation::Clockwise90,
-            180 => PyRotation::Rotate180,
-            270 => PyRotation::CounterClockwise90,
-            _ => panic!("rotation angle is not a multiple of 90"),
+            0 => Ok(PyRotation::Rotate0),
+            90 => Ok(PyRotation::Clockwise90),
+            180 => Ok(PyRotation::Rotate180),
+            270 => Ok(PyRotation::CounterClockwise90),
+            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "rotation angle {angle} is not a multiple of 90"
+            ))),
         }
     }
 
@@ -1988,6 +2044,7 @@ const _: () = {
     assert!(PyFlip::Horizontal as u32 == Flip::Horizontal.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyFlip {
     fn __hash__(&self) -> isize {
@@ -2026,6 +2083,7 @@ const _: () = {
     assert!(PyLetterboxPlacement::TopLeft as u32 == image::LetterboxPlacement::TopLeft.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyLetterboxPlacement {
     fn __hash__(&self) -> isize {
@@ -2058,6 +2116,7 @@ const _: () = {
     assert!(PyFit::Letterbox as u32 == image::FitMode::Letterbox.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyFit {
     fn __hash__(&self) -> isize {
@@ -2093,6 +2152,7 @@ const _: () = {
     assert!(PyNormalizationPreset::Imagenet as u32 == N::Imagenet.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyNormalizationPreset {
     fn __hash__(&self) -> isize {
@@ -2141,6 +2201,7 @@ const _: () = {
     assert!(PyInterpolation::Area as u32 == I::Area.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyInterpolation {
     fn __hash__(&self) -> isize {
@@ -2169,6 +2230,7 @@ const _: () = {
     assert!(PyPadSpace::Normalized as u32 == image::PadSpace::Normalized.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyPadSpace {
     fn __hash__(&self) -> isize {
@@ -2227,14 +2289,14 @@ pub(crate) fn spec_from_py(obj: &Bound<'_, PyAny>) -> Result<image::PreprocessSp
                 other => value_err(other),
             })?,
         None => {
-            let mean: Vec<f32> = spec_attr(obj, "mean")?.extract()?;
-            let std: Vec<f32> = spec_attr(obj, "std")?.extract()?;
+            let mean: SeqArg<f32> = spec_attr(obj, "mean")?.extract()?;
+            let std: SeqArg<f32> = spec_attr(obj, "std")?.extract()?;
             image::Normalization::mean_std(&mean, &std).map_err(value_err)?
         }
     };
     spec.fit = fit_from_py(&spec_attr(obj, "fit")?)?;
     spec.placement = placement_from_py(&spec_attr(obj, "placement")?)?;
-    spec.pad = match spec_attr(obj, "pad")?.extract::<Vec<f32>>()?[..] {
+    spec.pad = match spec_attr(obj, "pad")?.extract::<SeqArg<f32>>()?[..] {
         [x] => [x; 3],
         [r, g, b] => [r, g, b],
         ref other => {
@@ -2270,6 +2332,7 @@ pub(crate) fn spec_from_py(obj: &Bound<'_, PyAny>) -> Result<image::PreprocessSp
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PyContentRegion(pub(crate) image::ContentRegion);
 
+#[py_guard]
 #[pymethods]
 impl PyContentRegion {
     /// Left edge in destination pixels.
@@ -2334,7 +2397,7 @@ impl PyContentRegion {
 /// `NormalizationPreset` member, its name or its integer code.
 #[derive(FromPyObject)]
 pub enum NormalizationArg<'py> {
-    MeanStd(Vec<f32>, Vec<f32>),
+    MeanStd(SeqArg<f32>, SeqArg<f32>),
     Preset(Bound<'py, PyAny>),
 }
 
@@ -2364,6 +2427,7 @@ impl NormalizationArg<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PyConvertOptions(pub image::ConvertOptions);
 
+#[py_guard]
 #[pymethods]
 impl PyConvertOptions {
     #[new]
@@ -2562,6 +2626,7 @@ const _: () = {
     assert!(PyColorMode::Track as u32 == image::ColorMode::Track.code());
 };
 
+#[py_guard]
 #[pymethods]
 impl PyColorMode {
     fn __hash__(&self) -> isize {
@@ -2598,6 +2663,7 @@ impl From<PyColorMode> for image::ColorMode {
 #[derive(Debug, Clone, Copy)]
 pub struct PyMaskResolution(pub(crate) MaskResolution);
 
+#[py_guard]
 #[pymethods]
 impl PyMaskResolution {
     /// Per-detection tile at proto-plane resolution (default).
@@ -2622,5 +2688,41 @@ impl PyMaskResolution {
                 format!("MaskResolution.Scaled(width={width}, height={height})")
             }
         }
+    }
+}
+
+/// Methods that panic when asked to, one per return-type form the panic
+/// guard rewrites.
+#[cfg(feature = "test-hooks")]
+#[pyclass(name = "_PanicProbe", module = "edgefirst.image")]
+pub struct PyPanicProbe;
+
+#[cfg(feature = "test-hooks")]
+#[py_guard]
+#[pymethods]
+impl PyPanicProbe {
+    #[new]
+    fn new() -> Self {
+        PyPanicProbe
+    }
+
+    /// `7`, or a panic when `panic` is true.
+    fn value(&self, panic: bool) -> u32 {
+        if panic {
+            panic!("_PanicProbe.value");
+        }
+        7
+    }
+
+    /// `Ok(7)`, an image error when `fail` is true, or a panic when `panic`
+    /// is true.
+    fn result(&self, panic: bool, fail: bool) -> Result<u32> {
+        if panic {
+            panic!("_PanicProbe.result");
+        }
+        if fail {
+            return Err(Error::InvalidArg("_PanicProbe.result failed".to_string()));
+        }
+        Ok(7)
     }
 }

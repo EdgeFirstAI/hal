@@ -7,25 +7,30 @@
 //! allocating a tile batch, blitting into it) are in `libedgefirst-image`.
 
 use std::ffi::c_int;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_decoder::tiling::{
     lift_tile_boxes, merge_tiled_detections, MatchMetric, MergeConfig, MergeMode,
     TiledFrameAccumulator,
 };
 use edgefirst_decoder_abi::{EfMergeConfig, EfTilePlacement, TilePlacement};
+use edgefirst_tensor::alloc::try_collect;
 use edgefirst_tensor::{BoundingBox, DetectBox};
 
-use crate::decode::{EfDetectBox, EfDetectBoxList};
+use crate::decode::{tf, EfDetectBox, EfDetectBoxList};
+use crate::last_error::{fail, invalid, shield_ptr, shield_status, shield_value, shield_void};
 
-fn merge_config_from(c: &EfMergeConfig) -> Option<MergeConfig> {
-    Some(MergeConfig {
-        metric: MatchMetric::from_code(c.metric)?,
+fn merge_config_from(c: &EfMergeConfig, what: &str) -> Result<MergeConfig, c_int> {
+    let metric = MatchMetric::from_code(c.metric)
+        .ok_or_else(|| invalid(&format!("{what}: unknown match metric {}", c.metric)))?;
+    let mode = MergeMode::from_code(c.mode)
+        .ok_or_else(|| invalid(&format!("{what}: unknown merge mode {}", c.mode)))?;
+    Ok(MergeConfig {
+        metric,
         threshold: c.threshold,
         class_agnostic: c.class_agnostic != 0,
         max_det: c.max_det,
         score_threshold: c.score_threshold,
-        mode: MergeMode::from_code(c.mode)?,
+        mode,
     })
 }
 
@@ -53,21 +58,47 @@ fn to_c(d: &DetectBox) -> EfDetectBox {
     }
 }
 
+/// Copy `count` caller boxes, allocating fallibly.
+///
+/// # Safety
+/// `boxes` must point to `count` elements when `count` is not 0.
+unsafe fn copy_boxes(
+    boxes: *const EfDetectBox,
+    count: usize,
+    what: &'static str,
+) -> Result<Vec<DetectBox>, c_int> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the caller's contract.
+    let src = unsafe { std::slice::from_raw_parts(boxes, count) };
+    try_collect(src.iter().map(to_rust)).map_err(tf(what))
+}
+
+/// The C layout of `boxes`, in a new list.
+fn list_of(boxes: &[DetectBox], what: &'static str) -> Result<*mut EfDetectBoxList, c_int> {
+    Ok(crate::decode::box_list_from(
+        try_collect(boxes.iter().map(to_c)).map_err(tf(what))?,
+    ))
+}
+
 /// Fill `out` with the library's default merge configuration.
 ///
 /// The default `mode` is `0` (keep-best): the highest-scoring box of each
 /// matched group is kept and the boxes it matched are dropped. Set `mode = 1`
 /// for the enclosing-union merge.
 ///
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` `out`.
+///
 /// # Safety
 /// `out` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn ef_merge_config_default(out: *mut EfMergeConfig) -> c_int {
     unsafe {
-        if out.is_null() {
-            return libc::EINVAL;
-        }
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_status(|| {
+            if out.is_null() {
+                return Err(invalid("ef_merge_config_default: null output"));
+            }
             let d = MergeConfig::default();
             *out = EfMergeConfig {
                 metric: d.metric.code(),
@@ -77,9 +108,8 @@ pub unsafe extern "C" fn ef_merge_config_default(out: *mut EfMergeConfig) -> c_i
                 score_threshold: d.score_threshold,
                 mode: d.mode.code(),
             };
-            0
-        }))
-        .unwrap_or(libc::EINVAL)
+            Ok(())
+        })
     }
 }
 
@@ -91,8 +121,10 @@ pub struct EfTiledFrameAccumulator {
 /// Create an accumulator for a frame of `tiles_total` tiles, merging as
 /// `cfg` says, including its `mode`.
 ///
-/// @return the accumulator, or `NULL` for a null `cfg`, zero tiles, or a
-///         `metric`/`mode` value this library does not know.
+/// @return the accumulator, or `NULL` with `errno` set: `EINVAL` for a null
+///         `cfg`, zero tiles, or a `metric` or `mode` value this library does
+///         not know; `ENOMEM` when the accumulator's buffers cannot be
+///         allocated, `ef_decoder_last_error_bytes` then holding the size.
 ///
 /// # Safety
 /// `cfg` must be valid.
@@ -105,23 +137,23 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_new(
     est_per_tile: usize,
 ) -> *mut EfTiledFrameAccumulator {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_ptr(|| {
+            const WHAT: &str = "ef_tiled_frame_accumulator_new";
             if cfg.is_null() || tiles_total == 0 {
-                return std::ptr::null_mut();
+                return Err(invalid(&format!("{WHAT}: null config or zero tiles")));
             }
-            let Some(c) = merge_config_from(&*cfg) else {
-                return std::ptr::null_mut();
-            };
-            Box::into_raw(Box::new(EfTiledFrameAccumulator {
-                inner: Some(TiledFrameAccumulator::new(
-                    (frame_width, frame_height),
-                    tiles_total,
-                    c,
-                    est_per_tile,
-                )),
-            }))
-        }))
-        .unwrap_or(std::ptr::null_mut())
+            let c = merge_config_from(&*cfg, WHAT)?;
+            let acc = TiledFrameAccumulator::new(
+                (frame_width, frame_height),
+                tiles_total,
+                c,
+                est_per_tile,
+            )
+            .map_err(|e| fail(WHAT, &e))?;
+            Ok(Box::into_raw(Box::new(EfTiledFrameAccumulator {
+                inner: Some(acc),
+            })))
+        })
     }
 }
 
@@ -132,10 +164,11 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_new(
 #[no_mangle]
 pub unsafe extern "C" fn ef_tiled_frame_accumulator_free(a: *mut EfTiledFrameAccumulator) {
     unsafe {
-        if a.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(a))));
+        shield_void(|| {
+            if !a.is_null() {
+                drop(Box::from_raw(a));
+            }
+        })
     }
 }
 
@@ -148,8 +181,9 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_free(a: *mut EfTiledFrameAcc
 /// Use [`ef_tiled_frame_accumulator_is_complete`] to test for completion.
 ///
 /// @return 1 when the tile was newly accepted, 0 when it was ignored as a
-///         duplicate or foreign placement, `-1` on a bad argument or after
-///         finalize.
+///         duplicate or foreign placement, or -1 with `errno` set: `EINVAL`
+///         for a bad argument or after finalize; `ENOMEM` when the
+///         detections cannot be stored.
 ///
 /// # Safety
 /// `boxes` must point to `count` elements; `placement` must be valid.
@@ -161,30 +195,27 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_push_tile(
     placement: *const EfTilePlacement,
 ) -> c_int {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_value(-1, || {
+            const WHAT: &str = "ef_tiled_frame_accumulator_push_tile";
             if a.is_null() || placement.is_null() || (boxes.is_null() && count != 0) {
-                return -1;
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
             let Some(acc) = (*a).inner.as_mut() else {
-                // Already finalized.
-                return -1;
+                return Err(invalid(&format!("{WHAT}: the accumulator was finalized")));
             };
-            let tile: Vec<DetectBox> = if count == 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(boxes, count)
-                    .iter()
-                    .map(to_rust)
-                    .collect()
-            };
+            let tile = copy_boxes(boxes, count, WHAT)?;
             let p = TilePlacement::from(&*placement);
-            i32::from(acc.push_tile(tile, &p))
-        }))
-        .unwrap_or(-1)
+            acc.push_tile(tile, &p)
+                .map(c_int::from)
+                .map_err(|e| fail(WHAT, &e))
+        })
     }
 }
 
 /// Whether every tile has been seen.
+///
+/// @return 1 when complete, 0 when not, or -1 with `errno` `EINVAL` for a
+///         `NULL` accumulator or one already finalized.
 ///
 /// # Safety
 /// `a` must be `NULL` or valid.
@@ -193,19 +224,27 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_is_complete(
     a: *const EfTiledFrameAccumulator,
 ) -> c_int {
     unsafe {
-        if a.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            (*a).inner
-                .as_ref()
-                .map_or(0, |i| i32::from(i.is_complete()))
-        }))
-        .unwrap_or(0)
+        shield_value(-1, || {
+            let Some(a) = a.as_ref() else {
+                return Err(invalid(
+                    "ef_tiled_frame_accumulator_is_complete: null accumulator",
+                ));
+            };
+            match a.inner.as_ref() {
+                Some(i) => Ok(c_int::from(i.is_complete())),
+                None => Err(invalid(
+                    "ef_tiled_frame_accumulator_is_complete: the accumulator was finalized",
+                )),
+            }
+        })
     }
 }
 
 /// How many tiles are still outstanding.
+///
+/// @return the count, or 0 with `errno` `EINVAL` for a `NULL` accumulator or
+///         one already finalized. Set `errno` to 0 before the call to tell
+///         zero outstanding from a failure.
 ///
 /// # Safety
 /// `a` must be `NULL` or valid.
@@ -214,23 +253,33 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_remaining(
     a: *const EfTiledFrameAccumulator,
 ) -> usize {
     unsafe {
-        if a.is_null() {
-            return 0;
-        }
-        catch_unwind(AssertUnwindSafe(|| {
-            (*a).inner.as_ref().map_or(0, |i| i.remaining())
-        }))
-        .unwrap_or(0)
+        shield_value(0, || {
+            let Some(a) = a.as_ref() else {
+                return Err(invalid(
+                    "ef_tiled_frame_accumulator_remaining: null accumulator",
+                ));
+            };
+            match a.inner.as_ref() {
+                Some(i) => Ok(i.remaining()),
+                None => Err(invalid(
+                    "ef_tiled_frame_accumulator_remaining: the accumulator was finalized",
+                )),
+            }
+        })
     }
 }
 
 /// Merge every pushed tile into one detection list.
 ///
-/// Consumes the accumulator's contents: a second call returns `NULL`.
+/// A successful call consumes the accumulator's contents: a second call
+/// fails. A failed call keeps them, so the call may be made again.
 ///
 /// `normalized` non-zero returns frame-normalized coordinates.
 ///
-/// @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`.
+/// @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
+///         with `errno` set: `EINVAL` for a `NULL` accumulator or one already
+///         finalized; `ENOMEM` when the merge cannot allocate; `EIO` on an
+///         internal error.
 ///
 /// # Safety
 /// `a` must be valid.
@@ -240,27 +289,33 @@ pub unsafe extern "C" fn ef_tiled_frame_accumulator_finalize(
     normalized: c_int,
 ) -> *mut crate::decode::EfDetectBoxList {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
-            if a.is_null() {
-                return std::ptr::null_mut();
-            }
-            let Some(acc) = (*a).inner.take() else {
-                return std::ptr::null_mut();
+        shield_ptr(|| {
+            const WHAT: &str = "ef_tiled_frame_accumulator_finalize";
+            let Some(a) = a.as_mut() else {
+                return Err(invalid(&format!("{WHAT}: null accumulator")));
+            };
+            let Some(acc) = a.inner.as_ref() else {
+                return Err(invalid(&format!("{WHAT}: the accumulator was finalized")));
             };
             let merged = if normalized != 0 {
-                acc.finalize_normalized()
+                acc.merge_normalized()
             } else {
-                acc.finalize()
+                acc.merge()
             };
-            crate::decode::box_list_from(merged.iter().map(to_c).collect())
-        }))
-        .unwrap_or(std::ptr::null_mut())
+            let merged = merged.map_err(|e| fail(WHAT, &e))?;
+            let list = list_of(&merged, WHAT)?;
+            a.inner = None;
+            Ok(list)
+        })
     }
 }
 
 /// Lift a tile's detections into frame coordinates.
 ///
-/// @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`.
+/// @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
+///         with `errno` set: `EINVAL` for a `NULL` `placement`, or `NULL`
+///         `boxes` with a non-zero `count`; `ENOMEM` when an allocation
+///         fails.
 ///
 /// # Safety
 /// `boxes` must point to `count` elements; `placement` must be valid.
@@ -271,22 +326,15 @@ pub unsafe extern "C" fn ef_lift_tile_boxes(
     placement: *const EfTilePlacement,
 ) -> *mut crate::decode::EfDetectBoxList {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_ptr(|| {
+            const WHAT: &str = "ef_lift_tile_boxes";
             if placement.is_null() || (boxes.is_null() && count != 0) {
-                return std::ptr::null_mut();
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
-            let input: Vec<DetectBox> = if count == 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(boxes, count)
-                    .iter()
-                    .map(to_rust)
-                    .collect()
-            };
+            let input = copy_boxes(boxes, count, WHAT)?;
             let p = TilePlacement::from(&*placement);
-            crate::decode::box_list_from(lift_tile_boxes(input, &p).iter().map(to_c).collect())
-        }))
-        .unwrap_or(std::ptr::null_mut())
+            list_of(&lift_tile_boxes(input, &p), WHAT)
+        })
     }
 }
 
@@ -294,8 +342,9 @@ pub unsafe extern "C" fn ef_lift_tile_boxes(
 /// merging as `cfg` says, including its `mode`.
 ///
 /// @return a list the caller frees with `ef_detect_box_list_free`, or `NULL`
-///         for a null `cfg`, a null `boxes` with a non-zero `count`, or a
-///         `metric`/`mode` value this library does not know.
+///         with `errno` set: `EINVAL` for a null `cfg`, a null `boxes` with a
+///         non-zero `count`, or a `metric` or `mode` value this library does
+///         not know; `ENOMEM` when an allocation fails.
 ///
 /// # Safety
 /// `boxes` must point to `count` elements; `cfg` must be valid.
@@ -306,26 +355,16 @@ pub unsafe extern "C" fn ef_merge_tiled_detections(
     cfg: *const EfMergeConfig,
 ) -> *mut EfDetectBoxList {
     unsafe {
-        catch_unwind(AssertUnwindSafe(|| {
+        shield_ptr(|| {
+            const WHAT: &str = "ef_merge_tiled_detections";
             if cfg.is_null() || (boxes.is_null() && count != 0) {
-                return std::ptr::null_mut();
+                return Err(invalid(&format!("{WHAT}: null argument")));
             }
-            let Some(c) = merge_config_from(&*cfg) else {
-                return std::ptr::null_mut();
-            };
-            let input: Vec<DetectBox> = if count == 0 {
-                Vec::new()
-            } else {
-                std::slice::from_raw_parts(boxes, count)
-                    .iter()
-                    .map(to_rust)
-                    .collect()
-            };
-            crate::decode::box_list_from(
-                merge_tiled_detections(input, &c).iter().map(to_c).collect(),
-            )
-        }))
-        .unwrap_or(std::ptr::null_mut())
+            let c = merge_config_from(&*cfg, WHAT)?;
+            let input = copy_boxes(boxes, count, WHAT)?;
+            let merged = merge_tiled_detections(input, &c).map_err(|e| fail(WHAT, &e))?;
+            list_of(&merged, WHAT)
+        })
     }
 }
 
@@ -333,6 +372,7 @@ pub unsafe extern "C" fn ef_merge_tiled_detections(
 mod tests {
     use super::*;
     use crate::decode::{ef_detect_box_list_free, ef_detect_box_list_get, ef_detect_box_list_len};
+    use crate::last_error::outcome;
 
     /// The library default, written over a struct whose every field holds
     /// another value.
@@ -413,7 +453,10 @@ mod tests {
         assert_eq!(c.metric, 1, "IoS stays the default metric");
         assert_eq!(c.threshold, 0.5);
         assert_eq!(c.max_det, 300);
-        assert!(unsafe { ef_merge_config_default(std::ptr::null_mut()) } == libc::EINVAL);
+        assert_eq!(
+            outcome(unsafe { ef_merge_config_default(std::ptr::null_mut()) }),
+            libc::EINVAL
+        );
     }
 
     #[test]
@@ -498,6 +541,49 @@ mod tests {
 
             assert!(ef_tiled_frame_accumulator_new(640.0, 480.0, 0, &union, 4).is_null());
             assert!(ef_tiled_frame_accumulator_new(640.0, 480.0, 1, std::ptr::null(), 4).is_null());
+        }
+    }
+
+    #[test]
+    fn a_refused_finalize_keeps_the_tiles_and_a_retry_succeeds() {
+        unsafe {
+            let c = cfg();
+            let n = 8192usize;
+            let boxes: Vec<EfDetectBox> = (0..n)
+                .map(|i| {
+                    let x = (i % 64) as f32 * 10.0;
+                    let y = (i / 64) as f32 * 10.0;
+                    ebox([x, y, x + 5.0, y + 5.0], 0.5 + i as f32 / (4 * n) as f32, 0)
+                })
+                .collect();
+            let a = ef_tiled_frame_accumulator_new(640.0, 1280.0, 1, &c, n);
+            assert!(!a.is_null());
+            let p = placement(0, 1);
+            assert_eq!(
+                ef_tiled_frame_accumulator_push_tile(a, boxes.as_ptr(), n, &p),
+                1
+            );
+
+            let refused = {
+                let _armed = crate::test_alloc::fail_from(64 * 1024);
+                errno::set_errno(errno::Errno(0));
+                ef_tiled_frame_accumulator_finalize(a, 0)
+            };
+            assert!(refused.is_null());
+            assert_eq!(errno::errno().0, libc::ENOMEM);
+            assert!(crate::last_error::ef_decoder_last_error_bytes() >= 64 * 1024);
+            assert_eq!(
+                ef_tiled_frame_accumulator_is_complete(a),
+                1,
+                "a refused finalize keeps the pushed tiles"
+            );
+
+            let out = drain(ef_tiled_frame_accumulator_finalize(a, 0));
+            assert_eq!(out.len(), c.max_det);
+            errno::set_errno(errno::Errno(0));
+            assert!(ef_tiled_frame_accumulator_finalize(a, 0).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            ef_tiled_frame_accumulator_free(a);
         }
     }
 
@@ -692,10 +778,58 @@ mod tests {
             let c = cfg();
             assert!(ef_tiled_frame_accumulator_new(1.0, 1.0, 0, &c, 1).is_null());
             assert!(ef_tiled_frame_accumulator_new(1.0, 1.0, 1, std::ptr::null(), 1).is_null());
+            errno::set_errno(errno::Errno(0));
             assert_eq!(ef_tiled_frame_accumulator_remaining(std::ptr::null()), 0);
-            assert_eq!(ef_tiled_frame_accumulator_is_complete(std::ptr::null()), 0);
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert_eq!(
+                outcome(ef_tiled_frame_accumulator_is_complete(std::ptr::null())),
+                libc::EINVAL
+            );
             assert!(ef_tiled_frame_accumulator_finalize(std::ptr::null_mut(), 0).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
             ef_tiled_frame_accumulator_free(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn an_accumulator_for_an_impossible_tile_count_is_enomem_with_its_size() {
+        unsafe {
+            let c = cfg();
+            errno::set_errno(errno::Errno(0));
+            let a = ef_tiled_frame_accumulator_new(640.0, 480.0, usize::MAX, &c, 1);
+            assert!(a.is_null());
+            assert_eq!(errno::errno().0, libc::ENOMEM);
+            assert_eq!(crate::last_error::ef_decoder_last_error_bytes(), usize::MAX);
+            assert!(crate::last_error::last_message().starts_with("ef_tiled_frame_accumulator_new"));
+
+            assert!(ef_tiled_frame_accumulator_new(640.0, 480.0, 0, &c, 1).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert_eq!(crate::last_error::ef_decoder_last_error_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn a_finalized_accumulator_refuses_further_use() {
+        unsafe {
+            let c = cfg();
+            let a = ef_tiled_frame_accumulator_new(640.0, 480.0, 1, &c, 1);
+            assert!(!a.is_null());
+            let l = ef_tiled_frame_accumulator_finalize(a, 0);
+            assert!(!l.is_null());
+            ef_detect_box_list_free(l);
+            assert!(ef_tiled_frame_accumulator_finalize(a, 0).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            let p = placement(0, 1);
+            assert_eq!(
+                outcome(ef_tiled_frame_accumulator_push_tile(
+                    a,
+                    std::ptr::null(),
+                    0,
+                    &p
+                )),
+                libc::EINVAL
+            );
+            ef_tiled_frame_accumulator_free(a);
         }
     }
 }

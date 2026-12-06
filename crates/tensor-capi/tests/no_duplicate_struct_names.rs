@@ -7,6 +7,7 @@
 //! fails on any name declared by more than one, outside a named allow-list.
 //! `tensor-ffi`, which holds declarations only, is not scanned.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use std::collections::BTreeMap;
 
 /// Struct names that may appear in more than one `-capi` crate.

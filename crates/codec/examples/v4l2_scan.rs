@@ -7,6 +7,7 @@
 //!
 //! Usage: v4l2_scan <dir> [slow_ms]
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{peek_info, ImageDecoder, ImageLoad};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory};
 use std::time::Instant;

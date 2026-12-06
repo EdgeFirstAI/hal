@@ -5,17 +5,24 @@
 //!
 //! # Sticky errors
 //!
-//! After a setter fails, later setters no-op and the terminal call returns the
-//! first failure with its `errno`. A chained call is checked once, at the end:
+//! A setter returns 0, or -1 with `errno` set. After a setter fails, later
+//! setters no-op and fail with the first failure's `errno`, and the terminal
+//! call returns `NULL` with that `errno`. [`ef_tensor_builder_error`] reads
+//! the first failure's `errno` back. A chained call is checked once, at the
+//! end:
 //!
 //! ```text
 //! Tensor t = Builder().dtype(U8).shape(dims, 2).storage(Dma).alloc();
 //! ```
 
 use std::ffi::{c_char, c_int, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use edgefirst_tensor::{DType, TensorMemory};
+
+use crate::last_error::{
+    echo, fail, invalid, records, replay_detail, set_last_error, settle_detail, shield_int,
+    shield_ptr, shield_value, shield_void, Detail,
+};
 
 /// One plane handed to `wrap`, mirroring `TensorPlane` on the wire.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +42,8 @@ pub(crate) struct PlaneSpec {
 pub struct EfTensorBuilder {
     /// First error seen, or 0. Never overwritten by a later failure.
     pub(crate) err: c_int,
+    /// The last-error detail recorded with `err`.
+    pub(crate) err_detail: Option<Detail>,
     pub(crate) dtype: Option<DType>,
     pub(crate) shape: Vec<u64>,
     pub(crate) strides: Vec<i64>,
@@ -50,6 +59,7 @@ impl Default for EfTensorBuilder {
     fn default() -> Self {
         Self {
             err: 0,
+            err_detail: None,
             dtype: None,
             shape: Vec::new(),
             strides: Vec::new(),
@@ -63,68 +73,101 @@ impl Default for EfTensorBuilder {
     }
 }
 
-/// Run a setter under the sticky-error discipline: return the pending error
-/// without running `body` when one is set, and record the error `body`
-/// returns.
+impl EfTensorBuilder {
+    /// Record `code` as this builder's first error, with the detail the
+    /// failing call recorded since `before`.
+    fn note_failure(&mut self, code: c_int, before: u64) {
+        self.err_detail = Some(settle_detail(code, before));
+        self.err = code;
+    }
+
+    /// Record this builder's first error's detail again as the last error,
+    /// and return its `errno`.
+    fn replay_failure(&self) -> c_int {
+        if let Some(d) = &self.err_detail {
+            replay_detail(d);
+        }
+        self.err
+    }
+}
+
+/// Run a setter under the sticky-error discipline: fail with the pending
+/// error and its detail without running `body` when one is set, and record
+/// the error `body` returns. Returns 0, or -1 with `errno` set.
 fn with_builder<F>(b: *mut EfTensorBuilder, body: F) -> c_int
 where
     F: FnOnce(&mut EfTensorBuilder) -> c_int,
 {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_int(|| {
         if b.is_null() {
-            return libc::EINVAL;
+            return invalid("builder: null builder");
         }
         // SAFETY: non-null and owned by the caller for the call's duration.
         let b = unsafe { &mut *b };
         if b.err != 0 {
-            return b.err;
+            return b.replay_failure();
         }
+        let before = records();
         let rc = body(b);
         if rc != 0 {
-            b.err = rc;
+            b.note_failure(rc, before);
         }
         rc
-    }))
-    .unwrap_or(libc::EINVAL)
+    })
 }
 
-/// Create a builder. Returns `NULL` only on allocation failure.
+/// Create a builder.
+///
+/// @return a new builder the caller must free with
+///         [`ef_tensor_builder_free`], or `NULL` with `errno` set to `EIO`
+///         on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_tensor_builder_new() -> *mut EfTensorBuilder {
-    catch_unwind(|| Box::into_raw(Box::new(EfTensorBuilder::default())))
-        .unwrap_or(std::ptr::null_mut())
+    shield_ptr(|| Ok(Box::into_raw(Box::new(EfTensorBuilder::default()))))
 }
 
 /// Free a builder. Freeing `NULL` is a no-op.
+///
+/// Returns nothing. An internal error leaves the last error
+/// `"internal error"` and `errno` `EIO`.
 ///
 /// # Safety
 /// `b` must have come from [`ef_tensor_builder_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_builder_free(b: *mut EfTensorBuilder) {
-    unsafe {
-        if b.is_null() {
-            return;
-        }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(b))));
+    if b.is_null() {
+        return;
     }
+    // SAFETY: `b` came from `ef_tensor_builder_new` by this function's
+    // contract.
+    shield_void(|| drop(unsafe { Box::from_raw(b) }));
 }
 
-/// The first error recorded, or 0. `EINVAL` for a `NULL` builder.
+/// The `errno` of the first failure recorded on the builder.
+///
+/// @return the `errno` (`> 0`), 0 when no setter or terminal call has
+///         failed, or -1 with `errno` set: `EINVAL` for a `NULL` builder,
+///         `EIO` on an internal error.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_tensor_builder_error(b: *const EfTensorBuilder) -> c_int {
-    unsafe {
-        if b.is_null() {
-            return libc::EINVAL;
+    shield_value(-1, || {
+        // SAFETY: `b` is `NULL` or a live builder by this function's
+        // contract.
+        match unsafe { b.as_ref() } {
+            Some(b) => Ok(b.err),
+            None => Err(invalid("builder_error: null builder")),
         }
-        catch_unwind(AssertUnwindSafe(|| (*b).err)).unwrap_or(libc::EINVAL)
-    }
+    })
 }
 
-/// Set the element type. `dtype` is an `EF_DTYPE_*` code; an unknown code
-/// is `EINVAL`.
+/// Set the element type. `dtype` is an `EF_DTYPE_*` code.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or an unknown code; a pending error's `errno`; `EIO` on
+///         an internal error.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
@@ -141,6 +184,10 @@ pub unsafe extern "C" fn ef_tensor_builder_dtype(b: *mut EfTensorBuilder, dtype:
 
 /// Set the addressing grid.
 ///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or `dims`, or `ndim == 0`; `ENOMEM` when the shape cannot
+///         be stored; a pending error's `errno`; `EIO` on an internal error.
+///
 /// # Safety
 /// `dims` must point to `ndim` readable `uint64_t`.
 #[no_mangle]
@@ -152,15 +199,28 @@ pub unsafe extern "C" fn ef_tensor_builder_shape(
     unsafe {
         with_builder(b, |b| {
             if ndim == 0 || dims.is_null() {
-                return libc::EINVAL;
+                return invalid("builder_shape: null dims or zero ndim");
             }
-            b.shape = std::slice::from_raw_parts(dims, ndim as usize).to_vec();
-            0
+            match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                dims,
+                ndim as usize,
+            )) {
+                Ok(v) => {
+                    b.shape = v;
+                    0
+                }
+                Err(e) => fail("builder_shape", &e),
+            }
         })
     }
 }
 
 /// Set strides, in bytes. Must have the same rank as the shape.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or `str_`, `ndim == 0`, or a rank that differs from the
+///         shape's; `ENOMEM` when the strides cannot be stored; a pending
+///         error's `errno`; `EIO` on an internal error.
 ///
 /// # Safety
 /// `str_` must point to `ndim` readable `int64_t`.
@@ -178,14 +238,25 @@ pub unsafe extern "C" fn ef_tensor_builder_strides(
             if !b.shape.is_empty() && b.shape.len() != ndim as usize {
                 return libc::EINVAL;
             }
-            b.strides = std::slice::from_raw_parts(str_, ndim as usize).to_vec();
-            0
+            match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                str_,
+                ndim as usize,
+            )) {
+                Ok(v) => {
+                    b.strides = v;
+                    0
+                }
+                Err(e) => fail("builder_strides", &e),
+            }
         })
     }
 }
 
-/// Set the backing store. `kind` is an `EF_STORAGE_KIND_*` code; an unknown
-/// code is `EINVAL`.
+/// Set the backing store. `kind` is an `EF_STORAGE_KIND_*` code.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or an unknown code; a pending error's `errno`; `EIO` on
+///         an internal error.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
@@ -218,6 +289,10 @@ pub unsafe extern "C" fn ef_tensor_builder_storage(b: *mut EfTensorBuilder, kind
 /// * a second and later plane -- rejected: `wrap` adopts one handle per
 ///   tensor.
 ///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or `used > size`; `ENOMEM` when the plane cannot be
+///         stored; a pending error's `errno`; `EIO` on an internal error.
+///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
 #[no_mangle]
@@ -235,29 +310,71 @@ pub unsafe extern "C" fn ef_tensor_builder_add_plane(
         if used > size {
             return libc::EINVAL;
         }
-        b.planes.push(PlaneSpec {
+        let plane = PlaneSpec {
             handle,
             offset,
             stride,
             size,
             used,
             modifier,
-        });
-        0
+        };
+        match edgefirst_tensor::alloc::try_push(&mut b.planes, plane) {
+            Ok(()) => 0,
+            Err(e) => fail("builder_add_plane", &e),
+        }
     })
 }
 
-/// Read a C string, rejecting `NULL` and invalid UTF-8.
-unsafe fn cstr(p: *const c_char) -> Option<String> {
-    unsafe {
-        if p.is_null() {
-            return None;
-        }
-        CStr::from_ptr(p).to_str().ok().map(str::to_string)
+#[cfg(test)]
+thread_local! {
+    /// Makes [`copy_capacity`] request an impossible capacity.
+    pub(crate) static REFUSE_STRING_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The capacity to request for a string copy of `len` bytes.
+pub(crate) fn copy_capacity(len: usize) -> usize {
+    #[cfg(test)]
+    if REFUSE_STRING_COPY.with(std::cell::Cell::get) {
+        return usize::MAX;
     }
+    len
+}
+
+/// Copy a C string, recording the failure under `what`.
+///
+/// # Errors
+/// `EINVAL` for `NULL` or invalid UTF-8; `ENOMEM` when the copy cannot be
+/// allocated.
+///
+/// # Safety
+/// `p` must be `NULL` or a NUL-terminated string.
+pub(crate) unsafe fn cstr(p: *const c_char, what: &str) -> Result<String, c_int> {
+    if p.is_null() {
+        return Err(invalid(&format!("{what}: null string")));
+    }
+    // SAFETY: `p` is non-null and NUL-terminated by this function's contract.
+    let Ok(src) = (unsafe { CStr::from_ptr(p) }).to_str() else {
+        return Err(invalid(&format!("{what}: string is not UTF-8")));
+    };
+    let len = src.len();
+    let reserve = copy_capacity(len);
+    let mut out = String::new();
+    if out.try_reserve_exact(reserve).is_err() {
+        return Err(fail(
+            what,
+            &edgefirst_tensor::Error::AllocationFailed { bytes: len },
+        ));
+    }
+    out.push_str(src);
+    Ok(out)
 }
 
 /// Set the format descriptor (`"NV12"`, `"rgb8"`); `""` means not an image.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or `f`, or a non-UTF-8 `f`; `ENOMEM` when `f` cannot be
+///         copied; a pending error's `errno`; `EIO` on an internal error. An
+///         unrecognized format is reported by the terminal call.
 ///
 /// # Safety
 /// `f` must be `NULL` or a NUL-terminated string.
@@ -267,17 +384,22 @@ pub unsafe extern "C" fn ef_tensor_builder_format(
     f: *const c_char,
 ) -> c_int {
     unsafe {
-        with_builder(b, |b| match cstr(f) {
-            Some(s) => {
+        with_builder(b, |b| match cstr(f, "builder_format") {
+            Ok(s) => {
                 b.format = Some(s);
                 0
             }
-            None => libc::EINVAL,
+            Err(rc) => rc,
         })
     }
 }
 
 /// Set the four colorimetry axes. Any may be `""` for unspecified.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or axis, or a non-UTF-8 axis; `ENOMEM` when an axis
+///         cannot be copied; a pending error's `errno`; `EIO` on an internal
+///         error.
 ///
 /// # Safety
 /// Each argument must be `NULL` or a NUL-terminated string.
@@ -291,18 +413,32 @@ pub unsafe extern "C" fn ef_tensor_builder_colorimetry(
 ) -> c_int {
     unsafe {
         with_builder(b, |b| {
-            let (Some(s), Some(t), Some(e), Some(r)) =
-                (cstr(space), cstr(transfer), cstr(encoding), cstr(range))
-            else {
-                return libc::EINVAL;
-            };
-            b.colorimetry = [s, t, e, r];
-            0
+            let what = "builder_colorimetry";
+            let axes = cstr(space, what).and_then(|s| {
+                Ok([
+                    s,
+                    cstr(transfer, what)?,
+                    cstr(encoding, what)?,
+                    cstr(range, what)?,
+                ])
+            });
+            match axes {
+                Ok(axes) => {
+                    b.colorimetry = axes;
+                    0
+                }
+                Err(rc) => rc,
+            }
         })
     }
 }
 
 /// Set quantization. `axis` is `-2` for none, `-1` per-tensor, `>= 0` per-channel.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or `scales`, `n == 0`, or `axis == -1` with `n != 1`;
+///         `ENOMEM` when the arrays cannot be stored; a pending error's
+///         `errno`; `EIO` on an internal error.
 ///
 /// # Safety
 /// `scales` must point to `n` floats; `zps` must be `NULL` or point to `n` ints.
@@ -327,11 +463,21 @@ pub unsafe extern "C" fn ef_tensor_builder_quantization(
             if axis == -1 && n != 1 {
                 return libc::EINVAL;
             }
-            let s = std::slice::from_raw_parts(scales, n as usize).to_vec();
+            let s = match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                scales, n as usize,
+            )) {
+                Ok(s) => s,
+                Err(e) => return fail("builder_quantization", &e),
+            };
             let z = if zps.is_null() {
                 Vec::new()
             } else {
-                std::slice::from_raw_parts(zps, n as usize).to_vec()
+                match edgefirst_tensor::alloc::try_to_vec(std::slice::from_raw_parts(
+                    zps, n as usize,
+                )) {
+                    Ok(z) => z,
+                    Err(e) => return fail("builder_quantization", &e),
+                }
             };
             b.quant = Some((axis, s, z));
             0
@@ -340,6 +486,10 @@ pub unsafe extern "C" fn ef_tensor_builder_quantization(
 }
 
 /// Set the acquire fence fd, or `-1` for none.
+///
+/// @return 0 on success, or -1 with `errno` set: `EINVAL` for a `NULL`
+///         builder or an `fd` below -1; a pending error's `errno`; `EIO` on
+///         an internal error.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
@@ -357,7 +507,8 @@ pub unsafe extern "C" fn ef_tensor_builder_fence(b: *mut EfTensorBuilder, fd: c_
 /// Finish the builder, producing a tensor, under the sticky-error discipline.
 ///
 /// Runs `body`, then [`apply_metadata`], then `finish`. A failure is recorded
-/// on the builder and `NULL` is returned. The builder is not consumed.
+/// on the builder and `NULL` is returned with `errno` set. The builder is
+/// not consumed.
 fn terminal<F, G>(b: *mut EfTensorBuilder, body: F, finish: G) -> *mut crate::handle::EfTensor
 where
     F: FnOnce(&EfTensorBuilder) -> Result<edgefirst_tensor::TensorDyn, c_int>,
@@ -366,27 +517,31 @@ where
         edgefirst_tensor::TensorDyn,
     ) -> Result<edgefirst_tensor::TensorDyn, c_int>,
 {
-    catch_unwind(AssertUnwindSafe(|| {
+    shield_ptr(|| {
         if b.is_null() {
-            return std::ptr::null_mut();
+            return Err(invalid("builder: null builder"));
         }
         // SAFETY: non-null and owned by the caller for the call's duration.
         let b = unsafe { &mut *b };
         if b.err != 0 {
-            return std::ptr::null_mut();
+            return Err(b.replay_failure());
         }
-        match body(b)
+        let before = records();
+        body(b)
             .and_then(|t| apply_metadata(b, t))
             .and_then(|t| finish(b, t))
-        {
-            Ok(t) => crate::handle::into_handle(t),
-            Err(e) => {
-                b.err = e;
-                std::ptr::null_mut()
-            }
-        }
-    }))
-    .unwrap_or(std::ptr::null_mut())
+            .and_then(crate::handle::into_handle)
+            .inspect_err(|e| b.note_failure(*e, before))
+    })
+}
+
+/// Record `e` under `what` and return `ENOMEM` for an allocation failure,
+/// `EINVAL` for any other.
+fn refuse(what: &str, e: &edgefirst_tensor::Error) -> c_int {
+    match fail(what, e) {
+        libc::ENOMEM => libc::ENOMEM,
+        _ => libc::EINVAL,
+    }
 }
 
 /// Attach the descriptive fields both terminal calls share.
@@ -395,8 +550,11 @@ fn apply_metadata(
     mut t: edgefirst_tensor::TensorDyn,
 ) -> Result<edgefirst_tensor::TensorDyn, c_int> {
     if let Some(f) = b.format.as_deref().filter(|f| !f.is_empty()) {
-        let fmt = edgefirst_tensor::PixelFormat::from_str_code(f).ok_or(libc::EINVAL)?;
-        t.set_format(fmt).map_err(|_| libc::EINVAL)?;
+        let Some(fmt) = edgefirst_tensor::PixelFormat::from_str_code(f) else {
+            return Err(invalid(&format!("builder: unknown format {:?}", echo(f))));
+        };
+        t.set_format(fmt)
+            .map_err(|e| refuse("builder_format", &e))?;
     }
     let c = edgefirst_tensor::Colorimetry {
         space: edgefirst_tensor::ColorSpace::from_str_code(&b.colorimetry[0]),
@@ -415,28 +573,48 @@ fn apply_metadata(
             (-1, true) => edgefirst_tensor::Quantization::per_tensor_symmetric(scales[0]),
             (-1, false) => edgefirst_tensor::Quantization::per_tensor(scales[0], zeros[0]),
             (a, true) if a >= 0 => {
-                edgefirst_tensor::Quantization::per_channel_symmetric(scales.clone(), a as usize)
-                    .map_err(|_| libc::EINVAL)?
+                edgefirst_tensor::Quantization::per_channel_symmetric(copy_of(scales)?, a as usize)
+                    .map_err(|e| refuse("builder_quantization", &e))?
             }
             (a, false) if a >= 0 => edgefirst_tensor::Quantization::per_channel(
-                scales.clone(),
-                zeros.clone(),
+                copy_of(scales)?,
+                copy_of(zeros)?,
                 a as usize,
             )
-            .map_err(|_| libc::EINVAL)?,
-            _ => return Err(libc::EINVAL),
+            .map_err(|e| refuse("builder_quantization", &e))?,
+            _ => return Err(invalid("builder_quantization: invalid axis")),
         };
-        t.set_quantization(q).map_err(|_| libc::EINVAL)?;
+        t.set_quantization(q)
+            .map_err(|e| refuse("builder_quantization", &e))?;
     }
     Ok(t)
 }
 
+/// A copy of `v`, or `ENOMEM` with the failure recorded.
+fn copy_of<T: Clone>(v: &[T]) -> Result<Vec<T>, c_int> {
+    edgefirst_tensor::alloc::try_to_vec(v).map_err(|e| fail("builder", &e))
+}
+
 /// The shape a terminal call allocates or wraps with.
+///
+/// # Errors
+/// `EINVAL` when no shape was set or a dimension is past `usize`; `ENOMEM`
+/// when the shape cannot be allocated. The failure is recorded.
 fn shape_of(b: &EfTensorBuilder) -> Result<Vec<usize>, c_int> {
     if b.shape.is_empty() {
-        return Err(libc::EINVAL);
+        return Err(invalid("builder: no shape was set"));
     }
-    Ok(b.shape.iter().map(|d| *d as usize).collect())
+    let mut shape = edgefirst_tensor::alloc::try_vec_with_capacity(b.shape.len())
+        .map_err(|e| fail("builder", &e))?;
+    for d in &b.shape {
+        let Ok(d) = usize::try_from(*d) else {
+            return Err(invalid(
+                "builder: a dimension is out of range for this host's usize",
+            ));
+        };
+        shape.push(d);
+    }
+    Ok(shape)
 }
 
 /// Minimum plane byte extent implied by `shape` and an optional `stride`
@@ -460,9 +638,16 @@ fn required_plane_bytes(shape: &[usize], elem_size: usize, stride: u64) -> Optio
     }
 }
 
-/// Allocate storage and produce a tensor. Returns `NULL` on failure.
+/// Allocate storage and produce a tensor.
 ///
 /// Fails when planes were added. The builder survives and may be used again.
+///
+/// @return a new tensor the caller must free with `ef_tensor_free`, or
+///         `NULL` with `errno` set and recorded on the builder: `EINVAL` for
+///         a `NULL` builder, planes added, no shape or dtype, or metadata
+///         the tensor refuses; `ENOMEM` when the allocation fails or its
+///         size overflows; a pending error's `errno`; `EIO` on an internal
+///         error; or another errno translated from the backend's error.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder.
@@ -474,34 +659,25 @@ pub unsafe extern "C" fn ef_tensor_builder_alloc(
         b,
         |b| {
             if !b.planes.is_empty() {
-                crate::last_error::set_last_error(
+                set_last_error(
                     "builder_alloc: planes were added; use ef_tensor_builder_wrap to adopt \
                      an existing buffer, or omit them to allocate",
                 );
                 return Err(libc::EINVAL);
             }
-            let shape = shape_of(b).inspect_err(|_| {
-                crate::last_error::set_last_error("builder_alloc: no shape was set");
-            })?;
+            let shape = shape_of(b)?;
             let dtype = b.dtype.ok_or(libc::EINVAL).inspect_err(|_| {
-                crate::last_error::set_last_error("builder_alloc: no dtype was set");
+                set_last_error("builder_alloc: no dtype was set");
             })?;
             let storage = b.storage.unwrap_or(TensorMemory::Mem);
-            edgefirst_tensor::TensorDyn::new(&shape, dtype, Some(storage), None).map_err(|e| {
-                let errno = crate::map::errno_for(&e);
-                crate::last_error::set_last_error_classified(
-                    crate::last_error::class_of(&e),
-                    &format!("builder_alloc: {e}"),
-                );
-                errno
-            })
+            edgefirst_tensor::TensorDyn::new(&shape, dtype, Some(storage), None)
+                .map_err(|e| fail("builder_alloc", &e))
         },
         |_, t| Ok(t),
     )
 }
 
-/// Adopt an externally-owned handle and produce a tensor. Returns `NULL` on
-/// failure.
+/// Adopt an externally-owned handle and produce a tensor.
 ///
 /// Requires exactly one plane carrying a handle.
 ///
@@ -514,17 +690,21 @@ pub unsafe extern "C" fn ef_tensor_builder_alloc(
 /// (`ef_tensor_builder_format`) is validated against that format.
 ///
 /// @retval non-`NULL` success.
-/// @retval `NULL` on failure; [`ef_tensor_builder_error`] distinguishes why:
-///   - `EINVAL` no plane was added, `handle` is negative or does not fit an
-///     `int`, no dtype/shape was set, `stride` is nonzero and smaller than
-///     the format's minimum row size (checked only when a format is
-///     attached), or the fd could not be imported.
+/// @retval `NULL` on failure, with `errno` set and recorded on the builder,
+///   where [`ef_tensor_builder_error`] reads it back:
+///   - `EINVAL` a `NULL` builder, no plane was added, `handle` is negative
+///     or does not fit an `int`, no dtype/shape was set, `stride` is
+///     nonzero and smaller than the format's minimum row size (checked only
+///     when a format is attached), or the fd could not be imported.
 ///   - `ERANGE` `size` is nonzero and smaller than the extent `shape` and
 ///     `stride` require.
 ///   - `EBADMSG` `used` does not equal `size`.
 ///   - `EDOM` `modifier` is nonzero.
 ///   - `ENOTSUP` more than one plane was added.
 ///   - `ENOSYS` the platform is non-Unix.
+///   - `ENOMEM` an allocation failed.
+///   - `EIO` an internal error.
+///   - a pending error's `errno`.
 ///
 /// # Safety
 /// `b` must be `NULL` or a live builder, and any plane handle must be a valid
@@ -609,6 +789,7 @@ pub unsafe extern "C" fn ef_tensor_builder_wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::last_error::outcome;
 
     /// A new builder.
     fn b() -> *mut EfTensorBuilder {
@@ -1009,6 +1190,92 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_call_on_a_failed_builder_records_the_first_failures_detail() {
+        let p = b();
+        unsafe {
+            assert_eq!(
+                outcome(ef_tensor_builder_shape(p, std::ptr::null(), 0)),
+                libc::EINVAL
+            );
+            let first = std::ffi::CStr::from_ptr(crate::last_error::ef_tensor_last_error_message())
+                .to_owned();
+            assert!(crate::handle::ef_tensor_new(9999, std::ptr::null(), 0).is_null());
+            assert_ne!(
+                std::ffi::CStr::from_ptr(crate::last_error::ef_tensor_last_error_message()),
+                first.as_c_str()
+            );
+            errno::set_errno(errno::Errno(0));
+            assert!(ef_tensor_builder_alloc(p).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(crate::last_error::ef_tensor_last_error_message()),
+                first.as_c_str()
+            );
+            ef_tensor_builder_free(p);
+        }
+    }
+
+    #[test]
+    fn a_string_that_cannot_be_copied_is_enomem_with_its_size() {
+        let p = b();
+        let nv12 = std::ffi::CString::new("NV12").unwrap();
+        REFUSE_STRING_COPY.with(|r| r.set(true));
+        let rc = unsafe { ef_tensor_builder_format(p, nv12.as_ptr()) };
+        REFUSE_STRING_COPY.with(|r| r.set(false));
+        assert_eq!(outcome(rc), libc::ENOMEM);
+        assert_eq!(
+            crate::last_error::last_class(),
+            edgefirst_tensor_abi::EfErrorClass::AllocationFailed
+        );
+        assert_eq!(
+            unsafe { crate::last_error::ef_tensor_last_error_bytes() },
+            4
+        );
+        assert_eq!(unsafe { ef_tensor_builder_error(p) }, libc::ENOMEM);
+        unsafe { ef_tensor_builder_free(p) };
+    }
+
+    #[test]
+    fn a_colorimetry_axis_that_cannot_be_copied_is_enomem() {
+        let p = b();
+        let axis = std::ffi::CString::new("bt709").unwrap();
+        REFUSE_STRING_COPY.with(|r| r.set(true));
+        let rc = unsafe {
+            ef_tensor_builder_colorimetry(
+                p,
+                axis.as_ptr(),
+                axis.as_ptr(),
+                axis.as_ptr(),
+                axis.as_ptr(),
+            )
+        };
+        REFUSE_STRING_COPY.with(|r| r.set(false));
+        assert_eq!(outcome(rc), libc::ENOMEM);
+        assert_eq!(
+            unsafe { crate::last_error::ef_tensor_last_error_bytes() },
+            5
+        );
+        unsafe { ef_tensor_builder_free(p) };
+    }
+
+    #[test]
+    fn an_unknown_format_at_the_terminal_call_records_its_reason() {
+        let p = b();
+        let dims = [4u64, 4];
+        let bogus = std::ffi::CString::new("no-such-format").unwrap();
+        unsafe {
+            ef_tensor_builder_dtype(p, 0);
+            ef_tensor_builder_shape(p, dims.as_ptr(), 2);
+            assert_eq!(ef_tensor_builder_format(p, bogus.as_ptr()), 0);
+            assert!(ef_tensor_builder_alloc(p).is_null());
+            assert_eq!(errno::errno().0, libc::EINVAL);
+            let msg = std::ffi::CStr::from_ptr(crate::last_error::ef_tensor_last_error_message());
+            assert!(msg.to_string_lossy().contains("no-such-format"), "{msg:?}");
+            ef_tensor_builder_free(p);
+        }
+    }
+
+    #[test]
     fn alloc_carries_format_and_colorimetry_onto_the_tensor() {
         let p = b();
         // NV12 640x480 allocation geometry.
@@ -1047,6 +1314,7 @@ mod tests {
             assert!(!t.is_null());
             let q = crate::handle::inner_of(t)
                 .quantization()
+                .unwrap()
                 .expect("quantization must be attached");
             assert_eq!(q.axis(), Some(1));
             assert_eq!(q.scale(), &scales);
@@ -1134,21 +1402,28 @@ mod tests {
     fn a_null_builder_is_an_error_not_a_crash() {
         let dims = [1u64];
         unsafe {
-            assert_eq!(ef_tensor_builder_error(std::ptr::null()), libc::EINVAL);
             assert_eq!(
-                ef_tensor_builder_dtype(std::ptr::null_mut(), 0),
+                outcome(ef_tensor_builder_error(std::ptr::null())),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_tensor_builder_shape(std::ptr::null_mut(), dims.as_ptr(), 1),
+                outcome(ef_tensor_builder_dtype(std::ptr::null_mut(), 0)),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_tensor_builder_storage(std::ptr::null_mut(), 0),
+                outcome(ef_tensor_builder_shape(
+                    std::ptr::null_mut(),
+                    dims.as_ptr(),
+                    1
+                )),
                 libc::EINVAL
             );
             assert_eq!(
-                ef_tensor_builder_fence(std::ptr::null_mut(), -1),
+                outcome(ef_tensor_builder_storage(std::ptr::null_mut(), 0)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_tensor_builder_fence(std::ptr::null_mut(), -1)),
                 libc::EINVAL
             );
             // Freeing null is a no-op.

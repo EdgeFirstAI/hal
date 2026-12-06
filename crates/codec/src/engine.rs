@@ -188,6 +188,7 @@ fn parse_engine_list(value: &str) -> Result<Option<Vec<Engine>>> {
 /// [`CodecError::NoDevice`] for an explicit engine this platform or build
 /// does not have, and [`CodecError::InvalidConfig`] for an [`ENGINE_ENV`]
 /// naming an unknown engine.
+#[allow(clippy::disallowed_macros, reason = "one engine")]
 pub(crate) fn engines_to_try(requested: Engine, able: &[Engine]) -> Result<Vec<Engine>> {
     if requested != Engine::Auto {
         if !compiled(requested) {
@@ -203,6 +204,7 @@ pub(crate) fn engines_to_try(requested: Engine, able: &[Engine]) -> Result<Vec<E
 }
 
 /// `able`, or the engines of `listed` that `able` has, in `listed`'s order.
+#[allow(clippy::disallowed_methods, reason = "one entry per engine")]
 fn order(able: &[Engine], listed: Option<&[Engine]>) -> Vec<Engine> {
     match listed {
         None => able.to_vec(),
@@ -300,14 +302,36 @@ pub struct Capability {
 /// device nodes, enumerates (on Windows, activates) transforms, and on macOS
 /// and iOS lists VideoToolbox's H.264 encoders and asks whether it decodes
 /// H.264 in hardware.
-pub fn capabilities() -> Vec<Capability> {
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`](crate::CodecError::AllocationFailed)
+/// when a device list cannot be allocated, or an engine's error when it
+/// cannot list its devices.
+///
+/// # Example
+///
+/// ```no_run
+/// use edgefirst_codec::{capabilities, Codec, Direction};
+///
+/// let h264 = capabilities()?
+///     .iter()
+///     .any(|c| c.codec == Codec::H264 && c.direction == Direction::Encode);
+/// # Ok::<(), edgefirst_codec::CodecError>(())
+/// ```
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    reason = "one entry per pixel format"
+)]
+pub fn capabilities() -> crate::Result<Vec<Capability>> {
     let mut found = Vec::new();
     #[cfg(all(target_os = "linux", feature = "v4l2"))]
-    crate::video::v4l2::capabilities(&mut found);
+    crate::video::v4l2::capabilities(&mut found)?;
     #[cfg(all(windows, feature = "media-foundation"))]
-    crate::video::mf::capabilities(&mut found);
+    crate::video::mf::capabilities(&mut found)?;
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox"))]
-    crate::video::vt::capabilities(&mut found);
+    crate::video::vt::capabilities(&mut found)?;
     crate::jpeg::capabilities(&mut found);
     // The V4L2 MJPEG encoders also encode still JPEG.
     let still: Vec<Capability> = found
@@ -341,7 +365,7 @@ pub fn capabilities() -> Vec<Capability> {
         // Rows are decoded into scratch memory, then copied into the tensor.
         transfer: Transfer::CpuCopy,
     });
-    found
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -427,7 +451,7 @@ mod tests {
     #[test]
     fn capabilities_list_the_cpu_jpeg_decoder() {
         let _sessions = crate::test_support::sessions::take(1);
-        let caps = capabilities();
+        let caps = capabilities().unwrap();
         assert!(caps.iter().any(|c| c.engine == Engine::Cpu
             && c.codec == Codec::Jpeg
             && c.direction == Direction::Decode));

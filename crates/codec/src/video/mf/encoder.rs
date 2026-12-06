@@ -23,6 +23,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_to_vec, try_vec_filled};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, D3D11_BOX};
@@ -114,6 +115,7 @@ fn level_value(level: H264Level) -> u32 {
 /// The profile and level of each output type to try, in order: the
 /// requested pair, then, for whichever of the two the caller left unset,
 /// the encoder's own default.
+#[allow(clippy::disallowed_macros, reason = "at most three attempts")]
 fn output_attempts(config: &EncoderConfig) -> Vec<(Option<H264Profile>, Option<H264Level>)> {
     let profile = config.target_profile();
     let level = config.target_level();
@@ -289,7 +291,7 @@ impl MfEncoder {
                         restart: false,
                         queued: 0,
                     };
-                    enc.parameter_sets = enc.sequence_header();
+                    enc.parameter_sets = enc.sequence_header()?;
                     return Ok(enc);
                 }
                 Err(e) => {
@@ -383,21 +385,25 @@ impl MfEncoder {
 
     /// The SPS and PPS the output type carries, if the encoder sets them
     /// there.
-    fn sequence_header(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`CodecError::AllocationFailed`] when the header cannot be copied.
+    fn sequence_header(&self) -> Result<Vec<u8>> {
         let Ok(t) = self.transform.output_type() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Ok(attrs) = t.cast::<IMFAttributes>() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         // SAFETY: a live attribute store.
         let Ok(len) = (unsafe { attrs.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let mut blob = vec![0u8; len as usize];
+        let mut blob = try_vec_filled(len as usize, 0u8)?;
         // SAFETY: as above, into a buffer of the blob's size.
         if unsafe { attrs.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None) }.is_err() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         h264::parameter_sets(&blob)
     }
@@ -583,7 +589,7 @@ impl MfEncoder {
                 unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.is_ok_and(|v| v != 0);
             let bytes = sample_bytes(&sample)?;
             if !bytes.is_empty() {
-                self.accept(bytes, clean, time);
+                self.accept(bytes, clean, time)?;
             }
         }
         Ok(())
@@ -591,22 +597,22 @@ impl MfEncoder {
 
     /// Queues an access unit, or holds a header-only sample for the next
     /// one.
-    fn accept(&mut self, bytes: Vec<u8>, clean: bool, time: Option<i64>) {
+    fn accept(&mut self, bytes: Vec<u8>, clean: bool, time: Option<i64>) -> Result<()> {
         let au = AccessUnit::parse(&bytes);
         if au.ends_previous() {
             match self.pending.back_mut() {
-                Some(previous) => previous.data.extend_from_slice(&bytes),
+                Some(previous) => try_extend_from_slice(&mut previous.data, &bytes)?,
                 None => log::debug!(
                     "{}: dropped {} bytes ending an access unit already returned",
                     self.device,
                     bytes.len()
                 ),
             }
-            return;
+            return Ok(());
         }
         if !au.has_picture {
-            self.headers.extend_from_slice(&bytes);
-            return;
+            try_extend_from_slice(&mut self.headers, &bytes)?;
+            return Ok(());
         }
         let pts = self.take_pts(time);
         let mut data = std::mem::take(&mut self.headers);
@@ -614,17 +620,17 @@ impl MfEncoder {
             data = bytes;
             au
         } else {
-            data.extend_from_slice(&bytes);
+            try_extend_from_slice(&mut data, &bytes)?;
             AccessUnit::parse(&data)
         };
         if au.parameter_sets {
-            self.parameter_sets = h264::parameter_sets(&data);
+            self.parameter_sets = h264::parameter_sets(&data)?;
         } else if au.idr && !self.parameter_sets.is_empty() {
             // Every IDR gets the parameter sets when headers repeat, and the
             // first one always does.
             let first = self.queued == 0;
             if self.config.repeat_headers || first {
-                data = h264::with_parameter_sets(&data, &self.parameter_sets);
+                data = h264::with_parameter_sets(&data, &self.parameter_sets)?;
             }
         }
         self.queued += 1;
@@ -633,6 +639,7 @@ impl MfEncoder {
             data,
             pts,
         });
+        Ok(())
     }
 
     /// The PTS of the source whose sample time is `time`, dropping older
@@ -818,6 +825,7 @@ impl EncoderBackend for MfEncoder {
 
 /// Sets the rate control, GOP, B-frame and latency properties `config`
 /// asks for, where the encoder supports them.
+#[allow(clippy::disallowed_macros, reason = "one entry per property")]
 fn apply_codec_api(api: &ICodecAPI, config: &EncoderConfig, name: &str) {
     let mut values: Vec<(&GUID, VARIANT, &str)> = vec![
         (
@@ -910,10 +918,10 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
     unsafe { buffer.Lock(&mut ptr, None, Some(&mut len)) }
         .map_err(|e| error(e, "IMFMediaBuffer::Lock"))?;
     // SAFETY: the buffer is locked and holds `len` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+    let bytes = try_to_vec(unsafe { std::slice::from_raw_parts(ptr, len as usize) });
     // SAFETY: locked above.
     let _ = unsafe { buffer.Unlock() };
-    Ok(bytes)
+    Ok(bytes?)
 }
 
 #[cfg(test)]

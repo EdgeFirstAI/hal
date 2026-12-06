@@ -165,6 +165,7 @@ impl PixelFormat {
     /// stride recorded separately on the tensor is `>= even(width)` and 64-byte
     /// aligned; it may exceed the logical width. Allocation byte size is
     /// `total_h * row_stride`, not the shape product.
+    #[allow(clippy::disallowed_macros, reason = "two or three dimensions")]
     pub fn allocation_shape(&self, width: usize, height: usize) -> Option<Vec<usize>> {
         match self.layout() {
             PixelLayout::Packed => Some(vec![height, width, self.channels()]),
@@ -185,6 +186,7 @@ impl PixelFormat {
     /// inside a 460 800-byte allocation.
     /// [`allocation_shape`](Self::allocation_shape) returns the buffer
     /// geometry.
+    #[allow(clippy::disallowed_macros, reason = "two or three dimensions")]
     pub fn addressing_shape(&self, width: usize, height: usize) -> Option<Vec<usize>> {
         match self.layout() {
             // A channel dimension only when there is more than one channel:
@@ -211,6 +213,7 @@ impl PixelFormat {
     ///
     /// Returns `None` for an unsupported semi-planar variant, or if the
     /// geometry overflows `u64`.
+    #[allow(clippy::disallowed_macros, reason = "one or two planes")]
     pub fn plane_table(
         &self,
         width: usize,
@@ -269,12 +272,12 @@ impl PixelFormat {
     ///     stride-wide buffer rows, so `2H` chroma rows).
     ///
     /// Returns `None` for non-semi-planar formats (and unsupported SemiPlanar
-    /// variants).
+    /// variants), and when the height overflows `usize`.
     pub const fn combined_plane_height(&self, height: usize) -> Option<usize> {
         match self {
-            PixelFormat::Nv12 => Some(height + height.div_ceil(2)),
-            PixelFormat::Nv16 => Some(height * 2),
-            PixelFormat::Nv24 => Some(height * 3),
+            PixelFormat::Nv12 => height.checked_add(height.div_ceil(2)),
+            PixelFormat::Nv16 => height.checked_mul(2),
+            PixelFormat::Nv24 => height.checked_mul(3),
             _ => None,
         }
     }

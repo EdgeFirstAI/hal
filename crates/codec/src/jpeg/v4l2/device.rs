@@ -70,10 +70,13 @@ pub fn probe() -> Option<ProbedDevice> {
 /// The ordered list of device nodes to try: an explicit override if set,
 /// otherwise every streaming M2M node among `/dev/video*`, sorted
 /// numerically.
+#[allow(clippy::disallowed_macros, reason = "one path")]
 fn candidate_nodes() -> Vec<PathBuf> {
     if let Some(dev) = std::env::var_os(ENV_DEVICE) {
         return vec![PathBuf::from(dev)];
     }
+    // ABORT: edgefirst-v4l2 `device::enumerate` lists `/dev/video*` into a
+    // `Vec`, and aborts when that allocation fails.
     device::enumerate()
         .unwrap_or_default()
         .into_iter()
@@ -89,6 +92,8 @@ fn candidate_nodes() -> Vec<PathBuf> {
 /// Open and capability-check a single node. Returns `Some` only if it is a
 /// streaming M2M device whose coded (OUTPUT) queue advertises JPEG/MJPEG.
 fn probe_node(path: &Path) -> Option<ProbedDevice> {
+    // ABORT: edgefirst-v4l2 `Device::open` copies the path and the driver's
+    // capability strings, and aborts when that allocation fails.
     let dev = Device::open(path).ok()?;
     let caps = dev.capabilities();
     if !caps.is_m2m() || !caps.has_streaming() {
@@ -98,6 +103,8 @@ fn probe_node(path: &Path) -> Option<ProbedDevice> {
         BufType::VideoOutputMplane => (ApiVariant::MultiPlanar, BufType::VideoOutputMplane),
         _ => (ApiVariant::SinglePlanar, BufType::VideoOutput),
     };
+    // ABORT: edgefirst-v4l2 `Device::formats` collects the formats the
+    // driver lists, and aborts when that allocation fails.
     let has_jpeg = dev
         .formats(output)
         .ok()?

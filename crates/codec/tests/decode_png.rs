@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(feature = "png")]
 //! PNG decode tests. Gated: the decoder is absent without the `png` feature.
 
@@ -253,4 +254,82 @@ fn png_decode_tags_native_colorimetry() {
     assert_eq!(c.space, Some(ColorSpace::Srgb));
     assert_eq!(c.range, Some(ColorRange::Full));
     assert_eq!(c.encoding, None); // RGB carries no YCbCr matrix
+}
+
+/// A PNG of `w`×`h` pixels of `colour`, from `samples` in native byte order.
+fn encoded_png(w: u32, h: u32, colour: image::ExtendedColorType, samples: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut out),
+        samples,
+        w,
+        h,
+        colour,
+    )
+    .unwrap();
+    out
+}
+
+/// The samples of `png` decoded into a `w`×`h` tensor of `format`, row by row.
+fn decoded<T: Copy + edgefirst_codec::ImagePixel>(
+    png: &[u8],
+    w: usize,
+    h: usize,
+    format: PixelFormat,
+) -> Vec<T>
+where
+    Tensor<T>: ImageLoad,
+{
+    let mut tensor = Tensor::<T>::image(
+        w,
+        h,
+        format,
+        Some(TensorMemory::Mem),
+        edgefirst_tensor::CpuAccess::ReadWrite,
+    )
+    .unwrap();
+    let info = tensor.load_image(&mut ImageDecoder::new(), png).unwrap();
+    assert_eq!((info.width, info.height, info.format), (w, h, format));
+    let stride = info.row_stride / std::mem::size_of::<T>();
+    let row = w * format.channels();
+    let map = tensor.map().unwrap();
+    let elems: &[T] = &map;
+    (0..h)
+        .flat_map(|y| elems[y * stride..y * stride + row].iter().copied())
+        .collect()
+}
+
+#[test]
+fn sixteen_bit_rgb_decodes_to_u16_exactly() {
+    let (w, h) = (5, 3);
+    let samples: Vec<u16> = (0..w * h * 3)
+        .map(|i| (i as u16).wrapping_mul(4099))
+        .collect();
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
+    let png = encoded_png(w as u32, h as u32, image::ExtendedColorType::Rgb16, &bytes);
+    assert_eq!(decoded::<u16>(&png, w, h, PixelFormat::Rgb), samples);
+}
+
+#[test]
+fn sixteen_bit_luma_alpha_decodes_to_u16_luma() {
+    let (w, h) = (4, 3);
+    let luma: Vec<u16> = (0..w * h).map(|i| (i as u16).wrapping_mul(5003)).collect();
+    let bytes: Vec<u8> = luma
+        .iter()
+        .flat_map(|&l| [l, !l])
+        .flat_map(|s| s.to_ne_bytes())
+        .collect();
+    let png = encoded_png(w as u32, h as u32, image::ExtendedColorType::La16, &bytes);
+    assert_eq!(decoded::<u16>(&png, w, h, PixelFormat::Grey), luma);
+}
+
+#[test]
+fn eight_bit_luma_alpha_decodes_to_luma() {
+    let (w, h) = (6, 2);
+    let luma: Vec<u8> = (0..w * h).map(|i| (i * 21) as u8).collect();
+    let bytes: Vec<u8> = luma.iter().flat_map(|&l| [l, !l]).collect();
+    let png = encoded_png(w as u32, h as u32, image::ExtendedColorType::La8, &bytes);
+    assert_eq!(decoded::<u8>(&png, w, h, PixelFormat::Grey), luma);
+    let wide: Vec<u16> = luma.iter().map(|&l| u16::from(l) * 257).collect();
+    assert_eq!(decoded::<u16>(&png, w, h, PixelFormat::Grey), wide);
 }

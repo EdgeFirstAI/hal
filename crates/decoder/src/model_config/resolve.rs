@@ -478,6 +478,10 @@ impl State {
             }
         }
         if let Some((mut m, prov)) = model {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "at most one note per Hugging Face field checked"
+            )]
             self.notes.append(&mut m.notes);
             let file = files
                 .hf_config
@@ -944,7 +948,10 @@ pub fn resolve_sources(
                 found: l.len(),
             });
         }
-        labels = l.iter().map(|n| n.trim().to_owned()).collect();
+        labels = crate::alloc::try_vec_with_capacity(l.len()).map_err(crate::DecoderError::from)?;
+        for n in l {
+            labels.push(crate::alloc::try_string(n.trim())?);
+        }
         provenance.insert(ConfigField::Labels, ov);
     } else {
         for (candidate, prov) in st.labels {
@@ -1014,6 +1021,7 @@ pub fn resolve_sources(
     })
 }
 
+#[allow(clippy::disallowed_methods, reason = "three channels")]
 fn to_schema_preprocessing(p: &PreprocessSpec) -> schema::Preprocessing {
     let normalization = match p.normalization.as_preset() {
         Some(preset) => NormalizationConfig::Preset(preset),

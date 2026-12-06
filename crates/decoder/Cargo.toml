@@ -43,6 +43,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 mutants = { workspace = true }
+edgefirst-alloc-fault = { path = "../alloc-fault" }
 edgefirst-bench = { workspace = true }
 env_logger = { workspace = true }
 libc = { workspace = true }

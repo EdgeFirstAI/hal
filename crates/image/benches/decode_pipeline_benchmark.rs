@@ -12,6 +12,7 @@
 //! cargo bench -p edgefirst-image --bench decode_pipeline_benchmark
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use common::{run_bench, BenchSuite};

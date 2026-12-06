@@ -107,15 +107,14 @@ impl MatMulI8Params {
         output: Quant,
         kernels: TfliteKernels,
     ) -> Result<Self> {
+        let requant = Requant::tflite_batch_matmul(lhs.scale, rhs.scale, output.scale)?;
+        #[allow(clippy::disallowed_macros, reason = "one element")]
+        let requant = vec![requant];
         Ok(Self {
             lhs_zero_point: lhs.zero_point,
             rhs_zero_point: rhs.zero_point,
             output,
-            requant: vec![Requant::tflite_batch_matmul(
-                lhs.scale,
-                rhs.scale,
-                output.scale,
-            )?],
+            requant,
             bias: Vec::new(),
             activation: Activation::None,
             kernels,
@@ -134,10 +133,10 @@ impl MatMulI8Params {
         activation: Activation,
         kernels: TfliteKernels,
     ) -> Result<Self> {
-        let requant = filter_scales
-            .iter()
-            .map(|&s| Requant::tflite_conv(input.scale, s, output.scale))
-            .collect::<Result<Vec<_>>>()?;
+        let mut requant = crate::alloc::try_vec_with_capacity(filter_scales.len())?;
+        for &s in filter_scales {
+            requant.push(Requant::tflite_conv(input.scale, s, output.scale)?);
+        }
         Ok(Self {
             lhs_zero_point: input.zero_point,
             rhs_zero_point: 0,

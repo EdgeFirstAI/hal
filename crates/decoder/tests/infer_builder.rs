@@ -7,6 +7,7 @@
 //!
 //! [`Decoder`]: edgefirst_decoder::Decoder
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::infer::*;
 use edgefirst_decoder::schema::{DType, SchemaV2};
 use edgefirst_decoder::DecoderBuilder;

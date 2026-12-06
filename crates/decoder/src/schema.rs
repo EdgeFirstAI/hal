@@ -333,8 +333,8 @@ impl NormalizationConfig {
 
 fn broadcast_channels(field: &str, values: &[f32], channels: usize) -> DecoderResult<Vec<f32>> {
     match values.len() {
-        1 => Ok(vec![values[0]; channels]),
-        n if n == channels => Ok(values.to_vec()),
+        1 => Ok(crate::alloc::try_vec_filled(channels, values[0])?),
+        n if n == channels => Ok(crate::alloc::try_to_vec(values)?),
         n => Err(DecoderError::InvalidConfig(format!(
             "normalization {field} has {n} values; expected 1 or {channels}"
         ))),
@@ -359,108 +359,122 @@ pub struct Letterbox {
     pub pad_space: Option<PadSpace>,
 }
 
-/// Logical output: the semantic contract the model exposes.
-///
-/// When `outputs` is empty, the logical output is the physical tensor
-/// (`dtype` and `quantization` carry the tensor-level fields directly).
-/// When `outputs` contains one or more [`PhysicalOutput`] entries, those
-/// children are the physical tensors and the logical `shape` is the
-/// reconstructed shape produced by the fallback merge path.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LogicalOutput {
-    /// Logical output name (optional at the logical level).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-
-    /// Semantic type. `None` marks an additional output (e.g. a diagnostic
-    /// or auxiliary tensor) that takes no part in decoder dispatch;
-    /// [`SchemaV2::to_legacy_config_outputs`] leaves it out of the legacy
-    /// config.
-    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
-    pub type_: Option<LogicalType>,
-
-    /// Reconstructed logical shape (what the fallback dequant+merge path
-    /// produces).
-    pub shape: Vec<usize>,
-
-    /// Named dimensions ordered to match `shape`.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_dshape",
-        skip_serializing_if = "Vec::is_empty"
+mod logical_output {
+    #![allow(
+        clippy::disallowed_methods,
+        reason = "the derived `Deserialize` copies the fields it buffers for `#[serde(flatten)]`"
     )]
-    pub dshape: Vec<(DimName, usize)>,
 
-    /// Decoder to use for post-processing. Omitted for outputs consumed
-    /// directly (e.g. `protos`) where no decode step is required.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decoder: Option<DecoderKind>,
+    use super::*;
 
-    /// Box encoding. Required on `boxes` logical outputs in v2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding: Option<BoxEncoding>,
-
-    /// Score format. Scores only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score_format: Option<ScoreFormat>,
-
-    /// Coordinate format. `true` means `[0, 1]` normalized; `false` means
-    /// pixel coordinates relative to the letterboxed model input. `None`
-    /// means unspecified (decoder must infer). `boxes` and `detections`
-    /// only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normalized: Option<bool>,
-
-    /// Anchor boxes for anchor-encoded logical outputs. Required when
-    /// `encoding: anchor`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anchors: Option<Vec<[f32; 2]>>,
-
-    /// Spatial stride. For non-split logical outputs this is a spatial
-    /// hint (e.g. `protos` at stride 4). For per-scale splits each child
-    /// carries its own `stride` instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stride: Option<Stride>,
-
-    /// Tensor dtype. Present when `outputs` is empty (this logical output
-    /// is the physical tensor).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dtype: Option<DType>,
-
-    /// Quantization parameters. Present when `outputs` is empty. `None`
-    /// means the tensor is not quantized (float model).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quantization: Option<Quantization>,
-
-    /// Physical children that realize this logical output. Empty when the
-    /// logical output is the physical tensor. At most one level of nesting
-    /// is permitted.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<PhysicalOutput>,
-
-    /// Activation already applied by the model graph or runtime; the HAL
-    /// does not apply it again.
+    /// Logical output: the semantic contract the model exposes.
     ///
-    /// On per-scale models it is declared on the logical parent (e.g.
-    /// `scores.activation_applied = sigmoid`) and the physical children
-    /// inherit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activation_applied: Option<Activation>,
+    /// When `outputs` is empty, the logical output is the physical tensor
+    /// (`dtype` and `quantization` carry the tensor-level fields directly).
+    /// When `outputs` contains one or more [`PhysicalOutput`] entries, those
+    /// children are the physical tensors and the logical `shape` is the
+    /// reconstructed shape produced by the fallback merge path.
+    // ABORT: the derived `Deserialize` buffers the fields of each logical output object in the
+    // input document for `#[serde(flatten)]`, a buffer that grows with that object, and aborts
+    // when that allocation fails.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct LogicalOutput {
+        /// Logical output name (optional at the logical level).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
 
-    /// Activation not yet applied; the HAL applies it before consuming the
-    /// tensor.
-    ///
-    /// On per-scale models it is declared on the logical parent (e.g.
-    /// `scores.activation_required = sigmoid`) and the physical children
-    /// inherit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activation_required: Option<Activation>,
+        /// Semantic type. `None` marks an additional output (e.g. a diagnostic
+        /// or auxiliary tensor) that takes no part in decoder dispatch;
+        /// [`SchemaV2::to_legacy_config_outputs`] leaves it out of the legacy
+        /// config.
+        #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+        pub type_: Option<LogicalType>,
 
-    /// Semantic segmentation decode fields (`decoder: semantic` and the
-    /// mask-classification types). Serialized flat on the logical output.
-    #[serde(flatten)]
-    pub semantic: SemanticParams,
+        /// Reconstructed logical shape (what the fallback dequant+merge path
+        /// produces).
+        pub shape: Vec<usize>,
+
+        /// Named dimensions ordered to match `shape`.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_dshape",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        pub dshape: Vec<(DimName, usize)>,
+
+        /// Decoder to use for post-processing. Omitted for outputs consumed
+        /// directly (e.g. `protos`) where no decode step is required.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub decoder: Option<DecoderKind>,
+
+        /// Box encoding. Required on `boxes` logical outputs in v2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub encoding: Option<BoxEncoding>,
+
+        /// Score format. Scores only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub score_format: Option<ScoreFormat>,
+
+        /// Coordinate format. `true` means `[0, 1]` normalized; `false` means
+        /// pixel coordinates relative to the letterboxed model input. `None`
+        /// means unspecified (decoder must infer). `boxes` and `detections`
+        /// only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub normalized: Option<bool>,
+
+        /// Anchor boxes for anchor-encoded logical outputs. Required when
+        /// `encoding: anchor`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub anchors: Option<Vec<[f32; 2]>>,
+
+        /// Spatial stride. For non-split logical outputs this is a spatial
+        /// hint (e.g. `protos` at stride 4). For per-scale splits each child
+        /// carries its own `stride` instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stride: Option<Stride>,
+
+        /// Tensor dtype. Present when `outputs` is empty (this logical output
+        /// is the physical tensor).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dtype: Option<DType>,
+
+        /// Quantization parameters. Present when `outputs` is empty. `None`
+        /// means the tensor is not quantized (float model).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub quantization: Option<Quantization>,
+
+        /// Physical children that realize this logical output. Empty when the
+        /// logical output is the physical tensor. At most one level of nesting
+        /// is permitted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub outputs: Vec<PhysicalOutput>,
+
+        /// Activation already applied by the model graph or runtime; the HAL
+        /// does not apply it again.
+        ///
+        /// On per-scale models it is declared on the logical parent (e.g.
+        /// `scores.activation_applied = sigmoid`) and the physical children
+        /// inherit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub activation_applied: Option<Activation>,
+
+        /// Activation not yet applied; the HAL applies it before consuming the
+        /// tensor.
+        ///
+        /// On per-scale models it is declared on the logical parent (e.g.
+        /// `scores.activation_required = sigmoid`) and the physical children
+        /// inherit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub activation_required: Option<Activation>,
+
+        /// Semantic segmentation decode fields (`decoder: semantic` and the
+        /// mask-classification types). Serialized flat on the logical output.
+        #[serde(flatten)]
+        pub semantic: SemanticParams,
+    }
 }
+
+pub use logical_output::LogicalOutput;
 
 /// Semantic segmentation decode fields of a logical output.
 ///
@@ -705,11 +719,13 @@ impl TryFrom<&Quantization> for edgefirst_tensor::Quantization {
             ([scale], None, Some(_)) => Ok(Self::per_tensor_symmetric(*scale)),
             // Per-channel — axis required.
             (scales, None, Some(axis)) if scales.len() > 1 => {
-                Self::per_channel_symmetric(scales.to_vec(), axis)
+                Self::per_channel_symmetric(edgefirst_tensor::alloc::try_to_vec(scales)?, axis)
             }
-            (scales, Some(zps), Some(axis)) if scales.len() > 1 => {
-                Self::per_channel(scales.to_vec(), zps.to_vec(), axis)
-            }
+            (scales, Some(zps), Some(axis)) if scales.len() > 1 => Self::per_channel(
+                edgefirst_tensor::alloc::try_to_vec(scales)?,
+                edgefirst_tensor::alloc::try_to_vec(zps)?,
+                axis,
+            ),
             // Per-channel without axis — invalid.
             (scales, _, None) if scales.len() > 1 => {
                 Err(edgefirst_tensor::Error::QuantizationInvalid {
@@ -739,6 +755,7 @@ where
         Many(Vec<f32>),
     }
     match OneOrMany::deserialize(de)? {
+        #[allow(clippy::disallowed_macros, reason = "one value")]
         OneOrMany::One(v) => Ok(vec![v]),
         OneOrMany::Many(vs) => Ok(vs),
     }
@@ -757,6 +774,7 @@ where
     }
     match Option::<OneOrMany>::deserialize(de)? {
         None => Ok(None),
+        #[allow(clippy::disallowed_macros, reason = "one value")]
         Some(OneOrMany::One(v)) => Ok(Some(vec![v])),
         Some(OneOrMany::Many(vs)) => Ok(Some(vs)),
     }
@@ -1133,6 +1151,8 @@ impl SchemaV2 {
     /// [`MAX_SUPPORTED_SCHEMA_VERSION`] is rejected with
     /// [`DecoderError::NotSupported`].
     pub fn parse_json(s: &str) -> DecoderResult<Self> {
+        // ABORT: serde_json builds the document's `Value` tree with infallible allocations, and
+        // aborts when one fails.
         let value: serde_json::Value = serde_json::from_str(s)?;
         Self::from_json_value(value)
     }
@@ -1141,6 +1161,8 @@ impl SchemaV2 {
     ///
     /// Same version-detection logic as [`SchemaV2::parse_json`].
     pub fn parse_yaml(s: &str) -> DecoderResult<Self> {
+        // ABORT: serde_yaml builds the document's `Value` tree with infallible allocations, and
+        // aborts when one fails.
         let value: serde_yaml::Value = serde_yaml::from_str(s)?;
         let json = serde_json::to_value(value)
             .map_err(|e| DecoderError::InvalidConfig(format!("yaml→json bridge failed: {e}")))?;
@@ -1242,7 +1264,7 @@ impl SchemaV2 {
     /// - `encoding: dfl` on a flat logical output (no physical
     ///   children).
     pub fn to_legacy_config_outputs(&self) -> DecoderResult<ConfigOutputs> {
-        let mut outputs = Vec::with_capacity(self.outputs.len());
+        let mut outputs = crate::alloc::try_vec_with_capacity(self.outputs.len())?;
         for logical in &self.outputs {
             if logical.type_.is_none() {
                 continue;
@@ -1453,6 +1475,7 @@ pub(crate) fn last_feature_axis(child: &PhysicalOutput) -> Option<usize> {
     child.shape.last().copied()
 }
 
+#[allow(clippy::disallowed_macros, reason = "one scale and one zero point")]
 fn quantization_from_v1(q: Option<QuantTuple>) -> Option<Quantization> {
     q.map(|QuantTuple(scale, zp)| Quantization {
         scale: vec![scale],

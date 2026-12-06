@@ -12,6 +12,7 @@ autogen_warning = "/* WARNING: The generated portion of this file is produced by
 include_version = true
 documentation = true
 documentation_style = "doxy"
+usize_is_size_t = true
 documentation_length = "full"
 
 header = """
@@ -97,6 +98,8 @@ include = [
   "EfContiguity",
   "EfErrorClass",
   "EfLogLevel",
+  "EfBufferMemory",
+  "EfBufferStats",
 ]
 
 [export.rename]
@@ -117,6 +120,8 @@ include = [
 "EfLogLevel" = "ef_log_level"
 "EfD3d11Layout" = "ef_d3d11_layout"
 "EfClientState" = "ef_client_state"
+"EfBufferMemory" = "ef_buffer_memory"
+"EfBufferStats" = "ef_buffer_stats"
 # The nullable aliases carry the C names. The bare `EfPboMapFn` /
 # `EfPboUnmapFn` are not emitted.
 "EfPboMapFnNullable" = "ef_pbo_map_fn"

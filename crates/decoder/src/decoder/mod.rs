@@ -1287,10 +1287,15 @@ impl Decoder {
     }
 
     /// Views of the merge program's logical outputs, in lookup order.
-    fn merged_views<'a>(&self, merged: &'a [ndarray::ArrayD<f32>]) -> Vec<ArrayViewD<'a, f32>> {
+    fn merged_views<'a>(
+        &self,
+        merged: &'a [ndarray::ArrayD<f32>],
+    ) -> Result<Vec<ArrayViewD<'a, f32>>, DecoderError> {
         match &self.merged_order {
-            Some(order) => order.iter().map(|&index| merged[index].view()).collect(),
-            None => merged.iter().map(|a| a.view()).collect(),
+            Some(order) => {
+                crate::alloc::try_collect(order.iter().map(|&index| merged[index].view()))
+            }
+            None => crate::alloc::try_collect(merged.iter().map(|a| a.view())),
         }
     }
 
@@ -1330,7 +1335,7 @@ impl Decoder {
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
             let merged = program.execute(outputs)?;
-            let views = self.merged_views(&merged);
+            let views = self.merged_views(&merged)?;
             return self.decode_float_impl(&views, output_boxes, output_masks, multi_label);
         }
 
@@ -1426,7 +1431,7 @@ impl Decoder {
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
             let merged = program.execute(outputs)?;
-            let views = self.merged_views(&merged);
+            let views = self.merged_views(&merged)?;
             return self.decode_float_proto_impl(&views, output_boxes, multi_label);
         }
 
@@ -1494,9 +1499,8 @@ impl Decoder {
         let total_anchors = ps.plan.total_anchors;
         let num_classes = ps.plan.num_classes;
         let num_mc = ps.plan.num_mask_coefs;
-        Ok(ps
-            .buffers
-            .snapshot_owned_f32(total_anchors, num_classes, num_mc))
+        ps.buffers
+            .snapshot_owned_f32(total_anchors, num_classes, num_mc)
     }
 }
 
@@ -1601,7 +1605,7 @@ impl Decoder {
             ),
             _ => {
                 self.decode_quantized_impl(outputs, output_boxes, output_masks, false)?;
-                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
                 Ok(())
             }
         }
@@ -1716,7 +1720,7 @@ impl Decoder {
             }
             _ => {
                 self.decode_float_impl(outputs, output_boxes, output_masks, false)?;
-                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
             }
         }
         Ok(())
@@ -1824,7 +1828,7 @@ impl Decoder {
             _ => {
                 let mut masks = Vec::new();
                 self.decode_quantized_impl(outputs, output_boxes, &mut masks, false)?;
-                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
                 Ok(None)
             }
         }
@@ -1936,7 +1940,7 @@ impl Decoder {
             _ => {
                 let mut masks = Vec::new();
                 self.decode_float_impl(outputs, output_boxes, &mut masks, false)?;
-                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
                 Ok(None)
             }
         }
@@ -1969,7 +1973,10 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns `DecoderError` if tensor mapping fails, dtypes are unsupported,
-    /// or the outputs don't match the decoder's model configuration.
+    /// or the outputs don't match the decoder's model configuration, and
+    /// [`DecoderError::AllocationFailed`] when the decode, the tracker or the
+    /// outputs cannot allocate. An error raised after the tracker update
+    /// returns leaves the tracker advanced by this frame.
     pub fn decode_tracked<TR: edgefirst_tracker::Tracker<DetectBox>>(
         &self,
         tracker: &mut TR,
@@ -1984,7 +1991,7 @@ impl Decoder {
         if self.per_scale.is_some() {
             output_tracks.clear();
             self.decode_impl(outputs, output_boxes, output_masks, false)?;
-            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
             return Ok(());
         }
 
@@ -2061,7 +2068,10 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns `DecoderError` if tensor mapping fails, dtypes are unsupported,
-    /// or the outputs don't match the decoder's model configuration.
+    /// or the outputs don't match the decoder's model configuration, and
+    /// [`DecoderError::AllocationFailed`] when the decode, the tracker or the
+    /// outputs cannot allocate. An error raised after the tracker update
+    /// returns leaves the tracker advanced by this frame.
     pub fn decode_proto_tracked<TR: edgefirst_tracker::Tracker<DetectBox>>(
         &self,
         tracker: &mut TR,
@@ -2076,7 +2086,7 @@ impl Decoder {
         if self.per_scale.is_some() {
             output_tracks.clear();
             let proto = self.decode_proto_impl(outputs, output_boxes, false)?;
-            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks);
+            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
             return Ok(proto);
         }
 

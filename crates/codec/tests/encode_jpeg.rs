@@ -4,6 +4,7 @@
 //! JPEG encoding with [`ImageEncoder`], checked by decoding each file with
 //! [`ImageDecoder`] and comparing the pixels.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{
     Codec, CodecError, Direction, Engine, ImageDecoder, ImageEncoder, UnsupportedFeature,
 };

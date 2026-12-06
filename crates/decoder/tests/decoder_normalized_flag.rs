@@ -11,6 +11,7 @@
 //! * Detection-only (`YoloDet`, `YoloSplitDet`), `YoloEndToEnd*` and
 //!   `ModelPack*` models return the schema flag.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_decoder::{schema::SchemaV2, DecoderBuilder, DetectBox};
 use edgefirst_tensor::{Tensor, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait};
 

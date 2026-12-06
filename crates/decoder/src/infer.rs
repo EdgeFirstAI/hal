@@ -213,6 +213,8 @@ impl UltralyticsMeta {
         // TFLite form: scan every metadata value for a JSON object that
         // carries a `names` field.
         for value in meta.values() {
+            // ABORT: serde_json builds the document's `Value` tree with infallible allocations,
+            // and aborts when one fails.
             if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(value) {
                 if let Some(names) = obj.get("names") {
                     let author = obj
@@ -296,6 +298,8 @@ fn parse_bool_str(s: &str) -> Result<bool, InferError> {
 fn parse_names(s: &str) -> Result<Vec<String>, InferError> {
     let trimmed = s.trim();
 
+    // ABORT: serde_json builds the map and its strings with infallible allocations, and aborts
+    // when one fails.
     if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(trimmed) {
         return names_from_str_keyed_map(map);
     }
@@ -420,6 +424,7 @@ fn unquote(s: &str) -> Option<String> {
 ///
 /// Batch must be 1.
 #[allow(clippy::type_complexity)]
+#[allow(clippy::disallowed_macros, reason = "dshapes of four named axes")]
 fn classify_input_layout(
     input: &TensorInfo,
 ) -> Result<(usize, usize, Vec<(DimName, usize)>), InferError> {
@@ -492,6 +497,7 @@ fn find_anchors_dim(shape: &[usize], expected_anchors: usize) -> Option<(usize, 
 /// only when no output matches; two matching outputs yield
 /// [`InferError::AmbiguousLayout`].
 #[allow(clippy::type_complexity)]
+#[allow(clippy::disallowed_macros, reason = "dshapes of three named axes")]
 fn classify_pre_nms<'a>(
     rank3_outputs: &[&'a TensorInfo],
     expected_anchors: usize,
@@ -588,6 +594,7 @@ fn find_e2e_candidate<'a>(
 ///
 /// The NCHW check runs first: a shape that fits both layouts (e.g.
 /// `[1, 160, 160, 160]` on a 640x640 input) resolves as NCHW.
+#[allow(clippy::disallowed_macros, reason = "dshapes of four named axes")]
 fn classify_proto(
     proto: &TensorInfo,
     h: usize,
@@ -768,7 +775,9 @@ fn check_quantized_boundary(tensor: &TensorInfo) -> Result<(), InferError> {
 /// ));
 /// ```
 pub fn infer_ultralytics_schema(signals: &ModelSignals) -> Result<InferredSchema, InferError> {
-    infer_from_meta(signals, UltralyticsMeta::from_metadata(&signals.metadata)?)
+    let meta = UltralyticsMeta::from_metadata(&signals.metadata)?;
+    let nc = meta.names.len();
+    infer_from_meta(signals, meta, nc)
 }
 
 /// Infers the schema, with no labels, from a class count other than the one
@@ -781,20 +790,19 @@ pub(crate) fn infer_ultralytics_schema_ignoring_names(
 ) -> Result<(InferredSchema, usize), InferError> {
     let meta = UltralyticsMeta::from_metadata(&signals.metadata)?;
     let with_count = |nc: usize| {
-        let names = (0..nc).map(|i| format!("class{i}")).collect();
         let candidate = UltralyticsMeta {
-            names,
+            names: Vec::new(),
             task: meta.task,
             end2end: meta.end2end,
         };
-        infer_from_meta(signals, candidate)
+        infer_from_meta(signals, candidate, nc).map(|inferred| (inferred, nc))
     };
     const REMEDY: &str = "supply a labels override naming every class, or describe the \
                           outputs in an edgefirst.json beside the model";
     let stated = classes
         .filter(|&nc| nc > 0)
         .and_then(|nc| with_count(nc).ok());
-    let mut found: Option<InferredSchema> = stated;
+    let mut found: Option<(InferredSchema, usize)> = stated;
     if found.is_none() {
         for nc in candidate_class_counts(signals)? {
             let inferred = match with_count(nc) {
@@ -804,21 +812,18 @@ pub(crate) fn infer_ultralytics_schema_ignoring_names(
                 }
                 Err(_) => continue,
             };
-            if let Some(first) = &found {
+            if let Some((_, first)) = &found {
                 return Err(InferError::AmbiguousLayout(format!(
-                    "`names` miscounts the classes and the outputs allow both {} and {nc}; \
-                     {REMEDY}",
-                    first.labels.len()
+                    "`names` miscounts the classes and the outputs allow both {first} and {nc}; \
+                     {REMEDY}"
                 )));
             }
             found = Some(inferred);
         }
     }
-    let mut inferred = found.ok_or_else(|| {
+    found.ok_or_else(|| {
         InferError::UnsupportedLayout("no output carries a usable class count".into())
-    })?;
-    let nc = std::mem::take(&mut inferred.labels).len();
-    Ok((inferred, nc))
+    })
 }
 
 /// The class counts the anchor-shaped outputs imply, ascending.
@@ -847,9 +852,16 @@ fn anchor_count(h: usize, w: usize) -> usize {
     (h / 8) * (w / 8) + (h / 16) * (w / 16) + (h / 32) * (w / 32)
 }
 
+/// The schema `meta` describes for a model of `nc` classes, labelled with
+/// `meta.names`.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "dshapes of three named axes and at most two outputs"
+)]
 fn infer_from_meta(
     signals: &ModelSignals,
     meta: UltralyticsMeta,
+    nc: usize,
 ) -> Result<InferredSchema, InferError> {
     let proto = signals.outputs.iter().find(|o| o.shape.len() == 4);
     match (meta.task, proto.is_some()) {
@@ -880,7 +892,6 @@ fn infer_from_meta(
     let (h, w, input_dshape) = classify_input_layout(input)?;
 
     let expected_anchors = anchor_count(h, w);
-    let nc = meta.names.len();
 
     // `k` is the proto channel count (0 without a proto): detection
     // features are `4 + nc + k` wide, end-to-end features `6 + k`.

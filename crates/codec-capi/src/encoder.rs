@@ -10,7 +10,7 @@ use edgefirst_tensor::TensorDyn;
 use edgefirst_tensor_ffi::EfTensor;
 
 use crate::engine::{codec_arg, engine_arg};
-use crate::error::{fail, guard, guard_new, invalid};
+use crate::error::{fail, guard, guard_new, guard_void, invalid};
 
 /// An opaque still-image encoder.
 pub struct EfImageEncoder {
@@ -28,8 +28,8 @@ pub struct EfImageEncoder {
 /// YUYV, GREY, RGB and RGBA images at any row stride.
 ///
 /// @return the encoder, freed with [`ef_image_encoder_free`]; `NULL` with
-///         `errno` `ENOTSUP` for a codec it does not encode or `EINVAL` for
-///         a value outside `ef_codec`.
+///         `errno` `ENOTSUP` for a codec it does not encode, `EINVAL` for a
+///         value outside `ef_codec`, or `EIO` on an internal error.
 #[no_mangle]
 pub extern "C" fn ef_image_encoder_new(codec: u32) -> *mut EfImageEncoder {
     guard_new(|| {
@@ -48,18 +48,21 @@ pub extern "C" fn ef_image_encoder_new(codec: u32) -> *mut EfImageEncoder {
 /// `e` must be `NULL` or have come from [`ef_image_encoder_new`].
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_encoder_free(e: *mut EfImageEncoder) {
-    if !e.is_null() {
-        drop(unsafe { Box::from_raw(e) });
-    }
+    guard_void(|| {
+        if !e.is_null() {
+            drop(unsafe { Box::from_raw(e) });
+        }
+    })
 }
 
 /// Selects the engine, an `ef_codec_engine`: `EF_CODEC_ENGINE_AUTO`, or
 /// one engine used alone (`EF_CODEC_ENGINE_CPU`, `EF_CODEC_ENGINE_V4L2`).
 ///
-/// @return 0, or `EINVAL`.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` encoder or a value
+///         outside `ef_codec_engine`.
 ///
 /// # Safety
-/// `e` must be a live encoder.
+/// `e` must be `NULL` or a live encoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_encoder_set_engine(e: *mut EfImageEncoder, engine: u32) -> c_int {
     guard(|| {
@@ -78,10 +81,11 @@ pub unsafe extern "C" fn ef_image_encoder_set_engine(e: *mut EfImageEncoder, eng
 
 /// Sets the JPEG quality, 1 (smallest) to 100 (best).
 ///
-/// @return 0, or `EINVAL` outside 1 to 100.
+/// @return 0, or -1 with `errno` `EINVAL` for a `NULL` encoder or a quality
+///         outside 1 to 100.
 ///
 /// # Safety
-/// `e` must be a live encoder.
+/// `e` must be `NULL` or a live encoder.
 #[no_mangle]
 pub unsafe extern "C" fn ef_image_encoder_set_quality(
     e: *mut EfImageEncoder,
@@ -106,12 +110,14 @@ pub unsafe extern "C" fn ef_image_encoder_set_quality(
 /// The bytes belong to the encoder and stay valid until its next encode or
 /// until it is freed; the next encode reuses the buffer.
 ///
-/// @return 0; `EACCES` when the CPU must read a `src` not declared
-///         CPU-readable; `ENOTSUP` for a source format or element type no
-///         engine takes; `EINVAL` for a bad argument or source (for example
-///         an odd-width YUYV image); `ENODEV` when the engine selected by
-///         name is not present; otherwise an errno, with the reason in
-///         [`ef_codec_last_error`](crate::error::ef_codec_last_error).
+/// @return 0, or -1 with `errno` set: `EACCES` when the CPU must read a
+///         `src` not declared CPU-readable; `ENOTSUP` for a source format or
+///         element type no engine takes; `EINVAL` for a bad argument or
+///         source (for example an odd-width YUYV image); `ENODEV` when the
+///         engine selected by name is not present; `ENOMEM` when an
+///         allocation fails; otherwise `EIO` or the device's `errno`. The
+///         reason is in `ef_codec_last_error_message`. On failure `*data` is
+///         `NULL` and `*len` 0 when both are writable.
 ///
 /// # Safety
 /// `e` must be a live encoder, `src` a live tensor handle, and `data` and
@@ -157,6 +163,7 @@ pub unsafe extern "C" fn ef_image_encoder_encode(
 mod tests {
     use super::*;
     use crate::engine::{EfCodec, EfCodecEngine};
+    use crate::error::{last_message, outcome};
     use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorMemory};
 
     fn grey(width: usize, height: usize, access: CpuAccess) -> *mut EfTensor {
@@ -187,10 +194,10 @@ mod tests {
             let e = ef_image_encoder_new(EfCodec::Jpeg as u32);
             assert!(!e.is_null());
             assert_eq!(ef_image_encoder_set_engine(e, EfCodecEngine::Cpu as u32), 0);
-            assert_eq!(ef_image_encoder_set_quality(e, 0), libc::EINVAL);
-            assert_eq!(ef_image_encoder_set_quality(e, 101), libc::EINVAL);
+            assert_eq!(outcome(ef_image_encoder_set_quality(e, 0)), libc::EINVAL);
+            assert_eq!(outcome(ef_image_encoder_set_quality(e, 101)), libc::EINVAL);
             assert_eq!(ef_image_encoder_set_quality(e, 90), 0);
-            assert_eq!(ef_image_encoder_set_engine(e, 42), libc::EINVAL);
+            assert_eq!(outcome(ef_image_encoder_set_engine(e, 42)), libc::EINVAL);
             let src = grey(64, 48, CpuAccess::ReadWrite);
             let mut data = std::ptr::null();
             let mut len = 0;
@@ -213,14 +220,49 @@ mod tests {
             let mut data = std::ptr::null();
             let mut len = 0;
             assert_eq!(
-                ef_image_encoder_encode(e, src, &mut data, &mut len),
+                outcome(ef_image_encoder_encode(e, src, &mut data, &mut len)),
                 libc::EACCES
             );
             assert!(data.is_null());
             assert_eq!(len, 0);
-            assert!(!crate::error::ef_codec_last_error().is_null());
+            assert!(!last_message().is_empty());
             edgefirst_tensor_ffi::ef_tensor_free(src);
             ef_image_encoder_free(e);
+        }
+    }
+
+    #[test]
+    fn null_handles_are_einval() {
+        unsafe {
+            let mut data = std::ptr::null();
+            let mut len = 0;
+            assert_eq!(
+                outcome(ef_image_encoder_set_engine(std::ptr::null_mut(), 0)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_encoder_set_quality(std::ptr::null_mut(), 80)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_encoder_encode(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    &mut data,
+                    &mut len
+                )),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_encoder_encode(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut len
+                )),
+                libc::EINVAL
+            );
+            ef_image_encoder_free(std::ptr::null_mut());
         }
     }
 }

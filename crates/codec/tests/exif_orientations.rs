@@ -22,6 +22,7 @@
 //!   7 → (90,  true)    Transverse (90° CCW + mirror)
 //!   8 → (270, false)   Rotate 90° CCW
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 use edgefirst_codec::{peek_info, Engine, ImageDecoder, ImageLoad};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory};
 use std::path::PathBuf;

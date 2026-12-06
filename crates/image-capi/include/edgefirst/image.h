@@ -72,8 +72,11 @@ typedef struct ef_tile_placement_list ef_tile_placement_list;
 
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+
 
 /**
  * A quarter-turn rotation, for `ef_image_processor_convert` and friends.
@@ -226,8 +229,8 @@ typedef uint32_t ef_normalization;
  * take beside it; `NULL` stretches each tile with the default mapping.
  */
 typedef struct ef_tiling_config {
-  uintptr_t tile_w;
-  uintptr_t tile_h;
+  size_t tile_w;
+  size_t tile_h;
   float overlap_ratio;
 } ef_tiling_config;
 
@@ -239,9 +242,9 @@ typedef struct ef_tile_spec {
   uint32_t y;
   uint32_t width;
   uint32_t height;
-  uintptr_t index;
-  uintptr_t row;
-  uintptr_t col;
+  size_t index;
+  size_t row;
+  size_t col;
 } ef_tile_spec;
 
 #ifdef __cplusplus
@@ -250,6 +253,11 @@ extern "C" {
 
 /**
  * ABI version of this library's C surface.
+ *
+ * Incremented when the C ABI breaks; adding an exported function does not
+ * change it.
+ *
+ * @return the version; this call cannot fail.
  */
 uint32_t ef_image_abi_version(void);
 
@@ -260,7 +268,7 @@ uint32_t ef_image_abi_version(void);
  * afterwards, as it does after a convert.
  *
  * A `BGRA` background onto a zero-copy destination (a D3D11 texture, an
- * IOSurface, a dma-buf) returns `ENOTSUP`.
+ * IOSurface, a dma-buf) fails with `ENOTSUP`.
  *
  * `content_region` is `NULL` or four floats: where the image sits in the
  * model input as normalized `[xmin, ymin, xmax, ymax]`
@@ -271,19 +279,22 @@ uint32_t ef_image_abi_version(void);
  * A CPU draw into a `dst` not declared `EF_CPU_ACCESS_READ_WRITE`, or with a
  * `background` not declared readable, is `EACCES`.
  *
- * @return 0 on success, `EINVAL` for an invalid argument or aliased
- * buffers, `ENOTSUP` for a format no backend draws, `EACCES` as above,
- * otherwise `EIO` or the backend's errno.
+ * @return 0, or -1 with `errno` set: `EINVAL` for an invalid argument or
+ * aliased buffers, `ENOTSUP` for a format no backend draws, `EACCES` as
+ * above, `ENOMEM` when an allocation fails, otherwise `EIO` or the
+ * backend's errno.
  *
  * # Safety
- * Pointers must be live or NULL as documented.
+ * `p`, `dst` and `background` must be `NULL` or live; `boxes` `NULL` or
+ * `n_boxes` boxes; `masks` `NULL` or `n_masks` masks, each over
+ * `width * height` bytes; `content_region` `NULL` or four floats.
  */
 int ef_image_processor_draw_decoded_masks(ef_image_processor *p,
                                           ef_tensor *dst,
                                           const ef_detect_box *boxes,
-                                          uintptr_t n_boxes,
+                                          size_t n_boxes,
                                           const ef_segmentation *masks,
-                                          uintptr_t n_masks,
+                                          size_t n_masks,
                                           const ef_tensor *background,
                                           float opacity,
                                           const float *content_region,
@@ -296,16 +307,18 @@ int ef_image_processor_draw_decoded_masks(ef_image_processor *p,
  * afterwards, as it does after a convert.
  *
  * The same `BGRA` background restriction, `content_region`, `color_mode`
- * validation, `EACCES` rule and return codes as
- * `ef_image_processor_draw_decoded_masks`.
+ * validation, `EACCES` rule and return values as
+ * `ef_image_processor_draw_decoded_masks`; `EINVAL` also for a `NULL`
+ * `protos` or `coeffs` or a `layout` other than 0 (NHWC) or 1 (NCHW).
  *
  * # Safety
- * Tensor handles must stay live for the call.
+ * Tensor handles must be `NULL` or live for the call; `boxes` `NULL` or
+ * `n_boxes` boxes; `content_region` `NULL` or four floats.
  */
 int ef_image_processor_draw_proto_masks(ef_image_processor *p,
                                         ef_tensor *dst,
                                         const ef_detect_box *boxes,
-                                        uintptr_t n_boxes,
+                                        size_t n_boxes,
                                         ef_tensor *protos,
                                         ef_tensor *coeffs,
                                         uint32_t layout,
@@ -315,30 +328,46 @@ int ef_image_processor_draw_proto_masks(ef_image_processor *p,
                                         uint32_t color_mode);
 
 /**
- * Materialize per-instance masks from proto tensors. Caller frees the list.
- * `content_region` as for `ef_image_processor_draw_decoded_masks`.
+ * Materialize per-instance masks from proto tensors. `content_region` as
+ * for `ef_image_processor_draw_decoded_masks`.
+ *
+ * @return a list to free with [`ef_mask_list_free`], or `NULL` with `errno`
+ * set: `EINVAL` for a `NULL` processor, boxes, `protos` or `coeffs` or an
+ * unknown `layout`, `ENOMEM` when an allocation fails, otherwise `EIO` or
+ * the backend's errno.
  *
  * # Safety
- * Handles must be live.
+ * Handles must be `NULL` or live; `boxes` `NULL` or `n_boxes` boxes;
+ * `content_region` `NULL` or four floats.
  */
 ef_mask_list *ef_image_processor_materialize_masks(ef_image_processor *p,
                                                    const ef_detect_box *boxes,
-                                                   uintptr_t n_boxes,
+                                                   size_t n_boxes,
                                                    ef_tensor *protos,
                                                    ef_tensor *coeffs,
                                                    uint32_t layout,
                                                    const float *content_region);
 
 /**
- * Number of masks. Zero for NULL.
+ * Number of masks.
+ *
+ * @return the count, or 0 with `errno` set: `EINVAL` for `NULL`, `EIO` on
+ * an internal error. 0 is also a count: set `errno` to 0 before the call
+ * to tell the two apart.
  *
  * # Safety
  * `l` must be `NULL` or a live handle from this library.
  */
-uintptr_t ef_mask_list_len(const ef_mask_list *l);
+size_t ef_mask_list_len(const ef_mask_list *l);
 
 /**
- * Borrow masks as `ef_segmentation` values. Valid until the list is freed.
+ * Borrow the masks as `ef_mask_list_len` `ef_segmentation` values, valid
+ * until the list is freed. An empty list returns a non-`NULL` pointer that
+ * must not be dereferenced.
+ *
+ * @return the masks, or `NULL` with `errno` set: `EINVAL` for `NULL`,
+ * `EACCES` when a mask cannot be read on the CPU, `ENOMEM` when an
+ * allocation fails, `EIO` on any other failure or an internal error.
  *
  * # Safety
  * `l` must be `NULL` or a live handle from this library.
@@ -346,23 +375,72 @@ uintptr_t ef_mask_list_len(const ef_mask_list *l);
 const ef_segmentation *ef_mask_list_data(ef_mask_list *l);
 
 /**
- * Free a mask list. NULL is a no-op.
+ * Free a mask list. `NULL` is a no-op.
+ *
+ * A failure sets `errno` to `EIO` and records `"internal error"`.
  *
  * # Safety
- * `l` must be `NULL` or have come from this library.
+ * `l` must be `NULL` or have come from this library, and must not be used
+ * afterwards.
  */
 void ef_mask_list_free(ef_mask_list *l);
 
 /**
- * Create a processor, probing the platform's converters. `NULL` on failure.
+ * Advisory detail for the calling thread's last failing `image-capi` call,
+ * `""` if none has failed yet.
+ *
+ * The returned pointer is valid only until this thread's next failing
+ * `image-capi` call (or the thread's exit); a caller that wants to keep
+ * the text must copy it out before calling in again. The string is a log
+ * line and is not meant to be parsed. A call that caught an internal panic
+ * records `"internal error"`.
+ *
+ * Every failing call sets `errno`. On Windows it also sets
+ * `GetLastError()` to the same value, after `errno`: read
+ * `GetLastError()` when the caller's C runtime is not this library's.
+ *
+ * @return the message; never `NULL`. Sets no `errno`.
+ *
+ * # Safety
+ * The returned pointer must not be read after this thread makes another
+ * `image-capi` call, or after this thread exits.
+ */
+const char *ef_image_last_error_message(void);
+
+/**
+ * The size in bytes of the allocation the calling thread's last failing
+ * `image-capi` call could not make.
+ *
+ * Thread-local, set by every failing call, unchanged by a successful one.
+ * Read it immediately after the call that failed with `errno` `ENOMEM`,
+ * before making another.
+ *
+ * @return the byte count; `SIZE_MAX` when the size overflowed. 0 when
+ *         nothing has failed yet, when the last failure was not an
+ *         allocation failure, or when it reported no size. Sets no `errno`.
+ *
+ * # Safety
+ * Safe to call at any time.
+ */
+size_t ef_image_last_error_bytes(void);
+
+/**
+ * Create a processor, probing the platform's converters.
+ *
+ * @return a processor to free with [`ef_image_processor_free`], or `NULL`
+ * with `errno` set: `ENOMEM` when an allocation fails, `ENOTSUP` when no
+ * converter is available, `EIO` on any other failure or an internal error.
  */
 ef_image_processor *ef_image_processor_new(void);
 
 /**
  * Free a processor. `NULL` is a no-op.
  *
+ * A failure sets `errno` to `EIO` and records `"internal error"`.
+ *
  * # Safety
- * `p` must be `NULL` or have come from [`ef_image_processor_new`].
+ * `p` must be `NULL` or have come from [`ef_image_processor_new`] or
+ * [`ef_image_processor_new_with_backend`], and must not be used afterwards.
  */
 void ef_image_processor_free(ef_image_processor *p);
 
@@ -416,14 +494,19 @@ void ef_image_processor_free(ef_image_processor *p);
  * ef_tensor_map(overlay, EF_CPU_ACCESS_WRITE, &v); // EF_CPU_ACCESS_READ fails: EACCES
  * ```
  *
- * @return a tensor the caller owns, or `NULL`.
+ * @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+ * for a `NULL` processor, a zero size, or a `NULL` or unknown `format`,
+ * `dtype` or `access`; `ENOMEM` when an allocation fails; `ENOTSUP` for an
+ * image this platform cannot allocate; `EIO` on any other failure or an
+ * internal error.
  *
  * # Safety
- * `format` must be `NULL` or a NUL-terminated string.
+ * `p` must be `NULL` or a live processor; `format` must be `NULL` or a
+ * NUL-terminated string.
  */
 ef_tensor *ef_image_processor_create_image(ef_image_processor *p,
-                                           uintptr_t width,
-                                           uintptr_t height,
+                                           size_t width,
+                                           size_t height,
                                            const char *format,
                                            uint32_t dtype,
                                            uint32_t storage,
@@ -437,22 +520,29 @@ ef_tensor *ef_image_processor_create_image(ef_image_processor *p,
  * The declared access is widened as for `ef_image_processor_create_image`,
  * except for a compression request, which keeps `EF_CPU_ACCESS_NONE`.
  *
- * @return a tensor the caller owns, or `NULL`.
+ * @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+ * for a `NULL` argument, an unrecognized code in the request, or a
+ * compression request other than `EF_COMPRESSION_REQUEST_ANY`; the codes
+ * [`ef_image_processor_create_image`] sets otherwise.
  *
  * # Safety
- * `p` and `d` must be live.
+ * `p` and `d` must be `NULL` or live.
  */
 ef_tensor *ef_image_processor_create_image_desc(ef_image_processor *p,
                                                 const ef_tensor_image_desc *d);
 
 /**
- * New default convert options. `NULL` on allocation failure. Free with
- * [`ef_convert_options_free`].
+ * New default convert options. Free with [`ef_convert_options_free`].
+ *
+ * @return the options, or `NULL` with `errno` `EIO` on an internal error.
  */
 ef_convert_options *ef_convert_options_new(void);
 
 /**
- * Free options from [`ef_convert_options_new`]. `NULL` is a no-op.
+ * Free options from [`ef_convert_options_new`] or
+ * [`ef_convert_options_from_spec`]. `NULL` is a no-op.
+ *
+ * A failure sets `errno` to `EIO` and records `"internal error"`.
  *
  * # Safety
  * `o` must be `NULL` or a live handle, not used afterwards.
@@ -462,7 +552,8 @@ void ef_convert_options_free(ef_convert_options *o);
 /**
  * Rotate the output: an `EF_ROTATION_*` code.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+ * `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -472,7 +563,8 @@ int ef_convert_options_set_rotation(ef_convert_options *o, uint32_t rotation);
 /**
  * Flip the output: an `EF_FLIP_*` code.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+ * `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -483,7 +575,8 @@ int ef_convert_options_set_flip(ef_convert_options *o, uint32_t flip);
  * Sample only this rectangle of the source, in pixels. A zero `width` or
  * `height` samples the whole source.
  *
- * @return 0, or `EINVAL` for `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for `NULL`, or `EIO` on an
+ * internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -498,7 +591,8 @@ int ef_convert_options_set_source(ef_convert_options *o,
  * Letterbox: keep the source aspect ratio and pad the rest with the RGBA
  * pixel `pad`, mapped like the image. `NULL` stretches instead.
  *
- * @return 0, or `EINVAL` for a `NULL` handle.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle, or `EIO` on an
+ * internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle; `pad` `NULL` or four bytes.
@@ -508,7 +602,8 @@ int ef_convert_options_set_letterbox(ef_convert_options *o, const uint8_t *pad);
 /**
  * Where a letterboxed image sits: an `EF_LETTERBOX_PLACEMENT_*` code.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+ * `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -520,17 +615,19 @@ int ef_convert_options_set_letterbox_placement(ef_convert_options *o, uint32_t p
  * (after normalization; quantized for integer destinations) instead of
  * mapping the pixel pad.
  *
- * @return 0, or `EINVAL` for `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for a `NULL` handle or `pad`, or
+ * `EIO` on an internal error.
  *
  * # Safety
- * `o` must be `NULL` or a live handle; `pad` must be four floats.
+ * `o` must be `NULL` or a live handle; `pad` must be `NULL` or four floats.
  */
 int ef_convert_options_set_pad_output(ef_convert_options *o, const float *pad);
 
 /**
  * Normalize with a preset: an `EF_NORMALIZATION_*` code.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+ * `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -541,16 +638,18 @@ int ef_convert_options_set_normalization_preset(ef_convert_options *o, uint32_t 
  * Normalize as `(x - mean) / std` on 0-255 values, `n` values each: 1 for
  * every channel or 3 for RGB.
  *
- * @return 0, or `EINVAL` for `NULL`, another `n`, a non-finite mean or a
- * zero or non-finite std.
+ * @return 0, or -1 with `errno` `EINVAL` for `NULL`, another `n`, a
+ * non-finite mean or a zero or non-finite std, or `EIO` on an internal
+ * error.
  *
  * # Safety
- * `o` must be `NULL` or a live handle; `mean` and `std` must hold `n` floats.
+ * `o` must be `NULL` or a live handle; `mean` and `std` must be `NULL` or
+ * hold `n` floats.
  */
 int ef_convert_options_set_normalization(ef_convert_options *o,
                                          const float *mean,
                                          const float *std,
-                                         uintptr_t n);
+                                         size_t n);
 
 /**
  * Resample with this interpolation when a convert with `o` resizes, instead
@@ -559,7 +658,8 @@ int ef_convert_options_set_normalization(ef_convert_options *o,
  * `EF_INTERPOLATION_AREA` run as bilinear, logged once per mode. The
  * `EDGEFIRST_INTERPOLATION` environment variable, when set, overrides it.
  *
- * @return 0, or `EINVAL` for an unknown code or `NULL`.
+ * @return 0, or -1 with `errno` `EINVAL` for an unknown code or `NULL`, or
+ * `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or a live handle.
@@ -573,8 +673,9 @@ int ef_convert_options_set_interpolation(ef_convert_options *o, uint32_t mode);
  * `ef_model_config_preprocessing`.
  *
  * @return options to free with [`ef_convert_options_free`], or `NULL` with
- * `errno` `EINVAL` for a `NULL` spec, an unknown code, a zero or non-finite
- * `std`, or a pad outside 0-255 in pixel space.
+ * `errno` set: `EINVAL` for a `NULL` spec, an unknown code, a zero or
+ * non-finite `std`, or a pad outside 0-255 in pixel space; `EIO` on an
+ * internal error.
  *
  * # Safety
  * `spec` must be `NULL` or valid for reads.
@@ -592,18 +693,18 @@ ef_convert_options *ef_convert_options_from_spec(const ef_preprocess_spec *spec)
  * destination pixels; `normalized_out` (`NULL` to skip) receives
  * `[xmin, ymin, xmax, ymax]` normalized by the destination size.
  *
- * @return 0, or `EINVAL` for a `NULL` handle, a zero size, or a source
- * crop outside the source.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` handle, a zero
+ * size, or a source crop outside the source; `EIO` on an internal error.
  *
  * # Safety
  * `o` must be `NULL` or live; `pixels_out` and `normalized_out` `NULL` or
  * four writable elements.
  */
 int ef_convert_options_content_region(const ef_convert_options *o,
-                                      uintptr_t src_w,
-                                      uintptr_t src_h,
-                                      uintptr_t dst_w,
-                                      uintptr_t dst_h,
+                                      size_t src_w,
+                                      size_t src_h,
+                                      size_t dst_w,
+                                      size_t dst_h,
                                       uint32_t *pixels_out,
                                       float *normalized_out);
 
@@ -613,16 +714,26 @@ int ef_convert_options_content_region(const ef_convert_options *o,
  * `src` and `dst` may come from any EdgeFirst library. `options` may be
  * `NULL` for the defaults.
  *
- * @return 0 on success; `EINVAL` for options that cannot apply to `dst`
- * (such as a normalization on an integer destination without quantization),
- * an invalid crop or shape, or a tensor with no pixel format; `ENOTSUP`
- * when no backend supports the conversion; `EACCES` when a tensor's
- * declared `ef_cpu_access` does not cover the CPU pass, including when
- * GL/G2D declined the convert and the CPU fallback was refused; otherwise
+ * The processor keeps the intermediate buffers its converts need, each
+ * grown to the largest width and height requested of it and then reused;
+ * `ef_image_processor_release_buffers` frees them. With the OpenGL backend,
+ * a packed RGB destination smaller on either axis than the largest packed
+ * RGB destination converted since that release can take slightly longer to
+ * convert; a processor that converts to a single destination size does
+ * not incur it.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
+ * options that cannot apply to `dst` (such as a normalization on an
+ * integer destination without quantization), an invalid crop or shape, or
+ * a tensor with no pixel format; `ENOTSUP` when no backend supports the
+ * conversion; `EACCES` when a tensor's declared `ef_cpu_access` does not
+ * cover the CPU pass, including when GL/G2D declined the convert and the
+ * CPU fallback was refused; `ENOMEM` when an allocation fails; otherwise
  * `EIO` or the backend's errno.
  *
  * # Safety
- * `p`, `src` and `dst` must be live handles.
+ * `p`, `src` and `dst` must be `NULL` or live handles; `options` `NULL` or
+ * live.
  */
 int ef_image_processor_convert(ef_image_processor *p,
                                const ef_tensor *src,
@@ -632,10 +743,12 @@ int ef_image_processor_convert(ef_image_processor *p,
 /**
  * Like [`ef_image_processor_convert`], but does not wait for the GPU.
  *
- * @return the codes [`ef_image_processor_convert`] returns.
+ * @return 0, or -1 with the `errno` values [`ef_image_processor_convert`]
+ * sets.
  *
  * # Safety
- * `p`, `src` and `dst` must be live handles.
+ * `p`, `src` and `dst` must be `NULL` or live handles; `options` `NULL` or
+ * live.
  */
 int ef_image_processor_convert_deferred(ef_image_processor *p,
                                         const ef_tensor *src,
@@ -644,21 +757,34 @@ int ef_image_processor_convert_deferred(ef_image_processor *p,
 
 /**
  * DMA-BUF row pitch alignment the GL backend requires, in bytes.
+ *
+ * @return the alignment, or 0 with `errno` `EIO` on an internal error.
  */
-uintptr_t ef_gpu_dma_buf_pitch_alignment_bytes(void);
+size_t ef_gpu_dma_buf_pitch_alignment_bytes(void);
 
 /**
- * Round `width` up so `width * bpp` meets the GPU pitch alignment.
+ * Round `width` up so `width * bpp` meets the GPU pitch alignment. A zero
+ * `width` or `bpp` returns `width`.
+ *
+ * @return the aligned width, or 0 with `errno` `EIO` on an internal error.
+ * A zero `width` also returns 0: set `errno` to 0 before the call to tell
+ * the two apart.
  */
-uintptr_t ef_align_width_for_gpu_pitch(uintptr_t width, uintptr_t bpp);
+size_t ef_align_width_for_gpu_pitch(size_t width, size_t bpp);
 
 /**
- * Align `width` for `format` (`"NV12"`, `"rgba8"`, …) and `dtype`.
+ * Align `width` for `format` (`"NV12"`, `"rgba8"`, …) and `dtype`. A
+ * format with no primary plane returns `width`.
+ *
+ * @return the aligned width, or 0 with `errno` set: `EINVAL` for a `NULL`
+ * or unknown `format` or an unknown `dtype`, `EIO` on an internal error. A
+ * zero `width` returns 0 and leaves `errno` unchanged: set `errno` to 0
+ * before the call to tell the two apart.
  *
  * # Safety
- * `format` must be a NUL-terminated string.
+ * `format` must be `NULL` or a NUL-terminated string.
  */
-uintptr_t ef_align_width_for_pixel_format(uintptr_t width, const char *format, uint32_t dtype);
+size_t ef_align_width_for_pixel_format(size_t width, const char *format, uint32_t dtype);
 
 /**
  * Create a processor forced to one backend.
@@ -666,7 +792,10 @@ uintptr_t ef_align_width_for_pixel_format(uintptr_t width, const char *format, u
  * `backend` is an `EF_COMPUTE_BACKEND_*` code. A forced backend disables the
  * fallback chain: the call fails when the backend is unavailable.
  *
- * @return `NULL` when the backend is unknown or unavailable here.
+ * @return a processor to free with [`ef_image_processor_free`], or `NULL`
+ * with `errno` set: `EINVAL` for an unknown code, `ENOTSUP` when the
+ * backend is unavailable here, `ENOMEM` when an allocation fails, `EIO` on
+ * any other failure or an internal error.
  */
 ef_image_processor *ef_image_processor_new_with_backend(uint32_t backend);
 
@@ -680,14 +809,16 @@ ef_image_processor *ef_image_processor_new_with_backend(uint32_t backend);
  * draw's `opacity`, so `255` draws opaque boxes and lower values translucent
  * ones. The destination's alpha channel is left as the base layer set it.
  *
- * @return 0 on success, `EINVAL` for a null argument or zero colours.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument, zero
+ * colours, or a palette a backend refuses; `EIO` on an internal error.
  *
  * # Safety
- * `colors` must point to `count` RGBA quads.
+ * `p` must be `NULL` or a live processor; `colors` must be `NULL` or point
+ * to `count` RGBA quads.
  */
 int ef_image_processor_set_class_colors(ef_image_processor *p,
                                         const uint8_t (*colors)[4],
-                                        uintptr_t count);
+                                        size_t count);
 
 /**
  * Set the thickness, in `dst` pixels, of the box outlines drawn by
@@ -698,11 +829,12 @@ int ef_image_processor_set_class_colors(ef_image_processor *p,
  * border. The default is 3. Applies to every drawing backend the processor
  * holds.
  *
- * @return 0 on success, `EINVAL` for a null processor or a zero `width`,
- * `ENOTSUP` when the processor's backend does not draw (G2D).
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or a
+ * zero `width`, `ENOTSUP` when the processor's backend does not draw (G2D),
+ * `EIO` on an internal error.
  *
  * # Safety
- * `p` must be a processor from `ef_image_processor_new*` or `NULL`.
+ * `p` must be `NULL` or a live processor.
  */
 int ef_image_processor_set_box_line_width(ef_image_processor *p, uint32_t width);
 
@@ -719,21 +851,23 @@ int ef_image_processor_set_box_line_width(ef_image_processor *p, uint32_t width)
  * `EDGEFIRST_INTERPOLATION` environment variable (`nearest` | `bilinear`),
  * read when the processor is created, overrides it.
  *
- * @return 0 on success, `EINVAL` for a null processor or unknown mode,
- * `EIO` when a backend cannot apply the mode.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+ * unknown mode, `EIO` when a backend cannot apply the mode or on an
+ * internal error.
  *
  * # Safety
- * `p` must be a live processor.
+ * `p` must be `NULL` or a live processor.
  */
 int ef_image_processor_set_interpolation(ef_image_processor *p, uint32_t mode);
 
 /**
  * Flush any queued GPU work and wait for it.
  *
- * @return 0 on success, otherwise an errno.
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor, `EIO`
+ * when the flush fails or on an internal error.
  *
  * # Safety
- * `p` must be a live processor.
+ * `p` must be `NULL` or a live processor.
  */
 int ef_image_processor_flush(ef_image_processor *p);
 
@@ -753,11 +887,13 @@ int ef_image_processor_flush(ef_image_processor *p);
  *
  * `options` as for [`ef_image_processor_convert`].
  *
- * @return the codes [`ef_image_processor_convert`] returns, and `ENOTSUP`
- * off Unix.
+ * @return 0, or -1 with `errno` set: the values
+ * [`ef_image_processor_convert`] sets, `EINVAL` for a `NULL` `fence_fd`,
+ * and `ENOTSUP` off Unix. `*fence_fd` is `-1` on failure.
  *
  * # Safety
- * `p`, `src`, `dst` must be live handles; `fence_fd` must be writable.
+ * `p`, `src`, `dst` must be `NULL` or live handles; `fence_fd` must be
+ * `NULL` or writable.
  */
 int ef_image_processor_convert_fence(ef_image_processor *p,
                                      const ef_tensor *src,
@@ -779,11 +915,13 @@ int ef_image_processor_convert_fence(ef_image_processor *p,
  *
  * `options` as for [`ef_image_processor_convert`].
  *
- * @return the codes [`ef_image_processor_convert`] returns, and `ENOTSUP`
- * off Windows.
+ * @return 0, or -1 with `errno` set: the values
+ * [`ef_image_processor_convert`] sets, `EINVAL` for a `NULL` `fence`, and
+ * `ENOTSUP` off Windows. `*fence` is `NULL` on failure.
  *
  * # Safety
- * `p`, `src`, `dst` must be live handles; `fence` must be writable.
+ * `p`, `src`, `dst` must be `NULL` or live handles; `fence` must be `NULL`
+ * or writable.
  */
 int ef_image_processor_convert_fence_handle(ef_image_processor *p,
                                             const ef_tensor *src,
@@ -792,66 +930,149 @@ int ef_image_processor_convert_fence_handle(ef_image_processor *p,
                                             void **fence);
 
 /**
- * Deploy defaults: tile size = model input, overlap 0.2.
+ * Free every internal buffer [`ef_image_processor_buffer_stats`] lists, on
+ * every backend the processor holds. Allocation and use counts are kept,
+ * and the next convert allocates the buffers it needs again.
+ *
+ * Every backend is released even when one fails.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor;
+ * `ENOMEM` when an allocation fails; otherwise `EIO` or the backend's
+ * `errno`.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live processor.
  */
-struct ef_tiling_config ef_tiling_config_default(uintptr_t tile_w, uintptr_t tile_h);
+int ef_image_processor_release_buffers(ef_image_processor *p);
+
+/**
+ * Usage of every internal buffer the processor holds: one entry per
+ * buffer, the CPU backend's first, then the OpenGL backend's when the
+ * processor holds one. Entries name the backend `"cpu"` or `"opengl"`; the
+ * `ef_buffer_stats` type and `ef_buffer_memory` codes are declared in
+ * `edgefirst/tensor.h`.
+ *
+ * Writes `*count`, the number of entries, and when `capacity` is at least
+ * that, the entries to `out`. A call with `out` `NULL` and `capacity` 0
+ * asks for the count.
+ *
+ * ```c
+ * size_t n = 0;
+ * ef_image_processor_buffer_stats(p, NULL, 0, &n); // -1, ENOSPC
+ * ef_buffer_stats *stats = calloc(n, sizeof *stats);
+ * if (stats && ef_image_processor_buffer_stats(p, stats, n, &n) == 0) {
+ *     for (size_t i = 0; i < n; i++)
+ *         printf("%s/%s: %ju bytes\n", stats[i].backend, stats[i].name,
+ *                (uintmax_t)stats[i].bytes);
+ * }
+ * free(stats);
+ * ```
+ *
+ * @return 0 with `*count` entries written, or -1 with `errno` set:
+ * `ENOSPC` when `capacity` is less than the count, with `*count` set to the
+ * count and nothing written to `out` (including a count query, unless the
+ * processor holds no buffers); `EINVAL` for a `NULL` processor or `count`,
+ * or a `NULL` `out` with a non-zero `capacity`; `ENOMEM` when an
+ * allocation fails; otherwise `EIO` or the backend's `errno`. `*count` is
+ * unchanged on any failure but `ENOSPC`.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live processor; `out` must be `NULL` or hold
+ * `capacity` writable entries; `count` must be `NULL` or writable.
+ */
+int ef_image_processor_buffer_stats(const ef_image_processor *p,
+                                    ef_buffer_stats *out,
+                                    size_t capacity,
+                                    size_t *count);
+
+/**
+ * Deploy defaults: tile size = model input, overlap 0.2.
+ *
+ * @return the config, or an all-zero config with `errno` `EIO` on an
+ * internal error.
+ */
+struct ef_tiling_config ef_tiling_config_default(size_t tile_w, size_t tile_h);
 
 /**
  * EvenDist tile grid. Free with [`ef_tile_spec_list_free`].
+ *
+ * @return the list, or `NULL` with `errno` set: `EINVAL` for a zero tile
+ * size or an overlap outside `[0, 1)`, `ENOMEM` when the grid cannot be
+ * allocated, `EIO` on an internal error.
  */
-ef_tile_spec_list *ef_tile_grid(uintptr_t frame_h,
-                                uintptr_t frame_w,
-                                uintptr_t tile_h,
-                                uintptr_t tile_w,
+ef_tile_spec_list *ef_tile_grid(size_t frame_h,
+                                size_t frame_w,
+                                size_t tile_h,
+                                size_t tile_w,
                                 float overlap_ratio);
 
 /**
- * Number of tile specs. Zero for NULL.
+ * Number of tile specs.
+ *
+ * @return the count, or 0 with `errno` set: `EINVAL` for `NULL`, `EIO` on
+ * an internal error. 0 is also a count: set `errno` to 0 before the call
+ * to tell the two apart.
  *
  * # Safety
  * `list` must be `NULL` or a live handle from this library.
  */
-uintptr_t ef_tile_spec_list_len(const ef_tile_spec_list *list);
+size_t ef_tile_spec_list_len(const ef_tile_spec_list *list);
 
 /**
- * Copy one tile spec into `out`. Returns 0 on success.
+ * Copy one tile spec into `out`.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument or an
+ * `index` past the end, `EIO` on an internal error.
  *
  * # Safety
- * `list` and `out` must be live or NULL as documented.
+ * `list` must be `NULL` or live; `out` `NULL` or writable.
  */
-int ef_tile_spec_list_get(const ef_tile_spec_list *list, uintptr_t index, struct ef_tile_spec *out);
+int ef_tile_spec_list_get(const ef_tile_spec_list *list, size_t index, struct ef_tile_spec *out);
 
 /**
- * Free a tile-spec list. NULL is a no-op.
+ * Free a tile-spec list. `NULL` is a no-op.
+ *
+ * A failure sets `errno` to `EIO` and records `"internal error"`.
  *
  * # Safety
- * `list` must be `NULL` or have come from this library.
+ * `list` must be `NULL` or have come from this library, and must not be
+ * used afterwards.
  */
 void ef_tile_spec_list_free(ef_tile_spec_list *list);
 
 /**
- * Number of tile placements. Zero for NULL.
+ * Number of tile placements.
+ *
+ * @return the count, or 0 with `errno` set: `EINVAL` for `NULL`, `EIO` on
+ * an internal error. 0 is also a count: set `errno` to 0 before the call
+ * to tell the two apart.
  *
  * # Safety
  * `list` must be `NULL` or a live handle from this library.
  */
-uintptr_t ef_tile_placement_list_len(const ef_tile_placement_list *list);
+size_t ef_tile_placement_list_len(const ef_tile_placement_list *list);
 
 /**
- * Copy one tile placement into `out`. Returns 0 on success.
+ * Copy one tile placement into `out`.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument or an
+ * `index` past the end, `EIO` on an internal error.
  *
  * # Safety
- * `list` and `out` must be live or NULL as documented.
+ * `list` must be `NULL` or live; `out` `NULL` or writable.
  */
 int ef_tile_placement_list_get(const ef_tile_placement_list *list,
-                               uintptr_t index,
+                               size_t index,
                                ef_tile_placement *out);
 
 /**
- * Free a tile-placement list. NULL is a no-op.
+ * Free a tile-placement list. `NULL` is a no-op.
+ *
+ * A failure sets `errno` to `EIO` and records `"internal error"`.
  *
  * # Safety
- * `list` must be `NULL` or have come from this library.
+ * `list` must be `NULL` or have come from this library, and must not be
+ * used afterwards.
  */
 void ef_tile_placement_list_free(ef_tile_placement_list *list);
 
@@ -861,11 +1082,17 @@ void ef_tile_placement_list_free(ef_tile_placement_list *list);
  * The declared access is widened as for `ef_image_processor_create_image`;
  * any predicted CPU write is added as `EF_CPU_ACCESS_READ_WRITE`.
  *
+ * @return a tensor the caller owns, or `NULL` with `errno` set: `EINVAL`
+ * for a `NULL` argument, an unknown `format`, `dtype` or `access`, or an
+ * invalid config; the codes `ef_image_processor_create_image` sets
+ * otherwise.
+ *
  * # Safety
- * `format` is a NUL-terminated wire code.
+ * `p` and `config` must be `NULL` or live; `format` `NULL` or a
+ * NUL-terminated wire code.
  */
 ef_tensor *ef_image_processor_alloc_tile_batch(ef_image_processor *p,
-                                               uintptr_t n,
+                                               size_t n,
                                                const struct ef_tiling_config *config,
                                                const char *format,
                                                uint32_t dtype,
@@ -880,17 +1107,17 @@ ef_tensor *ef_image_processor_alloc_tile_batch(ef_image_processor *p,
  * region. Pass the same options to [`ef_image_processor_tile_into`] or
  * [`ef_image_processor_tile_one`].
  *
- * @return the list, or `NULL` with `errno` `EINVAL` for a `NULL` argument,
- * a zero tile size, an overlap outside `[0, 1)`, or options that rotate or
- * flip.
+ * @return the list, or `NULL` with `errno` set: `EINVAL` for a `NULL`
+ * argument, a zero tile size, an overlap outside `[0, 1)`, or options that
+ * rotate or flip; `ENOMEM` when an allocation fails; `EIO` on an internal
+ * error.
  *
  * # Safety
- * `p` and `config` must be live or NULL as documented; `options` `NULL` or
- * live.
+ * `p` and `config` must be `NULL` or live; `options` `NULL` or live.
  */
 ef_tile_placement_list *ef_image_processor_plan_tiles(ef_image_processor *p,
-                                                      uintptr_t src_w,
-                                                      uintptr_t src_h,
+                                                      size_t src_w,
+                                                      size_t src_h,
                                                       const struct ef_tiling_config *config,
                                                       const ef_convert_options *options);
 
@@ -901,10 +1128,10 @@ ef_tile_placement_list *ef_image_processor_plan_tiles(ef_image_processor *p,
  * @return a placement list to free with [`ef_tile_placement_list_free`], or
  * `NULL` with `errno` set: `EINVAL` for bad arguments or options that rotate
  * or flip, `EACCES` when a tensor's declared CPU access does not cover the
- * CPU pass, otherwise the codes `ef_image_processor_convert` returns.
+ * CPU pass, otherwise the values `ef_image_processor_convert` sets.
  *
  * # Safety
- * Pointers must be live or NULL as documented.
+ * Pointers must be `NULL` or live.
  */
 ef_tile_placement_list *ef_image_processor_tile_into(ef_image_processor *p,
                                                      const ef_tensor *src,
@@ -928,11 +1155,12 @@ ef_tile_placement_list *ef_image_processor_tile_into(ef_image_processor *p,
  * capture queue, for example), until the fence signals.
  *
  * @return a placement list to free with [`ef_tile_placement_list_free`], or
- * `NULL` with `errno` set: the codes [`ef_image_processor_tile_into`] sets,
- * `EINVAL` for a `NULL` `fence_fd`, and `ENOTSUP` off Unix.
+ * `NULL` with `errno` set: the values [`ef_image_processor_tile_into`]
+ * sets, `EINVAL` for a `NULL` `fence_fd`, and `ENOTSUP` off Unix.
+ * `*fence_fd` is `-1` on failure.
  *
  * # Safety
- * Pointers must be live or NULL as documented; `fence_fd` must be writable.
+ * Pointers must be `NULL` or live; `fence_fd` must be `NULL` or writable.
  */
 ef_tile_placement_list *ef_image_processor_tile_into_fence(ef_image_processor *p,
                                                            const ef_tensor *src,
@@ -955,11 +1183,12 @@ ef_tile_placement_list *ef_image_processor_tile_into_fence(ef_image_processor *p
  * capture queue, for example), until the fence signals.
  *
  * @return a placement list to free with [`ef_tile_placement_list_free`], or
- * `NULL` with `errno` set: the codes [`ef_image_processor_tile_into`] sets,
- * `EINVAL` for a `NULL` `fence`, and `ENOTSUP` off Windows.
+ * `NULL` with `errno` set: the values [`ef_image_processor_tile_into`]
+ * sets, `EINVAL` for a `NULL` `fence`, and `ENOTSUP` off Windows. `*fence`
+ * is `NULL` on failure.
  *
  * # Safety
- * Pointers must be live or NULL as documented; `fence` must be writable.
+ * Pointers must be `NULL` or live; `fence` must be `NULL` or writable.
  */
 ef_tile_placement_list *ef_image_processor_tile_into_fence_handle(ef_image_processor *p,
                                                                   const ef_tensor *src,
@@ -972,12 +1201,12 @@ ef_tile_placement_list *ef_image_processor_tile_into_fence_handle(ef_image_proce
  * Render one planned tile of `src` into `dst`, converted with `options`
  * (`NULL` for a plain stretch) sampling the tile's crop.
  *
- * @return 0 on success, `EINVAL` for bad arguments or options that rotate
- * or flip, otherwise the codes `ef_image_processor_convert` returns
- * (`EACCES` for a refused CPU access).
+ * @return 0, or -1 with `errno` set: `EINVAL` for bad arguments or options
+ * that rotate or flip, otherwise the values `ef_image_processor_convert`
+ * sets (`EACCES` for a refused CPU access).
  *
  * # Safety
- * Pointers must be live or NULL as documented.
+ * Pointers must be `NULL` or live.
  */
 int ef_image_processor_tile_one(ef_image_processor *p,
                                 const ef_tensor *src,

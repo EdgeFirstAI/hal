@@ -136,7 +136,9 @@ impl ApplePlatform {
             .ok()
             .map(|p| {
                 // EDGEFIRST_ANGLE_PATH names the directory containing the dylibs.
-                vec![format!("{p}/libEGL.dylib")]
+                #[allow(clippy::disallowed_macros, reason = "one path")]
+                let path = vec![format!("{p}/libEGL.dylib")];
+                path
             })
             .unwrap_or_default()
             .into_iter()

@@ -397,7 +397,7 @@ mod tests {
     use edgefirst_kernels::prim::grids::make_anchor_grid;
 
     fn level_2x2(num_classes: usize) -> LevelPlan {
-        let (gx, gy) = make_anchor_grid(2, 2);
+        let (gx, gy) = make_anchor_grid(2, 2).unwrap();
         LevelPlan {
             stride: 8.0,
             h: 2,

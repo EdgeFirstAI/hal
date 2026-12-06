@@ -257,6 +257,63 @@ def decode_file_into(tensor: EdgeFirstTensorExportable, filename: str) -> ImageI
             ``__edgefirst_tensor__`` protocol.
     """
 
+class BufferStats:
+    """The size and usage counts of one internal buffer."""
+
+    @property
+    def backend(self) -> str:
+        """The component that owns the buffer: ``"codec"``."""
+
+    @property
+    def name(self) -> str:
+        """The buffer's name within its component."""
+
+    @property
+    def memory(self) -> str:
+        """Where the buffer's storage lives:
+
+        - ``"heap"``: process heap memory.
+        - ``"shm"``: POSIX shared memory.
+        - ``"dmabuf"``: a DMA-BUF.
+        - ``"gpu_texture"``: GPU texture or buffer storage.
+        - ``"driver_mapped"``: memory a driver allocated and mapped into the
+          process.
+        - ``"other"``: a kind this version does not name.
+        """
+
+    @property
+    def bytes(self) -> int:
+        """Bytes currently held; ``0`` after a release."""
+
+    @property
+    def allocations(self) -> int:
+        """Allocations made since creation."""
+
+    @property
+    def uses(self) -> int:
+        """Times the buffer was handed out since creation."""
+
+def buffer_stats() -> list[BufferStats]:
+    """The size and usage of every internal buffer of the calling thread's
+    image decoder, the one :func:`decode_into`, :func:`decode_file_into` and
+    :meth:`Tensor.decode_image` use.
+
+    Each thread has its own decoder, so the list covers only the calling
+    thread's buffers; a thread that has not decoded sees its decoder's
+    buffers with ``bytes`` of 0.
+
+    Raises:
+        MemoryError: If the list cannot be allocated.
+    """
+
+def release_buffers() -> None:
+    """Free every internal buffer of the calling thread's image decoder.
+
+    Each thread has its own decoder; other threads' buffers are unaffected.
+    Allocation and use counts are kept, and the next decode allocates the
+    buffers it needs again.
+    """
+
 # --- Engines and capabilities ----------------------------------------------
 
 class CodecError(RuntimeError):
@@ -385,6 +442,9 @@ def capabilities() -> list[Capability]:
 
     Probing opens device nodes and enumerates (on Windows, activates)
     transforms; it opens no stream.
+
+    Raises:
+        CodecError: An engine cannot list its devices.
     """
 
 # --- Still-image encoding --------------------------------------------------

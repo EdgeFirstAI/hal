@@ -3,7 +3,8 @@
 
 //! `edgefirst.image` — hardware-accelerated conversion, resize and tiling.
 
-use edgefirst_python_common::{colorimetry, image, tensor, tiling};
+use edgefirst_py_guard::py_guard;
+use edgefirst_python_common::{buffer_stats, colorimetry, image, tensor, tiling};
 use pyo3::prelude::*;
 
 #[pymodule]
@@ -40,6 +41,7 @@ fn _image(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<image::PyColorMode>()?;
     m.add_class::<image::PyMaskResolution>()?;
     m.add_class::<image::PyImageProcessor>()?;
+    m.add_class::<buffer_stats::PyImageBufferStats>()?;
     m.add_class::<image::PyEglDisplayKind>()?;
     m.add_function(wrap_pyfunction!(image::align_width_for_gpu_pitch, m)?)?;
     m.add_function(wrap_pyfunction!(image::align_width_for_pixel_format, m)?)?;
@@ -59,9 +61,14 @@ fn _image(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tiling::py_tile_grid, m)?)?;
 
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_function(wrap_pyfunction!(edgefirst_python_common::_test_panic, m)?)?;
+    #[cfg(feature = "test-hooks")]
+    m.add_class::<image::PyPanicProbe>()?;
     Ok(())
 }
 
+#[py_guard]
 #[pyfunction]
 fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()

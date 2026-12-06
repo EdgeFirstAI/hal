@@ -22,6 +22,7 @@
 //! ./parallel_processors_benchmark --json out.json
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod common;
 
 use edgefirst_bench::{BenchResult, BenchSuite};

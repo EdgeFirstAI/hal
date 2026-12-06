@@ -8,6 +8,7 @@
 //! skip; `HAL_TEST_REQUIRE_DMA=1` and `HAL_TEST_REQUIRE_G2D=1` turn that skip
 //! into a failure.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
 
 use edgefirst_image::{

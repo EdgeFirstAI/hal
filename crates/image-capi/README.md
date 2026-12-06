@@ -55,6 +55,31 @@ zig cc -std=c11 -O2 -target aarch64-linux-gnu.2.35 -o display_pipeline \
 
 `crates/python-image/examples/display_pipeline.py` is the same walk-through in Python.
 
+## Errors
+
+Every function that returns `int` returns 0 on success and -1 with `errno` set on failure. Every function that returns a pointer returns `NULL` with `errno` set on failure. Functions that return a count or a width document their failure value in `image.h`. `EINVAL` is an invalid argument, `ENOMEM` an allocation failure, `ENOTSUP` work no backend supports, `EACCES` a tensor whose declared CPU access does not cover the work, and `EIO` an internal error. `ef_image_last_error_message()` returns a one-line reason for the calling thread's last failure, for a log line, and `ef_image_last_error_bytes()` the size of the allocation that failed.
+
+```c
+if (ef_image_processor_convert(p, src, dst, NULL) != 0) {
+    fprintf(stderr, "convert: %s (errno %d)\n", ef_image_last_error_message(), errno);
+}
+```
+
+## Buffer statistics
+
+A processor keeps intermediate buffers between converts. `ef_image_processor_buffer_stats` reports each one as an `ef_buffer_stats`, declared in `edgefirst/tensor.h`: its backend and name, its `ef_buffer_memory` kind, the bytes it holds, and its allocation and use counts. Call it with `NULL` and a capacity of 0 to learn the count; it fails with `ENOSPC` and sets the count. `ef_image_processor_release_buffers` frees them all and keeps the counts; the next convert allocates what it needs again. With the OpenGL backend, a packed RGB destination smaller on either axis than the largest packed RGB destination converted since the last release can take slightly longer to convert; a processor that converts to one destination size, such as a model's input size, does not incur this.
+
+```c
+size_t n = 0;
+ef_image_processor_buffer_stats(p, NULL, 0, &n);
+ef_buffer_stats stats[64];
+if (n <= 64 && ef_image_processor_buffer_stats(p, stats, 64, &n) == 0) {
+    for (size_t i = 0; i < n; i++)
+        printf("%s/%s: %ju bytes\n", stats[i].backend, stats[i].name, (uintmax_t)stats[i].bytes);
+}
+ef_image_processor_release_buffers(p);
+```
+
 ## Convert options
 
 `NULL` options convert the whole source, stretched, with float outputs mapped as `x / 255`. An `ef_convert_options` handle adds rotation, flip, a source rectangle, a letterbox with its placement and pad, normalization, and interpolation:
@@ -76,7 +101,7 @@ ef_convert_options_free(o);
 
 Options without an interpolation resample with the processor's (`ef_image_processor_set_interpolation`); `EF_INTERPOLATION_BICUBIC` and `EF_INTERPOLATION_AREA` run as bilinear, logged once per mode, and `EDGEFIRST_INTERPOLATION` overrides both. Because the filter travels with the options, one processor can serve several models without reconfiguring it between them.
 
-Normalization is `(x - mean) / std` on 0-255 values (`ef_convert_options_set_normalization` takes explicit coefficients). A u8 or i8 destination with a non-default normalization must carry quantization (`ef_tensor_quantization_set`); the result is quantized with it, and the convert returns `EINVAL` without it. The setters return `EINVAL` for an unknown code and leave the options unchanged.
+Normalization is `(x - mean) / std` on 0-255 values (`ef_convert_options_set_normalization` takes explicit coefficients). A u8 or i8 destination with a non-default normalization must carry quantization (`ef_tensor_quantization_set`); the result is quantized with it, and the convert fails with `EINVAL` without it. The setters fail with `EINVAL` for an unknown code and leave the options unchanged.
 
 ## Model preprocessing
 
