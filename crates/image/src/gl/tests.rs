@@ -295,6 +295,114 @@ mod gl_tests {
         assert!(map.as_slice().iter().any(|&b| b != 0), "nothing drawn");
     }
 
+    /// A solid 256x256 RGBA source, an RGB DMA destination and an RGB heap
+    /// destination, or `None` when no DMA buffer can be allocated.
+    #[cfg(target_os = "linux")]
+    fn packed_rgb_draw_fixture(name: &str) -> Option<(TensorDyn, TensorDyn, TensorDyn)> {
+        let image = |format, memory| {
+            TensorDyn::image(
+                256,
+                256,
+                format,
+                DType::U8,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+        };
+        let dma = crate::test_support::gpu_buffer_allocated(
+            image(PixelFormat::Rgb, TensorMemory::DmaBuf),
+            name,
+        )?;
+        let heap = image(PixelFormat::Rgb, TensorMemory::Mem).unwrap();
+        let src = image(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        for px in src
+            .as_u8()
+            .unwrap()
+            .map()
+            .unwrap()
+            .as_mut_slice()
+            .chunks_mut(4)
+        {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        Some((src, dma, heap))
+    }
+
+    #[cfg(target_os = "linux")]
+    const PACKED_RGB_DRAW_BOX: DetectBox = DetectBox {
+        bbox: edgefirst_tensor::BoundingBox {
+            xmin: 0.25,
+            ymin: 0.25,
+            xmax: 0.75,
+            ymax: 0.75,
+        },
+        score: 0.9,
+        label: 0,
+    };
+
+    #[cfg(target_os = "linux")]
+    fn tensor_bytes(t: &TensorDyn) -> Vec<u8> {
+        t.as_u8().unwrap().map().unwrap().as_slice().to_vec()
+    }
+
+    /// A box drawn on an RGB DMA image after a convert into it matches the
+    /// same draw on a heap image holding the converted bytes.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_draw_after_a_convert_into_an_rgb_dma_image_matches_a_heap_draw() {
+        const NAME: &str = "a_draw_after_a_convert_into_an_rgb_dma_image_matches_a_heap_draw";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let Some((src, mut dma, mut heap)) = packed_rgb_draw_fixture(NAME) else {
+            return;
+        };
+        let mut renderer = GLProcessorThreaded::new(None).unwrap();
+        renderer.convert(&src, &mut dma, None).unwrap();
+        heap.as_u8()
+            .unwrap()
+            .map()
+            .unwrap()
+            .as_mut_slice()
+            .copy_from_slice(&tensor_bytes(&dma));
+        for dst in [&mut dma, &mut heap] {
+            renderer
+                .draw_decoded_masks(dst, &[PACKED_RGB_DRAW_BOX], &[], Default::default())
+                .unwrap();
+        }
+        assert!(
+            tensor_bytes(&dma) == tensor_bytes(&heap),
+            "the draw on the DMA image differs from the draw on the heap image"
+        );
+    }
+
+    /// A convert into an RGB DMA image after a box was drawn on it matches the
+    /// same convert into a heap image.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_convert_into_an_rgb_dma_image_after_a_draw_matches_a_heap_convert() {
+        const NAME: &str = "a_convert_into_an_rgb_dma_image_after_a_draw_matches_a_heap_convert";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let Some((src, mut dma, mut heap)) = packed_rgb_draw_fixture(NAME) else {
+            return;
+        };
+        let mut renderer = GLProcessorThreaded::new(None).unwrap();
+        renderer
+            .draw_decoded_masks(&mut dma, &[PACKED_RGB_DRAW_BOX], &[], Default::default())
+            .unwrap();
+        for dst in [&mut dma, &mut heap] {
+            renderer.convert(&src, dst, None).unwrap();
+        }
+        assert!(
+            tensor_bytes(&dma) == tensor_bytes(&heap),
+            "the convert into the DMA image differs from the convert into the heap image"
+        );
+    }
+
     #[test]
     fn every_allocated_internal_format_has_its_texel_size() {
         use crate::opengl_headless::resources::texture_bytes;

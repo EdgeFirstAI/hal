@@ -6424,7 +6424,7 @@ impl GLProcessorST {
             tracing::trace_span!("image.convert.gl.pack_rgb.pass2_pack", render_w, render_h)
                 .entered();
         self.convert_fbo.bind();
-        let dest_egl = self.get_or_create_egl_image_rgb(
+        let (dest_egl, dest_rbo) = self.get_or_create_egl_image_rgb(
             dst,
             dst_fmt,
             render_w,
@@ -6432,7 +6432,7 @@ impl GLProcessorST {
             super::platform::PackedImportFormat::Rgba8888,
         )?;
         unsafe {
-            match self.cached_dst_renderbuffer(dst, dst_fmt) {
+            match dest_rbo {
                 Some(rbo) => {
                     edgefirst_gl::gl::BindRenderbuffer(edgefirst_gl::gl::RENDERBUFFER, rbo);
                     edgefirst_gl::gl::FramebufferRenderbuffer(
@@ -9274,7 +9274,9 @@ impl GLProcessorST {
     }
 
     /// Get or create an EGLImage for a packed DMA destination with
-    /// reinterpreted dimensions, cached in the dst cache by buffer identity.
+    /// reinterpreted dimensions, cached in the dst cache under a key that
+    /// includes the packed surface. Returns the import and the renderbuffer
+    /// backed by it, if one was created.
     ///
     /// Generic over the tensor element type: `u8` for the packed-RGB
     /// destination (`PackedImportFormat::Rgba8888`) and `f16` for the
@@ -9286,7 +9288,7 @@ impl GLProcessorST {
         width: usize,
         height: usize,
         packed: super::platform::PackedImportFormat,
-    ) -> Result<PlatformHandle, crate::Error>
+    ) -> Result<(PlatformHandle, Option<u32>), crate::Error>
     where
         T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
     {
@@ -9298,11 +9300,18 @@ impl GLProcessorST {
             ));
         }
         Platform::validate_import_identity(img, "packed destination")?;
-        let id = BufferImportKey::from_tensor(img, img_fmt, true);
+        let id = BufferImportKey::from_tensor(img, img_fmt, true)
+            .with_packed_surface(packed, width, height);
 
         if let Some(cached) = self.dst_egl_cache.lookup(&id) {
             log::trace!("ImportCache dst (RGB) hit: id={:#x}", id.luma_id);
-            return Ok(Platform::import_handle(cached));
+            let handle = Platform::import_handle(cached);
+            let rbo = self
+                .dst_egl_cache
+                .entries
+                .get(&id)
+                .and_then(|e| e.renderbuffer);
+            return Ok((handle, rbo));
         }
         log::trace!("ImportCache dst (RGB) miss: id={:#x}", id.luma_id);
         // Invalidates the destination texture binding state on a cache miss.
@@ -9332,7 +9341,7 @@ impl GLProcessorST {
         };
 
         self.dst_egl_cache.insert(id, egl_image_obj, rbo);
-        Ok(handle)
+        Ok((handle, rbo))
     }
 
     /// Look up or create the render targets of an NV12 destination, cached in

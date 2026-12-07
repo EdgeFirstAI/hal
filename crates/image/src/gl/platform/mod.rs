@@ -68,7 +68,7 @@ pub(crate) struct PlatformCaps {
 /// render planar/RGB byte streams through an RGBA-shaped surface whose pixel
 /// count encodes the byte layout. Linux maps these to DRM fourccs, macOS to
 /// IOSurface pixel layouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PackedImportFormat {
     /// 4 bytes/pixel RGBA8 (Linux `DrmFourcc::Abgr8888`).
     Rgba8888,
