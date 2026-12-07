@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
+use super::platform::PackedImportFormat;
 use edgefirst_tensor::{PixelFormat, Tensor, TensorTrait};
 
 /// Selects which import cache to use.
@@ -58,6 +59,9 @@ pub struct ConvertStats {
 ///
 /// `width` / `height` / `row_stride` / `format` are the geometry the import
 /// was made with (the parent's for a destination view).
+///
+/// `packed_surface` is the surface a packed destination import reinterprets
+/// the buffer as, and `None` for an import in the tensor's own format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct BufferImportKey {
     pub(super) luma_id: u64,
@@ -67,6 +71,15 @@ pub(super) struct BufferImportKey {
     pub(super) height: usize,
     pub(super) row_stride: usize,
     pub(super) format: PixelFormat,
+    pub(super) packed_surface: Option<PackedSurface>,
+}
+
+/// Format and size of the surface a packed destination import covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PackedSurface {
+    pub(super) format: PackedImportFormat,
+    pub(super) width: usize,
+    pub(super) height: usize,
 }
 
 impl BufferImportKey {
@@ -96,6 +109,25 @@ impl BufferImportKey {
             height,
             row_stride,
             format,
+            packed_surface: None,
+        }
+    }
+
+    /// This key for an import of the buffer as a `format` surface of
+    /// `width` x `height` pixels.
+    pub(super) fn with_packed_surface(
+        self,
+        format: PackedImportFormat,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        Self {
+            packed_surface: Some(PackedSurface {
+                format,
+                width,
+                height,
+            }),
+            ..self
         }
     }
 }
@@ -293,7 +325,28 @@ mod tests {
             height,
             row_stride,
             format,
+            packed_surface: None,
         }
+    }
+
+    #[test]
+    fn a_packed_destination_import_keys_apart_from_a_plain_one() {
+        use super::super::platform::PackedImportFormat;
+        let plain = key(0xBEEF, 0, 256, 256, 768, PixelFormat::Rgb);
+        let packed = plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256);
+        assert_ne!(plain, packed);
+        assert_ne!(
+            packed,
+            plain.with_packed_surface(PackedImportFormat::Rgba8888, 256, 192)
+        );
+        assert_ne!(
+            packed,
+            plain.with_packed_surface(PackedImportFormat::Rgba16161616F, 192, 256)
+        );
+        assert_eq!(
+            packed,
+            plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256)
+        );
     }
 
     /// Source views whose offsets share a 64-byte-aligned base but differ in remainder key apart.

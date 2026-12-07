@@ -82,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenGL mask draws and converts on one `Rgb` DMA-BUF image (`edgefirst-image`).** A `draw_decoded_masks` or `draw_proto_masks` call on a packed `Rgb` DMA-BUF image that a convert had written, or a convert into one a draw had used, rendered into the other call's import of the image, which has a different size and pixel layout, and wrote the wrong bytes. Each call imports the image in its own layout.
 - **CPU rotation and flips into padded rows (`edgefirst-image`).** `CPUProcessor` writes a rotated or flipped image at the destination's row stride; into a destination with padded rows, such as a DMA-BUF whose natural row is not 64-byte aligned, it wrote the rows back to back and sheared the image. A 90 or 270-degree rotation combined with a flip into a non-square destination converts instead of failing.
 - **OpenGL rotation with a flip (`edgefirst-image`).** With a 90 or 270 degree rotation, OpenGL mirrored the other axis.
 - **OpenGL unscaled source crops (`edgefirst-image`).** An unscaled crop at an offset into a wide source was up to 20 levels off on Mali at 1920 pixels wide, and 1 level off on Adreno and V3D; it copies the source exactly on every GPU.

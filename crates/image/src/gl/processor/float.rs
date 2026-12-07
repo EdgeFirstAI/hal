@@ -1045,7 +1045,7 @@ impl GLProcessorST {
     {
         // ── Import the destination as a renderable float surface ──
         self.convert_fbo.bind();
-        let dest_egl = self.get_or_create_egl_image_rgb(
+        let (dest_egl, dest_rbo) = self.get_or_create_egl_image_rgb(
             dst,
             dst_fmt,
             surface_w as usize,
@@ -1060,7 +1060,7 @@ impl GLProcessorST {
         // context; rbo comes from this call's own cache and
         // dest_egl/self.render_texture stay valid for the FBO calls below.
         unsafe {
-            match self.cached_dst_renderbuffer(dst, dst_fmt) {
+            match dest_rbo {
                 Some(rbo) => {
                     edgefirst_gl::gl::BindRenderbuffer(edgefirst_gl::gl::RENDERBUFFER, rbo);
                     edgefirst_gl::gl::FramebufferRenderbuffer(
