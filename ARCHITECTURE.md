@@ -660,9 +660,8 @@ faster or exactly, cascade down the chain. Use `EDGEFIRST_FORCE_BACKEND=...` to 
 a single backend; this disables the fallback chain entirely — if the
 forced backend cannot service the requested operation, the call fails
 with `Error::ForcedBackendUnavailable` rather than dropping down to
-the next backend. The `Tensor::new()` allocator chains DMA → SHM → Mem with
-the same probe-once philosophy but always uses the first viable
-backend per call. Both chains are defeatable via the
+the next backend. `Tensor::new()` allocates host memory unless a memory type is
+requested. The backend chain is defeatable via the
 `EDGEFIRST_DISABLE_*` and `EDGEFIRST_FORCE_*` environment variables
 for testing and benchmarking.
 

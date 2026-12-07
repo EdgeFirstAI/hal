@@ -274,31 +274,13 @@ itself) to clear it. A setter without its clear trades a lost window for a
 flowchart TD
     Start[Tensor::new] --> Explicit{Explicit TensorMemory?}
     Explicit -->|Yes| UseSpec[Use specified backend]
-    Explicit -->|No| CheckEnv{EDGEFIRST_TENSOR_FORCE_MEM=1?}
-    CheckEnv -->|Yes| UseMem[MemTensor]
-    CheckEnv -->|No| TryDMA[Try DmaTensor]
-    TryDMA --> DMASuccess{Success?}
-    DMASuccess -->|Yes| UseDMA[DmaTensor]
-    DMASuccess -->|No| TryShm[Try ShmTensor]
-    TryShm --> ShmSuccess{Success?}
-    ShmSuccess -->|Yes| UseShm[ShmTensor]
-    ShmSuccess -->|No| UseMem
+    Explicit -->|No| UseMem[MemTensor]
 
-    style UseDMA fill:#90ee90
-    style UseShm fill:#87ceeb
+    style UseSpec fill:#90ee90
     style UseMem fill:#ffeb9c
 ```
 
-The fallback chain is **DMA → SHM → Heap**. `EDGEFIRST_TENSOR_FORCE_MEM=1`
-short-circuits the chain to `MemTensor`, primarily for unit tests on hosts
-without DMA-heap permissions.
-
-That chain describes `Tensor::new` (and `TensorDyn::new`). The **image**
-constructors — `Tensor::image`, `image_with_stride`, `image_desc`, and their
-`TensorDyn` equivalents — auto-select **DMA → Heap** and skip SHM entirely.
-SHM buys an image nothing that Mem doesn't already give (it is not
-GPU-importable, and Mem always succeeds), so it is reachable for an image only
-by asking for `TensorMemory::Shm` explicitly.
+An explicit `TensorMemory` selects that backend, and a failure is returned to the caller without a fallback. With no memory type, `Tensor::new` (and `TensorDyn::new`) allocate host memory (`MemTensor`) on every platform. The image constructors — `Tensor::image`, `image_desc`, and their `TensorDyn` equivalents — behave the same way. DMA-BUF is used only when requested, when wrapping an existing DMA-BUF fd, for `ImageDesc::with_contiguous(true)`, or for a compression request on Android. `Tensor::image_with_stride` is DMA-BUF only. Shared memory is used only when `TensorMemory::Shm` is requested.
 
 ### Import classification (`from_fd`, Linux)
 
@@ -707,8 +689,7 @@ touch the buffer without a copy.
 
 Short version: CPU-only work takes Heap, anything a GPU/NPU/codec will read
 takes `Dma`, and cross-process sharing falls back to `Shm` only when `Dma`
-cannot be had. The auto-select chains already encode this — see
-[Memory selection logic](#memory-selection-logic).
+cannot be had. See [Memory selection logic](#memory-selection-logic).
 
 ### Multi-plane DMA-BUF support
 

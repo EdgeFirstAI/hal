@@ -186,7 +186,6 @@ HAL_TEST_REQUIRE_DMA=1 HAL_TEST_REQUIRE_G2D=1 cargo test -p edgefirst-image g2d
 
 | Variable | Effect |
 |----------|--------|
-| `EDGEFIRST_TENSOR_FORCE_MEM=1` | Force heap allocation; skip DMA / SHM |
 | `EDGEFIRST_FORCE_BACKEND=cpu` | CPU-only image processing |
 | `EDGEFIRST_FORCE_BACKEND=opengl` | OpenGL-only |
 | `EDGEFIRST_FORCE_BACKEND=g2d` | G2D-only |

@@ -46,9 +46,6 @@ Tests run in parallel, at the default thread count ([root TESTING.md § Parallel
 # All tensor tests on the host
 cargo test -p edgefirst-tensor
 
-# Heap-only (skips DMA tests when DMA-heap permissions are missing)
-EDGEFIRST_TENSOR_FORCE_MEM=1 cargo test -p edgefirst-tensor
-
 # Doc-tests only
 cargo test -p edgefirst-tensor --doc
 
@@ -62,8 +59,7 @@ cargo test -p edgefirst-tensor --features ndarray
   (typically `/dev/dma_heap/linux,cma` or `/dev/dma_heap/system`). On a workstation
   this usually means being in the `video` group. If permissions are missing,
   DMA tests are skipped at runtime and the suite falls back to heap-only
-  coverage; nothing fails outright. Set `EDGEFIRST_TENSOR_FORCE_MEM=1` to
-  skip even the probe.
+  coverage; nothing fails outright.
 
   **A green run therefore says nothing about the DMA paths.** When touching DMA import or allocation, confirm the tests ran — build unprivileged and run the binary under `sudo` if the heap device is root-only:
 
@@ -128,7 +124,7 @@ cargo test -p edgefirst-tensor --features ndarray
 
 A test that needs a DMA heap should return early through one of these, never through a hand-rolled `if !is_dma_available() { return; }`.
 
-CI arms the gate with `.github/scripts/dma-heap-setup.sh` only where a probe allocation from the heap succeeds (the Linux mutation legs, and the hosted Linux lanes and board pre-command through `ci-setup.sh`); see root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips). macOS and Windows have no DMA heap and leave it unset.
+CI arms the gate with `.github/scripts/dma-heap-setup.sh` only where a probe allocation from the heap succeeds (the Linux mutation legs, the Linux extras and software-GL lanes, and the hosted Linux lanes and board pre-command through `ci-setup.sh`); see root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips). macOS and Windows have no DMA heap and leave it unset. The opposite gate, `HAL_TEST_REQUIRE_NO_DMA=1`, covers `tests/no_dma.rs`; and `tests/dma_heap_layouts.rs` runs under each `/dev/dma_heap` layout; see root [TESTING.md § DMA heap layouts](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#dma-heap-layouts).
 
 To confirm the gate fails loudly on a workstation that does have a heap, hide the node in a private mount namespace:
 
@@ -136,8 +132,6 @@ To confirm the gate fails loudly on a workstation that does have a heap, hide th
 unshare -rm sh -c 'mount --bind /dev/null /dev/dma_heap/system &&
   HAL_TEST_REQUIRE_DMA=1 cargo test -p edgefirst-tensor'
 ```
-
-`EDGEFIRST_TENSOR_FORCE_MEM=1` also makes every DMA test skip, so do not combine it with the gate.
 
 ## Mutation testing
 

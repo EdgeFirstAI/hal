@@ -34,6 +34,11 @@ use std::sync::LazyLock;
 /// Peek the header, allocate a tensor sized to the image, decode into the
 /// source's native format (JPEG → NV12/GREY, PNG → RGB/RGBA/GREY), then
 /// convert to `format` (if different) with a CPU-backed processor.
+/// `Some(TensorMemory::DmaBuf)` where a DMA heap allocates, `None` otherwise.
+fn dma_if_available() -> Option<TensorMemory> {
+    edgefirst_tensor::is_dma_available().then_some(TensorMemory::DmaBuf)
+}
+
 fn load_image_bench(
     data: &[u8],
     format: Option<PixelFormat>,
@@ -173,7 +178,7 @@ fn bench_resize(proc: &mut ImageProcessor, suite: &mut BenchSuite) {
 
     // RGBA→RGBA resize
     {
-        let src = load_image_bench(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = load_image_bench(&file, Some(PixelFormat::Rgba), dma_if_available()).unwrap();
         let (sw, sh) = (src.width().unwrap(), src.height().unwrap());
         let src_dyn = src;
 
@@ -208,7 +213,7 @@ fn bench_resize(proc: &mut ImageProcessor, suite: &mut BenchSuite) {
 
     // RGB→RGB resize
     {
-        let src = load_image_bench(&file, Some(PixelFormat::Rgb), None).unwrap();
+        let src = load_image_bench(&file, Some(PixelFormat::Rgb), dma_if_available()).unwrap();
         let (sw, sh) = (src.width().unwrap(), src.height().unwrap());
         let src_dyn = src;
 
@@ -396,8 +401,8 @@ fn bench_rotate(proc: &mut ImageProcessor, suite: &mut BenchSuite) {
 
     let zidane = edgefirst_bench::testdata::read("zidane.jpg");
     let zidane = zidane.as_slice();
-    let src =
-        load_image_bench(zidane, Some(PixelFormat::Rgba), None).expect("Failed to load zidane.jpg");
+    let src = load_image_bench(zidane, Some(PixelFormat::Rgba), dma_if_available())
+        .expect("Failed to load zidane.jpg");
     let (w, h) = (src.width().unwrap(), src.height().unwrap());
     let src_dyn = src;
 

@@ -53,8 +53,8 @@ the allocation then fails instead of falling back.
 
 ## Features
 
-- **Automatic memory selection** — `new()` tries DMA → SHM → Mem; the image
-  constructors try DMA → Mem (SHM buys an image nothing)
+- **Explicit memory selection** — with no memory type, `new()` and the image
+  constructors allocate host memory; DMA-BUF and SHM are used only when requested
 - **Zero-copy sharing** — share tensors between processes via file descriptors
 - **Memory mapping** — CPU access with the direction declared up front
 - **ndarray integration** — optional conversion to/from `ndarray::Array`
@@ -66,7 +66,7 @@ the allocation then fails instead of falling back.
 use edgefirst_tensor::{CpuAccess, PixelFormat, Tensor, TensorMapTrait, TensorMemory, TensorTrait};
 
 # fn main() -> Result<(), edgefirst_tensor::Error> {
-// Plain tensor, automatic memory selection (DMA → SHM → Mem).
+// Plain tensor; no memory type allocates host memory.
 let tensor = Tensor::<f32>::new(&[1, 3, 224, 224], None, None)?;
 println!("Memory type: {:?}", tensor.memory());
 
@@ -141,10 +141,6 @@ need to know is whether `TensorMemory::DmaBuf` will work.
 ## Feature Flags
 
 - `ndarray` (default) - Enable `ndarray` integration for array conversions
-
-## Environment Variables
-
-- `EDGEFIRST_TENSOR_FORCE_MEM` - Set to `1` or `true` to force heap allocation
 
 ## PlaneDescriptor
 

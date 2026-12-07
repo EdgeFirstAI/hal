@@ -146,10 +146,9 @@ Backend selection:
 
 Memory and transfer:
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
-- `EDGEFIRST_TENSOR_FORCE_MEM` — Set to `1` to force heap memory (disables DMA/SHM).
 - `EDGEFIRST_FORCE_TRANSFER` — Force the GPU transfer method: `dmabuf`, `pbo`, or `sync`.
 - `EDGEFIRST_EGL_CACHE_CAPACITY` — Per-cache EGLImage capacity (default 16).
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
 - `EDGEFIRST_OPENGL_RENDERSURFACE` — Set to `1` to use renderbuffer-backed EGLImages for DMA destinations. Needed for zero-copy rendering into i.MX 95 / Mali-G310 Neutron NPU DMA-BUF destinations; without it a refused texture attachment falls back to a mapped-texture readback. Defaults to `0` (texture path).
 
 Conversion behaviour:

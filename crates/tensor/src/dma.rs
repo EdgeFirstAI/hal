@@ -117,7 +117,7 @@ fn heap_allocate(
 }
 
 #[cfg(test)]
-pub(crate) use test_hooks::RefuseHeaps;
+pub(crate) use test_hooks::{ForbidHeaps, RefuseHeaps};
 
 #[cfg(test)]
 mod test_hooks {
@@ -127,6 +127,50 @@ mod test_hooks {
 
     thread_local! {
         pub(super) static REFUSE_HEAPS: Cell<bool> = const { Cell::new(false) };
+        pub(super) static FORBID_HEAPS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// While a value is alive, opening a DMA heap on the creating thread
+    /// panics.
+    pub(crate) struct ForbidHeaps(());
+
+    impl ForbidHeaps {
+        pub(crate) fn new() -> Self {
+            FORBID_HEAPS.set(true);
+            Self(())
+        }
+    }
+
+    impl Drop for ForbidHeaps {
+        fn drop(&mut self) {
+            FORBID_HEAPS.set(false);
+        }
+    }
+
+    /// Bytes the kernel reports available (`MemAvailable`), or `None` when
+    /// `/proc/meminfo` does not say.
+    pub(crate) fn available_memory() -> Option<usize> {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))?
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .map(|kb| kb.saturating_mul(1024))
+    }
+
+    /// Panics when `size` is more than half the available memory.
+    pub(crate) fn assert_fits_available_memory(size: usize) {
+        if let Some(available) = available_memory() {
+            assert!(
+                size <= available / 2,
+                "a test requested {size} bytes from a DMA heap, more than half of the \
+                 {available} bytes available"
+            );
+        }
     }
 
     /// While a value is alive, every DMA heap allocation on the creating
@@ -147,7 +191,33 @@ mod test_hooks {
     }
 }
 
-/// [`heap_allocate`] with the uncached heap at `uncached_path`.
+/// Physical memory in bytes, or `None` when the system does not report it.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn physical_memory() -> Option<usize> {
+    // SAFETY: sysconf reads system configuration and has no preconditions.
+    let (pages, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let pages = usize::try_from(pages).ok().filter(|&n| n > 0)?;
+    let page = usize::try_from(page).ok().filter(|&n| n > 0)?;
+    Some(pages.saturating_mul(page))
+}
+
+/// [`Error::AllocationFailed`] for a request larger than `physical` bytes.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn check_fits_memory(size: usize, physical: Option<usize>) -> Result<()> {
+    match physical {
+        Some(total) if size > total => Err(Error::AllocationFailed { bytes: size }),
+        _ => Ok(()),
+    }
+}
+
+/// [`heap_allocate`] with the uncached heap at `uncached_path`. A request
+/// larger than physical memory fails with [`Error::AllocationFailed`] without
+/// opening a heap.
 #[cfg(all(target_os = "linux", not(miri)))]
 fn heap_allocate_from(
     size: usize,
@@ -155,6 +225,15 @@ fn heap_allocate_from(
     uncached_path: &str,
 ) -> Result<(std::os::fd::OwnedFd, crate::Contiguity)> {
     use crate::Contiguity;
+    check_fits_memory(size, physical_memory())?;
+    #[cfg(test)]
+    {
+        test_hooks::assert_fits_available_memory(size);
+        assert!(
+            !test_hooks::FORBID_HEAPS.get(),
+            "a DMA heap was opened for {size} bytes"
+        );
+    }
     let contiguous = policy.contiguous;
 
     if policy.uncached {
@@ -1245,6 +1324,69 @@ mod tests {
         None
     }
 
+    /// A request larger than physical memory is an allocation failure of its
+    /// size under every heap policy, and no heap is opened for it.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_request_larger_than_physical_memory_never_opens_a_heap() {
+        let size = physical_memory().expect("physical memory") + 4096;
+        let _forbid = super::ForbidHeaps::new();
+        for contiguous in [false, true] {
+            for uncached in [false, true] {
+                let policy = HeapPolicy {
+                    contiguous,
+                    uncached,
+                };
+                match heap_allocate(size, policy) {
+                    Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, size, "{policy:?}"),
+                    Err(e) => panic!("{policy:?}: expected AllocationFailed, got {e:?}"),
+                    Ok(_) => panic!("{policy:?}: allocated {size} bytes"),
+                }
+            }
+        }
+        match DmaTensor::<u8>::new(&[size], None) {
+            Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, size),
+            Err(e) => panic!("expected AllocationFailed, got {e:?}"),
+            Ok(_) => panic!("allocated {size} bytes"),
+        }
+        match crate::Tensor::<u8>::new(&[1 << 50], None, None) {
+            Err(Error::AllocationFailed { bytes }) => assert_eq!(bytes, 1 << 50),
+            Err(e) => panic!("expected AllocationFailed, got {e:?}"),
+            Ok(_) => panic!("allocated 1 PiB"),
+        }
+    }
+
+    /// A test's DMA request larger than half the available memory panics
+    /// before a heap is opened.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_test_request_past_half_the_available_memory_panics() {
+        assert!(
+            super::test_hooks::available_memory().is_some(),
+            "MemAvailable"
+        );
+        let size = physical_memory().expect("physical memory");
+        let _forbid = super::ForbidHeaps::new();
+        let caught = std::panic::catch_unwind(|| heap_allocate(size, HeapPolicy::default()));
+        let payload = caught.expect_err("the request must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(message.contains("more than half"), "{message}");
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn only_a_request_past_physical_memory_is_refused() {
+        assert!(check_fits_memory(4096, Some(4096)).is_ok());
+        assert!(matches!(
+            check_fits_memory(4097, Some(4096)),
+            Err(Error::AllocationFailed { bytes: 4097 })
+        ));
+        assert!(check_fits_memory(usize::MAX, None).is_ok());
+    }
+
     /// A heap's `ENOMEM` is an allocation failure of the requested size; any
     /// other error stays an I/O error.
     #[test]
@@ -1260,9 +1402,9 @@ mod tests {
         ));
     }
 
-    /// With the CMA heap exhausted, automatic memory selection still returns
-    /// a tensor, and a contiguous DMA-BUF image fails with an allocation
-    /// failure.
+    /// With the CMA heap exhausted, a DMA tensor comes from the system heap
+    /// (or fails with an allocation failure without one), and a contiguous
+    /// DMA-BUF image fails with an allocation failure.
     ///
     /// Run alone by `scripts/test-dma-exhaustion.sh`.
     #[test]
@@ -1286,7 +1428,7 @@ mod tests {
             return;
         };
 
-        let auto = Tensor::<u8>::new(&[CHUNK], None, None);
+        let explicit = Tensor::<u8>::new(&[CHUNK], Some(TensorMemory::DmaBuf), None);
         let contiguous = Tensor::<u8>::image_desc(
             &ImageDesc::new(512, 512, PixelFormat::Rgba, DType::U8)
                 .with_memory(Some(TensorMemory::DmaBuf))
@@ -1294,13 +1436,17 @@ mod tests {
         );
         drop(held);
 
-        let auto = auto.expect("automatic selection with the CMA heap exhausted");
-        assert_eq!(auto.size(), CHUNK);
         if dma_heap::Heap::new(dma_heap::HeapKind::System).is_ok() {
-            assert_eq!(auto.memory(), TensorMemory::DmaBuf);
-            assert_eq!(auto.contiguity(), crate::Contiguity::NonContiguous);
+            let explicit = explicit.expect("a DMA tensor with the CMA heap exhausted");
+            assert_eq!(explicit.size(), CHUNK);
+            assert_eq!(explicit.memory(), TensorMemory::DmaBuf);
+            assert_eq!(explicit.contiguity(), crate::Contiguity::NonContiguous);
         } else {
-            assert_eq!(auto.memory(), TensorMemory::Mem);
+            assert!(
+                matches!(explicit, Err(Error::AllocationFailed { .. })),
+                "{:?}",
+                explicit.map(|t| t.memory())
+            );
         }
         match contiguous {
             Err(Error::AllocationFailed { bytes }) => assert!(bytes >= CHUNK, "{bytes} bytes"),

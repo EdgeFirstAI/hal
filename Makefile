@@ -550,6 +550,47 @@ test-python: install-python
 	fi
 	@echo "✓ Python tests passed"
 
+# /dev/dma_heap layouts that scripts/with-dma-heap-layout.sh builds: without a
+# usable heap, and with one.
+NO_DMA_LAYOUTS := missing closed not-a-heap
+DMA_LAYOUTS := system cma cma-broken uncached-broken
+
+# Runs the Rust, dynamic-backend, C-API and Python tests under each layout
+# without a usable DMA heap, with HAL_TEST_REQUIRE_NO_DMA=1.
+.PHONY: test-no-dma
+test-no-dma: PYTHON_FEATURES = test-hooks
+test-no-dma: install-python capi-libs
+	@for layout in $(NO_DMA_LAYOUTS); do \
+		./scripts/with-dma-heap-layout.sh $$layout \
+			$(MAKE) --no-print-directory test-no-dma-run || exit 1; \
+	done
+
+.PHONY: test-no-dma-run
+test-no-dma-run: test-tensor-dynamic test-capi-modular
+	@cargo nextest run $(RUST_FEATURES) --workspace \
+		$(foreach c,$(PYTHON_CRATE_NAMES),--exclude $(c))
+	@mkdir -p target/test-reports
+	@cp target/nextest/default/test-results.xml "target/test-reports/no-dma-$${HAL_TEST_DMA_HEAP_LAYOUT:-host}-rust.xml"
+	@if [ -f "venv/bin/activate" ]; then . venv/bin/activate; fi; \
+		python -m pytest $(TEST_DIR) \
+			--junitxml="target/test-reports/no-dma-$${HAL_TEST_DMA_HEAP_LAYOUT:-host}-python.xml"
+	@echo "✓ Tests without a DMA heap passed"
+
+# Runs crates/tensor/tests/dma_heap_layouts.rs under every DMA heap layout,
+# against the static backend and then the dynamic backend.
+.PHONY: test-dma-layouts
+test-dma-layouts: capi-libs
+	$(require_fragment_rustflags)
+	@for layout in $(NO_DMA_LAYOUTS) $(DMA_LAYOUTS); do \
+		./scripts/with-dma-heap-layout.sh $$layout \
+			cargo test -p edgefirst-tensor --test dma_heap_layouts || exit 1; \
+	done
+	@for layout in $(NO_DMA_LAYOUTS) $(DMA_LAYOUTS); do \
+		LD_LIBRARY_PATH=$(CURDIR)/target/debug ./scripts/with-dma-heap-layout.sh $$layout \
+			cargo test $(TENSOR_DYNAMIC) -p edgefirst-tensor --test dma_heap_layouts || exit 1; \
+	done
+	@echo "✓ DMA heap layout tests passed"
+
 # Builds and tests the modular C-API leaves (CAPI_MODULAR_CRATES) via
 # --manifest-path/--target-dir.
 .PHONY: test-capi-modular
@@ -563,7 +604,7 @@ test-capi-modular: capi-libs
 # Runs the named edgefirst-tensor test targets against the dynamic backend.
 DYNAMIC_TEST_TARGETS := dynamic_primitives protocol_roundtrip map_access \
 	identity scenarios no_global_state vocabulary logical_shape planar_iosurface \
-	dynamic_alloc_failure
+	dynamic_alloc_failure no_dma dma_heap_layouts
 
 .PHONY: test-tensor-dynamic
 test-tensor-dynamic: capi-libs

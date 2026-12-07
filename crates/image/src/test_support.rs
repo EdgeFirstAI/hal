@@ -26,6 +26,13 @@ pub(crate) fn is_dma_available() -> bool {
     )
 }
 
+/// `Some(TensorMemory::DmaBuf)` where a DMA heap allocates, `None` (host
+/// memory) otherwise.
+#[cfg_attr(not(feature = "opengl"), allow(dead_code))]
+pub(crate) fn dma_if_available() -> Option<edgefirst_tensor::TensorMemory> {
+    edgefirst_tensor::is_dma_available().then_some(edgefirst_tensor::TensorMemory::DmaBuf)
+}
+
 /// [`edgefirst_tensor::is_gpu_buffer_available`], under the `HAL_TEST_REQUIRE_DMA=1` policy on Linux
 /// where the buffers are DMA-BUFs.
 #[cfg_attr(not(feature = "opengl"), allow(dead_code))]

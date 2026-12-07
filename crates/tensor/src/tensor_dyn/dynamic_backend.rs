@@ -585,8 +585,12 @@ impl TensorDyn {
     }
 
     /// Effective row stride: the padded byte pitch a stride-aware CPU reader
-    /// must honor, taken from plane 0's stride.
+    /// must honor, taken from plane 0's stride. For a formatless tensor it is
+    /// the recorded row stride, `None` when none is recorded.
     pub fn effective_row_stride(&self) -> Option<usize> {
+        if self.format().is_none() {
+            return self.row_stride();
+        }
         self.plane0().map(|p| p.stride as usize)
     }
 
@@ -2124,7 +2128,7 @@ fn allocation_dims(
 }
 
 /// Encode `Option<TensorMemory>` as the `(has_memory, memory)` pair every
-/// `ef_tensor_image_*` constructor takes; `(0, 0)` requests auto-selection.
+/// `ef_tensor_image_*` constructor takes; `(0, 0)` requests host memory.
 fn memory_code(memory: Option<TensorMemory>) -> (std::ffi::c_int, u32) {
     match memory {
         Some(m) => (1, m.code()),

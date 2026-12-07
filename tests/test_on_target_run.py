@@ -136,7 +136,11 @@ def _run(
 
     results = tmp_path / "results"
     run_env = {
-        **os.environ,
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("HAL_TEST_REQUIRE_", "HAL_ONTARGET_"))
+        },
         "PATH": f"{tools_dir}{os.pathsep}{os.environ['PATH']}",
         "FILTER": "",
         "HAL_ONTARGET_REQUIRE_GPU": "0",

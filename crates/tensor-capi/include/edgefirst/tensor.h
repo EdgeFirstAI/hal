@@ -562,7 +562,7 @@ typedef struct ef_image_desc_view {
   uint32_t memory;
   /**
    * Non-zero when a specific memory backing was requested (`None` on the
-   * Rust side auto-selects).
+   * Rust side is host memory).
    */
   uint32_t has_memory;
   /**

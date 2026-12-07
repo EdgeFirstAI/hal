@@ -34,7 +34,7 @@ fn parse_access(access: u32) -> Option<CpuAccess> {
     CpuAccess::from_code(access)
 }
 
-/// Decode a `(has_memory, memory)` pair: `Ok(None)` for auto-select, and
+/// Decode a `(has_memory, memory)` pair: `Ok(None)` for host memory, and
 /// `Err(())` for an unrecognized `memory` code when `has_memory != 0`.
 fn parse_memory(has_memory: c_int, memory: u32) -> Result<Option<TensorMemory>, ()> {
     if has_memory == 0 {

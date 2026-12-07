@@ -479,7 +479,7 @@ def run_hal_pipeline(image_path, metadata, interp, processor, save_path=None):
     # 2. Letterbox: preserve aspect ratio, centre the scaled image in the
     # 640x640 destination, pad with grey.
     t0 = time.perf_counter()
-    dst_rgb = Tensor.image(640, 640, PixelFormat.Rgb, access="readwrite")
+    dst_rgb = processor.create_image(640, 640, PixelFormat.Rgb)
     processor.convert(src, dst_rgb, letterbox=[114, 114, 114, 255])
 
     input_data = np.zeros((1, 640, 640, 3), dtype=np.uint8)
@@ -533,7 +533,7 @@ def run_hal_pipeline_bench(image_path, metadata, interp, processor):
     timings["load"] = (time.perf_counter() - t0) * 1000
 
     t0 = time.perf_counter()
-    dst_rgb = Tensor.image(640, 640, PixelFormat.Rgb, access="readwrite")
+    dst_rgb = processor.create_image(640, 640, PixelFormat.Rgb)
     # `letterbox=` preserves aspect ratio and pads to the 640x640 destination.
     processor.convert(src, dst_rgb, letterbox=[114, 114, 114, 255])
     input_data = np.zeros((1, 640, 640, 3), dtype=np.uint8)
@@ -545,7 +545,7 @@ def run_hal_pipeline_bench(image_path, metadata, interp, processor):
     timings["inference"] = (time.perf_counter() - t0) * 1000
 
     t0 = time.perf_counter()
-    render_dst = Tensor.image(640, 640, PixelFormat.Rgba, access="readwrite")
+    render_dst = processor.create_image(640, 640, PixelFormat.Rgba)
     processor.convert(dst_rgb, render_dst)
     decoder = Decoder(metadata, score_threshold=0.25, iou_threshold=0.45)
     decoder.draw_onto(processor, outputs, render_dst)

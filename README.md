@@ -1338,7 +1338,7 @@ consume it directly — no `map()`, no CPU readback:
 
 ```c
 // Allocate once, reuse every frame (Rule 1). F16 NCHW model input;
-// auto-select yields an AHardwareBuffer when the GL backend is active —
+// the DMA_BUF request yields an AHardwareBuffer when the GL backend is active —
 // assert ef_tensor_storage_kind(dst) == EF_STORAGE_KIND_DMA_BUF at startup.
 ef_tensor *dst = ef_image_processor_create_image(
     proc, 640, 640, "rgb8_planar", EF_DTYPE_F16, EF_STORAGE_KIND_DMA_BUF, EF_CPU_ACCESS_NONE);
@@ -1446,7 +1446,6 @@ and the sibling `*-capi` READMEs.
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/307 -->
 | Variable | Description |
 |----------|-------------|
-| `EDGEFIRST_TENSOR_FORCE_MEM` | `1` forces heap memory (disables DMA / SHM) |
 | `EDGEFIRST_DISABLE_G2D` | Disable G2D backend |
 | `EDGEFIRST_DISABLE_GL` | Disable OpenGL backend |
 | `EDGEFIRST_DISABLE_CPU` | Disable CPU backend |

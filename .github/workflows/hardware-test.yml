@@ -77,7 +77,7 @@ jobs:
       has_boards: ${{ steps.boards.outputs.has_boards }}
     steps:
       - id: boards
-        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@c38535b273588f21148ab893209c3d48a42e03d0
+        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@45cdcf4612a7a7b25a182e4f97e7717e15833646
         with:
           boards: ${{ inputs.boards }}
           token: ${{ secrets.FLEET_RUNNERS_TOKEN }}
@@ -130,7 +130,7 @@ jobs:
           python-version: '3.11'
 
       - name: Build wheels
-        uses: EdgeFirstAI/.github/.github/actions/maturin-build@c38535b273588f21148ab893209c3d48a42e03d0
+        uses: EdgeFirstAI/.github/.github/actions/maturin-build@45cdcf4612a7a7b25a182e4f97e7717e15833646
         with:
           features: abi3-py311
           args: --auditwheel skip --zig --compatibility manylinux2014
@@ -294,7 +294,6 @@ jobs:
         with:
           sparse-checkout: |
             .github/scripts/fleet_summary.py
-            .github/scripts/test_warnings.py
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
@@ -319,5 +318,11 @@ jobs:
           fi
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
           cat summary.md
-          python3 .github/scripts/test_warnings.py results
           exit "${status}"
+
+      - name: Report skipped tests
+        if: always()
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: Hardware tests
+          paths: results

@@ -21,7 +21,7 @@ jobs:
   sbom:
     permissions:
       contents: read
-    uses: EdgeFirstAI/.github/.github/workflows/sbom.yml@c38535b273588f21148ab893209c3d48a42e03d0
+    uses: EdgeFirstAI/.github/.github/workflows/sbom.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
     with:
       mode: full
       # The targets reaching a distributed artifact.
