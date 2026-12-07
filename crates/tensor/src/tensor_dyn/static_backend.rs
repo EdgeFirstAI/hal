@@ -1688,7 +1688,7 @@ impl TensorDyn {
     /// * `height` - Image height in pixels
     /// * `format` - Pixel format
     /// * `dtype` - Element type discriminant
-    /// * `memory` - Optional memory backend (None selects the best available)
+    /// * `memory` - Optional memory backend (None selects host memory)
     ///
     /// # Returns
     ///

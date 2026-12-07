@@ -225,18 +225,11 @@ class Tensor:
     ) -> None:
         """Create a new tensor with the given shape, memory type, and optional
         name. If no name is given, a random name is generated. If no memory
-        type is given, the best available one is chosen for the platform.
-
-        The order of preference is DMABUF -> SHM -> MEM on Linux and
-        DMABUF (IOSurface) -> SHM -> MEM on macOS; Windows falls back to MEM.
+        type is given, host memory (``TensorMemory.MEM``) is used on every
+        platform. DMABUF and SHM are used only when requested.
         ``Tensor(...)`` does not probe the GPU backend — use
         :meth:`ImageProcessor.create_image` for anything you intend to pass
         to :meth:`ImageProcessor.convert`.
-
-        Environment variables:
-            ``EDGEFIRST_TENSOR_FORCE_MEM``: when set to a non-zero,
-            non-false value, forces ``TensorMemory.MEM`` regardless of
-            platform capabilities.
 
         Raises:
             MemoryError: If the storage cannot be allocated, including a
@@ -785,8 +778,8 @@ class Tensor:
             width: Image width in pixels.
             height: Image height in pixels.
             format: Pixel format for the image data.
-            mem: Optional memory type override. If None, the best available
-                memory type is chosen automatically.
+            mem: Optional memory type. If None, host memory
+                (``TensorMemory.MEM``) is used.
             access: Declared CPU access: ``"readwrite"`` (default),
                 ``"read"``, ``"write"`` (whole-buffer writes only), or
                 ``"none"`` (hardware-only). Hardware access is always

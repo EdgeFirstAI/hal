@@ -6846,7 +6846,7 @@ mod gl_tests {
             height,
             PixelFormat::Rgb,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6895,7 +6895,7 @@ mod gl_tests {
             dst_h,
             PixelFormat::Rgb,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6969,7 +6969,7 @@ mod gl_tests {
             dst_h,
             PixelFormat::Rgb,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -7032,7 +7032,7 @@ mod gl_tests {
             dst_h,
             PixelFormat::Rgb,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -11159,7 +11159,7 @@ mod gl_tests {
                 dh,
                 PixelFormat::Rgb,
                 DType::U8,
-                None,
+                Some(TensorMemory::DmaBuf),
                 edgefirst_tensor::CpuAccess::ReadWrite,
             )
             .unwrap();

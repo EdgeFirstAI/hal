@@ -51,7 +51,7 @@ jobs:
       has_boards: ${{ steps.boards.outputs.has_boards }}
     steps:
       - id: boards
-        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@c38535b273588f21148ab893209c3d48a42e03d0
+        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@45cdcf4612a7a7b25a182e4f97e7717e15833646
         with:
           boards: ${{ inputs.boards }}
           token: ${{ secrets.FLEET_RUNNERS_TOKEN }}

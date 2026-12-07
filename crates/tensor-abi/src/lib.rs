@@ -253,7 +253,7 @@ pub struct EfImageDescView {
     /// `ef_storage_kind`, meaningful only when `has_memory != 0`.
     pub memory: u32,
     /// Non-zero when a specific memory backing was requested (`None` on the
-    /// Rust side auto-selects).
+    /// Rust side is host memory).
     pub has_memory: u32,
     /// `ef_compression_request`, meaningful only when `has_compression != 0`.
     pub compression: u32,

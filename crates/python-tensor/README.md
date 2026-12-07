@@ -53,7 +53,7 @@ import numpy as np
 from edgefirst.tensor import Tensor, PixelFormat
 
 # Allocate once; a real pipeline reuses the tensor every frame.
-# mem=None selects the best backend available on the platform.
+# mem=None allocates host memory.
 tensor = Tensor.image(1920, 1080, PixelFormat.Rgb, None, "readwrite")
 
 with tensor.map() as view:

@@ -397,13 +397,33 @@ short-circuits on missing devices) is documented in
 
 A DMA test that finds no usable heap skips and reports `ok`, so a lane that lost its heap looks exactly like one that tested it. `HAL_TEST_REQUIRE_DMA=1` turns that skip into a failure naming the test and the reason, the way `HAL_TEST_REQUIRE_GL=1` does for GL and `HAL_TEST_REQUIRE_CUDA=1` for CUDA. The mechanism is described in [`crates/tensor/TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#special-requirements).
 
-CI sets it through `.github/scripts/dma-heap-setup.sh`, which opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw` where it can), allocates and maps one page through the heap ioctl, and exports `HAL_TEST_REQUIRE_DMA=1` only when that probe succeeds. The step summary says which: `DMA: required (system heap, host-coherent)` or `DMA: unavailable — DMA tests skipped (<reason>)`. It runs on the Linux mutation legs and, through `.github/scripts/ci-setup.sh`, on the hosted Linux Quick/Full lanes and the board pre-command.
+CI sets it through `.github/scripts/dma-heap-setup.sh`, which opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw` where it can), allocates and maps one page through the heap ioctl, and exports `HAL_TEST_REQUIRE_DMA=1` only when that probe succeeds. The step summary says which: `DMA: required (system heap, host-coherent)` or `DMA: unavailable — DMA tests skipped (<reason>)`. It runs on the Linux mutation legs, the Linux extras and software-GL lanes in `hal-full.yml` and, through `.github/scripts/ci-setup.sh`, on the hosted Linux Quick/Full lanes and the board pre-command.
 
 Arming the gate from the probe means a host whose heap stops allocating, for example after a BSP update, skips its DMA tests with a warning and stays green. On boards that must have a working heap, `scripts/on-target-run.sh` takes `HAL_ONTARGET_REQUIRE_DMA=1` (`REQUIRE_DMA=1` through `scripts/on-target-test.sh`). It then sets `HAL_TEST_REQUIRE_DMA=1` for every test whatever the probe found, and fails the run up front as `NO-DMA` when the probe cannot allocate. `hardware-test.yml` sets it per board entry from its `BOARD_DMA` table. The hosted lanes, the mutation legs and the CI board lane keep the probe-armed behaviour.
 
 The V4L2 capture-import tests (`crates/tensor/tests/vivid_capture_import.rs`) need the kernel's virtual capture driver, vivid. `.github/scripts/vivid-setup.sh`, also run from `ci-setup.sh`, installs `linux-modules-extra` for the hosted runner's kernel, loads vivid, opens its nodes and exports `HAL_TEST_REQUIRE_VIVID=1` only when they appear. When the archive has no modules package for the runner's kernel the tests skip and the step summary says why. It does nothing on boards and other self-hosted machines. Locally: `sudo modprobe vivid n_devs=2 node_types=0x1,0x1 multiplanar=1,2`.
 
 A hosted-runner pass is **not** hardware validation. That heap is cached, cache-coherent system memory with no `/dev/dri` behind it, so it proves the DMA code paths run but says nothing about coherency (a missing end-of-access sync), CMA contiguity or GPU import. Only the board lanes cover those.
+
+### DMA heap layouts
+
+Every DMA test skips on a host without a usable heap, and the library falls back: a tensor or image allocated with no memory type lands in host memory, an explicit `TensorMemory::DmaBuf` request fails with `Error::IoError`, and `ImageProcessor` allocates and converts host images. `crates/tensor/tests/no_dma.rs`, `crates/image/tests/no_dma.rs` and `tests/test_no_dma.py` check that, and skip on a host with a heap. `HAL_TEST_REQUIRE_NO_DMA=1` turns their skip into a failure. On a host whose heap allocates, a failed DMA allocation fails the test that made it, in Rust and in Python.
+
+`scripts/with-dma-heap-layout.sh <layout> <command>` runs a command as root of a new user and mount namespace, without `CAP_DAC_OVERRIDE`, with `/dev/dma_heap` rebuilt as one layout. It sets `HAL_TEST_DMA_HEAP_LAYOUT` to the layout, and `HAL_TEST_REQUIRE_NO_DMA=1` or `HAL_TEST_REQUIRE_DMA=1` to match it. The layouts with a heap mount one heap of this host under each name they use. A layout without a heap runs the command directly, with the same variables, when this user can open no heap and either `/dev/dma_heap` is missing or a user namespace cannot be created.
+
+| Layout | `/dev/dma_heap` |
+|--------|-----------------|
+| `missing` | empty |
+| `closed` | a `system` node the user cannot open |
+| `not-a-heap` | a `system` node that is `/dev/null` |
+| `system` | a working `system` heap |
+| `cma` | a working `linux,cma` heap |
+| `cma-broken` | a `linux,cma` node that is `/dev/null`, and a working `system` heap |
+| `uncached-broken` | a `linux,cma-uncached` node that is `/dev/null`, and a working `linux,cma` heap |
+
+`make test-no-dma` runs the Rust workspace, dynamic-backend, C-API and Python tests under `missing`, `closed` and `not-a-heap`. `make test-dma-layouts` runs `crates/tensor/tests/dma_heap_layouts.rs`, which checks the memory, contiguity and errors each layout gives, under every layout against both tensor backends. The `linux-dma-layouts` job in `hal-full.yml` runs both on a hosted runner, after allowing unprivileged user namespaces and opening the runner's heap.
+
+A DMA request larger than physical memory fails with `Error::AllocationFailed` without opening a heap; `dma::tests::a_request_larger_than_physical_memory_never_opens_a_heap` checks it with a hook that panics if a heap is opened. Below that limit the library allocates what it is asked for, so keep every DMA request in a test well under the memory available: the system heap allocates page by page, and its pages belong to no process, so the OOM killer ends other processes instead of the one allocating. In `edgefirst-tensor`'s unit tests a heap request larger than half of `MemAvailable` panics before a heap is opened. Do not probe a heap by hand with a request larger than memory. A CMA heap too small for a request is covered on hosts with a CMA heap by `a_contiguous_buffer_larger_than_the_cma_pool_fails` and `make test-dma-exhaustion`.
 
 ---
 
@@ -570,8 +590,9 @@ Use environment variables to isolate tests to specific backends:
 
 | Variable | Effect |
 |----------|--------|
-| `EDGEFIRST_TENSOR_FORCE_MEM=1` | Force heap (`MemTensor`) allocation; skips DMA-heap and shared memory |
 | `HAL_TEST_REQUIRE_DMA=1` | Fail, rather than skip, any DMA test that finds no usable heap. Set by the DMA heap probe when it allocates, and on a board by `HAL_ONTARGET_REQUIRE_DMA=1`. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
+| `HAL_TEST_REQUIRE_NO_DMA=1` | Fail, rather than skip, any test of behaviour without a DMA heap that finds a usable one. Set by `scripts/with-dma-heap-layout.sh` for a layout without a heap. See [DMA heap layouts](#dma-heap-layouts) |
+| `HAL_TEST_DMA_HEAP_LAYOUT=<layout>` | The `/dev/dma_heap` layout `scripts/with-dma-heap-layout.sh` built; `dma_heap_layouts.rs` skips without it. See [DMA heap layouts](#dma-heap-layouts) |
 | `HAL_ONTARGET_REQUIRE_DMA=1` | On a board, `scripts/on-target-run.sh` sets `HAL_TEST_REQUIRE_DMA=1` whatever the heap probe found, and fails the run as `NO-DMA` when the probe cannot allocate. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
 | `HAL_TEST_REQUIRE_VIVID=1` | Fail, rather than skip, the vivid capture-import tests when no vivid node is found. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
 | `HAL_TEST_REQUIRE_NVJPEG=1` | Fail, rather than skip, the nvJPEG decode test (`crates/image/tests/nvjpeg_decode.rs`) when libnvjpeg, the CUDA runtime or a CUDA-backed destination is missing. The board lane sets it on a board with `libnvjpeg.so.12` in a CUDA toolkit |
@@ -819,7 +840,7 @@ A test that cannot exercise what it tests reports a **warning**, never a silent 
 - **An allocation that the host should serve must not skip.** `outcome::allocated(result, what, Expect::Succeeds)` fails the test on an error. Only an allocation that can legitimately fail on this host, named by `Expect::MayFail("<why>")`, skips with a warning. A DMA-BUF allocation is `Expect::Succeeds` whenever the heap probe says the heap is usable (`expect_dma`, or `dma_allocated` in `edgefirst-image`/`edgefirst-tensor`), so a usable heap that fails to allocate is a bug, not a skip. Plain host memory is always `Succeeds`.
 - **`HAL_TEST_REQUIRE_*` turns a missing capability into a failure** on lanes that are meant to have it (see the guards above).
 
-The warnings are audited, not just counted. `.github/scripts/test_warnings.py` groups every `WARNING:` line from JUnit output and logs into a table in the step summary, with one annotation per distinct warning. It runs after the `hal-full` test jobs and in the hardware-test summary. `scripts/on-target-run.sh` counts skips per binary and writes the distinct warnings to `warnings.txt` in the results directory. Cross-check a skipped hardware test against the board's `capabilities.txt` before claiming a path was exercised.
+The warnings are audited, not just counted. The shared `test-report` action reads JUnit reports and test logs and writes to the step summary the tests skipped at run time with their reasons (`WARNING: SKIPPED:` lines and pytest skips), the tests not run (ignored, or filtered out by nextest), and the other `WARNING:` lines, with one annotation per distinct skip reason. It runs after every `hal-full` test job, in the hardware-test summary, and in the shared workflows after the Quick and Full nextest steps. On a board, the shared `board-run` action lists each binary's passed, failed, ignored and skipped counts, raises the same warnings, uploads the logs as `test-logs-<board>`, and fails a binary that ran no tests. The `ci-gate` summary lists every CI job and its result, warns when a draft pull request skipped them all, and names the jobs a ready pull request skipped. `scripts/on-target-run.sh` counts skips per binary and writes the distinct warnings to `warnings.txt` in the results directory. Cross-check a skipped hardware test against the board's `capabilities.txt` before claiming a path was exercised.
 
 ### Manual fallback
 
@@ -950,7 +971,6 @@ environment variable from the table below and re-run with
 | `EDGEFIRST_FORCE_TRANSFER=pbo` | PBO transfers even when DMA-buf is available | PBO path on Linux with DMA-buf hardware |
 | `EDGEFIRST_FORCE_TRANSFER=dmabuf` | DMA-buf transfers; fails if EGLImage import fails | DMA-buf path on systems where it normally falls back |
 | `EDGEFIRST_FORCE_TRANSFER=sync` | Memcpy upload/readback via `glTexImage2D` / `glReadPixels` | Non-zero-copy baseline; useful for measuring fast-path cost |
-| `EDGEFIRST_TENSOR_FORCE_MEM=1` | Forces heap tensors; disables DMA / SHM | Pure-CPU regression baseline |
 
 **The four PBO correctness gates need none of these.** They allocate through
 `GLProcessorThreaded::create_pbo_image`, which returns a PBO regardless of what

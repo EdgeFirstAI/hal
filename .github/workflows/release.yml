@@ -184,7 +184,7 @@ jobs:
       # Two passes over the same distributions, abi3-py311 and abi3-py38.
       # --sdist is passed for tracker and kernels only.
       - name: Build wheels (Python 3.11+ — zero-copy buffer protocol)
-        uses: EdgeFirstAI/.github/.github/actions/maturin-build@c38535b273588f21148ab893209c3d48a42e03d0
+        uses: EdgeFirstAI/.github/.github/actions/maturin-build@45cdcf4612a7a7b25a182e4f97e7717e15833646
         env:
           EDGEFIRST_ANGLE_PATH: ${{ matrix.name == 'windows' && format('{0}\target\angle\windows-x64\bin', github.workspace) || '' }}
         with:
@@ -200,7 +200,7 @@ jobs:
           attest: false
 
       - name: Build wheels (Python 3.8+ — compatible fallback)
-        uses: EdgeFirstAI/.github/.github/actions/maturin-build@c38535b273588f21148ab893209c3d48a42e03d0
+        uses: EdgeFirstAI/.github/.github/actions/maturin-build@45cdcf4612a7a7b25a182e4f97e7717e15833646
         env:
           EDGEFIRST_ANGLE_PATH: ${{ matrix.name == 'windows' && format('{0}\target\angle\windows-x64\bin', github.workspace) || '' }}
         with:

@@ -532,8 +532,8 @@ where
         let layout = image_d3d11_layout(format, dtype, width, height).ok_or_else(|| {
             Error::InvalidArgument(format!(
                 "Tensor::image: no zero-copy D3D11 texture layout exists for {format:?}/{dtype:?} \
-                 {width}x{height} (see edgefirst_tensor::d3d11_layout); pass memory=None to \
-                 auto-select or Some(TensorMemory::Mem) for a CPU tensor"
+                 {width}x{height} (see edgefirst_tensor::d3d11_layout); pass memory=None or \
+                 Some(TensorMemory::Mem) for a host tensor"
             ))
         })?;
         let d = device()?;

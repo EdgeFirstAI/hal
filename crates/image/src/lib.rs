@@ -78,11 +78,6 @@ following environment variables:
   conversion, forcing the use of hardware acceleration methods. If no hardware
   acceleration methods are available, an error will be returned when attempting
   to create an `ImageProcessor`.
-
-Additionally the TensorMemory used by default allocations can be controlled using the
-`EDGEFIRST_TENSOR_FORCE_MEM` environment variable. If set to `1`, default tensor memory
-uses system memory. This disables the use of specialized memory regions for tensors
-and hardware acceleration.
 */
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
@@ -5989,7 +5984,12 @@ mod image_tests {
         }
         // 375 * 4 = 1500 bytes per row, pitch-padded to 1536; width % 4 = 3.
         let jpeg = make_rgb_jpeg(375, 333);
-        let src_gl = crate::load_image_test_helper(&jpeg, Some(PixelFormat::Rgba), None).unwrap();
+        let src_gl = crate::load_image_test_helper(
+            &jpeg,
+            Some(PixelFormat::Rgba),
+            Some(TensorMemory::DmaBuf),
+        )
+        .unwrap();
         assert_eq!(src_gl.width(), Some(375));
         let stride = src_gl.row_stride().unwrap();
         assert_eq!(stride, 1536, "expected padded pitch 1536, got {stride}");
@@ -6060,8 +6060,12 @@ mod image_tests {
         // Widths with a non-64-aligned natural RGBA pitch, all divisible by 4.
         for &w in &[500u32, 612, 428] {
             let jpeg = make_rgb_jpeg(w, 333);
-            let loaded =
-                crate::load_image_test_helper(&jpeg, Some(PixelFormat::Rgba), None).unwrap();
+            let loaded = crate::load_image_test_helper(
+                &jpeg,
+                Some(PixelFormat::Rgba),
+                Some(TensorMemory::DmaBuf),
+            )
+            .unwrap();
             let natural = (w as usize) * 4;
             let aligned = PixelFormat::Rgba.dma_row_stride(w as usize, 1).unwrap();
             assert!(
@@ -6173,7 +6177,12 @@ mod image_tests {
             return;
         }
         let png = make_grey_png(612, 388);
-        let loaded = crate::load_image_test_helper(&png, Some(PixelFormat::Grey), None).unwrap();
+        let loaded = crate::load_image_test_helper(
+            &png,
+            Some(PixelFormat::Grey),
+            Some(TensorMemory::DmaBuf),
+        )
+        .unwrap();
         assert_eq!(loaded.width(), Some(612));
         assert_eq!(loaded.height(), Some(388));
         assert_eq!(loaded.format(), Some(PixelFormat::Grey));
@@ -6322,7 +6331,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 360;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            crate::test_support::dma_if_available(),
+        )
+        .unwrap();
 
         let cpu_dst = TensorDyn::image(
             dst_width,
@@ -6353,7 +6367,7 @@ mod image_tests {
                 dst_height,
                 PixelFormat::Rgba,
                 DType::U8,
-                None,
+                crate::test_support::dma_if_available(),
                 edgefirst_tensor::CpuAccess::ReadWrite,
             )
             .unwrap();
@@ -6420,7 +6434,7 @@ mod image_tests {
         let img = crate::load_image_test_helper(
             &edgefirst_bench::testdata::read("grey.jpg"),
             Some(PixelFormat::Grey),
-            None,
+            crate::test_support::dma_if_available(),
         )
         .unwrap();
 
@@ -6429,7 +6443,7 @@ mod image_tests {
             640,
             PixelFormat::Grey,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6612,7 +6626,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 640;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            Some(TensorMemory::DmaBuf),
+        )
+        .unwrap();
 
         let cpu_dst = TensorDyn::image(
             dst_width,
@@ -6640,7 +6659,7 @@ mod image_tests {
             dst_height,
             PixelFormat::Rgba,
             DType::U8,
-            None,
+            Some(TensorMemory::DmaBuf),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6673,7 +6692,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 640;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            Some(TensorMemory::DmaBuf),
+        )
+        .unwrap();
 
         let cpu_dst = TensorDyn::image(
             dst_width,
@@ -6701,7 +6725,7 @@ mod image_tests {
             dst_height,
             PixelFormat::Rgba,
             DType::U8,
-            None,
+            Some(TensorMemory::DmaBuf),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6734,7 +6758,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 640;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            Some(TensorMemory::DmaBuf),
+        )
+        .unwrap();
         let src_dyn = src;
 
         let mut cpu_dst = TensorDyn::image(
@@ -6752,7 +6781,7 @@ mod image_tests {
             dst_height,
             PixelFormat::Rgba,
             DType::U8,
-            None,
+            Some(TensorMemory::DmaBuf),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6854,7 +6883,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 360;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            crate::test_support::dma_if_available(),
+        )
+        .unwrap();
         let crop = Crop::new().with_source(Some(Region::new(320, 180, 1280 - 320, 720 - 180)));
 
         let cpu_dst = TensorDyn::image(
@@ -6882,7 +6916,7 @@ mod image_tests {
             dst_height,
             PixelFormat::Rgba,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -6918,7 +6952,12 @@ mod image_tests {
         let dst_width = 640;
         let dst_height = 640;
         let file = edgefirst_bench::testdata::read("zidane.jpg").to_vec();
-        let src = crate::load_image_test_helper(&file, Some(PixelFormat::Rgba), None).unwrap();
+        let src = crate::load_image_test_helper(
+            &file,
+            Some(PixelFormat::Rgba),
+            crate::test_support::dma_if_available(),
+        )
+        .unwrap();
 
         let cpu_dst = TensorDyn::image(
             dst_width,
@@ -6946,7 +6985,7 @@ mod image_tests {
             dst_height,
             PixelFormat::Rgba,
             DType::U8,
-            None,
+            crate::test_support::dma_if_available(),
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .unwrap();
@@ -9000,7 +9039,7 @@ mod image_tests {
             1280,
             720,
             PixelFormat::Yuyv,
-            None,
+            Some(TensorMemory::DmaBuf),
             &edgefirst_bench::testdata::read("camera720p.yuyv"),
         )
         .unwrap();
@@ -10892,7 +10931,7 @@ mod image_tests {
             1280,
             720,
             PixelFormat::Yuyv,
-            None,
+            Some(TensorMemory::DmaBuf),
             &edgefirst_bench::testdata::read("camera720p.yuyv"),
         )
         .unwrap();
@@ -10958,7 +10997,7 @@ mod image_tests {
             1280,
             720,
             PixelFormat::Yuyv,
-            None,
+            Some(TensorMemory::DmaBuf),
             &edgefirst_bench::testdata::read("camera720p.yuyv"),
         )
         .unwrap();
@@ -11518,7 +11557,7 @@ mod image_tests {
             1280,
             720,
             PixelFormat::Vyuy,
-            None,
+            Some(TensorMemory::DmaBuf),
             &edgefirst_bench::testdata::read("camera720p.vyuy"),
         )
         .unwrap();
@@ -11589,7 +11628,7 @@ mod image_tests {
             1280,
             720,
             PixelFormat::Vyuy,
-            None,
+            Some(TensorMemory::DmaBuf),
             &edgefirst_bench::testdata::read("camera720p.vyuy"),
         )
         .unwrap();
@@ -13460,13 +13499,13 @@ mod image_tests {
 
     /// Empty detections and no background: dst is cleared to zero.
     fn scenario_empty_no_bg(processor: &mut ImageProcessor, case: &str) {
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         processor
             .draw_decoded_masks(&mut dst, &[], &[], MaskOverlay::default())
             .unwrap_or_else(|e| panic!("{case}/decoded_masks empty+no-bg failed: {e:?}"));
         assert_every_pixel_eq(&dst, [0, 0, 0, 0], &format!("{case}/decoded"));
 
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         let proto = {
             use edgefirst_tensor::{Tensor, TensorDyn};
             // Placeholder coefficients of shape [1, 4].
@@ -13488,16 +13527,16 @@ mod image_tests {
     /// Empty detections with a background: dst equals the background.
     fn scenario_empty_with_bg(processor: &mut ImageProcessor, case: &str) {
         let bg_color = [42, 99, 200, 255];
-        let bg = make_bg(64, 64, None, bg_color);
+        let bg = make_bg(64, 64, crate::test_support::dma_if_available(), bg_color);
         let overlay = MaskOverlay::new().with_background(&bg);
 
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         processor
             .draw_decoded_masks(&mut dst, &[], &[], overlay)
             .unwrap_or_else(|e| panic!("{case}/decoded_masks empty+bg failed: {e:?}"));
         assert_every_pixel_eq(&dst, bg_color, &format!("{case}/decoded bg blit"));
 
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         let proto = {
             use edgefirst_tensor::{Tensor, TensorDyn};
             // Placeholder coefficients of shape [1, 4].
@@ -13540,7 +13579,7 @@ mod image_tests {
             ymax: 0.75,
         };
 
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         processor
             .draw_decoded_masks(&mut dst, &[detect], &[seg], MaskOverlay::default())
             .unwrap_or_else(|e| panic!("{case}/decoded_masks detect+no-bg failed: {e:?}"));
@@ -13566,7 +13605,7 @@ mod image_tests {
             .set_class_colors(&[[200, 80, 40, 255]])
             .expect("set_class_colors");
         let bg_color = [10, 20, 30, 255];
-        let bg = make_bg(64, 64, None, bg_color);
+        let bg = make_bg(64, 64, crate::test_support::dma_if_available(), bg_color);
 
         let detect = DetectBox {
             bbox: [0.25, 0.25, 0.75, 0.75].into(),
@@ -13585,7 +13624,7 @@ mod image_tests {
         };
 
         let overlay = MaskOverlay::new().with_background(&bg);
-        let mut dst = make_dirty_dst(64, 64, None);
+        let mut dst = make_dirty_dst(64, 64, crate::test_support::dma_if_available());
         processor
             .draw_decoded_masks(&mut dst, &[detect], &[seg], overlay)
             .unwrap_or_else(|e| panic!("{case}/decoded_masks detect+bg failed: {e:?}"));

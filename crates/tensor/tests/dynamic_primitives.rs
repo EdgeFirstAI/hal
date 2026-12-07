@@ -246,6 +246,21 @@ fn from_planes_combines_two_independently_allocated_tensors() {
     assert_eq!(combined.format(), Some(PixelFormat::Nv12));
 }
 
+/// A formatless tensor without a recorded row stride has no effective row
+/// stride, alone or as the chroma plane of a multiplane image.
+#[test]
+fn a_formatless_tensor_without_a_recorded_stride_has_no_effective_row_stride() {
+    let (w, h) = (64usize, 48usize);
+    assert_eq!(bare_u8(&[h / 2, w]).effective_row_stride(), None);
+    let combined =
+        Tensor::<u8>::from_planes(bare_u8(&[h, w]), bare_u8(&[h / 2, w]), PixelFormat::Nv12)
+            .expect("from_planes must succeed");
+    assert_eq!(
+        combined.chroma().and_then(|c| c.effective_row_stride()),
+        None
+    );
+}
+
 #[test]
 fn from_planes_is_genuinely_multiplane_and_chroma_is_independently_writable() {
     let (w, h) = (64usize, 48usize);

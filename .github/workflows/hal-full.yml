@@ -56,6 +56,8 @@ jobs:
           name: testdata-lfs
           path: testdata/
       - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config nasm
+      - name: Open the DMA heap
+        run: bash .github/scripts/dma-heap-setup.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -85,10 +87,13 @@ jobs:
         run: |
           make package PACKAGE_PROFILE=profiling
           ./scripts/smoke-capi-archive.sh dist/edgefirst-hal-*.tar.gz
-      - run: make test-capi-modular
-      - run: make test-capi-link
-      - run: make test-two-library-user
-      - run: make test-tensor-dynamic
+      - name: C-API and dynamic-backend tests
+        run: |
+          set -o pipefail
+          mkdir -p target/test-logs
+          for t in test-capi-modular test-capi-link test-two-library-user test-tensor-dynamic; do
+            make "$t" 2>&1 | tee "target/test-logs/$t.log"
+          done
       - name: Set up coverage instrumentation
         run: .github/scripts/setup-coverage-env.sh
       # /tmp/coverage-env.sh points CARGO_TARGET_DIR and LLVM_PROFILE_FILE at the
@@ -125,6 +130,14 @@ jobs:
           # Asserts coverage attribution per package.
           bash tests/packaging/check_coverage_split.sh target/coverage_rust.lcov
 
+      - name: Report skipped tests
+        if: always()
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: Linux extras
+          paths: |
+            target/pytest_results.xml
+            target/test-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
@@ -135,6 +148,68 @@ jobs:
             target/coverage_rust.lcov
             target/test-metrics-python-x86_64.txt
           retention-days: 7
+
+  # Runs the Rust, dynamic-backend, C-API and Python tests under each
+  # /dev/dma_heap layout without a usable heap, and the heap layout tests
+  # under every layout (scripts/with-dma-heap-layout.sh).
+  linux-dma-layouts:
+    name: Linux DMA heap layouts
+    runs-on: ubuntu-24.04-xlarge
+    timeout-minutes: 45
+    needs: checkout-lfs
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          lfs: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: testdata-lfs
+          path: testdata/
+      - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config nasm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Python venv
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --upgrade pip setuptools wheel
+          venv/bin/pip install maturin[patchelf] pytest pytest-timeout pytest-benchmark numpy pillow pyyaml safetensors psutil
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
+        with:
+          toolchain: ${{ env.RUST_STABLE_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: rust-x86_64-dma-layouts
+          cache-on-failure: true
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+        with:
+          tool: cargo-nextest
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Open the DMA heap
+        run: bash .github/scripts/dma-heap-setup.sh
+      - name: Tests without a DMA heap
+        run: |
+          set -o pipefail
+          mkdir -p target/test-logs
+          make test-no-dma 2>&1 | tee target/test-logs/test-no-dma.log
+      - name: Tests under every DMA heap layout
+        run: |
+          set -o pipefail
+          make test-dma-layouts 2>&1 | tee target/test-logs/test-dma-layouts.log
+      - name: Report skipped tests
+        if: always()
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: DMA heap layouts
+          paths: |
+            target/test-reports
+            target/test-logs
 
   software-gl-coverage:
     name: Software-GL Coverage (llvmpipe)
@@ -160,6 +235,8 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 mesa-utils-extra clang libclang-dev
+      - name: Open the DMA heap
+        run: bash .github/scripts/dma-heap-setup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
@@ -184,10 +261,14 @@ jobs:
             --lcov --output-path target/coverage_rust.lcov \
             --ignore-filename-regex '(\.cargo|/rustc/|/target/)' \
             2>&1 | tee target/test-metrics-software-gl.txt
-      - name: Audit test warnings
+      - name: Report skipped tests
         if: always()
-        shell: bash
-        run: python3 .github/scripts/test_warnings.py target/llvm-cov-target/nextest target/nextest
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: Software GL
+          paths: |
+            target/llvm-cov-target/nextest
+            target/nextest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
@@ -241,14 +322,22 @@ jobs:
           COV_LCOV: target/coverage_rust.lcov
           HAL_TEST_REQUIRE_GL: "1"
         run: ./scripts/test-macos.sh --profile ci
-      - name: Audit test warnings
+      - name: C-API and dynamic-backend tests
+        run: |
+          set -o pipefail
+          mkdir -p target/test-logs
+          for t in test-capi-modular test-capi-link test-two-library-user test-tensor-dynamic; do
+            make "$t" 2>&1 | tee "target/test-logs/$t.log"
+          done
+      - name: Report skipped tests
         if: always()
-        shell: bash
-        run: python3 .github/scripts/test_warnings.py target/llvm-cov-target/nextest target/nextest
-      - run: make test-capi-modular
-      - run: make test-capi-link
-      - run: make test-two-library-user
-      - run: make test-tensor-dynamic
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: macOS
+          paths: |
+            target/llvm-cov-target/nextest
+            target/nextest
+            target/test-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
@@ -303,10 +392,14 @@ jobs:
       - name: Rust tests on WARP
         shell: pwsh
         run: pwsh -NoProfile -File scripts/test-windows.ps1 -Coverage -Warp -RequireGl --features edgefirst-decoder/model-files --profile ci
-      - name: Audit test warnings
+      - name: Report skipped tests
         if: always()
-        shell: bash
-        run: python .github/scripts/test_warnings.py target/llvm-cov-target/nextest target/nextest
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: Windows
+          paths: |
+            target/llvm-cov-target/nextest
+            target/nextest
       - name: Generate LCOV
         if: always()
         shell: pwsh
@@ -433,15 +526,23 @@ jobs:
           EF_REQUIRE_FRESH_ARTIFACTS: '1'
         run: |
           $root = $PWD
+          New-Item -ItemType Directory -Force -Path "$root/target/test-logs" | Out-Null
           Push-Location crates/tensor-capi
           cargo build --target-dir "$root/target"
           $code = $LASTEXITCODE
           if ($code -eq 0) {
-            cargo test --target-dir "$root/target"
+            cmd /c "cargo test --target-dir `"$root\target`" 2>&1" |
+              Tee-Object -FilePath "$root/target/test-logs/tensor-capi.log"
             $code = $LASTEXITCODE
           }
           Pop-Location
           exit $code
+      - name: Report skipped tests
+        if: always()
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: Windows C-API
+          paths: target/test-logs
       - name: Package and smoke
         shell: bash
         run: |
@@ -508,7 +609,14 @@ jobs:
           venv/bin/pip install --no-deps --force-reinstall target/wheels/*.whl
           PY=$(python3 -c "import os; print(os.path.realpath('venv/bin/python3'))")
           codesign --force --sign - --entitlements entitlements.plist "$PY"
-          venv/bin/python -m pytest tests/ -m gpu -v --tb=short
+          venv/bin/python -m pytest tests/ -m gpu -v --tb=short --junitxml=target/pytest_gpu.xml
+      - name: Report skipped tests
+        if: always()
+        uses: EdgeFirstAI/.github/.github/actions/test-report@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        with:
+          title: macOS GPU Python
+          paths: |
+            target/pytest_gpu.xml
 
       - name: Source-directory install path
         # Installs python-tensor through `pip install <dir>/` and imports it.

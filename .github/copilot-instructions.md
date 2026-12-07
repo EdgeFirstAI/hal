@@ -71,10 +71,10 @@ crates/
 
 ### Memory Management Pattern
 
-The HAL uses a fallback chain for memory allocation:
+A tensor allocated with no memory type is host memory; other backends are requested explicitly:
 
 ```rust
-// Automatic fallback: DMA → Shared Memory → Heap
+// No memory type: host memory (Mem)
 let tensor = Tensor::<u8>::new(&[height, width, channels], None, None)?;
 
 // Explicit backend selection
@@ -85,9 +85,8 @@ let tensor = Tensor::<u8>::new(&[height, width, channels], Some(TensorMemory::Dm
   `DmaTensor<T>` (Linux DMA-heap), `IoSurfaceTensor<T>` (macOS/iOS
   IOSurface), `AHardwareBufferTensor<T>` (Android gralloc)
 - `ShmTensor<T>`: POSIX shared memory for IPC
-- `MemTensor<T>`: Standard heap allocation as fallback
+- `MemTensor<T>`: Standard heap allocation (the default when no memory type is given)
 - `PboTensor<T>`: GL pixel-buffer objects (allocated via `create_image`)
-- Environment variable `EDGEFIRST_TENSOR_FORCE_MEM=1` forces heap allocation
 
 **Image tensors declare CPU access.** `Tensor::image(...)` and `ImageProcessor::create_image(...)` take a `CpuAccess` (`None`/`Read`/`Write`/`ReadWrite`; `ReadWrite` is the default) covering all CPU access, the HAL's own included — hardware (GPU/NPU) access is always implied. `None` keeps Android allocations eligible for vendor tile compression (UBWC/AFBC/…); precise declarations buy cheaper mappings everywhere (read-only IOSurface locks, dma-buf sync direction, write-combined maps). A map, pin or sync beyond the declaration fails with `Error::CpuAccessDenied` on both tensor backends. A write-only map is valid only for a pass that overwrites the whole buffer: fill through `TensorTrait::map_for_write` (which maps a view `ReadWrite`) or `map_for_partial_write`. The `ImageDesc` builder (`Tensor::image_desc`/`create_image_desc`) is the full-featured path and can request `Compression::Any`. See `crates/tensor/ARCHITECTURE.md` § CPU access declaration.
 
@@ -358,7 +357,7 @@ Rust objects; actual GPU resources are freed by explicit cleanup calls).
 
 ### Common Pitfalls
 
-1. **Don't mix tensor types unnecessarily** - Use `None` for automatic selection
+1. **Don't mix tensor types unnecessarily** - Use `None` for host memory
 2. **Don't forget CPU fallbacks** - Hardware acceleration may not be available
 3. **Don't unwrap in library code** - Always return `Result` for errors
 4. **Don't forget Python type stubs** - Update `.pyi` when adding Python APIs

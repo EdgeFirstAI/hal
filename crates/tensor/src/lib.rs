@@ -1382,7 +1382,7 @@ pub struct ImageDesc {
 }
 
 impl ImageDesc {
-    /// A new image request: auto-selected memory, [`CpuAccess::ReadWrite`],
+    /// A new image request: no memory type (host memory), [`CpuAccess::ReadWrite`],
     /// no compression request.
     pub fn new(width: usize, height: usize, format: PixelFormat, dtype: DType) -> Self {
         Self {
@@ -1397,7 +1397,7 @@ impl ImageDesc {
         }
     }
 
-    /// Request a specific memory backing (`None` = auto-select).
+    /// Request a specific memory backing (`None` = host memory).
     pub fn with_memory(mut self, memory: Option<TensorMemory>) -> Self {
         self.memory = memory;
         self
@@ -1420,7 +1420,7 @@ impl ImageDesc {
     ///
     /// The image is allocated from the Linux CMA DMA heap only. Allocation
     /// fails, naming the heap, when there is no CMA heap or it cannot fit
-    /// the image. Memory must be auto-selected or [`TensorMemory::DmaBuf`].
+    /// the image. Memory must be unset or [`TensorMemory::DmaBuf`].
     /// Other platforms return [`Error::NotImplemented`].
     pub fn with_contiguous(mut self, contiguous: bool) -> Self {
         self.contiguous = contiguous;
@@ -1447,7 +1447,7 @@ impl ImageDesc {
         self.dtype
     }
 
-    /// Requested memory backing (`None` = auto-select).
+    /// Requested memory backing (`None` = host memory).
     pub fn memory(&self) -> Option<TensorMemory> {
         self.memory
     }
@@ -1956,11 +1956,8 @@ where
 crate::ef_vocabulary! {
     /// Which memory backend a tensor is (or should be) allocated from.
     ///
-    /// Pass `Some(..)` to a constructor to pin the backend, or `None` to
-    /// auto-select. Auto-selection differs by constructor: [`Tensor::new`]
-    /// tries `DmaBuf` → `Mem`, while the image constructors try `DmaBuf` →
-    /// `Mem` and skip `Shm`. `EDGEFIRST_TENSOR_FORCE_MEM=1` short-circuits
-    /// either chain to `Mem`.
+    /// Pass `Some(..)` to a constructor to pin the backend, or `None` for
+    /// host memory (`Mem`). `Shm` is used only when requested.
     ///
     /// A pinned request has no fallback: if the backend cannot serve it, the
     /// constructor fails. [`TensorTrait::memory`] reports what a tensor
@@ -2176,8 +2173,7 @@ where
 
     /// Create a new tensor storage with the given shape, memory type, and
     /// optional name. If no name is given, a random name will be generated.
-    /// If no memory type is given, the best available memory type will be
-    /// chosen based on the platform and environment variables.
+    /// If no memory type is given, host memory (`Mem`) is used.
     fn new(shape: &[usize], memory: Option<TensorMemory>, name: Option<&str>) -> Result<Self> {
         match memory {
             #[cfg(target_os = "linux")]
@@ -2228,54 +2224,7 @@ where
             Some(
                 m @ (TensorMemory::IoSurface | TensorMemory::Cuda | TensorMemory::D3d11Texture),
             ) => Err(m.unsupported_here()),
-            None => {
-                if std::env::var("EDGEFIRST_TENSOR_FORCE_MEM")
-                    .is_ok_and(|x| x != "0" && x.to_lowercase() != "false")
-                {
-                    MemTensor::<T>::new(shape, name).map(TensorStorage::Mem)
-                } else {
-                    // Auto-select priority: Dma > Mem. Shm is not auto-selected.
-                    #[cfg(target_os = "linux")]
-                    {
-                        // Linux: Try DMA -> Mem
-                        match DmaTensor::<T>::new(shape, name) {
-                            Ok(tensor) => Ok(TensorStorage::Dma(tensor)),
-                            Err(_) => MemTensor::<T>::new(shape, name).map(TensorStorage::Mem),
-                        }
-                    }
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
-                    {
-                        // macOS/iOS: Try IOSurface -> Mem.
-                        match IoSurfaceTensor::<T>::new(shape, name) {
-                            Ok(tensor) => Ok(TensorStorage::Dma(tensor)),
-                            Err(_) => MemTensor::<T>::new(shape, name).map(TensorStorage::Mem),
-                        }
-                    }
-                    #[cfg(target_os = "android")]
-                    {
-                        // Android: Mem.
-                        MemTensor::<T>::new(shape, name).map(TensorStorage::Mem)
-                    }
-                    #[cfg(all(
-                        unix,
-                        not(any(
-                            target_os = "linux",
-                            target_os = "macos",
-                            target_os = "ios",
-                            target_os = "android"
-                        ))
-                    ))]
-                    {
-                        // Other Unix (BSD): Mem only
-                        MemTensor::<T>::new(shape, name).map(TensorStorage::Mem)
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        // Windows/other: Mem only
-                        MemTensor::<T>::new(shape, name).map(TensorStorage::Mem)
-                    }
-                }
-            }
+            None => MemTensor::<T>::new(shape, name).map(TensorStorage::Mem),
         }
     }
 
@@ -2979,17 +2928,9 @@ where
 
     /// Create a new tensor with the given shape, memory type, and optional
     /// name. If no name is given, a random name will be generated. If no
-    /// memory type is given, the best available memory type will be chosen
-    /// based on the platform and environment variables.
-    ///
-    /// On Linux platforms, the order of preference is: Dma -> Shm -> Mem.
-    /// On other Unix platforms (macOS), the order is: Shm -> Mem.
-    /// On non-Unix platforms, only Mem is available.
-    ///
-    /// # Environment Variables
-    /// - `EDGEFIRST_TENSOR_FORCE_MEM`: If set to a non-zero and non-false
-    ///   value, forces the use of regular system memory allocation
-    ///   (`TensorMemory::Mem`) regardless of platform capabilities.
+    /// memory type is given, host memory (`TensorMemory::Mem`) is used on
+    /// every platform. DMA-BUF and shared memory are used only when
+    /// requested.
     ///
     /// # Example
     /// ```rust
@@ -3103,7 +3044,7 @@ where
                     Some(TensorMemory::Mem) | Some(TensorMemory::Shm) | Some(TensorMemory::Pbo)
                 ) {
                     return Err(Error::InvalidArgument(format!(
-                        "image_desc: Compression::Scheme({requested:?}) requires hardware memory (TensorMemory::DmaBuf or auto-select), got {:?}",
+                        "image_desc: Compression::Scheme({requested:?}) requires hardware memory (TensorMemory::DmaBuf or no memory type), got {:?}",
                         desc.memory
                     )));
                 }
@@ -3122,9 +3063,9 @@ where
             }
         }
 
-        // With a compression request, auto memory tries the platform's zero-copy
-        // allocation first. `Scheme` propagates its failure; `Any` falls back to
-        // plain auto-select.
+        // With a compression request and no memory type, the platform's
+        // zero-copy allocation is tried first. `Scheme` propagates its failure;
+        // `Any` falls back to host memory.
         #[allow(unused_mut)]
         let mut t = if desc.contiguous {
             Self::image_impl(
@@ -3209,9 +3150,9 @@ where
     /// `[C, H, W]`, semi-planar `[H + chroma_rows, W]` — and the format is
     /// recorded on the tensor.
     ///
-    /// `memory` requests a backend, or `None` to auto-select. Auto-select for
-    /// images is DMA → Mem; SHM is used only when [`TensorMemory::Shm`] is
-    /// requested explicitly.
+    /// `memory` requests a backend, or `None` for host memory
+    /// ([`TensorMemory::Mem`]). DMA-BUF and SHM are used only when requested
+    /// explicitly.
     ///
     /// `access` declares what the CPU intends to do with the buffer; see
     /// [`CpuAccess`]. Hardware access (GPU, NPU, ISP, codec) is always
@@ -3328,9 +3269,9 @@ where
                      row pitch, which is not 64-byte aligned. \
                      IOSurface rounds bytes_per_row up to 64 bytes, so a \
                      contiguous CPU map of this tensor would read garbage. \
-                     {pad_hint}pass memory=None to auto-fall-back to SHM, or \
-                     pass memory=Some(TensorMemory::Shm) or \
-                     Some(TensorMemory::Mem) explicitly."
+                     {pad_hint}pass memory=None or Some(TensorMemory::Mem) for a \
+                     host tensor, or memory=Some(TensorMemory::Shm) for \
+                     shared memory."
                 )));
             }
             // An explicit Dma request errors when no image-formatted IOSurface
@@ -3339,7 +3280,7 @@ where
                 Error::InvalidArgument(format!(
                     "Tensor::image: element type {} has no DType, so no \
                      image-formatted IOSurface exists. Pass memory=None or \
-                     Some(TensorMemory::Mem) for a CPU tensor.",
+                     Some(TensorMemory::Mem) for a host tensor.",
                     std::any::type_name::<T>()
                 ))
             })?;
@@ -3348,9 +3289,8 @@ where
                     "Tensor::image: no zero-copy IOSurface mapping exists for \
                      {format:?}/{dtype:?} on macOS/iOS (supported: \
                      Rgba/Rgb @ U8/I8, Bgra/Yuyv/Grey/Nv12/Nv16/Nv24 @ U8, \
-                     Rgba/PlanarRgb/PlanarRgba @ F16). Pass memory=None to \
-                     auto-select, or Some(TensorMemory::Mem) explicitly, for \
-                     a CPU tensor."
+                     Rgba/PlanarRgb/PlanarRgba @ F16). Pass memory=None or \
+                     Some(TensorMemory::Mem) for a host tensor."
                 )));
             }
             // Packed RGB u8/i8 uses an RGBA8888 surface at (W*3/4, H): rejects a
@@ -3362,7 +3302,7 @@ where
                 return Err(Error::InvalidArgument(format!(
                     "Tensor::image: Rgb {dtype:?} requires width%4==0 for the RGBA8888 \
                      IOSurface packing (got width={width}). Pad the width, or pass \
-                     memory=Some(TensorMemory::Mem) for a CPU tensor."
+                     memory=Some(TensorMemory::Mem) for a host tensor."
                 )));
             }
             let storage = TensorStorage::<T>::new_image_iosurface(
@@ -3393,7 +3333,7 @@ where
                 Error::InvalidArgument(format!(
                     "Tensor::image: element type {} has no DType, so no \
                      image-formatted AHardwareBuffer exists. Pass memory=None \
-                     or Some(TensorMemory::Mem) for a CPU tensor.",
+                     or Some(TensorMemory::Mem) for a host tensor.",
                     std::any::type_name::<T>()
                 ))
             })?;
@@ -3405,7 +3345,7 @@ where
                 return Err(Error::InvalidArgument(format!(
                     "Tensor::image: {format:?} F16 requires width%4==0 for the RGBA16F \
                      AHardwareBuffer packing (got width={width}). Pad the width, or pass \
-                     memory=Some(TensorMemory::Mem) for a CPU tensor."
+                     memory=Some(TensorMemory::Mem) for a host tensor."
                 )));
             }
             // Packed RGB u8/i8 uses an RGBA8888 surface at (W*3/4, H), with the
@@ -3417,7 +3357,7 @@ where
                 return Err(Error::InvalidArgument(format!(
                     "Tensor::image: Rgb {dtype:?} requires width%4==0 for the RGBA8888 \
                      AHardwareBuffer packing (got width={width}). Pad the width, or pass \
-                     memory=Some(TensorMemory::Mem) for a CPU tensor."
+                     memory=Some(TensorMemory::Mem) for a host tensor."
                 )));
             }
             if crate::ahardwarebuffer::image_ahardwarebuffer_layout(format, dtype).is_none() {
@@ -3425,9 +3365,8 @@ where
                     "Tensor::image: no zero-copy AHardwareBuffer mapping exists \
                      for {format:?}/{dtype:?} on Android (Grey/NV* need \
                      R8-format buffers, API 29+; the HAL floor is API 26 — see \
-                     `image_ahardwarebuffer_layout`). Pass memory=None to \
-                     auto-select, or Some(TensorMemory::Mem) explicitly, for a \
-                     CPU tensor; camera NV12 stays zero-copy by wrapping the \
+                     `image_ahardwarebuffer_layout`). Pass memory=None or \
+                     Some(TensorMemory::Mem) for a host tensor; camera NV12 stays zero-copy by wrapping the \
                      camera's own AHardwareBuffer instead of allocating one."
                 )));
             }
@@ -3463,7 +3402,7 @@ where
                 Error::InvalidArgument(format!(
                     "Tensor::image: element type {} has no DType, so no D3D11 texture \
                      layout exists. Pass memory=None or Some(TensorMemory::Mem) for a \
-                     CPU tensor.",
+                     host tensor.",
                     std::any::type_name::<T>()
                 ))
             })?;
@@ -3533,36 +3472,10 @@ where
                     Ok(t)
                 };
             }
-            None => {
-                // Auto-select priority: DMA → Mem. DMA gets the aligned pitch; the
-                // Mem fallback keeps the host pitch. Shm is not auto-selected.
-                #[cfg(target_os = "linux")]
-                {
-                    match TensorStorage::<T>::new_dma_with_byte_size(
-                        &shape,
-                        dma_byte_size,
-                        None,
-                        crate::dma::HeapPolicy::for_access(access, false),
-                    ) {
-                        Ok(s) => (s, aligned_stride),
-                        Err(_) => (
-                            TensorStorage::<T>::new_mem_with_byte_size(
-                                &shape,
-                                host_byte_size,
-                                None,
-                            )?,
-                            host_stride,
-                        ),
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    (
-                        TensorStorage::<T>::new_mem_with_byte_size(&shape, host_byte_size, None)?,
-                        host_stride,
-                    )
-                }
-            }
+            None => (
+                TensorStorage::<T>::new_mem_with_byte_size(&shape, host_byte_size, None)?,
+                host_stride,
+            ),
         };
 
         let mut t = Self::wrap(storage);
@@ -3600,7 +3513,7 @@ where
     /// # Supported memory
     ///
     /// Only `TensorMemory::DmaBuf`; any other memory type returns
-    /// `NotImplemented`. `None` (auto-select) is treated as `Dma`.
+    /// `NotImplemented`. `None` is treated as `Dma`: this constructor allocates DMA-BUF only.
     ///
     /// # Errors
     ///
@@ -6098,15 +6011,18 @@ mod image_tests {
 
     #[test]
     #[cfg(all(target_os = "linux", not(miri)))]
-    fn automatic_selection_falls_back_to_heap_memory_when_dma_fails() {
+    fn a_tensor_without_a_memory_type_never_opens_a_heap() {
+        {
+            let _forbid = crate::dma::ForbidHeaps::new();
+            let t = Tensor::<u8>::new(&[4096], None, None).unwrap();
+            assert_eq!(t.memory(), TensorMemory::Mem);
+            let image =
+                Tensor::<u8>::image(100, 10, PixelFormat::Rgb, None, crate::CpuAccess::ReadWrite)
+                    .unwrap();
+            assert_eq!(image.memory(), TensorMemory::Mem);
+            assert_eq!(image.effective_row_stride(), Some(300));
+        }
         let _refused = crate::dma::RefuseHeaps::new();
-        let t = Tensor::<u8>::new(&[4096], None, None).unwrap();
-        assert_eq!(t.memory(), TensorMemory::Mem);
-        let image =
-            Tensor::<u8>::image(100, 10, PixelFormat::Rgb, None, crate::CpuAccess::ReadWrite)
-                .unwrap();
-        assert_eq!(image.memory(), TensorMemory::Mem);
-        assert_eq!(image.effective_row_stride(), Some(300));
         assert!(matches!(
             Tensor::<u8>::new(&[4096], Some(TensorMemory::DmaBuf), None),
             Err(Error::AllocationFailed { bytes: 4096 })
@@ -7550,52 +7466,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn test_tensor() {
-        let _lock = crate::tests::fd_lock_shared();
-        let shape = vec![1];
-        let tensor = DmaTensor::<f32>::new(&shape, Some("dma_tensor"));
-        let dma_enabled = tensor.is_ok();
-
-        let tensor = Tensor::<f32>::new(&shape, None, None).expect("Failed to create tensor");
-        // Auto-select priority is Dma > Mem; Shm is never auto-selected.
-        match dma_enabled {
-            true => assert_eq!(tensor.memory(), TensorMemory::DmaBuf),
-            false => assert_eq!(tensor.memory(), TensorMemory::Mem),
-        }
-    }
-
-    #[test]
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    fn test_tensor() {
-        let shape = vec![1];
-        let tensor = Tensor::<f32>::new(&shape, None, None).expect("Failed to create tensor");
-        // macOS/iOS auto-selection: IOSurface (Dma), then Mem.
-        let m = tensor.memory();
-        assert!(
-            matches!(m, TensorMemory::DmaBuf | TensorMemory::Mem),
-            "Unexpected auto-fallback result on macOS/iOS: {m:?}"
-        );
-    }
-
-    #[test]
-    #[cfg(all(
-        unix,
-        not(any(target_os = "linux", target_os = "macos", target_os = "ios"))
-    ))]
-    fn test_tensor() {
-        let shape = vec![1];
-        let tensor = Tensor::<f32>::new(&shape, None, None).expect("Failed to create tensor");
-        // Other Unix (BSD): auto-selection is Mem.
+    fn a_tensor_without_a_memory_type_is_host_memory() {
+        let tensor = Tensor::<f32>::new(&[1], None, None).expect("Failed to create tensor");
         assert_eq!(tensor.memory(), TensorMemory::Mem);
-    }
-
-    #[test]
-    #[cfg(not(unix))]
-    fn test_tensor() {
-        let shape = vec![1];
-        let tensor = Tensor::<f32>::new(&shape, None, None).expect("Failed to create tensor");
-        assert_eq!(tensor.memory(), TensorMemory::Mem);
+        let image = Tensor::<u8>::image(640, 480, PixelFormat::Nv12, None, CpuAccess::ReadWrite)
+            .expect("image");
+        assert_eq!(image.memory(), TensorMemory::Mem);
+        let desc = ImageDesc::new(640, 480, PixelFormat::Rgba, DType::U8);
+        let image = Tensor::<u8>::image_desc(&desc).expect("image_desc");
+        assert_eq!(image.memory(), TensorMemory::Mem);
     }
 
     #[test]
