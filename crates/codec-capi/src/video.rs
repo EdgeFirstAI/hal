@@ -948,13 +948,17 @@ pub extern "C" fn ef_video_decoder_new(
 /// tensors' DMA-BUFs: there must be at least one more than the device keeps
 /// for reference pictures, each large enough for the coded picture at the
 /// row stride the device asks for, or decoding fails with `EINVAL` once the
-/// stream's size is known.
+/// stream's size is known. A tensor over one DMA-BUF serves a device that
+/// writes NV12 into one buffer; a tensor with separate luma and chroma
+/// planes serves both kinds of device. A device that cannot import the
+/// pool's buffers refuses the pool with `ENOTSUP`.
 ///
 /// Platforms: Linux, Windows, macOS and iOS.
 ///
 /// @return as [`ef_video_decoder_new`], and `NULL` with `errno` `EINVAL` for
 ///         an empty pool, a `NULL` tensor, or a tensor that holds the same
-///         buffer as another.
+///         buffer as another, or `ENOTSUP` for a device that does not decode
+///         into the caller's buffers.
 ///
 /// # Safety
 /// `pool` must be `NULL` or point to `count` live tensor handles.

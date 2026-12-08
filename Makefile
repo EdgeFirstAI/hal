@@ -553,7 +553,7 @@ test-python: install-python
 # /dev/dma_heap layouts that scripts/with-dma-heap-layout.sh builds: without a
 # usable heap, and with one.
 NO_DMA_LAYOUTS := missing closed not-a-heap
-DMA_LAYOUTS := system cma cma-broken uncached-broken
+DMA_LAYOUTS := system cma reserved cma-broken uncached-broken
 
 # Runs the Rust, dynamic-backend, C-API and Python tests under each layout
 # without a usable DMA heap, with HAL_TEST_REQUIRE_NO_DMA=1.

@@ -659,14 +659,32 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/329 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/331 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/333 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/374 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/375 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/376 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/377 -->
 - **Discovery is by capability.** Any streaming M2M node whose CAPTURE queue
   lists H.264 and whose OUTPUT queue lists the input format qualifies. Names are
-  never used: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs name empty.
+  never used to find a device: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs
+  name empty.
+- **Driver quirks.** Behaviour a driver's V4L2 interface does not report is
+  keyed by the `VIDIOC_QUERYCAP` driver name (`v4l2::Quirks`). The Synaptics
+  SL1680 VPU has four: `berlin-h1-venc` and `syna-v4g-vdec` list
+  `V4L2_MEMORY_DMABUF` but take only DMA-BUFs registered with the vendor's
+  buffer manager, `/dev/berlin-bm` (see below); `berlin-h1-venc`
+  applies no control while streaming, `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME`
+  included; it faults in the kernel when a second stream on one open file
+  stops; and it encodes the Baseline profile whatever
+  `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects, so a Main or High request is
+  `InvalidConfig` at `new()`.
 - **Configuration happens at `new()`** (coded format, size check by `TRY_FMT`,
   frame interval, controls); **buffers wait for the first frame**, whose row
   stride is asked for as the OUTPUT `bytesperline`. The format the device sets
   in reply (`bytesperline` per plane, the format height and `sizeimage`) is the
-  layout it reads every source of the stream in.
+  layout it reads every source of the stream in. The format may round the
+  size up to whole macroblocks (`berlin-h1-venc` sets 1920x1088 for
+  1920x1080); each SPS the device emits must then crop to the configured
+  size, or `encode()` returns `InvalidConfig`.
 - **NV12 uses `NV12M` (two V4L2 planes) where offered.** Each plane is a
   DMA-BUF with its own `data_offset`, so a crop moves the luma and chroma start
   independently, and a chroma plane in its own allocation works. The one-plane
@@ -687,6 +705,7 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
   bytes and the format height to the height rounded up to 32 rows, whatever
   the source has. The codec crate cannot use `edgefirst-image` for the copy
   (that crate depends on this one), so it runs on the CPU.
+- **Registered buffers on the SL1680.** `v4l2::buffer_manager` opens `/dev/berlin-bm` for a decoder given a provided pool, and `/dev/berlin-bm` with `/dev/dma_heap/CMA-CUST-reserved` for an encoder whose quirks need registration. `BM_IOC_ALLOC_PT` registers a DMA-BUF from a cust heap (`CMA-CUST-reserved`, `system_cust`, `system-cust-uncached`) for as long as the DMA-BUF lives; registering it again does nothing, and any other DMA-BUF is `EBADF`. The VPU fetches the registration when it attaches the buffer, whichever process registered it. `berlin-h1-venc` also needs contiguous memory: it reads in place only a source whose every DMA-BUF the fdinfo `exp_name` names `CMA-CUST-reserved` and that registers, and `create_source` allocates there and registers. With both open the OUTPUT queue is DMABUF, and any other source is copied into registered `CMA-CUST-reserved` staging buffers, one per V4L2 plane, reused for every copied source; `encode()` returns once the device has read it. Every source is queued in OUTPUT buffer 0: the firmware refuses a DMA-BUF in a slot other than the one it was first queued in. Without either the OUTPUT queue is MMAP, mapped once per stream, and every source is copied into it; `EncoderInfo::transfer` reports `CpuCopy` from the start. The first failure to open either node is logged at info.
 - **Busy codec nodes are errors.** A node that fails to open with `ENOMEM`,
   `EBUSY` or `EAGAIN` (`msm_vidc` refuses a session past its limit with
   `ENOMEM`) is kept as a candidate when the media controller of its device
@@ -708,8 +727,9 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 - **Headers.** `HEADER_MODE` is set to join headers with the first frame where
   the device has it. Header repeat uses `REPEAT_SEQ_HEADER` (`vsi_v4l2`) or
   `PREPEND_SPSPPS_TO_IDR` (Wave6), whichever exists. `vsi_v4l2` repeats them
-  only at GOP starts, so the backend keeps the last SPS/PPS it saw and prepends
-  them to any IDR without them. Picture-less buffers are folded into the right
+  only at GOP starts, and a device with neither control (`berlin-h1-venc`)
+  emits them only with the first IDR of a stream, so the backend keeps the
+  last SPS/PPS it saw and prepends them to any IDR without them. Picture-less buffers are folded into the right
   access unit by NAL type (§7.4.1.2.3): parameter sets, SEI and delimiters into
   the next, end of sequence/stream and filler into the previous (`vsi_v4l2`
   sends an end-of-sequence buffer when drained).
@@ -718,18 +738,27 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
   a drained encoder resumes (Wave6 ignores `V4L2_ENC_CMD_START`), so the
   backend tears the queues down and the next frame starts a new stream, which
   also opens it with an IDR.
+- **Forced key frames** set `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME` before the
+  source is queued. On a device that applies no control while streaming the
+  backend drains instead, keeping the drained access units for the caller,
+  and the forced frame opens a new stream.
 - **Teardown frees the buffers.** A reset, a drop and a failed start stop both
   queues and free their buffers with `VIDIOC_REQBUFS(0)` before the device is
   closed. `msm_vidc` on the IQ-9075 keeps an encoder session whose file is
-  closed with buffers still allocated, and refuses new sessions past 32.
+  closed with buffers still allocated, and refuses new sessions past 32. On a
+  device that streams once per open file (`berlin-h1-venc`) the node is
+  opened and configured again before each new stream.
 
 ## Video Decoder
 
 `video::VideoDecoder` fronts an internal `DecoderBackend` trait in the same way. The V4L2 backend (`video/v4l2/decoder.rs`) drives a stateful decoder (`dev-decoder.rst`).
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/334 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/374 -->
 - **Resolution changes.** The driver reports `V4L2_EVENT_SOURCE_CHANGE` and flags the last CAPTURE buffer of the old format with `V4L2_BUF_FLAG_LAST`. Drivers deliver the two in either order, or in the same wake-up (`msm_vidc` on the IQ-9075), so the backend reads pending events before it dequeues pictures and again when it dequeues the last buffer. A change that arrives after the last buffer is applied at once. Only then is the CAPTURE queue freed and set up for the new format.
 - **Held frames.** A frame of the old format keeps its buffer. A provided buffer that a held frame still shows is left out of the new queue until that frame drops.
+- **Pools on a device that takes only registered DMA-BUFs.** On `syna-v4g-vdec` an allocated pool is exported from MMAP CAPTURE buffers (`VIDIOC_EXPBUF`) without trying an import first. Every DMA-BUF of a provided pool is registered with `/dev/berlin-bm` at `new()`, before anything is queued; when the node cannot be opened or a buffer does not register (one not from a cust heap), the pool is `Unsupported(DmaBufImport)`.
+- **Coded size.** `StreamInfo::coded_width`/`coded_height` come from the SPS whose cropped size is the visible size, since some drivers (`syna-v4g-vdec`) set the CAPTURE format to the visible size; the CAPTURE format is used when no SPS matches.
 
 ## MJPEG
 
@@ -1074,6 +1103,6 @@ Each site below carries an `// ABORT:` comment at the call.
 - `src/encoder.rs`, jpeg-encoder `encode` and `encode_image` in `encode_jpeg_cpu` (1 call): allocates a buffer per component of up to 16 image rows, and ends the process when that allocation fails.
 - `src/video/v4l2/mod.rs`, edgefirst-v4l2 `Device::open` in `try_open`, `Device::formats` in `lists` and `device::enumerate` in `candidates` (3 calls): copy the path and the driver's capability strings, collect the formats the driver lists, and list `/dev/video*`, and end the process when one of those allocations fails.
 - `src/video/v4l2/decoder.rs`, edgefirst-v4l2 `controls::query_all` in `open`, `Queue::request` in `start`, `import_allocated`, `import_provided` and `export`, `Queue::map` in `start`, and `events::drain` in `handle_events` (7 calls): collect the driver's controls and their menus, a flag per buffer the driver grants, a mapping per plane, and up to `MAX_EVENTS` events, and end the process when one of those allocations fails.
-- `src/video/v4l2/encoder.rs`, edgefirst-v4l2 `controls::query_all` in `configure`, and `Queue::request` and `Queue::map` in `start` (3 calls): as in the video decoder.
+- `src/video/v4l2/encoder.rs`, edgefirst-v4l2 `controls::query_all` in `configure`, and `Queue::request` and `Queue::map` (for each queue) in `start` (4 calls): as in the video decoder.
 - `src/jpeg/v4l2/device.rs`, edgefirst-v4l2 `device::enumerate` in `candidate_nodes`, and `Device::open` and `Device::formats` in `probe_node` (3 calls): as in the video backend's discovery.
 - `src/jpeg/v4l2/mod.rs`, edgefirst-v4l2 `events::drain` in `await_source_change`, `Queue::request` in `rebuild_stream` and `start_capture`, and `Queue::map` in `rebuild_stream` (4 calls): as in the video decoder.

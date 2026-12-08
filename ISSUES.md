@@ -45,6 +45,14 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#342 V3D: PBO upload of YUYV and NV sources is slower than the CPU converter](https://github.com/EdgeFirstAI/hal/issues/342) | V3D (Mesa), Raspberry Pi 5 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
 | [#343 V3D: GL planar RGB output from YUYV at 4K is slower than the CPU](https://github.com/EdgeFirstAI/hal/issues/343) | V3D (Mesa), Raspberry Pi 5 | `BENCHMARKS.md`, `crates/image/tests/known_issue_gl_perf.rs` |
 
+## PowerVR
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#372 PowerVR: a clear-only framebuffer pass after another clear-only pass is dropped](https://github.com/EdgeFirstAI/hal/issues/372) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#373 PowerVR: a 24-bit BG24 DMA-BUF render target is only partly written](https://github.com/EdgeFirstAI/hal/issues/373) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#379 PowerVR: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/379) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+
 ## Mesa llvmpipe
 
 | Issue | Affects | Code |
@@ -130,6 +138,16 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 |---|---|---|
 | [#330 vsi_v4l2: setting the CAPTURE format resets the H.264 profile](https://github.com/EdgeFirstAI/hal/issues/330) | vsi_v4l2 encoder, i.MX 8M Plus | `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/tests/known_issue_codec.rs` |
 | [#331 vsi_v4l2: SPS and PPS repeat only at GOP starts, so a forced IDR lacks them](https://github.com/EdgeFirstAI/hal/issues/331) | vsi_v4l2 encoder, i.MX 8M Plus | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/tests/known_issue_codec.rs` |
+
+## Synaptics VPU
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#374 Synaptics VPU: V4L2 DMA-BUF import takes only buffers registered with the berlin_bm buffer manager, under extra encoder limits](https://github.com/EdgeFirstAI/hal/issues/374) | berlin-h1-venc, syna-v4g-vdec, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/buffer_manager.rs`, `crates/codec/src/video/v4l2/decoder.rs`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/engines.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs`, `crates/codec/tests/video_decode.rs`, `crates/codec/tests/video_encode.rs` |
+| [#375 Synaptics H1: the encoder ignores key frame controls while streaming](https://github.com/EdgeFirstAI/hal/issues/375) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
+| [#376 Synaptics H1: stopping a second stream on one device file oopses the kernel](https://github.com/EdgeFirstAI/hal/issues/376) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
+| [#377 Synaptics H1: the encoder lists Main and High but encodes only Baseline](https://github.com/EdgeFirstAI/hal/issues/377) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
+| [#378 Synaptics V4G: H.264 Baseline decode gives different pictures from run to run](https://github.com/EdgeFirstAI/hal/issues/378) | syna-v4g-vdec, Synaptics SL1680 | `crates/codec/tests/known_issue_v4l2_synaptics.rs`, `crates/codec/tests/v4l2_buffer_manager.rs`, `crates/codec/tests/video_decode.rs` |
 
 ## msm_vidc
 

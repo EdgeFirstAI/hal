@@ -72,6 +72,7 @@ PLATFORMS = [
     "imx95-frdm",
     "rpi5-hailo",
     "jetson-orin-nano",
+    "sl1680-luna",
     "x86-desktop",
     "mbp-m2-max",
 ]
@@ -91,6 +92,8 @@ PIPELINE_CONFIGS = [
     ("rpi5-hailo", "CPU", "Heap", "pipeline-cpu"),
     ("jetson-orin-nano", "GL", "DMA", "pipeline-opengl"),
     ("jetson-orin-nano", "CPU", "Heap", "pipeline-cpu"),
+    ("sl1680-luna", "GL", "DMA", "pipeline-opengl"),
+    ("sl1680-luna", "CPU", "Heap", "pipeline-cpu"),
     ("x86-desktop", "GL", "PBO", "pipeline-opengl"),
     ("x86-desktop", "CPU", "Heap", "pipeline-cpu"),
     ("mbp-m2-max", "GL", "IOSurface", "pipeline-opengl"),
@@ -107,6 +110,8 @@ MASK_CONFIGS = [
     ("rpi5-hailo", "CPU", "Heap", "mask-cpu"),
     ("jetson-orin-nano", "GL", "DMA", "mask-opengl"),
     ("jetson-orin-nano", "CPU", "Heap", "mask-cpu"),
+    ("sl1680-luna", "GL", "DMA", "mask-opengl"),
+    ("sl1680-luna", "CPU", "Heap", "mask-cpu"),
     ("x86-desktop", "GL", "PBO", "mask-opengl"),
     ("x86-desktop", "CPU", "Heap", "mask-cpu"),
     ("mbp-m2-max", "GL", "IOSurface", "mask-opengl"),
@@ -119,6 +124,7 @@ TENSOR_CONFIGS = [
     ("imx95-frdm", ["mem", "shm", "dma"]),
     ("rpi5-hailo", ["mem", "shm", "dma"]),
     ("jetson-orin-nano", ["mem", "shm", "dma"]),
+    ("sl1680-luna", ["mem", "shm", "dma"]),
     ("x86-desktop", ["mem", "shm"]),
     ("mbp-m2-max", ["mem", "shm", "dma"]),
 ]

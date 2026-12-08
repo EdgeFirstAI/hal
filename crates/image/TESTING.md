@@ -177,7 +177,7 @@ HAL_TEST_REQUIRE_DMA=1 HAL_TEST_REQUIRE_G2D=1 cargo test -p edgefirst-image g2d
 
 | Device node | Tests gated |
 |-------------|-------------|
-| `/dev/dma_heap/linux,cma` or `/dev/dma_heap/system` | DMA-BUF tensor allocation |
+| `/dev/dma_heap/linux,cma`, `/dev/dma_heap/reserved` or `/dev/dma_heap/system` | DMA-BUF tensor allocation |
 | `/dev/galcore` | G2D hardware acceleration |
 | `/dev/neutron0` | Neutron NPU DMA-BUF EGLImage |
 | `/dev/dri/renderD128` (preferred) or `/dev/dri/card0` / `/dev/dri/card1` | DRM render/card node; the GL context opens the first that exists |

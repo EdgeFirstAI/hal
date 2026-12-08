@@ -230,6 +230,10 @@ static int h264_round_trip(void) {
     const ef_video_encoder_info *info = ef_video_encoder_get_info(enc);
     printf("  encoder: %s on %s, hardware %d, transfer %u\n", info->device,
            ef_codec_engine_name(info->engine), info->hardware, info->transfer);
+    /* A V4L2 device that reads only its own buffers reports a copy before the
+       first frame and copies every source. */
+    const int reads_sources_in_place =
+        info->engine == EF_CODEC_ENGINE_V4L2 && info->transfer != EF_CODEC_TRANSFER_CPU_COPY;
 
     static uint8_t stream[1 << 20];
     size_t sizes[FRAMES * 2] = { 0 };
@@ -257,7 +261,7 @@ static int h264_round_trip(void) {
                                         i == 1 ? &whole : NULL) != 0)
                 FAIL("encoding frame %u", i);
             info = ef_video_encoder_get_info(enc);
-            if (src == own && info->engine == EF_CODEC_ENGINE_V4L2 &&
+            if (src == own && reads_sources_in_place &&
                 info->transfer != EF_CODEC_TRANSFER_ZERO_COPY)
                 FAIL("frame %u from the encoder's source took transfer %u", i, info->transfer);
         } else if (ef_video_encoder_flush(enc) != 0) {

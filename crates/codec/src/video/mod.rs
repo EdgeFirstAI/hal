@@ -602,7 +602,12 @@ pub struct EncoderInfo {
     /// latest source reached the device: [`Transfer::CpuCopy`] when it was
     /// copied into the device's layout, [`Transfer::ZeroCopy`] before the
     /// first frame and when the device read it in place, as it reads a
-    /// source from [`VideoEncoder::create_source`].
+    /// source from [`VideoEncoder::create_source`]. The Synaptics SL1680
+    /// encoder reads in place only DMA-BUFs from
+    /// `/dev/dma_heap/CMA-CUST-reserved`, and only when the process has read
+    /// and write access to that heap and to `/dev/berlin-bm` (the `video`
+    /// group); without that access it copies every source and reports
+    /// [`Transfer::CpuCopy`] from the start.
     /// A VideoToolbox encoder reports how the last frame reached it,
     /// [`Transfer::CpuCopy`] before the first; [`Transfer::ZeroCopy`] means
     /// the last frame was read in place under the rule
@@ -739,7 +744,12 @@ impl VideoEncoder {
     ///
     /// On V4L2 the image is laid out as the device reads it: its row stride
     /// and, for NV12, the offset of its chroma plane can be larger than the
-    /// picture needs, and the chroma plane can be a buffer of its own. On
+    /// picture needs, and the chroma plane can be a buffer of its own. On the
+    /// Synaptics SL1680, when the process has read and write access to
+    /// `/dev/dma_heap/CMA-CUST-reserved` and `/dev/berlin-bm` (the `video`
+    /// group), the image comes from that heap and is read in place; without
+    /// that access the image is in the default DMA heap and copied like any
+    /// other source. On
     /// Windows it is a GPU image of the configured size for an encoder that
     /// reads D3D11 textures, and a host-memory image, which the encoder
     /// copies into its input sample, for one that does not. On macOS and
@@ -798,6 +808,21 @@ pub enum OutputPool {
     /// describe the device's layout over the same memory. Across a change of
     /// stream format the same tensors are used again, each once the frames
     /// still showing it have dropped.
+    ///
+    /// A tensor is one DMA-BUF, or a multiplane NV12 tensor
+    /// ([`Tensor::from_planes`](edgefirst_tensor::Tensor::from_planes)) over
+    /// a luma and a chroma DMA-BUF. A device that writes a picture to one
+    /// buffer (V4L2 `NV12`) uses only the first, which must hold both planes.
+    /// A device that writes chroma to a buffer of its own (V4L2 `NV12M`)
+    /// needs the multiplane form, each buffer large enough for its plane, and
+    /// a tensor without a chroma plane is [`CodecError::InvalidConfig`]. A
+    /// multiplane tensor whose first buffer holds a whole picture suits
+    /// either device. On the Synaptics SL1680 every buffer must come from a
+    /// cust DMA heap (`/dev/dma_heap/CMA-CUST-reserved`, `system_cust` or
+    /// `system-cust-uncached`), and the process needs read and write access
+    /// to `/dev/berlin-bm` (the `video` group); otherwise
+    /// [`VideoDecoder::new`] fails with [`CodecError::Unsupported`] carrying
+    /// [`UnsupportedFeature::DmaBufImport`](crate::UnsupportedFeature::DmaBufImport).
     Provided(Vec<TensorDyn>),
 }
 
@@ -1053,9 +1078,12 @@ impl VideoDecoder {
     /// [`CodecError::InvalidConfig`] when a provided pool is empty, holds one
     /// buffer twice or is not in DMA-BUF memory, [`CodecError::Unsupported`]
     /// when the engine (or, for [`Engine::Auto`], every engine here) does not
-    /// decode the codec, [`CodecError::Device`] when no V4L2 decoder opens
-    /// and a node is busy or out of resources, and [`CodecError::NoDevice`]
-    /// when there is no decoder.
+    /// decode the codec, or, carrying
+    /// [`UnsupportedFeature::DmaBufImport`](crate::UnsupportedFeature::DmaBufImport),
+    /// when the pool is provided and the V4L2 decoder does not import it,
+    /// [`CodecError::Device`] when no V4L2 decoder opens and a
+    /// node is busy or out of resources, and [`CodecError::NoDevice`] when
+    /// there is no decoder.
     pub fn new(config: DecoderConfig) -> Result<Self> {
         if let OutputPool::Provided(pool) = &config.output {
             if pool.is_empty() {

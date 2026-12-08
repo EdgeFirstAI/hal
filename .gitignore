@@ -52,6 +52,7 @@ env.sh
 /benchmarks/orin*/
 /benchmarks/iq*/
 /benchmarks/jetson*/
+/benchmarks/sl1680*/
 /benchmarks/maivin/
 /benchmarks/*.json
 /benchmarks/*.txt

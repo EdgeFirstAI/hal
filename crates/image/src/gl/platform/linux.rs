@@ -239,7 +239,17 @@ impl GlPlatform for LinuxEgl {
     }
 
     fn lists_packed_rgb_import(display: &GlContext) -> bool {
-        dma_buf_import_lists(display, drm_fourcc::DrmFourcc::Bgr888 as u32)
+        dma_buf_import_formats(display)
+            .is_some_and(|formats| formats.contains(&(drm_fourcc::DrmFourcc::Bgr888 as u32)))
+    }
+
+    fn omits_packed_import(display: &GlContext, format: super::PackedImportFormat) -> bool {
+        let fourcc = match format {
+            super::PackedImportFormat::Rgba8888 => drm_fourcc::DrmFourcc::Abgr8888,
+            super::PackedImportFormat::Rgba16161616F => drm_fourcc::DrmFourcc::Abgr16161616f,
+            super::PackedImportFormat::Rgba32323232F => return false,
+        };
+        dma_buf_import_formats(display).is_some_and(|formats| !formats.contains(&(fourcc as u32)))
     }
 
     fn import_buffer_nv_r8(
@@ -295,13 +305,12 @@ impl GlPlatform for LinuxEgl {
     }
 }
 
-/// Whether `eglQueryDmaBufFormatsEXT` lists `fourcc` for this display;
-/// `false` where the entry point (`EGL_EXT_image_dma_buf_import_modifiers`)
-/// is absent, the query fails, or its list cannot be allocated.
-fn dma_buf_import_lists(display: &GlContext, fourcc: u32) -> bool {
-    let Some(f) = display.egl.get_proc_address("eglQueryDmaBufFormatsEXT") else {
-        return false;
-    };
+/// The buffer formats `eglQueryDmaBufFormatsEXT` lists for this display;
+/// `None` where the entry point (`EGL_EXT_image_dma_buf_import_modifiers`)
+/// is absent, the query fails or lists nothing, or its list cannot be
+/// allocated.
+fn dma_buf_import_formats(display: &GlContext) -> Option<Vec<u32>> {
+    let f = display.egl.get_proc_address("eglQueryDmaBufFormatsEXT")?;
     type QueryFormats = unsafe extern "system" fn(
         dpy: *mut std::ffi::c_void,
         max_formats: egl::Int,
@@ -316,21 +325,21 @@ fn dma_buf_import_lists(display: &GlContext, fourcc: u32) -> bool {
     let mut n: egl::Int = 0;
     // SAFETY: a size query (max 0, null list) on a live display.
     if unsafe { query(dpy, 0, std::ptr::null_mut(), &mut n) } == 0 || n <= 0 {
-        return false;
+        return None;
     }
     let mut formats = match edgefirst_tensor::alloc::try_vec_filled(n as usize, 0 as egl::Int) {
         Ok(formats) => formats,
         Err(e) => {
             log::warn!("the DMA-BUF import format list is not read: {e}");
-            return false;
+            return None;
         }
     };
     // SAFETY: `formats` holds `n` elements, the most the call writes.
-    if unsafe { query(dpy, n, formats.as_mut_ptr(), &mut n) } == 0 {
-        return false;
+    if unsafe { query(dpy, n, formats.as_mut_ptr(), &mut n) } == 0 || n <= 0 {
+        return None;
     }
-    formats.truncate(n.max(0) as usize);
-    formats.iter().any(|&f| f as u32 == fourcc)
+    formats.truncate(n as usize);
+    Some(formats.into_iter().map(|f| f as u32).collect())
 }
 
 /// Create an owned EGLImage from raw EGL import attributes. Every EGLImage

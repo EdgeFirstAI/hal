@@ -487,7 +487,7 @@ bypasses the probe.
 
 **Declare CPU access.** Every image constructor takes a `CpuAccess` declaration covering all CPU access to the buffer, including the HAL's own CPU work (the CPU image backend, codec decodes, decoder outputs). Hardware (GPU/NPU/ISP/codec) access is always implied. `ReadWrite` is the default and the natural choice; the specialised modes are `Write` for decode targets, `Read` for buffers only verified/consumed on the CPU, and `CpuAccess::None` for pure hardware pipelines. On Android the `ReadWrite` default asks gralloc for CPU-often usage, which may give linear, CPU-cached memory; pass `None` for a buffer you never map so gralloc can keep a tiled or compressed (UBWC/AFBC/PVRIC/DCC) allocation. On every platform the declaration selects the cheapest mapping mode (write-combined for `Write`, read-only IOSurface locks / dma-buf sync direction for `Read`). A CPU map, pin or sync beyond the declaration fails with `Error::CpuAccessDenied` (`EACCES` from C, `PermissionError` from Python) on every backend. `create_image()` adds to the declaration what the processor's own `convert()` may do to the image as a destination on the CPU (see `ImageProcessor::create_image`). It adds nothing for use as a convert source (declare `Read`) or for a CPU mask draw (declare `ReadWrite`). When GL or G2D declines a convert into a destination the CPU may not write, `convert()` returns `Error::CpuFallbackDenied` naming the GPU's reason.
 
-For DMA-buf access, the process needs `/dev/dma_heap/{linux,cma|system}`
+For DMA-buf access, the process needs `/dev/dma_heap/{linux,cma|reserved|system}`
 and a DRM render/card node — the GL backend probes
 `/dev/dri/renderD128`, then `/dev/dri/card0`, then `/dev/dri/card1` and
 uses the first one that opens. On embedded Linux, add the user to
@@ -1153,6 +1153,77 @@ docker run --device /dev/cpu_dma_latency --group-add "$(getent group render | cu
 **Undo it.** Delete the rules file and reboot. udev leaves the node's current owner, group and mode in place until then; to reset them straight away, run `sudo chown root:root /dev/cpu_dma_latency && sudo chmod 0600 /dev/cpu_dma_latency`.
 
 Any process with write access can hold a request that keeps every CPU core out of its deep idle states, which raises power use, so grant the device only to the users that run the pipeline. The kernel drops a process's request when the process exits.
+
+## Synaptics SL1680 on Torizon OS
+
+The OpenGL backend runs on the SL1680's PowerVR Rogue GE9920 with the Imagination driver that Torizon OS ships, and imports DMA-BUF buffers zero-copy. H.264 encoding and decoding run on the SL1680's VPU through V4L2.
+
+### DMA heaps
+
+Torizon OS on the SL1680 sizes the kernel's CMA area on the command line, so the kernel names that heap `/dev/dma_heap/reserved` rather than `linux,cma`. The HAL takes physically contiguous memory from it, and ordinary DMA allocations from it before the `system` heap. When the process can open both `/dev/berlin-bm` and `CMA-CUST-reserved`, the codec allocates the images `VideoEncoder::create_source` returns, and the buffers it copies other sources into, from `CMA-CUST-reserved`, a heap over the same CMA area whose buffers the VPU can register. The VPU reads and writes only buffers from that heap or the other vendor heaps (`system_cust`, `system-cust-uncached`), so the buffers of a decoder's `OutputPool::Provided` pool must come from one of them; the encoder reads in place only `CMA-CUST-reserved` buffers. The HAL does not use `NonSecure-NC` or `Secure`.
+
+### Device access
+
+A stock install keeps the DMA heaps, the VPU's buffer manager and the NPU root-only. The HAL runs without them, but copies images it could otherwise share with the GPU and the VPU. Each node the HAL or an inference runtime opens on the SL1680:
+
+| Node | Stock owner and mode | Needed | Gives | Without access |
+|---|---|---|---|---|
+| `/dev/dma_heap/reserved`, `/dev/dma_heap/system` | `root root` `0600` | `video` `0660` | DMA-BUF images, which the GPU and the VPU read and write in place | Images are host memory and the GPU copies each one in and out |
+| `/dev/dma_heap/CMA-CUST-reserved` | `root root` `0600` | `video` `0660` | Encoder sources the VPU reads in place | The encoder copies each frame into its own buffers, and the HAL logs once, at info level, that it needs read and write access to the heap |
+| `/dev/berlin-bm` | `root root` `0600` | `video` `0660` | Registering DMA-BUFs with the VPU, which it needs before it reads or writes one | The encoder copies each frame into its own buffers, a decoder given `OutputPool::Provided` fails with `UnsupportedFeature::DmaBufImport`, and the HAL logs once, at info level, that it needs read and write access to `/dev/berlin-bm` |
+| `/dev/synap` | `root root` `0600` | `video` `0660` | The NPU, for the SyNAP runtime and the TFLite VX delegate; the HAL does not open it | No NPU inference as that user |
+| `/dev/dri/card1`, `/dev/dri/renderD128` | `root video` `0660`, `root render` `0666` | as shipped | The GPU | No OpenGL backend; images are converted on the CPU |
+| `/dev/video*` (H.264 encoder `syna-h1-encoder`, decoder `syna-v4g-vdec`) | `root video` `0660` | as shipped | Hardware H.264 | No hardware video codec |
+| `/dev/media0` | `root video` `0660` | as shipped | Recognising a codec node that another process holds, so opening it reports the device busy | A codec node another process holds is skipped as if it were not a codec |
+| `/dev/dma_heap/Secure` | `root root` `0600` | as shipped | Protected content; not used by the HAL | — |
+| `/dev/cpu_dma_latency` | `root root` `0600` | as shipped | Not used on this GPU: the HAL holds no wake-latency request on PowerVR, and holding one does not change the time a convert takes | — |
+
+The node numbers of the encoder and decoder differ between boards of the same model; the HAL finds them by driver name.
+
+### Granting access without root
+
+A udev rule gives the heaps other than `Secure`, the buffer manager and the NPU to the `video` group. The `torizon` user and the GPU's `/dev/dri/card*` nodes already belong to it.
+
+```bash
+sudo tee /etc/udev/rules.d/90-edgefirst-hal.rules <<'RULES'
+SUBSYSTEM=="dma_heap", KERNEL!="Secure", GROUP="video", MODE="0660"
+SUBSYSTEM=="misc", KERNEL=="berlin-bm", GROUP="video", MODE="0660"
+SUBSYSTEM=="misc", KERNEL=="synap", GROUP="video", MODE="0660"
+RULES
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=dma_heap --subsystem-match=misc --action=change
+```
+
+`/etc` keeps its changes across Torizon OS updates, so the rule needs no image change on a board that already has it.
+
+**Another user.** Add the user to the group with `sudo usermod -aG video <user>`, which takes effect at their next login.
+
+**A systemd service.** Run the service as a member of the group, or add the group to its unit:
+
+```ini
+[Service]
+User=edgefirst
+SupplementaryGroups=video
+```
+
+**A container.** Pass each node through with `--device`. Docker creates it in the container with the host's owner, group and mode, so the container's user needs the host's `video` group ID, 44. The `torizon` user of Toradex's Debian container images, such as `torizon/debian:4`, already has it. Pass every `/dev/video*` node, since their numbers differ between boards:
+
+```bash
+docker run --user torizon \
+  --device /dev/dma_heap/reserved --device /dev/dma_heap/system \
+  --device /dev/dma_heap/CMA-CUST-reserved --device /dev/berlin-bm \
+  --device /dev/dri/card1 --device /dev/dri/renderD128 \
+  $(for v in /dev/video* /dev/media*; do printf -- '--device %s ' "$v"; done) \
+  <image> <command>
+```
+
+For another image, add `--group-add 44`. Docker Compose takes the same nodes under `devices:` and the group under `group_add:`. The container also needs the board's OpenGL ES and EGL libraries for the OpenGL backend.
+
+**Every board flashed with an image.** Capture the rule from a board that has it with `torizoncore-builder isolate --remote-host <board> --remote-username torizon --changes-directory changes`, list `changes/` under `customization: filesystem:` in `tcbuild.yaml`, and run `torizoncore-builder build`.
+
+**Check it.** `ls -l /dev/dma_heap /dev/berlin-bm /dev/synap` shows `root video` and `crw-rw----` on every node but `Secure`. As the user, `TensorDyn::image(..., Some(TensorMemory::DmaBuf), ...)` succeeds and `VideoEncoder::info().transfer` is `Transfer::ZeroCopy` for an encoder fed from `create_source`.
+
+**Undo it.** Delete the rules file and reboot. udev leaves the nodes' current owner, group and mode in place until then.
 
 ## iOS
 

@@ -57,10 +57,37 @@ where
 }
 
 unsafe impl<T> Send for DmaTensor<T> where T: Num + Clone + fmt::Debug + Send + Sync {}
-/// Path of the CMA heap, the physically contiguous DMA heap the CPU maps
-/// cached.
+/// Paths of the CMA heaps, the physically contiguous DMA heaps the CPU maps
+/// cached, in the order they are tried. The kernel names its default CMA area
+/// `linux,cma` when the device tree declares it and `reserved` when the
+/// `cma=` command-line parameter sizes it.
 #[cfg(all(target_os = "linux", not(miri)))]
-const CMA_HEAP_PATH: &str = "/dev/dma_heap/linux,cma";
+const CMA_HEAP_PATHS: [&str; 2] = ["/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved"];
+
+/// The first heap of [`CMA_HEAP_PATHS`] that opens, with its path. When none
+/// opens, the error of a heap node that exists but cannot be opened, else
+/// `NotFound`; the error names every path tried.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn open_cma_heap() -> std::io::Result<(dma_heap::Heap, &'static str)> {
+    let mut error: Option<std::io::Error> = None;
+    for path in CMA_HEAP_PATHS {
+        match dma_heap::Heap::new(dma_heap::HeapKind::Custom(path.into())) {
+            Ok(heap) => return Ok((heap, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    let tried = CMA_HEAP_PATHS.join(", ");
+    Err(match error {
+        Some(e) => std::io::Error::new(e.kind(), format!("no CMA heap opens ({tried}): {e}")),
+        None => std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no CMA heap exists ({tried})"),
+        ),
+    })
+}
 
 /// Path of the CMA heap the CPU maps uncached (write-combined).
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -248,41 +275,39 @@ fn heap_allocate_from(
             ),
         }
     }
-    let cma_error = match dma_heap::Heap::new(dma_heap::HeapKind::Cma) {
-        Ok(cma) => match cma.allocate(size) {
+    let cma_error = match open_cma_heap() {
+        Ok((cma, path)) => match cma.allocate(size) {
             Ok(fd) => {
-                log::debug!("allocated {size} bytes from {CMA_HEAP_PATH}");
+                log::debug!("allocated {size} bytes from {path}");
                 return Ok((fd, Contiguity::Contiguous));
             }
-            Err(e) => Some(e),
+            Err(e) => Some((e, path)),
         },
         Err(e) if contiguous => {
             return Err(std::io::Error::new(
                 e.kind(),
-                format!(
-                    "physically contiguous memory requires the CMA heap {CMA_HEAP_PATH}, \
-                     which cannot be opened: {e}"
-                ),
+                format!("physically contiguous memory requires a CMA heap: {e}"),
             )
             .into())
         }
         Err(_) => None,
     };
     if contiguous {
-        let e = cma_error.expect("the CMA heap opened, so its allocation failed");
+        let (e, path) = cma_error.expect("a CMA heap opened, so its allocation failed");
         if e.raw_os_error() == Some(libc::ENOMEM) {
-            log::debug!("{CMA_HEAP_PATH} cannot allocate {size} contiguous bytes: {e}");
+            log::debug!("{path} cannot allocate {size} contiguous bytes: {e}");
             return Err(Error::AllocationFailed { bytes: size });
         }
         return Err(std::io::Error::new(
             e.kind(),
             format!(
-                "the CMA heap {CMA_HEAP_PATH} cannot allocate {size} bytes of physically \
+                "the CMA heap {path} cannot allocate {size} bytes of physically \
                  contiguous memory: {e}"
             ),
         )
         .into());
     }
+    let cma_error = cma_error.map(|(e, _)| e);
     let system = dma_heap::Heap::new(dma_heap::HeapKind::System);
     match (system, cma_error) {
         (Ok(system), None) => {
@@ -1131,8 +1156,10 @@ mod tests {
         if !crate::test_support::dma_or_skip(NAME) {
             return;
         }
-        let heaps = [dma_heap::HeapKind::Cma, dma_heap::HeapKind::System]
-            .map(|kind| dma_heap::Heap::new(kind).is_ok());
+        let heaps = [
+            open_cma_heap().is_ok(),
+            dma_heap::Heap::new(dma_heap::HeapKind::System).is_ok(),
+        ];
         if heaps != [true, true] {
             crate::test_support::report_skip(&format!(
                 "{NAME} - needs both the CMA and the system heap (CMA, system: {heaps:?})"
@@ -1171,7 +1198,7 @@ mod tests {
     }
 
     fn cma_heap_present() -> bool {
-        dma_heap::Heap::new(dma_heap::HeapKind::Cma).is_ok()
+        open_cma_heap().is_ok()
     }
 
     const CONTIGUOUS: HeapPolicy = HeapPolicy {
@@ -1271,11 +1298,16 @@ mod tests {
                 assert!(cma_heap_present(), "contiguous memory without a CMA heap");
                 assert_eq!(contiguity, crate::Contiguity::Contiguous);
                 if let Some(name) = exporter(&fd) {
-                    assert_eq!(name, "linux,cma");
+                    assert!(
+                        CMA_HEAP_PATHS
+                            .iter()
+                            .any(|p| p.rsplit('/').next() == Some(&name)),
+                        "exporter {name}"
+                    );
                 }
             }
             Err(e) => assert!(
-                e.to_string().contains(CMA_HEAP_PATH),
+                e.to_string().contains(CMA_HEAP_PATHS[0]),
                 "error does not name the CMA heap: {e}"
             ),
         }
@@ -1309,7 +1341,7 @@ mod tests {
     /// `ENOMEM`, or `None` after reporting a skip when `limit` buffers did not
     /// exhaust it.
     fn exhaust_cma(name: &str, chunk: usize, limit: usize) -> Option<Vec<OwnedFd>> {
-        let cma = dma_heap::Heap::new(dma_heap::HeapKind::Cma).expect("CMA heap");
+        let (cma, _) = open_cma_heap().expect("CMA heap");
         let mut held = Vec::new();
         while held.len() < limit {
             match cma.allocate(chunk) {
@@ -1469,7 +1501,7 @@ mod tests {
                 assert_eq!(t.contiguity, crate::Contiguity::Contiguous);
             }
             Err(e) => assert!(
-                e.to_string().contains(CMA_HEAP_PATH),
+                e.to_string().contains(CMA_HEAP_PATHS[0]),
                 "error does not name the CMA heap: {e}"
             ),
         }
@@ -1522,7 +1554,7 @@ mod tests {
                 assert_eq!(t.memory(), TensorMemory::DmaBuf);
                 assert_eq!(t.contiguity(), crate::Contiguity::Contiguous);
             }
-            Err(e) => assert!(e.to_string().contains(CMA_HEAP_PATH), "{e}"),
+            Err(e) => assert!(e.to_string().contains(CMA_HEAP_PATHS[0]), "{e}"),
         }
     }
 

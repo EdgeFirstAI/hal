@@ -49,6 +49,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "diagnostic counter; a per-artifact undercount misleads nobody",
     ),
     (
+        "PRIME_IMPORT_WARNED",
+        "log level of a refused PRIME import; each copy warns once, then logs at debug",
+    ),
+    (
         "PROBE_SELECTION",
         "per-copy cache of the probe environment (KNOWN_ISSUE_MODE, KNOWN_ISSUE, \
          KNOWN_ISSUE_PART), compiled only with the known-issues feature; \

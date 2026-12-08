@@ -5,6 +5,7 @@
 //!
 //! Devices are found by capability, not by node or driver name.
 
+pub(crate) mod buffer_manager;
 pub(crate) mod decoder;
 pub(crate) mod encoder;
 mod media;
@@ -69,6 +70,46 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) -> Result<(), CodecError> 
     Ok(())
 }
 
+/// What a driver does that its V4L2 interface does not report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Quirks {
+    /// Takes only DMA-BUFs registered with the Synaptics buffer manager
+    /// (see [`buffer_manager`]).
+    pub needs_registration: bool,
+    /// Lists `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME` but applies no control
+    /// while streaming.
+    pub ignores_force_key_frame: bool,
+    /// Faults in the kernel when a second stream on one open file stops.
+    pub streams_once: bool,
+    /// Encodes the Baseline profile whatever
+    /// `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects.
+    pub baseline_only: bool,
+}
+
+impl Quirks {
+    /// The quirks of the driver `VIDIOC_QUERYCAP` names.
+    pub fn of(driver: &str) -> Self {
+        match driver {
+            "berlin-h1-venc" => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+                needs_registration: !edgefirst_tensor::known_issue::workaround_off(374),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/375
+                ignores_force_key_frame: !edgefirst_tensor::known_issue::workaround_off(375),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/376
+                streams_once: !edgefirst_tensor::known_issue::workaround_off(376),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
+                baseline_only: !edgefirst_tensor::known_issue::workaround_off(377),
+            },
+            "syna-v4g-vdec" => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+                needs_registration: !edgefirst_tensor::known_issue::workaround_off(374),
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 /// Maps a V4L2 error to [`CodecError::Device`], keeping the errno.
 pub(crate) fn device_error(e: edgefirst_v4l2::Error) -> CodecError {
     let source = match e.errno() {
@@ -88,6 +129,8 @@ pub(crate) struct M2mDevice {
     pub output: BufType,
     /// Compressed frames (device to application for an encoder).
     pub capture: BufType,
+    /// What the driver does that its interface does not report.
+    pub quirks: Quirks,
 }
 
 impl M2mDevice {
@@ -124,10 +167,12 @@ impl M2mDevice {
         }
         let output = caps.output_buf_type()?;
         let capture = caps.capture_buf_type()?;
+        let quirks = Quirks::of(&caps.driver);
         Some(Self {
             dev,
             output,
             capture,
+            quirks,
         })
     }
 
@@ -184,4 +229,28 @@ fn is_busy(e: &edgefirst_v4l2::Error) -> bool {
                 | std::io::ErrorKind::WouldBlock
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quirks_follow_the_driver_name() {
+        let encoder = Quirks::of("berlin-h1-venc");
+        assert!(
+            encoder.needs_registration
+                && encoder.ignores_force_key_frame
+                && encoder.streams_once
+                && encoder.baseline_only
+        );
+        assert_eq!(
+            Quirks::of("syna-v4g-vdec"),
+            Quirks {
+                needs_registration: true,
+                ..Quirks::default()
+            }
+        );
+        assert_eq!(Quirks::of("hantro-vpu"), Quirks::default());
+    }
 }
