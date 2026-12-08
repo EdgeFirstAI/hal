@@ -18,7 +18,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
-use edgefirst_tensor::alloc::{try_extend_from_slice, try_to_vec, try_vec_with_capacity};
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_push, try_to_vec, try_vec_with_capacity};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Tensor, TensorDyn, TensorMemory};
 use edgefirst_v4l2::controls::{self, ControlInfo, ControlType, ControlValue};
 use edgefirst_v4l2::device::Fraction;
@@ -26,9 +26,11 @@ use edgefirst_v4l2::m2m::M2m;
 use edgefirst_v4l2::queue::{Mapping, Memory, Plane};
 use edgefirst_v4l2::uapi;
 
+use super::buffer_manager::{self, BufferManager, CONTIGUOUS_HEAP};
 use super::{candidates, device_error, M2mDevice};
 use crate::video::copy;
 use crate::video::h264::{self, AccessUnit};
+use crate::video::h264_syntax;
 use crate::video::{
     chroma_subsampling, Bitrate, EncodedFrame, EncoderBackend, EncoderConfig, EncoderInfo,
     FrameOptions, H264Level, H264Profile,
@@ -318,8 +320,12 @@ struct Stream {
     m2m: M2m,
     capture_maps: Vec<Mapping>,
     format: OutputFormat,
-    /// The buffer sources the device cannot read in place are copied into.
-    staging: Option<TensorDyn>,
+    /// The buffers sources the device cannot read in place are copied into:
+    /// one that holds a whole picture, or one per V4L2 plane.
+    staging: Vec<TensorDyn>,
+    /// The planes of each OUTPUT buffer, when the device's own buffers hold
+    /// the sources.
+    output_maps: Vec<Vec<Mapping>>,
     next_output: u32,
     output_count: u32,
 }
@@ -345,10 +351,18 @@ pub(crate) struct V4l2Encoder {
     /// The stream's latest SPS and PPS, for key frames the device sends
     /// without them.
     parameter_sets: Vec<u8>,
+    /// [`Memory::DmaBuf`] where sources are imported, [`Memory::Mmap`] where
+    /// every source is copied into the device's own buffers.
+    output_memory: Memory,
+    /// The buffer manager that registers sources, on a device that takes
+    /// only registered DMA-BUFs.
+    buffer_manager: Option<BufferManager>,
     /// How the latest source reached the device.
     transfer: Transfer,
     /// The source shapes whose copy has been logged at info.
     copied: HashSet<CopyShape>,
+    /// A stream has started on the open device node.
+    streamed: bool,
 }
 
 /// A source's format, size, row stride and memory, and whether it is
@@ -395,6 +409,17 @@ impl V4l2Encoder {
                 );
                 continue;
             };
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+            let buffer_manager = if device.quirks.needs_registration {
+                BufferManager::open_with_contiguous_heap()
+            } else {
+                None
+            };
+            let output_memory = if device.quirks.needs_registration && buffer_manager.is_none() {
+                Memory::Mmap
+            } else {
+                Memory::DmaBuf
+            };
             let mut enc = Self {
                 device,
                 config: config.clone(),
@@ -410,8 +435,15 @@ impl V4l2Encoder {
                 pending: VecDeque::new(),
                 headers: Vec::new(),
                 parameter_sets: Vec::new(),
-                transfer: Transfer::ZeroCopy,
+                output_memory,
+                buffer_manager,
+                transfer: if output_memory == Memory::Mmap {
+                    Transfer::CpuCopy
+                } else {
+                    Transfer::ZeroCopy
+                },
                 copied: HashSet::new(),
+                streamed: false,
             };
             match enc.configure() {
                 Ok(()) => {
@@ -484,7 +516,8 @@ impl V4l2Encoder {
         self.fill_output_format(&mut out, None);
         dev.try_format(&mut out).map_err(device_error)?;
         let (aw, ah) = self.format_size(&mut out);
-        if (aw, ah) != (w, h) {
+        // The format may round the picture up to whole macroblocks.
+        if aw < w || ah < h || aw > w.next_multiple_of(16) || ah > h.next_multiple_of(16) {
             return Err(CodecError::InvalidConfig(format!(
                 "{} encodes {aw}x{ah}, not {w}x{h}",
                 self.path
@@ -511,6 +544,16 @@ impl V4l2Encoder {
         }
         .is_ok();
         Ok(())
+    }
+
+    /// Opens the device node again and configures it.
+    fn reopen(&mut self) -> Result<()> {
+        log::debug!("{}: reopening for a new stream", self.path);
+        self.device = M2mDevice::try_open(std::path::Path::new(&self.path))?.ok_or_else(|| {
+            CodecError::NoDevice(format!("{} is no longer a V4L2 encoder", self.path))
+        })?;
+        self.streamed = false;
+        self.configure()
     }
 
     /// Whether the stream is H.264 rather than JPEG pictures.
@@ -637,6 +680,7 @@ impl V4l2Encoder {
         Ok(())
     }
 
+    /// Applies the H.264 controls.
     fn apply_controls(&self) -> Result<()> {
         let cfg = &self.config;
         for (id, value) in RATE_CONTROLS {
@@ -663,6 +707,15 @@ impl V4l2Encoder {
             self.require_control(uapi::V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop, "GOP size")?;
             self.set_control(uapi::V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, gop)?;
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
+        if self.device.quirks.baseline_only
+            && matches!(cfg.profile, Some(H264Profile::Main | H264Profile::High))
+        {
+            return Err(CodecError::InvalidConfig(format!(
+                "{} encodes only the Baseline profile",
+                self.path
+            )));
+        }
         for c in coding_controls(&self.config) {
             self.set_coding_control(&c)?;
         }
@@ -675,10 +728,10 @@ impl V4l2Encoder {
         let repeated = self.set_control(uapi::V4L2_CID_MPEG_VIDEO_REPEAT_SEQ_HEADER, repeat)?
             | self.set_control(uapi::V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, repeat)?;
         if cfg.repeat_headers && !repeated {
-            return Err(CodecError::InvalidConfig(format!(
-                "{} cannot repeat the SPS and PPS on key frames",
+            log::debug!(
+                "{}: no control repeats the SPS and PPS, prepending them to key frames",
                 self.path
-            )));
+            );
         }
         Ok(())
     }
@@ -714,6 +767,7 @@ impl V4l2Encoder {
     /// Sets the OUTPUT format for sources with rows `stride` bytes apart,
     /// allocates both queues and starts streaming.
     fn start(&mut self, stride: usize) -> Result<()> {
+        self.streamed = true;
         let format = self.set_output_format(Some(stride))?;
         let dev = &self.device.dev;
 
@@ -731,12 +785,13 @@ impl V4l2Encoder {
 
         let mut m2m = M2m::new(dev, self.device.multiplanar()).map_err(device_error)?;
         let mut capture_maps = Vec::new();
+        let mut output_maps = Vec::new();
         let started = (|| {
             // ABORT: edgefirst-v4l2 `Queue::request` allocates a flag per buffer
             // the driver grants, and aborts when that allocation fails.
             let output_count = m2m
                 .output_mut()
-                .request(Memory::DmaBuf, output_want)
+                .request(self.output_memory, output_want)
                 .map_err(device_error)?;
             let capture_count = m2m
                 .capture_mut()
@@ -763,6 +818,14 @@ impl V4l2Encoder {
                     .enqueue(index, &[Plane::mmap()], None)
                     .map_err(device_error)?;
             }
+            if self.output_memory == Memory::Mmap {
+                for index in 0..output_count {
+                    // ABORT: edgefirst-v4l2 `Queue::map` collects a mapping per plane, and
+                    // aborts when that allocation fails.
+                    let maps = m2m.output().map(index).map_err(device_error)?;
+                    try_push(&mut output_maps, maps)?;
+                }
+            }
             m2m.stream_on().map_err(device_error)?;
             Ok(output_count)
         })();
@@ -770,6 +833,7 @@ impl V4l2Encoder {
             Ok(count) => count,
             Err(e) => {
                 drop(capture_maps);
+                drop(output_maps);
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/333
                 release(&mut m2m);
                 return Err(e);
@@ -779,7 +843,8 @@ impl V4l2Encoder {
             m2m,
             capture_maps,
             format,
-            staging: None,
+            staging: Vec::new(),
+            output_maps,
             next_output: 0,
             output_count,
         });
@@ -811,11 +876,13 @@ impl V4l2Encoder {
         if let Some(Stream {
             mut m2m,
             capture_maps,
+            output_maps,
             ..
         }) = self.stream.take()
         {
             // Unmap before the buffers are freed.
             drop(capture_maps);
+            drop(output_maps);
             release(&mut m2m);
         }
         self.in_flight.clear();
@@ -900,14 +967,34 @@ impl V4l2Encoder {
             None
         };
         if self.stream.is_none() {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/376
+            if self.streamed && self.device.quirks.streams_once {
+                self.reopen()?;
+            }
             self.start(stride)?;
         }
-        let import = match self.source_imports(src, chroma.as_ref(), stride, origin)? {
-            Ok(imports) => Some(imports),
-            Err(reason) => {
-                self.note_copy(src, opts.crop.is_some(), &reason);
-                self.copy_to_staging(src, origin, stride)?;
-                None
+        let device_memory = self.output_memory == Memory::Mmap;
+        let import = if device_memory {
+            self.note_copy(
+                src,
+                opts.crop.is_some(),
+                "the device reads only its own buffers",
+            );
+            None
+        } else {
+            let imports = match self.source_imports(src, chroma.as_ref(), stride, origin)? {
+                Ok(imports) => self
+                    .register_source(src, chroma.as_ref())?
+                    .map(|()| imports),
+                Err(reason) => Err(reason),
+            };
+            match imports {
+                Ok(imports) => Some(imports),
+                Err(reason) => {
+                    self.note_copy(src, opts.crop.is_some(), &reason);
+                    self.copy_to_staging(src, origin, stride)?;
+                    None
+                }
             }
         };
         self.transfer = if import.is_some() {
@@ -933,7 +1020,10 @@ impl V4l2Encoder {
         self.next_seq += 1;
         let stream = self.stream.as_mut().expect("started above");
         let index = stream.next_output;
-        stream.next_output = (index + 1) % stream.output_count;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+        if !self.device.quirks.needs_registration {
+            stream.next_output = (index + 1) % stream.output_count;
+        }
         let stream = self.stream.as_ref().expect("started above");
         let luma_fd;
         let chroma_fd;
@@ -953,20 +1043,42 @@ impl V4l2Encoder {
                     })
                     .collect()
             }
+            None if device_memory => self
+                .copy_to_device(src, origin, stride, index)?
+                .into_iter()
+                .map(|bytesused| Plane::Mmap { bytesused })
+                .collect(),
             None => {
-                let staging = stream.staging.as_ref().expect("staged above");
-                let fd = staging.dmabuf()?;
-                let length = dmabuf_size(fd)?;
                 let (planes, _) = stream.format.buffer_planes(self.layout);
-                planes
-                    .iter()
-                    .map(|&(offset, size)| Plane::DmaBuf {
-                        fd,
-                        length: length as u32,
-                        bytesused: (offset + size) as u32,
-                        data_offset: offset as u32,
-                    })
-                    .collect()
+                if stream.staging.len() > 1 {
+                    stream
+                        .staging
+                        .iter()
+                        .zip(&planes)
+                        .map(|(buffer, &(_, size))| {
+                            let fd = buffer.dmabuf()?;
+                            Ok(Plane::DmaBuf {
+                                fd,
+                                length: dmabuf_size(fd)? as u32,
+                                bytesused: size as u32,
+                                data_offset: 0,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    let staging = stream.staging.first().expect("staged above");
+                    let fd = staging.dmabuf()?;
+                    let length = dmabuf_size(fd)?;
+                    planes
+                        .iter()
+                        .map(|&(offset, size)| Plane::DmaBuf {
+                            fd,
+                            length: length as u32,
+                            bytesused: (offset + size) as u32,
+                            data_offset: offset as u32,
+                        })
+                        .collect()
+                }
             }
         };
         stream
@@ -999,6 +1111,37 @@ impl V4l2Encoder {
                 }
             }
         }
+    }
+
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+    /// Registers the DMA-BUFs of `src` with the buffer manager, where the
+    /// device takes only registered ones, or says why the device cannot read
+    /// them in place.
+    fn register_source(
+        &self,
+        src: &TensorDyn,
+        chroma: Option<&TensorDyn>,
+    ) -> Result<std::result::Result<(), String>> {
+        let Some(bm) = &self.buffer_manager else {
+            return Ok(Ok(()));
+        };
+        let chroma_fd = chroma.map(TensorDyn::dmabuf).transpose()?;
+        for fd in std::iter::once(src.dmabuf()?).chain(chroma_fd) {
+            let heap = buffer_manager::exporter(fd);
+            if heap.as_deref() != Some(CONTIGUOUS_HEAP) {
+                return Ok(Err(format!(
+                    "the device reads in place only DMA-BUFs from the {CONTIGUOUS_HEAP} heap, \
+                     and the source's is from {}",
+                    heap.as_deref().unwrap_or("an unknown exporter")
+                )));
+            }
+            if let Err(e) = bm.register(fd) {
+                return Ok(Err(format!(
+                    "the buffer manager does not register the source: {e}"
+                )));
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// The planes to import `src` from, or why the device cannot read it in
@@ -1061,9 +1204,8 @@ impl V4l2Encoder {
         ))
     }
 
-    /// Copies the picture at `origin` of `src` into the staging buffer, in
-    /// the device's layout, repeating the last row of each plane down to
-    /// the format's height.
+    /// Copies the picture at `origin` of `src` into the staging buffers, in
+    /// the device's layout.
     fn copy_to_staging(
         &mut self,
         src: &TensorDyn,
@@ -1071,35 +1213,109 @@ impl V4l2Encoder {
         stride: usize,
     ) -> Result<()> {
         let layout = self.layout;
-        let format = self.config.input_format;
-        let size = (self.config.width as usize, self.config.height as usize);
         let stream = self
             .stream
             .as_mut()
             .expect("copy_to_staging runs while streaming");
-        if stream.staging.is_none() {
-            let (_, len) = stream.format.buffer_planes(layout);
-            let buffer = TensorDyn::new(&[len], DType::U8, Some(TensorMemory::DmaBuf), None)?;
-            if buffer.memory() != TensorMemory::DmaBuf {
+        if stream.staging.is_empty() {
+            let (planes, len) = stream.format.buffer_planes(layout);
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+            let mut buffers = try_vec_with_capacity(planes.len())?;
+            match &self.buffer_manager {
+                Some(bm) if layout == Layout::Split => {
+                    for &(_, size) in &planes {
+                        let fd = bm.allocate_contiguous(size)?;
+                        try_push(
+                            &mut buffers,
+                            TensorDyn::from(Tensor::<u8>::from_fd(fd, &[size], None)?),
+                        )?;
+                    }
+                }
+                Some(bm) => {
+                    let fd = bm.allocate_contiguous(len)?;
+                    try_push(
+                        &mut buffers,
+                        TensorDyn::from(Tensor::<u8>::from_fd(fd, &[len], None)?),
+                    )?;
+                }
+                None => try_push(
+                    &mut buffers,
+                    TensorDyn::new(&[len], DType::U8, Some(TensorMemory::DmaBuf), None)?,
+                )?,
+            }
+            if buffers.iter().any(|b| b.memory() != TensorMemory::DmaBuf) {
                 return Err(CodecError::NoDevice(
                     "no DMA-BUF allocator for a staging buffer".into(),
                 ));
             }
-            stream.staging = Some(buffer);
+            stream.staging = buffers;
         }
-        let staging = stream.staging.as_ref().expect("allocated above");
-        let to = stream.format.picture_planes(layout);
+        let stream = self.stream.as_ref().expect("allocated above");
+        let mut maps = stream
+            .staging
+            .iter()
+            .map(|b| b.map_bytes(CpuAccess::Write))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut dst: Vec<&mut [u8]> = maps.iter_mut().map(|m| &mut m[..]).collect();
+        self.copy_into(src, origin, stride, &mut dst)
+    }
+
+    /// Copies the picture at `origin` of `src` into the device's OUTPUT
+    /// buffer `index`. Returns the bytes used in each V4L2 plane.
+    fn copy_to_device(
+        &self,
+        src: &TensorDyn,
+        origin: (usize, usize),
+        stride: usize,
+        index: u32,
+    ) -> Result<Vec<u32>> {
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("copy_to_device runs while streaming");
+        let maps = &stream.output_maps[index as usize];
+        let mut dst: Vec<&mut [u8]> = maps
+            .iter()
+            // SAFETY: the buffer is not queued, so the device is not reading
+            // it, and each slice is one whole mapping.
+            .map(|m| unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), m.len()) })
+            .collect();
+        self.copy_into(src, origin, stride, &mut dst)?;
+        Ok(maps.iter().map(|m| m.len() as u32).collect())
+    }
+
+    /// Copies the picture at `origin` of `src` into `dst`, in the device's
+    /// layout, repeating the last row of each plane down to the format's
+    /// height. `dst` is one buffer that holds a whole picture, or one buffer
+    /// per V4L2 plane.
+    fn copy_into(
+        &self,
+        src: &TensorDyn,
+        origin: (usize, usize),
+        stride: usize,
+        dst: &mut [&mut [u8]],
+    ) -> Result<()> {
+        let format = self.config.input_format;
+        let size = (self.config.width as usize, self.config.height as usize);
+        let stream = self
+            .stream
+            .as_ref()
+            .expect("copy_into runs while streaming");
+        let mut to = stream.format.picture_planes(self.layout);
+        if dst.len() > 1 {
+            to[1].offset = 0;
+        }
+        copy::copy_source_planes(format, size, src, origin, stride, dst, &to)?;
         let shapes = copy::plane_shapes(format, size.0, size.1)
             .ok_or(CodecError::UnsupportedFormat(format))?;
-        let mut map = staging.map_bytes(CpuAccess::Write)?;
-        copy::copy_source(format, size, src, origin, stride, &mut map, &to)?;
+        let last = dst.len().saturating_sub(1);
         for (i, (&plane, &shape)) in to.iter().zip(&shapes).enumerate() {
             let rows = if i == 0 {
                 stream.format.rows
             } else {
                 stream.format.rows.div_ceil(2)
             };
-            copy::repeat_last_row(&mut map, plane, shape, rows)
+            copy::repeat_last_row(&mut *dst[last.min(i)], plane, shape, rows)
                 .map_err(CodecError::InvalidInput)?;
         }
         Ok(())
@@ -1141,6 +1357,9 @@ impl V4l2Encoder {
         let pixel_format = self.config.input_format;
         let (w, h) = (self.config.width as usize, self.config.height as usize);
         let allocate = |len: usize| -> Result<std::os::fd::OwnedFd> {
+            if let Some(bm) = &self.buffer_manager {
+                return Ok(bm.allocate_contiguous(len)?);
+            }
             let t = TensorDyn::new(&[len], DType::U8, Some(TensorMemory::DmaBuf), None)?;
             if t.memory() != TensorMemory::DmaBuf {
                 return Err(CodecError::NoDevice("no DMA-BUF allocator".into()));
@@ -1263,6 +1482,9 @@ impl V4l2Encoder {
         };
         if au.parameter_sets {
             self.parameter_sets = h264::parameter_sets(&data)?;
+            if self.is_h264() {
+                self.check_picture_size()?;
+            }
         } else if au.idr
             && self.config.repeat_headers
             && !self.parameter_sets.is_empty()
@@ -1284,6 +1506,19 @@ impl V4l2Encoder {
         Ok(())
     }
 
+    /// Checks that each SPS in `parameter_sets` crops to the configured
+    /// picture size.
+    fn check_picture_size(&self) -> Result<()> {
+        let want = (self.config.width as usize, self.config.height as usize);
+        match h264_syntax::other_visible_size(&self.parameter_sets, want) {
+            Some((w, h)) => Err(CodecError::InvalidConfig(format!(
+                "{} encodes {w}x{h}, not {}x{}",
+                self.path, want.0, want.1
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The PTS of the source tagged `seq`, dropping older tags whose access
     /// units the device skipped.
     fn take_pts(&mut self, seq: u64) -> u64 {
@@ -1300,6 +1535,37 @@ impl V4l2Encoder {
         }
         log::warn!("{}: access unit with unknown timestamp {seq}", self.path);
         0
+    }
+
+    /// Waits until the device has returned the access unit of every source
+    /// it has read, adding them to `pending`.
+    fn drain(&mut self) -> Result<()> {
+        if self.can_stop {
+            encoder_cmd(&self.device.dev, uapi::V4L2_ENC_CMD_STOP)?;
+            let deadline = Instant::now() + DRAIN_TIMEOUT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    self.reset();
+                    return Err(CodecError::Timeout(format!(
+                        "{} did not finish draining within {DRAIN_TIMEOUT:?}",
+                        self.path
+                    )));
+                }
+                if self.wait_capture(left)? {
+                    break;
+                }
+            }
+        } else {
+            // Without ENCODER_CMD, wait for the access units of every source
+            // the device has read.
+            while !self.in_flight.is_empty() {
+                if !self.wait_capture(OUTPUT_GRACE)? {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Waits up to `timeout` for a bitstream buffer and collects it.
@@ -1336,6 +1602,12 @@ impl V4l2Encoder {
 impl EncoderBackend for V4l2Encoder {
     fn encode(&mut self, src: &TensorDyn, opts: &FrameOptions) -> Result<Option<EncodedFrame>> {
         let origin = self.check_source(src, opts)?;
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/375
+        if opts.keyframe && self.stream.is_some() && self.device.quirks.ignores_force_key_frame {
+            log::debug!("{}: restarting the stream for a key frame", self.path);
+            self.drain()?;
+            self.reset();
+        }
         if let Err(e) = self.submit(src, origin, opts) {
             if matches!(e, CodecError::Timeout(_) | CodecError::Device { .. }) {
                 self.reset();
@@ -1352,31 +1624,7 @@ impl EncoderBackend for V4l2Encoder {
         if self.stream.is_none() {
             return Ok(self.pending.drain(..).collect());
         }
-        if self.can_stop {
-            encoder_cmd(&self.device.dev, uapi::V4L2_ENC_CMD_STOP)?;
-            let deadline = Instant::now() + DRAIN_TIMEOUT;
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    self.reset();
-                    return Err(CodecError::Timeout(format!(
-                        "{} did not finish draining within {DRAIN_TIMEOUT:?}",
-                        self.path
-                    )));
-                }
-                if self.wait_capture(left)? {
-                    break;
-                }
-            }
-        } else {
-            // Without ENCODER_CMD, wait for the access units of every source
-            // the device has read.
-            while !self.in_flight.is_empty() {
-                if !self.wait_capture(OUTPUT_GRACE)? {
-                    break;
-                }
-            }
-        }
+        self.drain()?;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/329
         #[cfg(feature = "known-issues")]
         if self.can_stop && edgefirst_tensor::known_issue::workaround_off(329) {

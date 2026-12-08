@@ -29,10 +29,11 @@ Lines a probe prints for the runner, at the start of a line or after libtest's
     known-issue-note: <text>
 
 Probes marked `hang_risk` are skipped unless --allow-hang is given. With it
-they run last, those whose documented failure is a hang after the others. When
-one of them hangs, or any probe leaves a process that cannot be killed, the
-remaining probes are skipped and the report carries `needs_reboot` with that
-probe's id.
+they run last, those whose documented failure is a hang after the others, and
+those marked `reboot_after_off` after all of them. When one of them hangs, a
+`reboot_after_off` probe runs its `off` mode, or any probe leaves a process
+that cannot be killed, the remaining probes are skipped and the report carries
+`needs_reboot` with that probe's id.
 
 Writes <out>/report.json and <out>/logs/<id>-<mode>[-<run>].log. Exits 0 when
 every selected probe got a verdict, 2 on a usage or manifest error.
@@ -489,14 +490,23 @@ def documents_hang(probe):
 
 
 def run_order(probe):
-    """Sort key: hang-risk probes last, those that document a hang after the rest."""
+    """Sort key: hang-risk probes last, those that document a hang after the
+    rest, and those that need a reboot after their `off` mode after all."""
     risky = bool(probe.get("hang_risk"))
-    return (risky, risky and documents_hang(probe), probe["issue"], probe["id"])
+    return (
+        risky,
+        bool(probe.get("reboot_after_off")),
+        risky and documents_hang(probe),
+        probe["issue"],
+        probe["id"],
+    )
 
 
 def left_board_hung(probe, entry):
     """Returns whether the probe's run means the board needs a reboot."""
     if entry.get("unkillable"):
+        return True
+    if probe.get("reboot_after_off") and "off" in entry:
         return True
     if not probe.get("hang_risk"):
         return False
@@ -566,7 +576,7 @@ def main():
                 "id": probe["id"],
                 "kind": probe["kind"],
                 "verdict": "skipped",
-                "reason": f"`{wedged}` hung; reboot the board before this probe",
+                "reason": f"`{wedged}` left the board needing a reboot; reboot it before this probe",
             }
         else:
             entry = run_probe(probe, root, bin_dir, logs, args.allow_hang, have)
@@ -594,7 +604,10 @@ def main():
     )
     print(f"==> {args.board}: {len(report['results'])} probes: {summary or 'none'}")
     if wedged:
-        print(f"==> {args.board}: `{wedged}` hung; reboot the board before any other use")
+        print(
+            f"==> {args.board}: `{wedged}` left the board needing a reboot;"
+            " reboot it before any other use"
+        )
     print(f"==> report: {os.path.join(out, 'report.json')}")
     return 0
 

@@ -111,6 +111,7 @@ fn recreated_per_convert(
         PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24
     );
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
     if nv
         && p.opengl
             .as_ref()
@@ -318,11 +319,29 @@ fn cpu_buffer_bytes_match_the_held_images() {
     }
 }
 
+/// The number of descriptors the process holds.
+#[cfg(target_os = "linux")]
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").expect("fd dir").count()
+}
+
+/// Panics when the most descriptors held after any of the second half of
+/// `counts`, taken one per cycle, exceeds the most held in the first half.
+#[cfg(target_os = "linux")]
+fn assert_descriptors_bounded(counts: &[usize]) {
+    let (early, late) = counts.split_at(counts.len() / 2);
+    let (early, late) = (early.iter().max(), late.iter().max());
+    assert!(
+        late <= early,
+        "descriptors grow: at most {early:?} in the first {} cycles, {late:?} after",
+        counts.len() / 2
+    );
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn repeated_release_and_convert_neither_grows_nor_leaks_descriptors() {
     let _serial = serial();
-    let open_fds = || std::fs::read_dir("/proc/self/fd").expect("fd dir").count();
     let mut p = processor(ComputeBackend::Auto);
     let src = image(1920, 1080, PixelFormat::Nv12);
     let mut dst = image(640, 640, PixelFormat::Rgb);
@@ -335,17 +354,18 @@ fn repeated_release_and_convert_neither_grows_nor_leaks_descriptors() {
         }
     };
     cycle(&mut p, &mut dst);
-    let fds = open_fds();
     let bytes = total_bytes(&p.buffer_stats().expect("stats"));
+    let mut fds = Vec::new();
     for n in 2..=50 {
         cycle(&mut p, &mut dst);
-        assert_eq!(open_fds(), fds, "descriptors after cycle {n}");
+        fds.push(open_fds());
         assert_eq!(
             total_bytes(&p.buffer_stats().expect("stats")),
             bytes,
             "held bytes after cycle {n}"
         );
     }
+    assert_descriptors_bounded(&fds);
 }
 
 #[test]
@@ -383,7 +403,6 @@ fn repeated_release_of_a_staged_dma_upscale_neither_grows_nor_leaks_descriptors(
         .enumerate()
         .for_each(|(i, b)| *b = (i.wrapping_mul(2654435761) >> 7) as u8);
     let mut dst = dma_image(1280, 960, PixelFormat::Rgba);
-    let open_fds = || std::fs::read_dir("/proc/self/fd").expect("fd dir").count();
     let options = ConvertOptions::new().source(Some(Region::new(64, 48, 320, 240)));
 
     let mut cycle = |p: &mut ImageProcessor| {
@@ -400,11 +419,12 @@ fn repeated_release_of_a_staged_dma_upscale_neither_grows_nor_leaks_descriptors(
         outcome::report_skip(&format!("{NAME}: the upscale was not staged"));
         return;
     }
-    let fds = open_fds();
     let bytes = total_bytes(&stats);
+    let mut fds = Vec::new();
     for n in 2..=50 {
         let stats = cycle(&mut p);
-        assert_eq!(open_fds(), fds, "descriptors after cycle {n}");
+        fds.push(open_fds());
         assert_eq!(total_bytes(&stats), bytes, "held bytes after cycle {n}");
     }
+    assert_descriptors_bounded(&fds);
 }

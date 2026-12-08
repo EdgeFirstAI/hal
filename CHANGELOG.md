@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The `reserved` CMA heap (`edgefirst-tensor`).** DMA-BUF allocation takes physically contiguous memory from `/dev/dma_heap/reserved` when there is no `/dev/dma_heap/linux,cma`: the kernel gives its default CMA area that name when the `cma=` command-line parameter sizes it, as on the Synaptics SL1680. Contiguous requests (`ImageDesc::with_contiguous(true)`) succeed there, and ordinary requests come from CMA before the system heap, as they do with `linux,cma`. An error for a missing CMA heap names both paths. `scripts/with-dma-heap-layout.sh` has a `reserved` layout, which `make test-dma-layouts` runs.
+- **Synaptics SL1680 on Torizon OS (`edgefirst-image`).** The OpenGL backend runs on the SL1680's PowerVR Rogue GE9920. NV12 destinations render on the GPU at every size, except exact YUV copies, which run on the CPU. The README's Synaptics SL1680 on Torizon OS section lists every device node the HAL uses on the board, and covers the udev rule that gives the DMA heaps, the VPU's buffer manager `/dev/berlin-bm` and the NPU to the `video` group, with recipes for other users, systemd services, containers and TorizonCore Builder images.
+- **H.264 on the Synaptics SL1680 (`edgefirst-codec`).** `VideoEncoder` and `VideoDecoder` drive the SL1680's VPU (`berlin-h1-venc`, `syna-v4g-vdec`). With read and write access to `/dev/berlin-bm`, `VideoEncoder::create_source` returns an image from `/dev/dma_heap/CMA-CUST-reserved` that the VPU reads in place (`Transfer::ZeroCopy`); other sources are copied. The decoder returns its own exported DMA-BUFs (`OutputMemory::Exported`), and decodes into an `OutputPool::Provided` pool whose buffers come from `CMA-CUST-reserved` or `system_cust`. Without that access the encoder copies every source and reports `Transfer::CpuCopy` from the start, and the decoder refuses a provided pool; the HAL logs once, at info level, which access it needs. The encoder writes the Baseline profile only, and refuses Main or High with `CodecError::InvalidConfig`.
+- **`UnsupportedFeature::DmaBufImport` (`edgefirst-codec`).** `VideoDecoder::new` returns `CodecError::Unsupported(UnsupportedFeature::DmaBufImport)` for an `OutputPool::Provided` pool the device cannot import; the C API returns `ENOTSUP`.
+
+### Changed
+
+- **Coded size from the SPS (`edgefirst-codec`).** On V4L2, `StreamInfo`'s coded size is read from the stream's SPS instead of the device's capture format, which some devices set to the visible size.
+
+### Fixed
+
+- **Float destinations on GPUs that cannot import them (`edgefirst-image`).** Where the EGL display lists its importable DMA-BUF formats without the RGBA16F format, as on PowerVR, `GLProcessorThreaded::supported_render_dtypes` reports no F16 or F32 render, and F16 and F32 destinations are converted on the CPU. They failed with `EGL(BadMatch)`.
+- **Packed sources wider than the GPU's texture limit (`edgefirst-image`).** A packed `Rgb` or `Yuyv` DMA-BUF source whose row is wider than `GL_MAX_TEXTURE_SIZE` bytes is not imported as an R8 view, and the convert falls back to the CPU. On PowerVR a 3840x2160 `Rgb` source failed with `OpenGl("0x502")`.
+- **Mask draws on PowerVR (`edgefirst-image`).** A mask draw with no detections and no background now clears the destination when the previous draw did the same; the driver dropped the second clear. A mask draw into a packed `Rgb` DMA-BUF image renders into a texture and reads it back, since the driver writes only part of a 24-bit render target.
+- **Uploaded NV sources after an imported one on PowerVR (`edgefirst-image`).** An NV12, NV16 or NV24 source in host memory converted after a DMA-BUF source now uploads into new luma and chroma textures; the driver kept sampling the imported planes, so the conversion was wrong.
+- **DMA-BUF allocation log noise (`edgefirst-tensor`).** Where the GPU's render node does not import DMA-BUFs through DRM PRIME, as on PowerVR, the first refused import is logged at warn and the rest at debug, instead of a warning for every allocation.
+- **SL1680 H.264 key frames (`edgefirst-codec`).** On the SL1680 every IDR carries the SPS and PPS, which the device writes only before the first, and a frame encoded with a forced key frame is an IDR; the device ignores the request while streaming, so the encoder drains and starts a new stream for it.
+- **`check-single-home.sh` on a host without binutils.** Without `nm`, `readelf` or `c++filt` the script reported every exported C function as missing. It now prints which tools are missing and exits 2 before the symbol and link checks, and `scripts/on-target-run.sh` reports that as a skip with the reason.
+
 ## [0.42.0] - 2026-12-07
 
 ### Added

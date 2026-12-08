@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use edgefirst_tensor::alloc::try_to_vec;
 use edgefirst_tensor::Region;
 
-use super::h264::{NAL_IDR, NAL_PPS, NAL_SPS};
+use super::h264::{nal_units, NAL_IDR, NAL_PPS, NAL_SPS};
 use crate::CodecError;
 
 /// `nal_unit_type` of a coded slice of a non-IDR picture.
@@ -190,6 +190,27 @@ pub(crate) struct ColourDescription {
     pub(crate) primaries: u8,
     pub(crate) transfer: u8,
     pub(crate) matrix: u8,
+}
+
+/// The sequence parameter sets of Annex B `stream` that parse.
+fn sequence_parameter_sets(stream: &[u8]) -> impl Iterator<Item = Sps> + '_ {
+    nal_units(stream).filter_map(|nal| Sps::parse(nal).ok())
+}
+
+/// The coded size of the first SPS in Annex B `stream` whose visible
+/// picture is `visible`.
+pub(crate) fn coded_size(stream: &[u8], visible: (usize, usize)) -> Option<(usize, usize)> {
+    sequence_parameter_sets(stream)
+        .find(|sps| (sps.visible.width, sps.visible.height) == visible)
+        .map(|sps| sps.coded)
+}
+
+/// The visible size of the first SPS in Annex B `stream` whose visible
+/// picture is not `want`.
+pub(crate) fn other_visible_size(stream: &[u8], want: (usize, usize)) -> Option<(usize, usize)> {
+    sequence_parameter_sets(stream)
+        .map(|sps| (sps.visible.width, sps.visible.height))
+        .find(|&size| size != want)
 }
 
 impl Sps {
@@ -924,6 +945,32 @@ mod tests {
         0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x24, 0x80,
     ];
     const RESOLUTION_CHANGE_PPS: &[u8] = &[0x68, 0xcb, 0x81, 0x12, 0xc8];
+
+    /// `nals` in Annex B, each after a four-byte start code.
+    fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+        nals.iter()
+            .flat_map(|nal| [&[0u8, 0, 0, 1][..], nal].concat())
+            .collect()
+    }
+
+    #[test]
+    fn the_coded_size_comes_from_the_sps_with_the_visible_size() {
+        let stream = annex_b(&[SMALL_SPS, MAIN_SPS, MAIN_PPS]);
+        assert_eq!(coded_size(&stream, (1920, 1080)), Some((1920, 1088)));
+        assert_eq!(coded_size(&stream, (1920, 1088)), None);
+        assert_eq!(coded_size(&annex_b(&[MAIN_PPS]), (1920, 1080)), None);
+    }
+
+    #[test]
+    fn a_visible_size_other_than_the_one_asked_for_is_found() {
+        let stream = annex_b(&[MAIN_SPS, MAIN_PPS]);
+        assert_eq!(other_visible_size(&stream, (1920, 1080)), None);
+        assert_eq!(
+            other_visible_size(&stream, (1920, 1088)),
+            Some((1920, 1080))
+        );
+        assert_eq!(other_visible_size(&annex_b(&[MAIN_PPS]), (640, 480)), None);
+    }
 
     /// The first 64 bytes of each slice NAL unit of `h264_1080p_main_bframes.h264`, in decode order.
     const MAIN_SLICES: [&str; 30] = [

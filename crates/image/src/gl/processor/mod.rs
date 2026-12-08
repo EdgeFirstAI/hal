@@ -950,6 +950,8 @@ pub struct GLProcessorST {
     /// Whether the GPU is a Qualcomm Adreno on the proprietary driver
     /// (GL_RENDERER); see [`RendererTraits::adreno`].
     pub(super) is_adreno: bool,
+    /// Whether the GPU is an Imagination PowerVR (GL_RENDERER).
+    is_powervr: bool,
     /// Whether the GL implementation is a software rasterizer (GL_RENDERER);
     /// see [`RendererTraits::software`].
     is_software_renderer: bool,
@@ -1097,6 +1099,11 @@ pub struct GLProcessorST {
     /// Whether a packed `Rgb` or `Yuyv` DMA-BUF source may be imported as an
     /// R8 view ([`GlPlatform::PACKED_R8_IMPORT`]).
     packed_r8_import: bool,
+    /// Whether the display leaves the RGBA16F buffer format off its
+    /// importable formats ([`GlPlatform::omits_packed_import`]).
+    pub(super) omits_f16_import: bool,
+    /// `GL_MAX_TEXTURE_SIZE`.
+    max_texture_size: usize,
     /// How the most recent packed-`Rgb` DMA-BUF source reached the GPU.
     pub(super) last_rgb_source_path: Option<RgbSourcePath>,
     /// Texture for the R8 EGLImage source (TEXTURE_2D, not EXTERNAL_OES): an
@@ -1592,6 +1599,8 @@ struct RendererTraits {
     angle: bool,
     /// Qualcomm Adreno on the proprietary KGSL stack.
     adreno: bool,
+    /// Imagination PowerVR.
+    powervr: bool,
 }
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
@@ -2121,6 +2130,7 @@ fn classify_renderer(renderer: &str) -> RendererTraits {
         angle: lower.contains("angle"),
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         adreno: lower.contains("adreno"),
+        powervr: lower.contains("powervr"),
     }
 }
 
@@ -2193,6 +2203,11 @@ impl Nv12DstPolicy {
         } else if traits.angle {
             Self {
                 same_size_min_pixels: NV12_SAME_SIZE_MIN_PIXELS_ANGLE,
+                ..measured
+            }
+        } else if traits.powervr {
+            Self {
+                same_size_min_pixels: 0,
                 ..measured
             }
         } else {
@@ -2513,6 +2528,7 @@ impl GLProcessorST {
             virtual_gpu: is_virtual_gpu,
             angle: is_angle,
             adreno: is_adreno,
+            powervr: is_powervr,
         } = renderer;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         #[cfg(target_os = "linux")]
@@ -2689,6 +2705,19 @@ impl GLProcessorST {
                 && (!is_adreno || edgefirst_tensor::known_issue::workaround_off(310))
                 && Platform::lists_packed_rgb_import(&gl_context);
         log::debug!("packed Rgb DMA-BUF sources import natively: {rgb_native_import}");
+        let omits_f16_import = Platform::omits_packed_import(
+            &gl_context,
+            super::platform::PackedImportFormat::Rgba16161616F,
+        );
+        if omits_f16_import {
+            log::debug!("the display does not import RGBA16F DMA-BUFs");
+        }
+        let mut max_texture_size = 0i32;
+        // SAFETY: an integer query on the context made current above.
+        unsafe {
+            edgefirst_gl::gl::GetIntegerv(edgefirst_gl::gl::MAX_TEXTURE_SIZE, &mut max_texture_size)
+        };
+        let max_texture_size = usize::try_from(max_texture_size).unwrap_or(0);
 
         // EGLImage cache capacity (per cache: src / dst / nv_r8 / nv_uv).
         let egl_cache_capacity = resolve_egl_cache_capacity(
@@ -2780,6 +2809,7 @@ impl GLProcessorST {
             is_virtual_gpu,
             is_angle,
             is_adreno,
+            is_powervr,
             is_software_renderer,
             nv12_policy: Nv12DstPolicy::for_renderer(renderer),
             soft_declines: true,
@@ -2832,6 +2862,8 @@ impl GLProcessorST {
             nv12_chroma_texture: Texture::new(),
             rgb_native_import,
             packed_r8_import: Platform::PACKED_R8_IMPORT,
+            omits_f16_import,
+            max_texture_size,
             last_rgb_source_path: None,
             nv_r8_texture: Texture::counted("nv_luma_texture"),
             nv_r8_egl_cache: ImportCache::new(egl_cache_capacity),
@@ -4353,6 +4385,30 @@ impl GLProcessorST {
                 None => unsafe {
                     edgefirst_gl::gl::ClearColor(0.0, 0.0, 0.0, 0.0);
                     edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
+                    // known-issue: https://github.com/EdgeFirstAI/hal/issues/372
+                    if self.reads_back_after_clear() {
+                        check_gl_error(function!(), line!())?;
+                        let (mut format, mut ty) = (0i32, 0i32);
+                        edgefirst_gl::gl::GetIntegerv(
+                            edgefirst_gl::gl::IMPLEMENTATION_COLOR_READ_FORMAT,
+                            &mut format,
+                        );
+                        edgefirst_gl::gl::GetIntegerv(
+                            edgefirst_gl::gl::IMPLEMENTATION_COLOR_READ_TYPE,
+                            &mut ty,
+                        );
+                        let mut px = [0u8; 16];
+                        edgefirst_gl::gl::ReadPixels(
+                            0,
+                            0,
+                            1,
+                            1,
+                            format as u32,
+                            ty as u32,
+                            px.as_mut_ptr().cast(),
+                        );
+                        edgefirst_gl::gl::GetError();
+                    }
                 },
             }
             edgefirst_gl::enable(edgefirst_gl::gl::BLEND);
@@ -4480,6 +4536,7 @@ impl GLProcessorST {
             virtual_gpu: is_virtual_gpu,
             angle: is_angle,
             adreno: is_adreno,
+            powervr: _,
         } = traits;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/299
         if is_vivante {
@@ -4824,6 +4881,12 @@ impl GLProcessorST {
         dst: &Tensor<u8>,
         dst_fmt: PixelFormat,
     ) -> crate::Result<()> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/373
+        if dst_fmt == PixelFormat::Rgb && self.draws_rgb_through_texture() {
+            return Err(Error::NotSupported(
+                "this GPU does not render whole 24-bit RGB DMA-BUF targets".into(),
+            ));
+        }
         self.draw_fbo.bind();
         let dst_w = dst.width().ok_or(Error::NotAnImage)?;
         let dst_h = dst.height().ok_or(Error::NotAnImage)?;
@@ -8440,8 +8503,9 @@ impl GLProcessorST {
                     let needed = tex_width as usize * combined_h;
                     let pixels = SrcPixels::open(src, &self.owned_pbos)?;
                     pixels.record(&mut self.convert_stats, convert_span);
-                    // Uploads into a fresh texture name on Adreno.
+                    // Uploads into a fresh texture name on Adreno and PowerVR.
                     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+                    // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
                     if self.recreates_uploaded_nv_textures() {
                         self.nv_r8_texture.recreate();
                         edgefirst_gl::gl::BindTexture(
@@ -8869,6 +8933,13 @@ impl GLProcessorST {
     ) -> Result<PlatformHandle, crate::Error> {
         // Validates the import identity before the cache lookup.
         Platform::validate_import_identity(img, "NV source")?;
+        let row_bytes = img.effective_row_stride().unwrap_or(0);
+        if self.max_texture_size > 0 && row_bytes > self.max_texture_size {
+            return Err(crate::Error::NotSupported(format!(
+                "an R8 view {row_bytes} bytes wide exceeds GL_MAX_TEXTURE_SIZE ({})",
+                self.max_texture_size
+            )));
+        }
         // Refuses an unaligned plane-0 offset on GPUs that misplace it.
         let offset = img.plane_offset().unwrap_or(0);
         if rejects_unaligned_import_offset(self.misplaces_unaligned_offsets(), offset) {
@@ -8908,8 +8979,9 @@ impl GLProcessorST {
         filter: u32,
     ) -> Result<(), Error> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
         if self.recreates_uploaded_nv_textures() && import.is_none() {
-            // Replaces the texture before an upload on Adreno.
+            // Replaces the texture before an upload on Adreno and PowerVR.
             self.nv_uv_texture.recreate();
         }
         unsafe {
@@ -9281,7 +9353,7 @@ impl GLProcessorST {
     /// Generic over the tensor element type: `u8` for the packed-RGB
     /// destination (`PackedImportFormat::Rgba8888`) and `f16` for the
     /// RGBA16F-packed planar destination (`Rgba16161616F`).
-    fn get_or_create_egl_image_rgb<T>(
+    pub(super) fn get_or_create_egl_image_rgb<T>(
         &mut self,
         img: &Tensor<T>,
         img_fmt: PixelFormat,
@@ -11031,16 +11103,33 @@ impl GLProcessorST {
     }
 
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
     /// Whether an uploaded NV source goes into freshly created luma and
-    /// chroma textures on every upload: Adreno.
+    /// chroma textures on every upload: Adreno and PowerVR.
     pub(super) fn recreates_uploaded_nv_textures(&self) -> bool {
-        self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313)
+        (self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(313))
+            || (self.is_powervr && !edgefirst_tensor::known_issue::workaround_off(379))
     }
 
-    /// Whether this driver refuses every float DMA-BUF destination import:
-    /// Adreno on a zero-copy transfer backend.
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/373
+    /// Whether a mask draw into a packed `Rgb` DMA-BUF image renders into a
+    /// texture and reads it back instead of importing the image: PowerVR.
+    fn draws_rgb_through_texture(&self) -> bool {
+        self.is_powervr && !edgefirst_tensor::known_issue::workaround_off(373)
+    }
+
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/372
+    /// Whether a mask draw without a background reads one pixel back after
+    /// its clear: PowerVR.
+    fn reads_back_after_clear(&self) -> bool {
+        self.is_powervr && !edgefirst_tensor::known_issue::workaround_off(372)
+    }
+
+    /// Whether this driver refuses every float DMA-BUF destination import, on
+    /// a zero-copy transfer backend: Adreno, and a display that does not list
+    /// the RGBA16F buffer format.
     fn float_import_refused(&self) -> bool {
-        self.is_adreno && self.gl_context.transfer_backend.is_zero_copy()
+        (self.is_adreno || self.omits_f16_import) && self.gl_context.transfer_backend.is_zero_copy()
     }
 
     /// The `glTexImage2D` internal format for a GL-owned render target whose
@@ -11066,6 +11155,7 @@ impl GLProcessorST {
                 virtual_gpu: self.is_virtual_gpu,
                 angle: self.is_angle,
                 adreno: self.is_adreno,
+                powervr: self.is_powervr,
             }),
             external_oes: Platform::EXTERNAL_OES,
             native_fence_sync: Platform::native_fence_sync(&self.gl_context),
@@ -11255,6 +11345,14 @@ mod tests {
                     ..traits
                 },
                 policy(true, false, NV12_SAME_SIZE_MIN_PIXELS_ANGLE, true, true),
+            ),
+            (
+                "powervr",
+                RendererTraits {
+                    powervr: true,
+                    ..traits
+                },
+                policy(true, false, 0, true, true),
             ),
             (
                 "vivante",
@@ -11842,6 +11940,13 @@ mod tests {
             }
         );
         assert_eq!(classify_renderer("V3D 7.1"), real_gpu);
+        assert_eq!(
+            classify_renderer("PowerVR Rogue GE9920"),
+            RendererTraits {
+                powervr: true,
+                ..RendererTraits::default()
+            }
+        );
         assert_eq!(
             classify_renderer("Adreno (TM) 663"),
             RendererTraits {

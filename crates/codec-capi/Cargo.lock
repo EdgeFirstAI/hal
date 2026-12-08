@@ -158,6 +158,7 @@ version = "0.42.0"
 name = "edgefirst-codec"
 version = "0.42.0"
 dependencies = [
+ "dma-heap",
  "edgefirst-tensor",
  "edgefirst-v4l2",
  "jpeg-encoder",

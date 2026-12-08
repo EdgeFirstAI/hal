@@ -269,6 +269,13 @@ pub(super) trait GlPlatform {
         false
     }
 
+    /// Whether the display lists its importable buffer formats and leaves
+    /// the buffer format of `format` off the list; `false` where the list
+    /// cannot be read.
+    fn omits_packed_import(_display: &Self::Display, _format: PackedImportFormat) -> bool {
+        false
+    }
+
     /// Whether [`Self::import_buffer_nv_chroma`] is implemented.
     const NV_CHROMA_IMPORT: bool = false;
 

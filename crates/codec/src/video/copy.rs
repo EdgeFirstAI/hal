@@ -192,6 +192,11 @@ pub(crate) fn repeat_last_row(
 
 /// Copies the `size` region of `src` at `origin`, whose rows are `stride`
 /// bytes apart, into the planes `to` of `dst`.
+#[cfg(any(
+    test,
+    all(windows, feature = "media-foundation"),
+    all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox")
+))]
 pub(crate) fn copy_source(
     format: PixelFormat,
     size: (usize, usize),
@@ -199,6 +204,21 @@ pub(crate) fn copy_source(
     origin: (usize, usize),
     stride: usize,
     dst: &mut [u8],
+    to: &[Plane],
+) -> crate::Result<()> {
+    copy_source_planes(format, size, src, origin, stride, &mut [dst], to)
+}
+
+/// Copies the `size` region of `src` at `origin`, whose rows are `stride`
+/// bytes apart, into the planes `to`. Plane `i` is in `dst[i]`, or in the
+/// last buffer of `dst` when there are fewer buffers than planes.
+pub(crate) fn copy_source_planes(
+    format: PixelFormat,
+    size: (usize, usize),
+    src: &TensorDyn,
+    origin: (usize, usize),
+    stride: usize,
+    dst: &mut [&mut [u8]],
     to: &[Plane],
 ) -> crate::Result<()> {
     let read_error = |e: edgefirst_tensor::Error| {
@@ -210,6 +230,13 @@ pub(crate) fn copy_source(
     };
     let shapes =
         plane_shapes(format, size.0, size.1).ok_or(CodecError::UnsupportedFormat(format))?;
+    if dst.is_empty() || to.len() < shapes.len() {
+        return Err(CodecError::InvalidInput(format!(
+            "{format} has {} planes",
+            shapes.len()
+        )));
+    }
+    let last = dst.len() - 1;
     let luma = src.map_bytes(CpuAccess::Read).map_err(read_error)?;
     let copied = if src.is_multiplane() {
         let chroma = src.chroma_dyn().ok_or_else(|| {
@@ -231,8 +258,8 @@ pub(crate) fn copy_source(
             ],
             origin,
         );
-        copy_plane(&luma, planes[0], dst, to[0], shapes[0])
-            .and_then(|()| copy_plane(&cmap, planes[1], dst, to[1], shapes[1]))
+        copy_plane(&luma, planes[0], &mut *dst[0], to[0], shapes[0])
+            .and_then(|()| copy_plane(&cmap, planes[1], &mut *dst[last.min(1)], to[1], shapes[1]))
     } else {
         let table = format
             .plane_table(src.width().unwrap_or(0), src.height().unwrap_or(0), stride)
@@ -244,14 +271,16 @@ pub(crate) fn copy_source(
                 pitch: p.stride as usize,
             })
             .collect();
-        copy(
-            format,
-            size,
-            &luma,
-            &offset(format, &planes, origin),
-            dst,
-            to,
-        )
+        let from = offset(format, &planes, origin);
+        if from.len() < shapes.len() {
+            return Err(CodecError::InvalidInput(format!(
+                "{format} has {} planes",
+                shapes.len()
+            )));
+        }
+        shapes.iter().enumerate().try_for_each(|(i, &shape)| {
+            copy_plane(&luma, from[i], &mut *dst[last.min(i)], to[i], shape)
+        })
     };
     copied.map_err(CodecError::InvalidInput)
 }
@@ -575,6 +604,40 @@ mod tests {
         let luma: Vec<u8> = (0..16).collect();
         assert_eq!(&dst[..16], luma.as_slice());
         assert_eq!(&dst[16..], &[100, 101, 102, 103, 104, 105, 106, 107]);
+    }
+
+    #[test]
+    fn copy_source_planes_writes_each_plane_to_its_buffer() {
+        let src = multiplane_nv12((8, 4), (8, 2), (8, 6));
+        fill(&src, 8, 4, 0);
+        fill(&src.chroma_dyn().unwrap(), 6, 2, 100);
+        let (mut luma, mut chroma) = (vec![0xff; 16], vec![0xff; 8]);
+        let to = [
+            Plane {
+                offset: 0,
+                pitch: 4,
+            },
+            Plane {
+                offset: 0,
+                pitch: 4,
+            },
+        ];
+        copy_source_planes(
+            PixelFormat::Nv12,
+            (4, 4),
+            &src,
+            (0, 0),
+            8,
+            &mut [&mut luma, &mut chroma],
+            &to,
+        )
+        .unwrap();
+        assert_eq!(luma, (0..16).collect::<Vec<u8>>());
+        assert_eq!(chroma, [100, 101, 102, 103, 104, 105, 106, 107]);
+
+        let err = copy_source_planes(PixelFormat::Nv12, (4, 4), &src, (0, 0), 8, &mut [], &to)
+            .unwrap_err();
+        assert!(matches!(err, CodecError::InvalidInput(_)), "{err}");
     }
 
     #[test]
