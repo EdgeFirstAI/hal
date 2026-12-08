@@ -39,6 +39,7 @@ mod dma_require;
 /// Opens an encoder, or `None` (after printing why) when the platform has
 /// none.
 fn open(test: &str, config: EncoderConfig) -> Option<VideoEncoder> {
+    let _ = env_logger::builder().is_test(true).try_init();
     if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), test) {
         return None;
     }
@@ -322,6 +323,10 @@ fn a_source_from_create_source_is_read_in_place() {
     ) else {
         return;
     };
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+    if enc.info().engine == Engine::V4l2 && enc.info().transfer == Transfer::CpuCopy {
+        return skip(TEST, "the device copies every source");
+    }
     let src = enc.create_source().unwrap();
     assert_eq!((src.width(), src.height()), (Some(1920), Some(1080)));
     assert_eq!(src.format(), Some(PixelFormat::Nv12));

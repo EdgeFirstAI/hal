@@ -312,11 +312,18 @@ for bin in "${bins[@]}"; do
   fi
 done
 
-# Runs the checks of check-single-home.sh that apply to a deployed bundle.
+# Runs the checks of check-single-home.sh that apply to a deployed bundle. A
+# board without the binary tools the checks read with reports a skip.
 echo "  -- check-single-home.sh"
 single_home_log="${RESULTS}/check-single-home.log"
-if ./scripts/check-single-home.sh --on-target > "${single_home_log}" 2>&1; then
+./scripts/check-single-home.sh --on-target > "${single_home_log}" 2>&1
+single_home_rc=$?
+if [[ ${single_home_rc} -eq 0 ]]; then
   pass=$((pass + 1))
+elif [[ ${single_home_rc} -eq 2 ]]; then
+  reason="$(sed -n 's/^CANNOT MEASURE: //p' "${single_home_log}")"
+  echo "WARNING: SKIPPED: check-single-home.sh - ${reason}" >> "${single_home_log}"
+  echo "     SKIPPED: ${reason}"
 else
   fail=$((fail + 1)); failed_bins+=("check-single-home.sh")
   echo "     FAILED"

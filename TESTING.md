@@ -384,7 +384,7 @@ nodes are absent.
 
 | Device node | What it gates |
 |-------------|---------------|
-| `/dev/dma_heap/linux,cma` or `/dev/dma_heap/system` | DMA-BUF tensor allocation tests |
+| `/dev/dma_heap/linux,cma`, `/dev/dma_heap/reserved` or `/dev/dma_heap/system` | DMA-BUF tensor allocation tests |
 | `/dev/galcore` | G2D hardware acceleration tests |
 | `/dev/neutron0` | Neutron NPU DMA-BUF EGLImage tests |
 | `/dev/dri/renderD128` (preferred) or `/dev/dri/card0` / `/dev/dri/card1` | DRM render/card node; the GL context opens the first that exists, so any one is sufficient |
@@ -418,6 +418,7 @@ Every DMA test skips on a host without a usable heap, and the library falls back
 | `not-a-heap` | a `system` node that is `/dev/null` |
 | `system` | a working `system` heap |
 | `cma` | a working `linux,cma` heap |
+| `reserved` | a working `reserved` heap, the name the kernel gives a CMA area sized by `cma=` on its command line |
 | `cma-broken` | a `linux,cma` node that is `/dev/null`, and a working `system` heap |
 | `uncached-broken` | a `linux,cma-uncached` node that is `/dev/null`, and a working `linux,cma` heap |
 
@@ -778,7 +779,7 @@ page "Self-Hosted Runner Fleet Inventory".
 
 Every row of [`ISSUES.md`](https://github.com/EdgeFirstAI/hal/blob/main/ISSUES.md) has a probe that re-proves it on hardware. A probe runs twice: with the workaround on, where it must pass, and with the workaround off, where a board that still has the bug shows the failure the issue documents. Probes are `#[ignore]`d tests named `known_issue_*`, in each crate's `tests/known_issue_*.rs`, built only with the `known-issues` cargo feature. That feature also compiles the switches that turn a workaround off (`edgefirst_tensor::known_issue`) and the code each switch selects; without it the switches are constant `false` and that code is not built, so no shipped build can disable a workaround. With a workaround off the library deliberately takes a path known to fail on some hardware or software versions, and those paths are not covered by tests: the feature is for development and testing only.
 
-[`known-issues/probes.json`](https://github.com/EdgeFirstAI/hal/blob/main/known-issues/probes.json) lists the probes: the issue, the boards it applies to, the command, the environment for each mode, how the bug shows (`fail`, `crash`, `hang` or an output pattern), the timeout, and whether the `off` mode can wedge the board (`hang_risk`). A benchmark probe times the path a platform avoids against the one it prefers and reports a metric for each. `bug` may be a list when an issue documents more than one symptom, and a probe with `"workaround": false` documents a problem the code does not work around, so it runs once.
+[`known-issues/probes.json`](https://github.com/EdgeFirstAI/hal/blob/main/known-issues/probes.json) lists the probes: the issue, the boards it applies to, the command, the environment for each mode, how the bug shows (`fail`, `crash`, `hang` or an output pattern), the timeout, whether the `off` mode can wedge the board (`hang_risk`), and whether it leaves a device unusable until the board reboots (`reboot_after_off`). A benchmark probe times the path a platform avoids against the one it prefers and reports a metric for each. `bug` may be a list when an issue documents more than one symptom, and a probe with `"workaround": false` documents a problem the code does not work around, so it runs once.
 
 ```bash
 # Build the audit bundle, park each board's CI runner, run, fetch, restore.
@@ -806,7 +807,7 @@ cargo test --release -p edgefirst-image --features known-issues --no-run
 | `error` | `on` failed, the probe ran no test, or its binary is missing |
 | `skipped` | hang risk without `ALLOW_HANG=1`, hardware the board lacks, or the probe's own skip; `reason` says which |
 
-Probes marked `hang_risk` are skipped unless `ALLOW_HANG=1` (`--allow-hang` on the board). The mark covers a probe whose `off` mode can wedge the GPU or makes a kernel driver fault. Run them one probe at a time (`IDS=<id>`), one board at a time, with someone able to power-cycle it. A GPU wedged in an uninterruptible wait survives `SIGKILL` and hangs every later GPU process until the board reboots. So when a hang-risk probe hangs, or any probe leaves a process that cannot be killed, the runner skips the board's remaining probes and writes `needs_reboot` into the report, and the sweep reports the board as `NEEDS-REBOOT` and leaves its CI runner service disabled. It does the same when an `ALLOW_HANG=1` run is interrupted or ends without a readable report. Reboot the board, check that it works, enable the service again (`systemctl enable --now <unit>`), then run the next probe. One `not-reproduced` is evidence, not a decision: a workaround is a removal candidate only when every board its issue lists reports it on current software.
+Probes marked `hang_risk` are skipped unless `ALLOW_HANG=1` (`--allow-hang` on the board). The mark covers a probe whose `off` mode can wedge the GPU or makes a kernel driver fault. Run them one probe at a time (`IDS=<id>`), one board at a time, with someone able to power-cycle it. A GPU wedged in an uninterruptible wait survives `SIGKILL` and hangs every later GPU process until the board reboots. So when a hang-risk probe hangs, a probe marked `reboot_after_off` runs its `off` mode, or any probe leaves a process that cannot be killed, the runner skips the board's remaining probes and writes `needs_reboot` into the report, and the sweep reports the board as `NEEDS-REBOOT` and leaves its CI runner service disabled. It does the same when an `ALLOW_HANG=1` run is interrupted or ends without a readable report. Reboot the board, check that it works, enable the service again (`systemctl enable --now <unit>`), then run the next probe. One `not-reproduced` is evidence, not a decision: a workaround is a removal candidate only when every board its issue lists reports it on current software.
 
 ### What a given board can actually exercise
 
@@ -821,6 +822,11 @@ concluding anything — hardware absence is common and not always obvious:
 - `/dev/dma_heap/*` is often **root-only**, so an unprivileged run gets
   `EACCES` and `is_dma_available()` returns false even though the node
   exists. A udev rule granting a group access fixes it.
+- On a **Synaptics SL1680 under Torizon OS** every heap is root-only, and
+  the CMA heap is named `reserved`. The README's Synaptics SL1680 on
+  Torizon OS section has the udev rule; with it, `dma-heap-setup.sh`'s
+  probe allocates and the run sets `HAL_TEST_REQUIRE_DMA=1`. The board has
+  no `nm`, `readelf` or `c++filt`, so `check-single-home.sh` reports a skip.
 
 In both cases the DMA tests skip and the suite still reports green.
 

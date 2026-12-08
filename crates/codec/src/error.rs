@@ -50,6 +50,11 @@ pub enum UnsupportedFeature {
         /// The engine asked for.
         engine: crate::Engine,
     },
+    /// Buffers to decode into that the device does not import. On the
+    /// Synaptics SL1680 every buffer must be a DMA-BUF from a cust DMA heap
+    /// (`CMA-CUST-reserved`, `system_cust`, `system-cust-uncached`), and the
+    /// process needs read and write access to `/dev/berlin-bm`.
+    DmaBufImport,
 }
 
 impl fmt::Display for UnsupportedFeature {
@@ -91,6 +96,7 @@ impl fmt::Display for UnsupportedFeature {
                 direction,
                 engine,
             } => write!(f, "{direction} {codec} on the {engine} engine"),
+            Self::DmaBufImport => write!(f, "decoding into buffers the device does not import"),
         }
     }
 }

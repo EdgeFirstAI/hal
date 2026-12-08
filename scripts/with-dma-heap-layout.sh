@@ -13,6 +13,8 @@
 #   not-a-heap       a system heap node that is not a DMA heap (/dev/null)
 #   system           the system heap only
 #   cma              a CMA heap only
+#   reserved         a CMA heap only, under the name the kernel gives a CMA
+#                    area sized on its command line
 #   cma-broken       a CMA heap node that is not a DMA heap, and the system heap
 #   uncached-broken  an uncached CMA heap node that is not a DMA heap, and a
 #                    CMA heap
@@ -29,7 +31,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 missing|closed|not-a-heap|system|cma|cma-broken|uncached-broken <command> [args...]" >&2
+    echo "usage: $0 missing|closed|not-a-heap|system|cma|reserved|cma-broken|uncached-broken <command> [args...]" >&2
     exit 2
 }
 
@@ -42,7 +44,7 @@ case "${layout}" in
         export HAL_TEST_REQUIRE_NO_DMA=1
         unset HAL_TEST_REQUIRE_DMA
         ;;
-    system | cma | cma-broken | uncached-broken)
+    system | cma | reserved | cma-broken | uncached-broken)
         export HAL_TEST_REQUIRE_DMA=1
         unset HAL_TEST_REQUIRE_NO_DMA
         ;;
@@ -93,6 +95,7 @@ unshare --user --map-root-user --mount --propagation private bash -euo pipefail 
         not-a-heap) node system /dev/null ;;
         system) node system "${source_heap}" ;;
         cma) node linux,cma "${source_heap}" ;;
+        reserved) node reserved "${source_heap}" ;;
         cma-broken)
             node linux,cma /dev/null
             node system "${source_heap}"

@@ -30,13 +30,15 @@ use edgefirst_v4l2::m2m::{M2m, Ready};
 use edgefirst_v4l2::queue::{BufType, Mapping, Memory, Plane};
 use edgefirst_v4l2::{uapi, ErrorKind};
 
+use super::buffer_manager::{BufferManager, Without};
 use super::{candidates, device_error, M2mDevice};
 use crate::video::h264::{self, AccessUnit};
+use crate::video::h264_syntax;
 use crate::video::{
     DecodeEvent, DecodedFrame, DecoderBackend, DecoderConfig, OutputMemory, OutputPool, Returns,
     StreamInfo,
 };
-use crate::{CodecError, Engine, Result, Transfer};
+use crate::{CodecError, Engine, Result, Transfer, UnsupportedFeature};
 
 /// Environment variable naming the decoder node to use.
 pub(crate) const ENV_DECODER: &str = "EDGEFIRST_CODEC_V4L2_DECODER";
@@ -191,6 +193,7 @@ impl V4l2Decoder {
     /// Opens the first device that decodes H.264 to NV12.
     pub fn open(config: DecoderConfig) -> Result<Self> {
         let mut busy = None;
+        let mut refused = None;
         for path in candidates(ENV_DECODER)? {
             let device = match M2mDevice::try_open(&path) {
                 Ok(Some(device)) => device,
@@ -209,6 +212,16 @@ impl V4l2Decoder {
             }) {
                 log::debug!("{} does not decode to NV12", path.display());
                 continue;
+            }
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+            if let OutputPool::Provided(pool) = &config.output {
+                if device.quirks.needs_registration {
+                    if let Err(why) = register_pool(pool) {
+                        log::debug!("{} refuses the provided pool: {why}", path.display());
+                        refused = Some(CodecError::Unsupported(UnsupportedFeature::DmaBufImport));
+                        continue;
+                    }
+                }
             }
             // ABORT: edgefirst-v4l2 `controls::query_all` collects the driver's
             // controls and their menus, and aborts when that allocation fails.
@@ -248,7 +261,9 @@ impl V4l2Decoder {
                 needs_headers: false,
             });
         }
-        Err(busy.unwrap_or_else(|| CodecError::NoDevice("no V4L2 H.264 decoder found".into())))
+        Err(refused
+            .or(busy)
+            .unwrap_or_else(|| CodecError::NoDevice("no V4L2 H.264 decoder found".into())))
     }
 
     /// Sets the coded format, subscribes to events and starts the bitstream
@@ -507,7 +522,10 @@ impl V4l2Decoder {
         self.generation += 1;
         let generation = self.generation;
         let allocate = matches!(self.pool, OutputPool::Allocate { .. });
-        let slots = if allocate {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+        let slots = if allocate && self.device.quirks.needs_registration {
+            self.export(&layout, colorimetry, want)
+        } else if allocate {
             self.import_allocated(&layout, colorimetry, want)
         } else {
             self.import_provided(&layout, colorimetry, want)
@@ -561,12 +579,20 @@ impl V4l2Decoder {
             enqueue_capture(&stream.m2m, &capture, index)?;
         }
         stream.m2m.capture().stream_on().map_err(device_error)?;
+        let (coded_width, coded_height) = h264_syntax::coded_size(
+            &self.parameter_sets,
+            (layout.crop.width, layout.crop.height),
+        )
+        .unwrap_or((
+            fmt_width(&mut fmt, self.device.multiplanar()),
+            layout.format_height,
+        ));
         let info = StreamInfo {
             width: layout.crop.width,
             height: layout.crop.height,
             crop: layout.crop,
-            coded_width: fmt_width(&mut fmt, self.device.multiplanar()),
-            coded_height: layout.format_height,
+            coded_width,
+            coded_height,
             format: PixelFormat::Nv12,
             colorimetry,
             buffers: capture.slots.len(),
@@ -1077,6 +1103,26 @@ impl V4l2Decoder {
             )),
         }
     }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+/// Registers every DMA-BUF of `pool` with the buffer manager, or says why
+/// it cannot.
+fn register_pool(pool: &[TensorDyn]) -> std::result::Result<(), String> {
+    let bm = BufferManager::open(Without::OwnBuffers)
+        .ok_or_else(|| "the buffer manager cannot be opened".to_owned())?;
+    for (i, t) in pool.iter().enumerate() {
+        let chroma = t.chroma_dyn();
+        for plane in std::iter::once(t).chain(chroma.as_ref()) {
+            let fd = plane
+                .dmabuf()
+                .map_err(|e| format!("provided tensor {i}: {e}"))?;
+            bm.register(fd).map_err(|e| {
+                format!("the buffer manager does not register provided tensor {i}: {e}")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// A slot over `planes` (luma buffer, then the chroma buffer of `NV12M`),

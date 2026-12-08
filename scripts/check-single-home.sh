@@ -5,7 +5,8 @@
 # Checks that the C libraries and the Python extensions share one copy of the
 # tensor implementation. Prints one PASS or FAIL line per check and exits 1
 # when any check failed. A check whose input is missing, empty or unreadable
-# fails.
+# fails. Exits 2 without running the symbol and link checks when nm, readelf
+# or c++filt is not installed.
 #
 # Options:
 #   --drift               also run the layout-drift test, which patches
@@ -317,6 +318,15 @@ fi
 # --differential-only skips every check from here to the comparison. The
 # guarded body is not indented.
 if [[ "${DIFFERENTIAL_ONLY}" -eq 0 ]]; then
+
+missing_tools=()
+for tool in nm readelf c++filt; do
+  command -v "${tool}" >/dev/null 2>&1 || missing_tools+=("${tool}")
+done
+if [[ ${#missing_tools[@]} -gt 0 ]]; then
+  echo "CANNOT MEASURE: ${missing_tools[*]} not installed"
+  exit 2
+fi
 
 echo "== no sibling embeds edgefirst-tensor's implementation =="
 # Counts `static_backend` symbols, the tensor implementation's own, in each

@@ -190,10 +190,16 @@ impl DrmAttachment {
             unsafe { libc::ioctl(drm_fd.as_raw_fd(), DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut prime) };
         if ret == -1 {
             let err = std::io::Error::last_os_error();
+            static PRIME_IMPORT_WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if imported {
                 log::debug!("DrmAttachment: PRIME_FD_TO_HANDLE failed (imported fd): {err}");
+            } else if !PRIME_IMPORT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "DrmAttachment: PRIME_FD_TO_HANDLE failed: {err}; later failures are logged at debug"
+                );
             } else {
-                log::warn!("DrmAttachment: PRIME_FD_TO_HANDLE failed: {err}");
+                log::debug!("DrmAttachment: PRIME_FD_TO_HANDLE failed: {err}");
             }
             return None;
         }

@@ -1,7 +1,7 @@
 # EdgeFirst HAL - Benchmarks
 
-**Version:** 3.16
-**Last Updated:** November 3, 2026
+**Version:** 3.17
+**Last Updated:** December 8, 2026
 **Status:** two capture generations coexist in this file — read the scope note below before quoting any number.
 
 **Current-code capture, November 3, 2026.** The following sections were collected with every case of `scripts/on-target-bench.sh`, from a fat-LTO bench bundle of the `edgefirst-kernels` branch (workspace 0.38.2):
@@ -421,6 +421,20 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **G2D** | No |
 | **DMA-buf** | Yes (`system` heap, 164 MiB CMA) |
 | **Notes** | The `iq9075-evk` runner identity. Runs as a non-root user. Its multi-threaded decoder cells vary several-fold between runs (for example `per_scale/640x640/dense` 301–1867 µs), so single-cell comparisons on this board need many rounds |
+
+### sl1680-luna
+
+| Property | Value |
+|----------|-------|
+| **Platform ID** | `sl1680-luna` |
+| **SoC** | Synaptics SL1680 (Toradex Luna SL1680) |
+| **CPU** | 4× Cortex-A73 @ 2.1 GHz |
+| **GPU** | PowerVR Rogue GE9920 (OpenGL ES 3.2, DDK 24.2) |
+| **RAM** | 4 GB LPDDR4, 32-bit bus (MemTotal 3.3 GiB, 500 MiB CMA) |
+| **OS** | Torizon OS 7.8.0 (Linux 6.12.11) |
+| **G2D** | No |
+| **DMA-buf** | Yes (`reserved` CMA heap and `system`; root-only until the udev rule in the README's Synaptics SL1680 on Torizon OS section) |
+| **Notes** | F16 and F32 destinations run on the CPU: the GPU does not import RGBA16F DMA-BUFs. NV12 destinations render on the GPU at every size except exact YUV copies. |
 
 ### mbp-m2-max
 
@@ -3038,6 +3052,84 @@ manual workaround) in `tests/test_tensor.py`.
 
 ---
 
+### Synaptics SL1680 (`sl1680-luna`)
+
+**Data collected:** December 8, 2026, one run of `scripts/on-target-bench.sh` on one board at n=100 per cell, `schedutil` governor, HAL 0.42.0 with the SL1680 support in this release. These rows come from a newer HAL than the November 3 tables above, so compare them with those tables only loosely; the next fleet capture folds this board into them. GL rows force the GL backend.
+
+#### Buffer Infrastructure
+
+##### Allocation Latency
+
+| Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
+|----------|--------|---------------|-----------------|---------------|
+| sl1680-luna | MEM | 510 us | 1.0 ms | 3.7 ms |
+| sl1680-luna | SHM | 1.3 ms | 2.9 ms | 11.9 ms |
+| sl1680-luna | DMA | 865 us | 1.6 ms | 6.2 ms |
+
+##### Map/Unmap Latency
+
+| Platform | Buffer | 720p | 1080p | 4K |
+|----------|--------|------|-------|-----|
+| sl1680-luna | MEM | 1.0 us | 1.0 us | 1.0 us |
+| sl1680-luna | SHM | 12 us | 12 us | 12 us |
+| sl1680-luna | DMA | 15 us | 15 us | 15 us |
+
+#### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
+
+**1080p → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
+|----------|---------|--------|-----------|----------|-----------|-----------|-----------|
+| sl1680-luna | GL | DMA | 1.5 ms | 1.8 ms | — | 842 us | — |
+| sl1680-luna | CPU | Heap | 11.0 ms | 11.7 ms | — | 10.7 ms | 11.1 ms |
+
+**4K → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
+|----------|---------|--------|-----------|----------|-----------|
+| sl1680-luna | GL | DMA | 1.6 ms | 2.0 ms | 1.5 ms |
+| sl1680-luna | CPU | Heap | 32.2 ms | 30.6 ms | 29.3 ms |
+
+#### Format Conversion (Same Size, No Resize)
+
+**Same-size conversion:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
+|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
+| sl1680-luna | GL | DMA | 2.9 ms | 4.0 ms | 2.5 ms | 3.2 ms | 3.7 ms | 3.8 ms | 6.7 ms | 1.6 ms |
+| sl1680-luna | CPU | Heap | 12.2 ms | 10.4 ms | 12.5 ms | 12.3 ms | 26.1 ms | 9.0 ms | 7.8 ms | 1.1 ms |
+
+#### Decoder Post-Processing
+
+**YOLOv8 Detection (84×8400, 80 classes):**
+
+| Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
+|----------|-----------|-------------|-------------|----------|------------|
+| sl1680-luna | i8 (quant) | 80 us | 72 us | 11 us | 3.9 ms |
+| sl1680-luna | f32 | 666 us | — | — | — |
+
+**YOLOv8 Segmentation (mask coefficient → pixel decode):**
+
+| Platform | Data Type | Masks Decode |
+|----------|-----------|-------------|
+| sl1680-luna | i8 (quant) | 462 us |
+| sl1680-luna | f32 | 1.3 ms |
+
+#### Mask Rendering
+
+**640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
+
+| Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
+|----------|---------|--------|-------------------------------|------------------------|---------------------------|
+| sl1680-luna | GL | DMA | 2.0 ms | 22.9 ms | 4.2 ms |
+| sl1680-luna | CPU | Heap | 3.5 ms | 39.5 ms | 7.2 ms |
+
+**Mask Decode Cost (CPU-only, measured in mask_benchmark):**
+
+| Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
+|----------|-------------------------------|-------------------------------------------|
+| sl1680-luna | 548 us | 2.5 ms |
+
 ## C API Preprocessing Benchmark (`bench_preproc`)
 
 This section documents results from the C API preprocessing benchmark, which measures end-to-end `ef_image_processor_convert()` latency as seen by a C caller — including EGL/DMA-buf import, GPU dispatch, readback, and any tensor lifecycle overhead.
@@ -3372,6 +3464,7 @@ The driver, OS and hardware bugs and slow paths the HAL works around are in [ISS
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 3.17 | 2026-12-08 | Added the sl1680-luna Target Platforms entry and a Synaptics SL1680 results section from a single-board capture (Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering); added sl1680-luna to the table generator's board lists. |
 | 3.16 | 2026-11-03 | Fleet re-collection on the `edgefirst-kernels` branch (fat LTO) across imx8mp-frdm, imx8mp-evk, imx95-frdm, imx95-evk, rpi5-hailo, jetson-orin-nano, iq9075-evk and x86-desktop. The Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing and Mask Rendering tables were regenerated from that JSON. Added Target Platforms entries for imx8mp-evk, imx95-evk and iq9075-evk, and refreshed the OS, BSP, RAM and GPU-driver entries of the existing boards from the boards themselves. New section, Decoder NEON Tiers and `edgefirst-kernels`, covering the CPU tier per board, a branch-vs-`main` decoder table and `kernels_benchmark` tables per board. Added `kernels_benchmark` to Benchmark Binaries. |
 | 3.15 | 2026-08-15 | Response to this round's review: standardize accuracy measurement on TurboJPEG `islow` and remove `djpeg` from the measurement path. Blocking: `djpeg` retired entirely — `stb_bench`/`wuffs_bench` gained a `--parity` mode (dlopen'd `islow`, no CLI, shared via `cbench.h`) replacing the old ad hoc "measured against djpeg" doc-comment claims with real, reproducible, in-process numbers across all six corpora (stb: max&#124;Δ&#124; 3, mean 0.012–0.058; Wuffs: bit-exact on every corpus); `rgb_parity` generalized (`--engine edgefirst-accurate&#124;edgefirst-fast&#124;zune&#124;image&#124;turbo-ifast`, `--reference matched&#124;accurate`, `--yplane`) so `islow` is the single accuracy reference for every arm, `islow` never measured against itself. New Table A (conformance, matched filter class) / Table B (accuracy cost, always vs accurate `islow`) close the two previously-unmeasured coverage gaps the review flagged: EdgeFirst's 4:4:4 direct-write RGB path (52.0 dB vs `islow`, isolated to colour-conversion rounding — no chroma resampling involved on a 4:4:4 source, so this also reframes the box-upsample path's ~51 dB figure as mostly a colour-conversion cost, not a chroma-upsample one) and EdgeFirst's native YUV/Y-plane path (57.3 dB, tighter than RGB as expected with colour conversion removed). Confirmed decisions: zune-jpeg and the `image` crate both stay as separate arms (measured wrapper overhead 5.3–22.7% across all six boards, exceeding round-to-round spread on five of six); `make-coco-yuv420.sh`'s corpus-generation `djpeg&#124;cjpeg` use is out of scope (one-time, not a measurement path). **Fast-class matched sweep completed**: extended from 3 boards × 2 corpora to all 6 boards × 3 native-4:2:0 corpora — confirms the single loss cell (`imx8mp-frdm`/CLIC 4:2:0, 0.96×) and, newly measured, its recovery on the DRI corpus (1.09×), exactly the outcome predicted but not yet checked in v3.14. `orin-nano` reachable directly again (missing `libturbojpeg`, fixed via `apt install libturbojpeg0-dev`) — no longer needs the stand-in unit; re-confirmed within noise against the existing published board table. Full AWS Batch 30-job matrix re-run (fresh instances, same image, no codec change) — re-confirms the published cloud table within measurement noise on every spot-checked cell. Medium: qualified "no loss cell" inline (one clause: "against turbo's default configuration"); reframed the in-order/out-of-order discussion as two distinct mechanisms (in-order-ARM headroom; x86's mature SIMD closing the gap from the comparator's side) rather than one axis with an exception; added an explicit RGB quoting rule (matched tables, not the fancy-upsample ones, are what claims should cite) alongside the existing IDCT one. |
 | 3.14 | 2026-08-14 | Response to `docs/BENCHMARKS_JPEG_REVIEW_v3.13.md` — the pre-tag release checklist. Blocking: built a pixel-parity harness (`benchmarks/modules/rgb_parity`, dlopen-linked against libjpeg-turbo) comparing EdgeFirst's box-upsample RGB against turbo `TJFLAG_FASTUPSAMPLE`, including a phase-shift diagnostic (does a ±1px shift ever score better than zero-shift, the direct signature of a replication-phase bug); across all four local native-4:2:0 corpora, 0 images out of 720 total show a shift beating zero-shift, and worst-case PSNR is 51.2–51.3 dB (max|Δ| 3) — the phase is confirmed correct, closing the item as measured rather than assumed. Also fixed: `set_output_format(Some(Rgb))` on a source that is neither 4:4:4-equivalent nor native 4:2:0 (4:2:2, 4:1:1, greyscale) now returns `CodecError::UnsupportedFormat` instead of silently substituting the native NV12/NV16/Grey format — closes a real silent-substitution gap the review identified (item #3), covered by a new integration test. Added `expand_row_2x`/`write_rgb_rows_420` unit tests at `1×1`, odd×even, even×odd, and odd×odd (item #2). Added `ChromaUpsample` (`#[non_exhaustive]`, `Box` only for now) and `ImageDecoder::set_chroma_upsample` so a future fancy-upsample mode is an additive enum variant, not a breaking API change (item #4). Added direct (non-dispatch) parity tests for the SSE4.1 and NEON fused-RGB block kernels — the prior test only ever exercised whichever tier the CI/dev host's own CPU happened to select (item #5). Measurement gating the tag: re-ran the fast-class RGB comparison against matched `ifast + TJFLAG_FASTUPSAMPLE` (item #6, 3 boards × 2 corpora, targeted at where the accurate class already showed a loss) — found a real loss cell on `imx8mp-frdm`/CLIC 4:2:0 (**0.96×**, non-overlapping round spreads), the largest matched-comparator loss either accuracy class has shown; the same in-order-core effect already accepted for the accurate class, published as-is rather than treated as a pre-tag blocker, per the review's own "publish as-is" option. |

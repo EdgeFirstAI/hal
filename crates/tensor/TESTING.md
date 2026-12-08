@@ -56,7 +56,7 @@ cargo test -p edgefirst-tensor --features ndarray
 ## Special Requirements
 
 - **DMA tests** require Linux **and** read+write access to a DMA-heap device
-  (typically `/dev/dma_heap/linux,cma` or `/dev/dma_heap/system`). On a workstation
+  (typically `/dev/dma_heap/linux,cma`, `/dev/dma_heap/reserved` or `/dev/dma_heap/system`). On a workstation
   this usually means being in the `video` group. If permissions are missing,
   DMA tests are skipped at runtime and the suite falls back to heap-only
   coverage; nothing fails outright.
