@@ -95,7 +95,7 @@ jobs:
   quick:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/rust-quick.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
+    uses: EdgeFirstAI/.github/.github/workflows/rust-quick.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
     with:
       runner: ubuntu-24.04
       timeout-minutes: 20
@@ -144,7 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           lfs: false
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2.90.11
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
         with:
           tool: cargo-cyclonedx
       - name: Resolve every shipped target and check NOTICE names each component
@@ -190,7 +190,7 @@ jobs:
   full:
     needs: changes
     if: needs.changes.outputs.full == 'true' || needs.changes.outputs.hardware == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
+    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
     with:
       lanes: ${{ needs.changes.outputs.full == 'true' && 'all' || 'hardware' }}
       # One job per board identity.
