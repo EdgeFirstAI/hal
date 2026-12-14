@@ -4536,6 +4536,75 @@ mod image_tests {
         }
     }
 
+    /// `tile_one` of a single-tile plan into a processor-allocated slot through the auto backend
+    /// matches `convert`.
+    #[test]
+    fn tile_one_single_tile_auto_matches_convert() {
+        let mut proc = match ImageProcessor::new() {
+            Ok(p) => p,
+            Err(e) => {
+                crate::test_support::report_skip(&format!(
+                    "{} — ImageProcessor init failed ({e:?})",
+                    function!()
+                ));
+                return;
+            }
+        };
+        let cfg = TilingConfig::new(64, 64).with_overlap(0.1);
+        for (fw, fh) in [(64usize, 64usize), (60, 40)] {
+            let src = gradient_frame(fw, fh);
+            let plan = proc.plan_tiles(fw, fh, &cfg).unwrap();
+            assert_eq!(plan.len(), 1);
+            let cases = [
+                (PixelFormat::PlanarRgb, DType::U8),
+                (PixelFormat::PlanarRgb, DType::F32),
+                (PixelFormat::Rgb, DType::U8),
+                (PixelFormat::Rgba, DType::U8),
+            ];
+            for (format, dtype) in cases {
+                let slot = || {
+                    proc.create_image(
+                        64,
+                        64,
+                        format,
+                        dtype,
+                        None,
+                        edgefirst_tensor::CpuAccess::ReadWrite,
+                    )
+                    .unwrap()
+                };
+                let (mut tile, mut direct) = (slot(), slot());
+                proc.tile_one(&src, &mut tile, &plan[0], &cfg)
+                    .unwrap_or_else(|e| panic!("{format:?} {dtype:?} {fw}x{fh}: {e}"));
+                proc.flush().unwrap();
+                let source = Region::new(0, 0, fw, fh);
+                proc.convert(&src, &mut direct, Some(cfg.options().source(Some(source))))
+                    .unwrap();
+                let bits = |t: &TensorDyn| -> Vec<u32> {
+                    match t.as_f32() {
+                        Some(f) => f
+                            .map_read()
+                            .unwrap()
+                            .as_slice()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect(),
+                        None => t
+                            .as_u8()
+                            .unwrap()
+                            .map_read()
+                            .unwrap()
+                            .as_slice()
+                            .iter()
+                            .map(|&v| u32::from(v))
+                            .collect(),
+                    }
+                };
+                assert_eq!(bits(&tile), bits(&direct), "{format:?} {dtype:?} {fw}x{fh}");
+            }
+        }
+    }
+
     /// Tiles rendered by `render` match the CPU tile by tile while a second processor converts on
     /// another thread.
     #[cfg(all(

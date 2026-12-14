@@ -17,6 +17,7 @@ from edgefirst.image import (
     ConvertOptions,
     ImageProcessor,
     PixelFormat,
+    Region,
     TilingConfig,
     tile_grid,
 )
@@ -166,6 +167,37 @@ def test_tile_into_round_trip():
     # The packed parent stacks n tiles of tile_h vertically.
     assert dst.width == 64
     assert dst.height == n * 64
+
+
+@pytest.mark.parametrize("frame", [(64, 64), (60, 40)])
+@pytest.mark.parametrize("fmt", [PixelFormat.PlanarRgb, PixelFormat.Rgb])
+def test_tile_one_single_tile_plan_matches_convert(frame, fmt):
+    """tile_one of a single-tile plan into a tile-sized slot matches convert."""
+    fw, fh = frame
+    proc = ImageProcessor()
+    cfg = TilingConfig(64, 64, overlap=0.1)
+    try:
+        src = proc.create_image(fw, fh, PixelFormat.Rgba, access="readwrite")
+        tile = proc.create_image(64, 64, fmt, access="readwrite")
+        direct = proc.create_image(64, 64, fmt, access="readwrite")
+    except (RuntimeError, AttributeError) as e:
+        pytest.skip(f"GPU/image backend unavailable: {e}")
+
+    try:
+        with src.map() as m:
+            buf = np.asarray(m.numpy())
+            buf[...] = (np.arange(buf.size) % 251).astype(np.uint8).reshape(buf.shape)
+    except (RuntimeError, NotImplementedError) as e:
+        pytest.skip(f"source not CPU-mappable: {e}")
+
+    placements = proc.plan_tiles(fw, fh, cfg)
+    assert len(placements) == 1
+    proc.tile_one(src, tile, placements[0], cfg)
+    proc.flush()
+    proc.convert(src, direct, options=cfg.options.source(Region(0, 0, fw, fh)))
+
+    with tile.map() as a, direct.map() as b:
+        assert np.array_equal(np.asarray(a.numpy()), np.asarray(b.numpy()))
 
 
 def _wait_and_close(fence):

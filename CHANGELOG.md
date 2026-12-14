@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tile_one` with a single-tile plan (`edgefirst-image`, `libedgefirst_image`, `edgefirst.image`).** When `plan_tiles` returned one tile, as it does for a frame that fits in a tile, `tile_one` into a tile-sized slot rendered through a view of the whole slot. It failed with `InvalidOperation` for a planar destination such as `PlanarRgb`, and on OpenGL a packed `Rgb` slot fell back to the CPU. The tile now renders straight into the slot, as `convert` does.
+
 ## [0.42.0] - 2026-12-07
 
 ### Added
