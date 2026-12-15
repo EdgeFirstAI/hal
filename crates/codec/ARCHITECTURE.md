@@ -663,20 +663,23 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/375 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/376 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/377 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/387 -->
 - **Discovery is by capability.** Any streaming M2M node whose CAPTURE queue
   lists H.264 and whose OUTPUT queue lists the input format qualifies. Names are
   never used to find a device: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs
   name empty.
 - **Driver quirks.** Behaviour a driver's V4L2 interface does not report is
   keyed by the `VIDIOC_QUERYCAP` driver name (`v4l2::Quirks`). The Synaptics
-  SL1680 VPU has four: `berlin-h1-venc` and `syna-v4g-vdec` list
+  SL1680 VPU has five: `berlin-h1-venc` and `syna-v4g-vdec` list
   `V4L2_MEMORY_DMABUF` but take only DMA-BUFs registered with the vendor's
   buffer manager, `/dev/berlin-bm` (see below); `berlin-h1-venc`
   applies no control while streaming, `V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME`
   included; it faults in the kernel when a second stream on one open file
-  stops; and it encodes the Baseline profile whatever
-  `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects, so a Main or High request is
-  `InvalidConfig` at `new()`.
+  stops; it encodes the Baseline profile whatever
+  `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects, at a level of its own, so a Main
+  or High request, or an explicit level, is `InvalidConfig` at `new()`; and its `MMAP` CAPTURE buffers come with dirty
+  CPU cache lines, which the encoder drops with a read-write
+  `DMA_BUF_IOCTL_SYNC` on each buffer's export before first queueing it.
 - **Configuration happens at `new()`** (coded format, size check by `TRY_FMT`,
   frame interval, controls); **buffers wait for the first frame**, whose row
   stride is asked for as the OUTPUT `bytesperline`. The format the device sets

@@ -15,7 +15,7 @@ use edgefirst_codec::video::{
     access_units, DecodeEvent, DecoderConfig, EncodedFrame, EncoderConfig, FrameOptions,
     H264Profile, VideoDecoder, VideoEncoder,
 };
-use edgefirst_codec::{capabilities, Codec, CodecError, Direction, Engine};
+use edgefirst_codec::{capabilities, Codec, CodecError, Direction, Engine, Transfer};
 use edgefirst_tensor::known_issue::probe::{self, Mode};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorDyn, TensorMemory};
 use edgefirst_v4l2::device::Device;
@@ -310,6 +310,66 @@ fn known_issue_synaptics_h1_baseline_only() {
         let failure = format!("High was asked for and the SPS has profile_idc {profile:?}");
         if probe::mode() == Mode::Off {
             probe::bug("profile-not-applied", &failure);
+        }
+        panic!("{failure}");
+    }
+}
+
+/// The offset and length of the longest run of at least `min` zero bytes
+/// in `au`.
+fn zero_run(au: &[u8], min: usize) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut start = 0;
+    for (i, &b) in au.iter().chain(std::iter::once(&1)).enumerate() {
+        if b != 0 {
+            let len = i - start;
+            if len >= min && best.is_none_or(|(_, l)| len > l) {
+                best = Some((start, len));
+            }
+            start = i + 1;
+        }
+    }
+    best
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/387
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_synaptics_h1_dirty_capture_buffers() {
+    const ENCODERS: usize = 10;
+    const FRAMES: usize = 5;
+    let _sessions = sessions::take(1);
+    if h264_node(Direction::Encode, &[H1_ENCODER]).is_none() {
+        return;
+    }
+    let mut corrupt = Vec::new();
+    for run in 0..ENCODERS {
+        let config = EncoderConfig::h264(640, 480, PixelFormat::Nv12, 30.0);
+        let mut enc = VideoEncoder::new(config).expect("encoder open");
+        let src = enc.create_source().expect("create_source");
+        let out = encode_frames(&mut enc, &src, FRAMES, None).expect("encode");
+        if enc.info().transfer != Transfer::ZeroCopy {
+            return probe::skip("the encoder copies every source here");
+        }
+        assert_eq!(out.len(), FRAMES, "encoder {run}");
+        for f in &out {
+            if let Some((at, len)) = zero_run(&f.data, 16) {
+                corrupt.push(format!(
+                    "encoder {run} frame {}: {len} zero bytes at {at}",
+                    f.pts
+                ));
+            }
+        }
+    }
+    probe::note(&format!(
+        "{} of {} access units hold a zero run",
+        corrupt.len(),
+        ENCODERS * FRAMES
+    ));
+    if !corrupt.is_empty() {
+        let failure = corrupt.join("; ");
+        if probe::mode() == Mode::Off {
+            probe::bug("bitstream-zeroed", &failure);
         }
         panic!("{failure}");
     }

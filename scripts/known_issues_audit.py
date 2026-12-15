@@ -506,7 +506,7 @@ def left_board_hung(probe, entry):
     """Returns whether the probe's run means the board needs a reboot."""
     if entry.get("unkillable"):
         return True
-    if probe.get("reboot_after_off") and "off" in entry:
+    if probe.get("reboot_after_off") and "off" in entry and not entry["off"].get("probe_skipped"):
         return True
     if not probe.get("hang_risk"):
         return False

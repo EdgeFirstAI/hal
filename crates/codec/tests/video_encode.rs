@@ -356,6 +356,44 @@ fn a_source_from_create_source_is_read_in_place() {
     );
 }
 
+#[test]
+fn an_explicit_level_is_encoded_or_refused() {
+    let _sessions = sessions::take(1);
+    const TEST: &str = "an_explicit_level_is_encoded_or_refused";
+    if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
+        return;
+    }
+    let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+    config.profile = Some(H264Profile::Baseline);
+    config.level = Some(H264Level::L4_0);
+    let mut enc = match VideoEncoder::new(config) {
+        Ok(e) => e,
+        Err(CodecError::NoDevice(why)) => return skip(TEST, &why),
+        Err(CodecError::InvalidConfig(why)) => {
+            eprintln!("{TEST}: level 4.0 refused: {why}");
+            return;
+        }
+        Err(e) => panic!("encoder open failed: {e}"),
+    };
+    let src = nv12(1920, 1080);
+    let mut out = Vec::new();
+    for i in 0..3 {
+        paint(&src, i);
+        let opts = FrameOptions {
+            pts: i as u64,
+            ..FrameOptions::default()
+        };
+        out.extend(enc.encode(&src, &opts).unwrap());
+    }
+    out.extend(enc.flush().unwrap());
+    assert_eq!(
+        sps_profile_and_level(&out[0].data).map(|(_, level)| level),
+        Some(40),
+        "Baseline level 4.0 from {}",
+        enc.device()
+    );
+}
+
 /// A host-memory source is copied into a buffer the device reads.
 #[test]
 fn encodes_a_host_memory_source_where_the_encoder_copies() {

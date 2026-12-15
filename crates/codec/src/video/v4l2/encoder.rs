@@ -516,8 +516,13 @@ impl V4l2Encoder {
         self.fill_output_format(&mut out, None);
         dev.try_format(&mut out).map_err(device_error)?;
         let (aw, ah) = self.format_size(&mut out);
-        // The format may round the picture up to whole macroblocks.
-        if aw < w || ah < h || aw > w.next_multiple_of(16) || ah > h.next_multiple_of(16) {
+        // An H.264 format may round the picture up to whole macroblocks.
+        let (max_w, max_h) = if self.is_h264() {
+            (w.next_multiple_of(16), h.next_multiple_of(16))
+        } else {
+            (w, h)
+        };
+        if aw < w || ah < h || aw > max_w || ah > max_h {
             return Err(CodecError::InvalidConfig(format!(
                 "{} encodes {aw}x{ah}, not {w}x{h}",
                 self.path
@@ -716,6 +721,13 @@ impl V4l2Encoder {
                 self.path
             )));
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
+        if self.device.quirks.baseline_only && cfg.level.is_some() {
+            return Err(CodecError::InvalidConfig(format!(
+                "{} chooses its own H.264 level",
+                self.path
+            )));
+        }
         for c in coding_controls(&self.config) {
             self.set_coding_control(&c)?;
         }
@@ -814,6 +826,11 @@ impl V4l2Encoder {
                     )));
                 }
                 capture_maps.push(maps.swap_remove(0));
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/387
+                if self.device.quirks.dirty_capture_buffers {
+                    let fd = m2m.capture().export(index, 0).map_err(device_error)?;
+                    clean_cache(fd.as_fd())?;
+                }
                 m2m.capture()
                     .enqueue(index, &[Plane::mmap()], None)
                     .map_err(device_error)?;
@@ -1126,6 +1143,19 @@ impl V4l2Encoder {
             return Ok(Ok(()));
         };
         let chroma_fd = chroma.map(TensorDyn::dmabuf).transpose()?;
+        if self.layout == Layout::Split {
+            let shared = match chroma_fd {
+                Some(fd) => same_dmabuf(src.dmabuf()?, fd)?,
+                None => true,
+            };
+            if shared {
+                return Ok(Err(
+                    "the device reads luma and chroma only from separate DMA-BUFs, \
+                     and the source has both in one"
+                        .into(),
+                ));
+            }
+        }
         for fd in std::iter::once(src.dmabuf()?).chain(chroma_fd) {
             let heap = buffer_manager::exporter(fd);
             if heap.as_deref() != Some(CONTIGUOUS_HEAP) {
@@ -1697,6 +1727,21 @@ fn release(m2m: &mut M2m) {
 fn dmabuf_size(fd: BorrowedFd<'_>) -> Result<usize> {
     let mut file = std::fs::File::from(fd.try_clone_to_owned()?);
     Ok(file.seek(SeekFrom::End(0))? as usize)
+}
+
+/// Brackets the DMA-BUF `fd` with a read-write CPU access
+/// (`DMA_BUF_IOCTL_SYNC`), which drops its CPU cache lines.
+fn clean_cache(fd: BorrowedFd<'_>) -> Result<()> {
+    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+    const SYNC_RW: u64 = 3;
+    const SYNC_END: u64 = 4;
+    for flags in [SYNC_RW, SYNC_END | SYNC_RW] {
+        // SAFETY: `fd` is an open DMA-BUF and `flags` is a `struct dma_buf_sync`.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &flags) } < 0 {
+            return Err(CodecError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `a` and `b` refer to the same DMA-BUF.

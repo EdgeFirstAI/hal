@@ -82,8 +82,12 @@ pub(crate) struct Quirks {
     /// Faults in the kernel when a second stream on one open file stops.
     pub streams_once: bool,
     /// Encodes the Baseline profile whatever
-    /// `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects.
+    /// `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects, at a level of its own
+    /// whatever `V4L2_CID_MPEG_VIDEO_H264_LEVEL` selects.
     pub baseline_only: bool,
+    /// Hands out `V4L2_MEMORY_MMAP` CAPTURE buffers with dirty CPU cache
+    /// lines.
+    pub dirty_capture_buffers: bool,
 }
 
 impl Quirks {
@@ -99,6 +103,8 @@ impl Quirks {
                 streams_once: !edgefirst_tensor::known_issue::workaround_off(376),
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
                 baseline_only: !edgefirst_tensor::known_issue::workaround_off(377),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/387
+                dirty_capture_buffers: !edgefirst_tensor::known_issue::workaround_off(387),
             },
             "syna-v4g-vdec" => Self {
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
@@ -243,6 +249,7 @@ mod tests {
                 && encoder.ignores_force_key_frame
                 && encoder.streams_once
                 && encoder.baseline_only
+                && encoder.dirty_capture_buffers
         );
         assert_eq!(
             Quirks::of("syna-v4g-vdec"),

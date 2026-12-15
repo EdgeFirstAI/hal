@@ -260,6 +260,38 @@ fn a_source_from_another_heap_is_copied() {
 }
 
 #[test]
+fn a_source_with_both_planes_in_one_buffer_is_copied() {
+    const TEST: &str = "a_source_with_both_planes_in_one_buffer_is_copied";
+    let _sessions = sessions::take(2);
+    if sl1680_node(TEST, Direction::Encode, ENCODER_DRIVER).is_none() {
+        return;
+    }
+    if !encoder_reads_in_place() {
+        skip(TEST, "the encoder copies every source here");
+        return;
+    }
+    let (w, h) = SIZE;
+    let Some(fd) = heap_buffer(CONTIGUOUS_HEAP, w * h * 3 / 2) else {
+        skip(TEST, &format!("{CONTIGUOUS_HEAP} does not open"));
+        return;
+    };
+    let mut src = TensorDyn::from(Tensor::<u8>::from_fd(fd, &[h * 3 / 2, w], None).unwrap());
+    src.set_format(PixelFormat::Nv12).unwrap();
+    assert!(src.chroma_dyn().is_none(), "a one-buffer source");
+
+    let config = EncoderConfig::h264(w as u32, h as u32, PixelFormat::Nv12, 30.0);
+    let mut enc = VideoEncoder::new(config).expect("encoder open");
+    paint(&src, 0);
+    let want = nv12_region(&src, Region::new(0, 0, w, h));
+    let out = encode_painted(&mut enc, &src, 3, Transfer::CpuCopy);
+    let db = psnr(&want, &decode_first(&out));
+    assert!(
+        db > 30.0,
+        "the decoded picture is {db:.1} dB from the source"
+    );
+}
+
+#[test]
 fn a_provided_pool_from_a_cust_heap_is_decoded_into() {
     const TEST: &str = "a_provided_pool_from_a_cust_heap_is_decoded_into";
     const PICTURES: usize = 10;

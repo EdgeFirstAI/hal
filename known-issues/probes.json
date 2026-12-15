@@ -1024,6 +1024,7 @@
       "bug": {"outcome": "fail", "output": "known-issue-bug: fence-fds-held"},
       "repeat": 1,
       "timeout_s": 120,
+      "workaround": false,
       "hang_risk": false,
       "needs": ["gpu"]
     },
@@ -1062,6 +1063,7 @@
       "bug": [{"outcome": "crash"}, {"outcome": "hang"}, {"outcome": "fail", "output": "known-issue-bug: second-stream-oops"}],
       "repeat": 1,
       "timeout_s": 60,
+      "reboot_after_off": true,
       "hang_risk": true,
       "needs": ["v4l2", "dma"]
     },
@@ -1072,6 +1074,18 @@
       "boards": ["sl1680-luna"],
       "command": ["bin/known_issue_v4l2_synaptics", "--exact", "known_issue_synaptics_h1_baseline_only", "--ignored", "--nocapture", "--test-threads=1"],
       "bug": {"outcome": "fail", "output": "known-issue-bug: profile-not-applied"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 387,
+      "id": "synaptics-h1-dirty-capture-buffers",
+      "kind": "probe",
+      "boards": ["sl1680-luna"],
+      "command": ["bin/known_issue_v4l2_synaptics", "--exact", "known_issue_synaptics_h1_dirty_capture_buffers", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: bitstream-zeroed"},
       "repeat": 1,
       "timeout_s": 60,
       "hang_risk": false,
