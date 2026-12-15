@@ -8936,7 +8936,7 @@ impl GLProcessorST {
         // Validates the import identity before the cache lookup.
         Platform::validate_import_identity(img, "NV source")?;
         let row_bytes = img.effective_row_stride().unwrap_or(0);
-        if self.max_texture_size > 0 && row_bytes > self.max_texture_size {
+        if self.is_powervr && self.max_texture_size > 0 && row_bytes > self.max_texture_size {
             return Err(crate::Error::NotSupported(format!(
                 "an R8 view {row_bytes} bytes wide exceeds GL_MAX_TEXTURE_SIZE ({})",
                 self.max_texture_size

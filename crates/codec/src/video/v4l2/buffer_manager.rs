@@ -191,10 +191,16 @@ mod tests {
 
     #[test]
     fn a_heap_buffer_names_its_heap() {
-        let Ok(heap) = dma_heap::Heap::new(dma_heap::HeapKind::System) else {
-            return;
+        const TEST: &str = "a_heap_buffer_names_its_heap";
+        let fd = match dma_heap::Heap::new(dma_heap::HeapKind::System)
+            .and_then(|heap| heap.allocate(4096))
+        {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("WARNING: SKIPPED: {TEST} - no system heap buffer: {e}");
+                return;
+            }
         };
-        let fd = heap.allocate(4096).unwrap();
         assert_eq!(exporter(fd.as_fd()).as_deref(), Some("system"));
     }
 
