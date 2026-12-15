@@ -350,9 +350,7 @@ Workflows are in `.github/workflows/`. HAL uses three tiers — see
 - **Quick** (`ci.yml`): every non-draft PR. `cargo fmt --check` is a hard gate,
   plus clippy, nextest, `ruff check`, and the dependency license policy.
   Target under 20 minutes on `ubuntu-24.04`.
-- **Full**: add the `ci:full` label (it sticks on later pushes). Host matrix,
-  HAL extras (iOS, Android, software-GL, C-API, Python), coverage, scancode,
-  SonarCloud. Use `ci:hardware` for the i.MX 8M Plus board only.
+- **Full**: add the `ci:full` label (it sticks on later pushes). Host matrix, HAL extras (iOS, Android, software-GL, C-API, Python), the board lanes, coverage, scancode and SonarCloud. Use `ci:hardware` for the board lanes only (imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk); it runs no SonarCloud scan, so add `ci:full` when you need the coverage report.
 - **Nightly**: Full + differential + cargo hack/audit, only if `main` moved.
 - **Release**: three workflows, and a tag that only deploys. Pushing to
   `release/X.Y.Z` runs `release.yml`, which builds every wheel and C-API
