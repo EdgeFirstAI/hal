@@ -16,6 +16,7 @@
 //! Only a level's whole [`PACK_ANCHORS`] groups (the body) are packed; the
 //! trailing partial group is decoded as one contiguous slice.
 
+use super::blocked::Blocked;
 use super::kernels::dispatch::{DstSliceMut, InputView, ScoreLevelDispatch};
 use super::kernels::CpuFeatures;
 use super::outputs::LayoutScratch;
@@ -217,6 +218,7 @@ pub(crate) fn raw_score_floor(
 /// An integer raw score type.
 trait RawScore: Copy + Ord + TryFrom<i32> {
     const LOWEST: Self;
+    const HIGHEST: Self;
     /// The largest of `s` with NEON, [`RawScore::LOWEST`] when empty.
     #[cfg(target_arch = "aarch64")]
     fn max_neon(s: &[Self]) -> Self;
@@ -233,6 +235,7 @@ macro_rules! raw_score {
     ($t:ty, $lanes:expr, $dup:ident, $ld:ident, $max:ident, $maxv:ident) => {
         impl RawScore for $t {
             const LOWEST: Self = <$t>::MIN;
+            const HIGHEST: Self = <$t>::MAX;
             #[inline]
             fn max_neon(s: &[Self]) -> Self {
                 use std::arch::aarch64::*;
@@ -305,6 +308,7 @@ macro_rules! raw_score {
     ($t:ty) => {
         impl RawScore for $t {
             const LOWEST: Self = <$t>::MIN;
+            const HIGHEST: Self = <$t>::MAX;
         }
     };
 }
@@ -427,12 +431,150 @@ pub(crate) fn select_anchors(
     Ok(())
 }
 
+/// Append to `anchors` every anchor of `0..body` whose largest raw score
+/// among channels `0..num_classes` of the NC1HWC2 `input` is at or above
+/// `floor`. `body` is a multiple of [`PACK_ANCHORS`]. Groups of
+/// [`PACK_ANCHORS`] anchors are tested together, each block a contiguous
+/// run, and only a group that holds a value at the floor has its anchors
+/// examined. The selection is the [`select_anchors`] one for the same
+/// scores in NHWC.
+///
+/// # Errors
+///
+/// [`DecoderError::Internal`] for float scores, and
+/// [`DecoderError::AllocationFailed`] when `anchors` cannot grow.
+pub(crate) fn select_anchors_blocked(
+    input: &InputView<'_>,
+    g: Blocked,
+    num_classes: usize,
+    body: usize,
+    floor: i32,
+    anchors: &mut Vec<u32>,
+) -> DecoderResult<()> {
+    fn scan<T: RawScore>(
+        src: &[T],
+        g: Blocked,
+        nc: usize,
+        body: usize,
+        floor: i32,
+        anchors: &mut Vec<u32>,
+    ) -> DecoderResult<()> {
+        alloc::reserve_output(anchors, body)?;
+        let floor = match T::try_from(floor) {
+            Ok(f) => f,
+            Err(_) if floor > 0 => return Ok(()),
+            Err(_) => {
+                anchors.extend(0..body as u32);
+                return Ok(());
+            }
+        };
+        match g.c2 {
+            16 => scan_lanes::<T, 16>(src, g, nc, body, floor, anchors),
+            8 => scan_lanes::<T, 8>(src, g, nc, body, floor, anchors),
+            _ => scan_any(src, g, nc, body, floor, anchors),
+        }
+        Ok(())
+    }
+    /// The scan for blocks of `C2` channels. Each block's anchors are
+    /// folded lane by lane, the padding lanes of the last block capped at
+    /// the lowest value.
+    fn scan_lanes<T: RawScore, const C2: usize>(
+        src: &[T],
+        g: Blocked,
+        nc: usize,
+        body: usize,
+        floor: T,
+        anchors: &mut Vec<u32>,
+    ) {
+        let blocks = nc.div_ceil(C2);
+        let mut cap = [T::HIGHEST; C2];
+        for lane in &mut cap[nc - (blocks - 1) * C2..] {
+            *lane = T::LOWEST;
+        }
+        let fold = |acc: &mut [T; C2], runs: &[T], capped: bool| {
+            for run in runs.chunks_exact(C2) {
+                let Ok(run) = <&[T; C2]>::try_from(run) else {
+                    continue;
+                };
+                for j in 0..C2 {
+                    let v = if capped { run[j].min(cap[j]) } else { run[j] };
+                    acc[j] = acc[j].max(v);
+                }
+            }
+        };
+        let reaches = |first: usize, n: usize| {
+            let mut acc = [T::LOWEST; C2];
+            for k in 0..blocks {
+                let at = g.offset(first, k * C2);
+                fold(&mut acc, &src[at..at + n * C2], k + 1 == blocks);
+            }
+            acc.iter().fold(T::LOWEST, |m, &v| m.max(v)) >= floor
+        };
+        for a0 in (0..body).step_by(PACK_ANCHORS) {
+            if !reaches(a0, PACK_ANCHORS) {
+                continue;
+            }
+            for a in a0..a0 + PACK_ANCHORS {
+                if reaches(a, 1) {
+                    anchors.push(a as u32);
+                }
+            }
+        }
+    }
+    /// The scan for any block width.
+    fn scan_any<T: RawScore>(
+        src: &[T],
+        g: Blocked,
+        nc: usize,
+        body: usize,
+        floor: T,
+        anchors: &mut Vec<u32>,
+    ) {
+        let reaches = |first: usize, n: usize| {
+            let mut m = T::LOWEST;
+            let mut c = 0;
+            while c < nc {
+                let lanes = g.c2.min(nc - c);
+                let at = g.offset(first, c);
+                for run in src[at..at + n * g.c2].chunks_exact(g.c2) {
+                    m = run[..lanes].iter().fold(m, |m, &v| m.max(v));
+                }
+                c += g.c2;
+            }
+            m >= floor
+        };
+        for a0 in (0..body).step_by(PACK_ANCHORS) {
+            if !reaches(a0, PACK_ANCHORS) {
+                continue;
+            }
+            for a in a0..a0 + PACK_ANCHORS {
+                if reaches(a, 1) {
+                    anchors.push(a as u32);
+                }
+            }
+        }
+    }
+    anchors.clear();
+    if num_classes == 0 {
+        return Ok(());
+    }
+    match *input {
+        InputView::I8(s) => scan(s, g, num_classes, body, floor, anchors),
+        InputView::U8(s) => scan(s, g, num_classes, body, floor, anchors),
+        InputView::I16(s) => scan(s, g, num_classes, body, floor, anchors),
+        InputView::U16(s) => scan(s, g, num_classes, body, floor, anchors),
+        InputView::F16(_) | InputView::F32(_) => Err(DecoderError::Internal(
+            "score prefilter reached a float score tensor".into(),
+        )),
+    }
+}
+
 /// Kept rows the gather prefetches ahead of the one it copies.
 const GATHER_AHEAD: usize = 8;
 
 /// Hint that the cache line at `p` is read soon.
 #[inline(always)]
-fn prefetch<T>(p: *const T) {
+pub(crate) fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: a prefetch hint accesses no memory and cannot fault, whatever `p` is.
     unsafe {
@@ -736,6 +878,60 @@ mod tests {
                             .unwrap();
                         assert_eq!(got, want16, "u16 {label} {f:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// The NC1HWC2 scan keeps exactly the body rows a row-by-row scan keeps,
+    /// whatever the padding channels hold.
+    #[test]
+    fn blocked_select_matches_a_row_by_row_scan() {
+        let mut x = 0x2468_ace0_u32;
+        let mut next = move || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x >> 8
+        };
+        for (nc, c2) in [
+            (80usize, 16usize),
+            (1, 16),
+            (4, 16),
+            (33, 16),
+            (64, 16),
+            (20, 8),
+            (10, 3),
+        ] {
+            let c1 = nc.div_ceil(2 * c2) * 2;
+            for (anchors, density) in [(37, 61), (320, 61), (320, 3), (1000, 997)] {
+                let body = anchors - anchors % PACK_ANCHORS;
+                let scores: Vec<i8> = (0..anchors * nc)
+                    .map(|_| {
+                        if next() % density == 0 {
+                            (next() % 128) as i8
+                        } else {
+                            -100 - (next() % 29) as i8
+                        }
+                    })
+                    .collect();
+                let g = Blocked { anchors, c2 };
+                let mut blocked = vec![i8::MAX; c1 * anchors * c2];
+                for a in 0..anchors {
+                    for c in 0..nc {
+                        blocked[g.offset(a, c)] = scores[a * nc + c];
+                    }
+                }
+                let wide: Vec<i32> = scores[..body * nc].iter().map(|&v| i32::from(v)).collect();
+                let u8s: Vec<u8> = blocked.iter().map(|&v| (v as u8) ^ 0x80).collect();
+                for floor in [-200, -129, -128, -100, -99, 0, 50, 127, 128, 500] {
+                    let want = row_by_row(&wide, nc, floor);
+                    let label = format!("nc={nc} c2={c2} anchors={anchors} floor={floor}");
+                    let mut got = vec![7];
+                    let input = InputView::I8(&blocked);
+                    select_anchors_blocked(&input, g, nc, body, floor, &mut got).unwrap();
+                    assert_eq!(got, want, "i8 {label}");
+                    let input = InputView::U8(&u8s);
+                    select_anchors_blocked(&input, g, nc, body, floor + 128, &mut got).unwrap();
+                    assert_eq!(got, want, "u8 {label}");
                 }
             }
         }

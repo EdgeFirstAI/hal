@@ -15,9 +15,11 @@ use edgefirst_tensor::{
 };
 
 /// What a layout serves: `None` without a usable heap, else the contiguity
-/// of an ordinary DMA allocation and whether a contiguous one succeeds.
+/// of an ordinary DMA allocation and of a write-only image, and whether a
+/// contiguous request succeeds.
 struct Layout {
     heap: Option<Contiguity>,
+    write_only: Option<Contiguity>,
     contiguous: bool,
 }
 
@@ -26,14 +28,20 @@ fn layout(what: &str) -> Option<Layout> {
         eprintln!("WARNING: SKIPPED: {what} - HAL_TEST_DMA_HEAP_LAYOUT is not set");
         return None;
     };
-    let (heap, contiguous) = match name.as_str() {
-        "missing" | "closed" | "not-a-heap" => (None, false),
-        "system" | "cma-broken" => (Some(Contiguity::NonContiguous), false),
-        "reserved" => (Some(Contiguity::NonContiguous), true),
-        "cma" | "uncached-broken" => (Some(Contiguity::Contiguous), true),
+    use Contiguity::{Contiguous, NonContiguous};
+    let (heap, write_only, contiguous) = match name.as_str() {
+        "missing" | "closed" | "not-a-heap" => (None, None, false),
+        "system" | "cma-broken" => (Some(NonContiguous), Some(NonContiguous), false),
+        "reserved" => (Some(NonContiguous), Some(NonContiguous), true),
+        "rockchip" => (Some(NonContiguous), Some(Contiguous), true),
+        "cma" | "uncached-broken" => (Some(Contiguous), Some(Contiguous), true),
         other => panic!("unknown HAL_TEST_DMA_HEAP_LAYOUT {other}"),
     };
-    Some(Layout { heap, contiguous })
+    Some(Layout {
+        heap,
+        write_only,
+        contiguous,
+    })
 }
 
 fn expect_io_error(result: Result<TensorDyn, Error>, what: &str) -> Error {
@@ -104,7 +112,7 @@ fn a_write_only_image_falls_back_from_the_uncached_heap() {
         return;
     };
     let result = image(CpuAccess::Write, false);
-    match layout.heap {
+    match layout.write_only {
         Some(contiguity) => {
             let t = result.expect("write-only DMA image");
             assert_eq!(t.memory(), TensorMemory::DmaBuf);

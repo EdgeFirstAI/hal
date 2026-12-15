@@ -487,7 +487,9 @@ bypasses the probe.
 
 **Declare CPU access.** Every image constructor takes a `CpuAccess` declaration covering all CPU access to the buffer, including the HAL's own CPU work (the CPU image backend, codec decodes, decoder outputs). Hardware (GPU/NPU/ISP/codec) access is always implied. `ReadWrite` is the default and the natural choice; the specialised modes are `Write` for decode targets, `Read` for buffers only verified/consumed on the CPU, and `CpuAccess::None` for pure hardware pipelines. On Android the `ReadWrite` default asks gralloc for CPU-often usage, which may give linear, CPU-cached memory; pass `None` for a buffer you never map so gralloc can keep a tiled or compressed (UBWC/AFBC/PVRIC/DCC) allocation. On every platform the declaration selects the cheapest mapping mode (write-combined for `Write`, read-only IOSurface locks / dma-buf sync direction for `Read`). A CPU map, pin or sync beyond the declaration fails with `Error::CpuAccessDenied` (`EACCES` from C, `PermissionError` from Python) on every backend. `create_image()` adds to the declaration what the processor's own `convert()` may do to the image as a destination on the CPU (see `ImageProcessor::create_image`). It adds nothing for use as a convert source (declare `Read`) or for a CPU mask draw (declare `ReadWrite`). When GL or G2D declines a convert into a destination the CPU may not write, `convert()` returns `Error::CpuFallbackDenied` naming the GPU's reason.
 
-For DMA-buf access, the process needs `/dev/dma_heap/{linux,cma|reserved|system}`
+For DMA-buf access, the process needs `/dev/dma_heap/linux,cma` or
+`/dev/dma_heap/system` (a physically contiguous request also accepts a CMA
+heap named `reserved`, or `cma` on Rockchip kernels),
 and a DRM render/card node — the GL backend probes
 `/dev/dri/renderD128`, then `/dev/dri/card0`, then `/dev/dri/card1` and
 uses the first one that opens. On embedded Linux, add the user to

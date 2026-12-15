@@ -1616,6 +1616,103 @@ fn bench_per_scale_realistic(suite: &mut BenchSuite) {
     }
 }
 
+/// [`realistic_per_scale_json`] and [`realistic_per_scale_inputs`] with every
+/// child repacked into the NC1HWC2 layout of Rockchip RKNN NPUs:
+/// `[1, ceil(C / 32) * 2, H, W, 16]`, padding channels zero.
+fn nc1hwc2_per_scale(schema: &SchemaV2, tensors: &[TensorDyn]) -> (SchemaV2, Vec<TensorDyn>) {
+    const C2: usize = 16;
+    let mut v = serde_json::to_value(schema).expect("schema");
+    for logical in v["outputs"].as_array_mut().expect("outputs") {
+        for child in logical["outputs"].as_array_mut().expect("children") {
+            let shape: Vec<usize> = serde_json::from_value(child["shape"].clone()).unwrap();
+            let (h, w, c) = (shape[1], shape[2], shape[3]);
+            let axis = child["dshape"][3].clone();
+            child["shape"] = serde_json::json!([1, c.div_ceil(32) * 2, h, w, C2]);
+            child["dshape"] = serde_json::json!([{"batch": 1}, axis, {"height": h}, {"width": w}]);
+            child["layout"] = "nc1hwc2".into();
+        }
+    }
+    let blocked = tensors
+        .iter()
+        .map(|t| {
+            let TensorDyn::I8(t) = t else {
+                panic!("int8 inputs");
+            };
+            let shape = t.shape().to_vec();
+            let (h, w, c) = (shape[1], shape[2], shape[3]);
+            let c1 = c.div_ceil(32) * 2;
+            let src = t.map().unwrap();
+            let src = src.as_slice();
+            let mut out =
+                Tensor::<i8>::new(&[1, c1, h, w, C2], Some(TensorMemory::Mem), None).unwrap();
+            {
+                let mut m = out.map().unwrap();
+                let dst = m.as_mut_slice();
+                dst.fill(0);
+                for a in 0..h * w {
+                    for ch in 0..c {
+                        dst[((ch / C2) * h * w + a) * C2 + ch % C2] = src[a * c + ch];
+                    }
+                }
+            }
+            out.set_quantization(t.quantization().unwrap().unwrap().clone())
+                .unwrap();
+            TensorDyn::I8(out)
+        })
+        .collect();
+    (serde_json::from_value(v).expect("nc1hwc2 schema"), blocked)
+}
+
+/// The 640x640 COCO per-scale DFL model with NHWC and with NC1HWC2 inputs:
+/// `dense`, `prefilter` and `decode`.
+fn bench_per_scale_nc1hwc2(suite: &mut BenchSuite) {
+    let nhwc_schema = realistic_per_scale_schema(640, 640, 80);
+    let nhwc_tensors = realistic_per_scale_inputs(&nhwc_schema);
+    let (blocked_schema, blocked_tensors) = nc1hwc2_per_scale(&nhwc_schema, &nhwc_tensors);
+    for (label, schema, tensors) in [
+        ("nhwc", nhwc_schema, &nhwc_tensors),
+        ("nc1hwc2", blocked_schema, &blocked_tensors),
+    ] {
+        let inputs: Vec<&TensorDyn> = tensors.iter().collect();
+        let decoder = DecoderBuilder::default()
+            .with_schema(schema)
+            .with_decode_dtype(DecodeDtype::F32)
+            .with_iou_threshold(0.7)
+            .with_score_threshold(0.25)
+            .with_nms(Some(Nms::ClassAgnostic))
+            .build()
+            .expect("decoder build");
+        let mut boxes = Vec::new();
+        decoder
+            .decode(&inputs, &mut boxes, &mut Vec::new())
+            .unwrap();
+        println!("  per_scale 640x640 {label}: {} detections", boxes.len());
+        for (mode, threshold) in [("dense", None), ("prefilter", Some(0.25))] {
+            run_bench_cpu(
+                suite,
+                &format!("decoder/per_scale/640x640_{label}/{mode}"),
+                WARMUP,
+                ITERATIONS * 3,
+                || {
+                    decoder._bench_run_per_scale(&inputs, threshold).unwrap();
+                },
+            );
+        }
+        run_bench_cpu(
+            suite,
+            &format!("decoder/per_scale/640x640_{label}/decode"),
+            WARMUP,
+            ITERATIONS * 3,
+            || {
+                let mut output_boxes = Vec::with_capacity(50);
+                decoder
+                    .decode(&inputs, &mut output_boxes, &mut Vec::new())
+                    .unwrap();
+            },
+        );
+    }
+}
+
 /// The 640x640 COCO yolov8-seg model through `decode_proto` with f32 and f16 outputs.
 fn bench_per_scale_seg(suite: &mut BenchSuite) {
     let schema: SchemaV2 =
@@ -1941,7 +2038,7 @@ fn bench_per_scale_box_cells(suite: &mut BenchSuite) {
 /// COCO level-0 layout (6400 anchors x 80 classes) and the 960x544 one
 /// (8160 x 4), at the floor of a 0.25 threshold.
 fn bench_per_scale_select(suite: &mut BenchSuite) {
-    use edgefirst_decoder::per_scale::bench::{select_anchors, Src, Tier};
+    use edgefirst_decoder::per_scale::bench::{select_anchors, select_anchors_nc1hwc2, Src, Tier};
     for (label, anchors, nc) in [("6400x80", 6400usize, 80usize), ("8160x4", 8160, 4)] {
         let mut rng = XorShift(0x0123_4567_89AB_CDEF);
         let mut i8s = vec![0i8; anchors * nc];
@@ -1976,6 +2073,22 @@ fn bench_per_scale_select(suite: &mut BenchSuite) {
                 suite.record(&result);
             }
         }
+        // The same i8 scores in NC1HWC2, 16 channels per block.
+        let c2 = 16;
+        let c1 = nc.div_ceil(32) * 2;
+        let mut blocked = vec![0i8; c1 * anchors * c2];
+        for a in 0..anchors {
+            for c in 0..nc {
+                blocked[((c / c2) * anchors + a) * c2 + c % c2] = i8s[a * nc + c];
+            }
+        }
+        let name = format!("decoder/per_scale/select_anchors/{label}/i8/nc1hwc2");
+        let result = run_bench(&name, WARMUP, ITERATIONS * 3, || {
+            select_anchors_nc1hwc2(Src::I8(&blocked), anchors, c2, nc, 105, &mut kept).unwrap();
+        });
+        result.print_summary();
+        println!("  {:50} kept={}", "", kept.len());
+        suite.record(&result);
     }
 }
 
@@ -2471,7 +2584,7 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--section")
         .map(|w| w[1].to_ascii_lowercase());
-    let sections: [(&str, &[Bench]); 14] = [
+    let sections: [(&str, &[Bench]); 15] = [
         ("YOLO", &[bench_yolo_quant, bench_yolo_f32]),
         (
             "Quant",
@@ -2526,6 +2639,7 @@ fn main() {
             ],
         ),
         ("Per-Scale-Realistic", &[bench_per_scale_realistic]),
+        ("Per-Scale-Nc1hwc2", &[bench_per_scale_nc1hwc2]),
         ("DFL-Kernels", &[bench_per_scale_dfl_kernels]),
         ("Per-Scale-Seg", &[bench_per_scale_seg]),
         (

@@ -1352,7 +1352,12 @@ def test_create_image_contiguous_is_cma_dma_or_an_error():
         assert "linux,cma" in str(exc)
         return
     assert any(
-        os.path.exists(p) for p in ("/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved")
+        os.path.exists(path)
+        for path in (
+            "/dev/dma_heap/linux,cma",
+            "/dev/dma_heap/reserved",
+            "/dev/dma_heap/cma",
+        )
     )
     assert t.memory == TensorMemory.DMABUF
     assert t.contiguity == "contiguous"

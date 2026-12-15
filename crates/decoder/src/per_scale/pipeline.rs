@@ -164,19 +164,23 @@ pub(crate) fn resolve_bindings<'a>(
     Ok(FrameBindings { levels, protos })
 }
 
+use crate::per_scale::blocked::{gather_anchors_view, gather_range_view, Blocked};
 use crate::per_scale::kernels::dispatch::TransposeDispatch;
 use crate::per_scale::kernels::dispatch::{DstSliceMut, InputView};
+use crate::per_scale::outputs::LayoutScratch;
 use crate::per_scale::outputs::{
     boxes_level_slice_of, mask_coefs_level_slice_of, scores_level_slice_of, Buffer, BufferRef,
     DecodedOutputBuffers, DecodedOutputsRef,
 };
 use crate::per_scale::plan::Layout;
 use crate::per_scale::prefilter::{
-    gather_rows, raw_score_floor, select_anchors, LevelScratch, PACK_ANCHORS,
+    gather_rows, raw_score_floor, select_anchors, select_anchors_blocked, LevelScratch,
+    PACK_ANCHORS,
 };
 use crate::per_scale::score_lut::ScoreTable;
 use edgefirst_kernels::prim::dfl_lut::DflExpTable;
 use edgefirst_tensor::{CpuAccess, TensorMapTrait, TensorTrait};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Run the per-scale decode pipeline for one frame's inputs. Writes
 /// into `buffers` and returns a borrowed view.
@@ -204,8 +208,9 @@ pub(crate) fn run<'a>(
         resolve_bindings(plan, inputs)?
     };
 
-    // The dense NHWC decode splits the levels into pieces for the rayon
-    // pool; a plan with an NCHW level decodes its levels sequentially.
+    // The dense NHWC and NC1HWC2 decode splits the levels into pieces for
+    // the rayon pool; a plan with an NCHW level decodes its levels
+    // sequentially.
     let mut dfl = std::mem::take(&mut buffers.dfl_tables);
     let mut score = std::mem::take(&mut buffers.score_tables);
     let levels = update_dfl_tables(plan, &bind, &mut dfl)
@@ -222,8 +227,8 @@ pub(crate) fn run<'a>(
             Ok(match kept {
                 Some(n) => n,
                 None => {
-                    let all_nhwc = plan.levels.iter().all(|l| l.layout == Layout::Nhwc);
-                    if all_nhwc {
+                    let any_nchw = plan.levels.iter().any(|l| l.layout == Layout::Nchw);
+                    if !any_nchw {
                         run_levels_parallel(plan, &bind, buffers, tables)?;
                     } else {
                         run_levels_sequential(plan, &bind, buffers, tables)?;
@@ -236,8 +241,8 @@ pub(crate) fn run<'a>(
     buffers.score_tables = score;
     let total_anchors = levels?;
 
-    // Protos: a single tensor. NCHW protos are transposed into the NHWC
-    // scratch before dequant.
+    // Protos: a single tensor. NCHW and NC1HWC2 protos are copied into the
+    // NHWC scratch before dequant.
     if let (Some(proto_input), Some(proto_dispatch)) = (bind.protos, plan.proto_dispatch) {
         let _s = tracing::trace_span!("decoder.per_scale_run.protos").entered();
         let q = quant_from_tensor(proto_input, "protos", 0)?;
@@ -256,9 +261,9 @@ pub(crate) fn run<'a>(
                     "protos buffer absent but plan declared proto_dispatch".into(),
                 )
             })?;
-        if proto_layout == Layout::Nchw {
+        if proto_layout != Layout::Nhwc {
             let nhwc = plan.proto_nhwc_shape.as_ref().ok_or_else(|| {
-                DecoderError::Internal("NCHW protos but proto_nhwc_shape is None".into())
+                DecoderError::Internal("non-NHWC protos but proto_nhwc_shape is None".into())
             })?;
             let (h, w, c) = (nhwc[1], nhwc[2], nhwc[3]);
             with_mapped_or_transposed_input(
@@ -466,7 +471,7 @@ fn run_levels_prefiltered(
         )
         .entered();
 
-        with_mapped_or_transposed_input(
+        with_level_rows(
             lvl_bind.scores,
             "scores",
             li,
@@ -477,23 +482,17 @@ fn run_levels_prefiltered(
             layout_scratch,
             plan.transpose,
             |input| {
-                select_anchors(
-                    &input.slice(0..body * nc),
-                    nc,
-                    floor,
-                    &mut scratch.anchors,
-                    &plan.cpu_features,
-                )?;
+                input.select(nc, body, floor, &mut scratch.anchors, &plan.cpu_features)?;
                 let kept = scratch.pack(lvl)?;
                 if kept > 0 {
-                    let packed = gather_rows(&input, nc, &scratch.anchors, &mut scratch.scores)?;
+                    let packed = input.gather(nc, &scratch.anchors, &mut scratch.scores)?;
                     let dst = scores_level_slice_of(scores, offset, scratch.anchors.len(), nc);
                     let table = tables.score.get(li);
                     run_score_kernel(plan, table, packed, score_q, &scratch.plan, dst)?;
                 }
                 if tail > 0 {
                     let dst = scores_level_slice_of(scores, offset + kept, tail, nc);
-                    let rows = input.slice(body * nc..(body + tail) * nc);
+                    let rows = input.range(body, tail, nc, &mut scratch.scores)?;
                     let table = tables.score.get(li);
                     run_score_kernel(plan, table, rows, score_q, &scratch.tail, dst)?;
                 }
@@ -509,7 +508,7 @@ fn run_levels_prefiltered(
         let packed_len = scratch.anchors.len();
 
         let box_channels = box_channel_count_for_level(lvl);
-        with_mapped_or_transposed_input(
+        with_level_rows(
             lvl_bind.boxes,
             "boxes",
             li,
@@ -522,13 +521,13 @@ fn run_levels_prefiltered(
             |input| {
                 if kept > 0 {
                     let packed =
-                        gather_rows(&input, box_channels, &scratch.anchors, &mut scratch.boxes)?;
+                        input.gather(box_channels, &scratch.anchors, &mut scratch.boxes)?;
                     let dst = boxes_level_slice_of(boxes, offset, packed_len);
                     let table = tables.dfl.get(li);
                     run_box_kernel(plan, &scratch.plan, lvl_bind.boxes, li, table, packed, dst)?;
                 }
                 if tail > 0 {
-                    let rows = input.slice(body * box_channels..(body + tail) * box_channels);
+                    let rows = input.range(body, tail, box_channels, &mut scratch.boxes)?;
                     let dst = boxes_level_slice_of(boxes, offset + kept, tail);
                     let table = tables.dfl.get(li);
                     run_box_kernel(plan, &scratch.tail, lvl_bind.boxes, li, table, rows, dst)?;
@@ -542,7 +541,7 @@ fn run_levels_prefiltered(
         {
             if nm > 0 {
                 let q = quant_from_tensor(mc_input, "mask_coefs", li)?;
-                with_mapped_or_transposed_input(
+                with_level_rows(
                     mc_input,
                     "mask_coefs",
                     li,
@@ -555,12 +554,12 @@ fn run_levels_prefiltered(
                     |input| {
                         if kept > 0 {
                             let packed =
-                                gather_rows(&input, nm, &scratch.anchors, &mut scratch.mask_coefs)?;
+                                input.gather(nm, &scratch.anchors, &mut scratch.mask_coefs)?;
                             let dst = mask_coefs_level_slice_of(mc_buf, offset, packed_len, nm);
                             mc_dispatch.run(packed, q, nm, &scratch.plan, dst)?;
                         }
                         if tail > 0 {
-                            let rows = input.slice(body * nm..(body + tail) * nm);
+                            let rows = input.range(body, tail, nm, &mut scratch.mask_coefs)?;
                             let dst = mask_coefs_level_slice_of(mc_buf, offset + kept, tail, nm);
                             mc_dispatch.run(rows, q, nm, &scratch.tail, dst)?;
                         }
@@ -721,6 +720,11 @@ fn run_levels_sequential(
 /// Frames with fewer anchors than this decode on the calling thread.
 const PARALLEL_MIN_ANCHORS: usize = 2048;
 
+/// The largest piece of an NC1HWC2 level, in anchors: a multiple of
+/// [`PACK_ANCHORS`]. Each piece's rows are copied into a per-thread tile
+/// before its kernels run.
+const TILE_ANCHORS: usize = 128;
+
 /// A run of one level's anchors, decoded as one task of the dense parallel
 /// path. `start` is a multiple of [`PACK_ANCHORS`].
 #[derive(Debug)]
@@ -733,7 +737,8 @@ pub(crate) struct Piece {
 
 /// The pieces of every level for `threads` rayon threads, in anchor order.
 /// Each level is cut into pieces of about `total / (2 * threads)` anchors;
-/// a single thread takes each level whole.
+/// a single thread takes each level whole. NC1HWC2 pieces are at most
+/// [`TILE_ANCHORS`] long.
 ///
 /// # Errors
 ///
@@ -751,7 +756,10 @@ pub(crate) fn split_into_pieces(plan: &PerScalePlan, threads: usize) -> DecoderR
         } else {
             1
         };
-        let len = n.div_ceil(count.max(1)).next_multiple_of(PACK_ANCHORS);
+        let mut len = n.div_ceil(count.max(1)).next_multiple_of(PACK_ANCHORS);
+        if lvl.layout == Layout::Nc1hwc2 {
+            len = len.min(TILE_ANCHORS);
+        }
         let mut start = 0;
         while start < n {
             let end = (start + len).min(n);
@@ -796,9 +804,10 @@ struct PieceWork<'p, 'o> {
     mask_coefs: Option<DstSliceMut<'o>>,
 }
 
-/// Dense loop for NHWC levels. Every input is mapped once on the calling
-/// thread and the levels are decoded in [`Piece`]s, on the rayon pool when
-/// the frame has at least [`PARALLEL_MIN_ANCHORS`] anchors.
+/// Dense loop for NHWC and NC1HWC2 levels. Every input is mapped once on
+/// the calling thread and the levels are decoded in [`Piece`]s, on the rayon
+/// pool when the frame has at least [`PARALLEL_MIN_ANCHORS`] anchors. An
+/// NC1HWC2 piece's rows are copied into the tile of the thread decoding it.
 fn run_levels_parallel(
     plan: &PerScalePlan,
     bind: &FrameBindings<'_>,
@@ -812,6 +821,11 @@ fn run_levels_parallel(
     };
     if buffers.pieces.0 != threads {
         buffers.pieces = (threads, split_into_pieces(plan, threads)?);
+    }
+    let blocked = plan.levels.iter().any(|l| l.layout == Layout::Nc1hwc2);
+    if blocked && buffers.tiles.len() != threads {
+        buffers.tiles =
+            alloc::try_collect((0..threads).map(|_| Mutex::new(LayoutScratch::default())))?;
     }
     let maps = alloc::try_collect_results(bind.levels.iter().enumerate().map(|(li, lvl_bind)| {
         Ok(LevelMaps {
@@ -829,9 +843,11 @@ fn run_levels_parallel(
         scores,
         mask_coefs,
         pieces,
+        tiles,
         ..
     } = buffers;
     let pieces = &pieces.1;
+    let tiles = &tiles[..];
     let spans = |per_anchor: usize| -> DecoderResult<Vec<(usize, usize)>> {
         alloc::try_collect(
             pieces
@@ -869,7 +885,7 @@ fn run_levels_parallel(
     let run = |w: PieceWork<'_, '_>| {
         let li = w.piece.level;
         let tables = (tables.dfl.get(li), tables.score.get(li));
-        decode_piece(plan, &bind.levels[li], &maps[li], tables, w)
+        decode_piece(plan, &bind.levels[li], &maps[li], tables, tiles, w)
     };
     if threads == 1 {
         work.into_iter().try_for_each(run)
@@ -879,12 +895,49 @@ fn run_levels_parallel(
     }
 }
 
+/// The tile of the calling thread.
+fn lock_tile(tiles: &[Mutex<LayoutScratch>]) -> DecoderResult<MutexGuard<'_, LayoutScratch>> {
+    let i = rayon::current_thread_index().unwrap_or(0) % tiles.len().max(1);
+    let tile = tiles
+        .get(i)
+        .ok_or_else(|| DecoderError::Internal("nc1hwc2 level without tile scratch".into()))?;
+    Ok(tile.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// One role's rows of `piece`, `row` elements per anchor: a slice of an
+/// NHWC input, or with a `tile`, the piece's anchors of the NC1HWC2 input of
+/// `shape` copied into it.
+#[allow(clippy::too_many_arguments)]
+fn piece_rows<'v>(
+    map: &'v MappedInput<'_>,
+    shape: &[usize],
+    anchors: usize,
+    piece: &Piece,
+    row: usize,
+    tile: Option<&'v mut LayoutScratch>,
+    role: &'static str,
+    level: usize,
+) -> DecoderResult<InputView<'v>> {
+    let view = map.view();
+    match tile {
+        None => {
+            let start = piece.start * row;
+            Ok(view.slice(start..start + piece.plan.w * row))
+        }
+        Some(tile) => {
+            let g = Blocked::new(shape, anchors, row, view.len(), role, level)?;
+            gather_range_view(&view, g, piece.start, piece.plan.w, row, tile)
+        }
+    }
+}
+
 /// Box, score and mask-coefficient decode of one [`Piece`].
 fn decode_piece(
     plan: &PerScalePlan,
     lvl_bind: &LevelBindings<'_>,
     maps: &LevelMaps<'_>,
     (table, score_table): (Option<&DflExpTable>, Option<&ScoreTable>),
+    tiles: &[Mutex<LayoutScratch>],
     work: PieceWork<'_, '_>,
 ) -> DecoderResult<()> {
     let PieceWork {
@@ -894,10 +947,12 @@ fn decode_piece(
         mask_coefs,
     } = work;
     let (li, lvl) = (piece.level, &piece.plan);
-    fn rows<'v>(view: InputView<'v>, piece: &Piece, per_anchor: usize) -> InputView<'v> {
-        let start = piece.start * per_anchor;
-        view.slice(start..start + piece.plan.w * per_anchor)
-    }
+    let level = &plan.levels[li];
+    let anchors = level.h * level.w;
+    let mut tile = match level.layout {
+        Layout::Nc1hwc2 => Some(lock_tile(tiles)?),
+        Layout::Nhwc | Layout::Nchw => None,
+    };
     let _span = tracing::trace_span!(
         "decoder.per_scale_run.level",
         li = li,
@@ -908,14 +963,32 @@ fn decode_piece(
     {
         let _s = tracing::trace_span!("decoder.per_scale_run.level.boxes", encoding = ?plan.box_encoding)
             .entered();
-        let input = rows(maps.boxes.view(), piece, box_channel_count_for_level(lvl));
+        let input = piece_rows(
+            &maps.boxes,
+            &level.box_shape,
+            anchors,
+            piece,
+            box_channel_count_for_level(lvl),
+            tile.as_deref_mut(),
+            "boxes",
+            li,
+        )?;
         run_box_kernel(plan, lvl, lvl_bind.boxes, li, table, input, boxes)?;
     }
     {
         let _s = tracing::trace_span!("decoder.per_scale_run.level.scores", activation = ?plan.score_activation)
             .entered();
         let q = quant_from_tensor(lvl_bind.scores, "scores", li)?;
-        let input = rows(maps.scores.view(), piece, plan.num_classes);
+        let input = piece_rows(
+            &maps.scores,
+            &level.score_shape,
+            anchors,
+            piece,
+            plan.num_classes,
+            tile.as_deref_mut(),
+            "scores",
+            li,
+        )?;
         run_score_kernel(plan, score_table, input, q, lvl, scores)?;
     }
     if let (Some(mc_input), Some(mc_map), Some(mc_dispatch), Some(dst)) = (
@@ -927,7 +1000,18 @@ fn decode_piece(
         let _s = tracing::trace_span!("decoder.per_scale_run.level.mask_coefs").entered();
         let q = quant_from_tensor(mc_input, "mask_coefs", li)?;
         let nm = plan.num_mask_coefs;
-        mc_dispatch.run(rows(mc_map.view(), piece, nm), q, nm, lvl, dst)?;
+        let mc_shape = level.mc_shape.as_deref().unwrap_or_default();
+        let input = piece_rows(
+            mc_map,
+            mc_shape,
+            anchors,
+            piece,
+            nm,
+            tile.as_deref_mut(),
+            "mask_coefs",
+            li,
+        )?;
+        mc_dispatch.run(input, q, nm, lvl, dst)?;
     }
     Ok(())
 }
@@ -982,7 +1066,8 @@ fn box_channel_count_for_level(lvl: &crate::per_scale::plan::LevelPlan) -> usize
 /// Map a `TensorDyn`'s underlying slice. If the level's layout is NCHW,
 /// transpose it into the appropriate per-dtype scratch in
 /// `layout_scratch` and pass an NHWC `InputView` over the scratch to
-/// the closure. NHWC inputs pass through unchanged.
+/// the closure; an NC1HWC2 input's `c` logical channels are copied into it
+/// the same way. NHWC inputs pass through unchanged.
 ///
 /// The transpose is the plan's [`TransposeDispatch`]: NEON on NEON tiers, the element loop on
 /// the scalar tier.
@@ -995,15 +1080,23 @@ fn with_mapped_or_transposed_input<F>(
     h: usize,
     w: usize,
     c: usize,
-    scratch: &mut crate::per_scale::outputs::LayoutScratch,
+    scratch: &mut LayoutScratch,
     transpose: TransposeDispatch,
     f: F,
 ) -> DecoderResult<()>
 where
     F: FnOnce(InputView<'_>) -> DecoderResult<()>,
 {
-    if layout == Layout::Nhwc {
-        return with_mapped_input(t, role, level, f);
+    match layout {
+        Layout::Nhwc => return with_mapped_input(t, role, level, f),
+        Layout::Nc1hwc2 => {
+            let anchors = alloc::mul(h, w)?;
+            let m = map_input(t, role, level)?;
+            let view = m.view();
+            let g = Blocked::new(t.shape(), anchors, c, view.len(), role, level)?;
+            return f(gather_range_view(&view, g, 0, anchors, c, scratch)?);
+        }
+        Layout::Nchw => {}
     }
 
     // NCHW path: read source bytes via TensorMap, transpose into the
@@ -1040,6 +1133,105 @@ where
             role,
             level,
         }),
+    }
+}
+
+/// A level input as the prefilter reads it: NHWC rows, or an NC1HWC2
+/// tensor read in place.
+#[derive(Clone, Copy)]
+enum LevelRows<'v> {
+    Nhwc(InputView<'v>),
+    Blocked(InputView<'v>, Blocked),
+}
+
+impl<'v> LevelRows<'v> {
+    /// The anchors of `0..body` with a raw score at or above `floor`, into
+    /// `anchors`; see [`select_anchors`].
+    fn select(
+        &self,
+        nc: usize,
+        body: usize,
+        floor: i32,
+        anchors: &mut Vec<u32>,
+        features: &crate::per_scale::kernels::CpuFeatures,
+    ) -> DecoderResult<()> {
+        match self {
+            LevelRows::Nhwc(v) => {
+                select_anchors(&v.slice(0..body * nc), nc, floor, anchors, features)
+            }
+            LevelRows::Blocked(v, g) => select_anchors_blocked(v, *g, nc, body, floor, anchors),
+        }
+    }
+
+    /// The `row`-element rows of `anchors`, packed into `scratch`.
+    fn gather<'s>(
+        &self,
+        row: usize,
+        anchors: &[u32],
+        scratch: &'s mut LayoutScratch,
+    ) -> DecoderResult<InputView<'s>> {
+        match self {
+            LevelRows::Nhwc(v) => gather_rows(v, row, anchors, scratch),
+            LevelRows::Blocked(v, g) => gather_anchors_view(v, *g, anchors, row, scratch),
+        }
+    }
+
+    /// The `row`-element rows of anchors `start .. start + n`: a slice of
+    /// NHWC rows, or NC1HWC2 rows copied into `scratch`.
+    fn range<'s>(
+        &self,
+        start: usize,
+        n: usize,
+        row: usize,
+        scratch: &'s mut LayoutScratch,
+    ) -> DecoderResult<InputView<'s>>
+    where
+        'v: 's,
+    {
+        match self {
+            LevelRows::Nhwc(v) => Ok(v.slice(start * row..(start + n) * row)),
+            LevelRows::Blocked(v, g) => gather_range_view(v, *g, start, n, row, scratch),
+        }
+    }
+}
+
+/// [`with_mapped_or_transposed_input`] for the prefilter: an NC1HWC2 input
+/// is mapped and handed over in place.
+#[allow(clippy::too_many_arguments)]
+fn with_level_rows<F>(
+    t: &TensorDyn,
+    role: &'static str,
+    level: usize,
+    layout: Layout,
+    h: usize,
+    w: usize,
+    c: usize,
+    scratch: &mut LayoutScratch,
+    transpose: TransposeDispatch,
+    f: F,
+) -> DecoderResult<()>
+where
+    F: FnOnce(LevelRows<'_>) -> DecoderResult<()>,
+{
+    match layout {
+        Layout::Nc1hwc2 => {
+            let m = map_input(t, role, level)?;
+            let view = m.view();
+            let g = Blocked::new(t.shape(), alloc::mul(h, w)?, c, view.len(), role, level)?;
+            f(LevelRows::Blocked(view, g))
+        }
+        Layout::Nhwc | Layout::Nchw => with_mapped_or_transposed_input(
+            t,
+            role,
+            level,
+            layout,
+            h,
+            w,
+            c,
+            scratch,
+            transpose,
+            |v| f(LevelRows::Nhwc(v)),
+        ),
     }
 }
 

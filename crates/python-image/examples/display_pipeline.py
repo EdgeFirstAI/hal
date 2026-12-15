@@ -130,7 +130,10 @@ def check_display_images() -> None:
     fill(camera, (30, 60, 90, 255))
     frame = proc.create_image(W, H, PixelFormat.Rgba, access="none")
     canvas = draw.create_image(W, H, PixelFormat.Rgba, access="none")
-    uncached = os.path.exists("/dev/dma_heap/linux,cma-uncached")
+    uncached = any(
+        os.path.exists(path)
+        for path in ("/dev/dma_heap/linux,cma-uncached", "/dev/dma_heap/cma-uncached")
+    )
     for name, img in (("frame", frame), ("canvas", canvas)):
         check(
             f"{name} declared none",

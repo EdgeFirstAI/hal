@@ -60,20 +60,35 @@ unsafe impl<T> Send for DmaTensor<T> where T: Num + Clone + fmt::Debug + Send + 
 /// Paths of the CMA heaps, the physically contiguous DMA heaps the CPU maps
 /// cached, in the order a contiguous request tries them. The kernel names its
 /// default CMA area `linux,cma` when the device tree declares it and
-/// `reserved` when the `cma=` command-line parameter sizes it.
+/// `reserved` when the `cma=` command-line parameter sizes it; Rockchip
+/// kernels name it `cma`.
 #[cfg(all(target_os = "linux", not(miri)))]
-const CMA_HEAP_PATHS: [&str; 2] = ["/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved"];
+pub(crate) const CMA_HEAP_PATHS: [&str; 3] = [
+    "/dev/dma_heap/linux,cma",
+    "/dev/dma_heap/reserved",
+    "/dev/dma_heap/cma",
+];
 
 /// The CMA heaps a request that does not need contiguous memory tries before
 /// the system heap.
 #[cfg(all(target_os = "linux", not(miri)))]
 const ORDINARY_CMA_HEAP_PATHS: [&str; 1] = ["/dev/dma_heap/linux,cma"];
 
+/// Paths of the CMA heap the CPU maps uncached (write-combined), in the
+/// order they are tried.
+#[cfg(all(target_os = "linux", not(miri)))]
+const UNCACHED_CMA_HEAP_PATHS: [&str; 2] = [
+    "/dev/dma_heap/linux,cma-uncached",
+    "/dev/dma_heap/cma-uncached",
+];
+
 /// The first heap of `paths` that opens, with its path. When none opens, the
 /// error of a heap node that exists but cannot be opened, else `NotFound`;
 /// the error names every path tried.
 #[cfg(all(target_os = "linux", not(miri)))]
-fn open_cma_heap(paths: &[&'static str]) -> std::io::Result<(dma_heap::Heap, &'static str)> {
+pub(crate) fn open_cma_heap(
+    paths: &[&'static str],
+) -> std::io::Result<(dma_heap::Heap, &'static str)> {
     let mut error: Option<std::io::Error> = None;
     for &path in paths {
         match dma_heap::Heap::new(dma_heap::HeapKind::Custom(path.into())) {
@@ -93,10 +108,6 @@ fn open_cma_heap(paths: &[&'static str]) -> std::io::Result<(dma_heap::Heap, &'s
         ),
     })
 }
-
-/// Path of the CMA heap the CPU maps uncached (write-combined).
-#[cfg(all(target_os = "linux", not(miri)))]
-const UNCACHED_CMA_HEAP_PATH: &str = "/dev/dma_heap/linux,cma-uncached";
 
 /// Which heaps a DMA-BUF allocation may come from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -131,10 +142,11 @@ fn heap_error(e: std::io::Error, size: usize) -> Error {
 }
 
 /// Allocate `size` bytes of DMA-BUF: from the uncached CMA heap first when
-/// `policy.uncached` and the system has one, then from the CMA heap when there
-/// is one, and from the system heap when there is none or the CMA pool cannot
-/// fit the buffer. With `policy.contiguous`, from the CMA heaps only. When both
-/// heaps fail, the CMA heap's error is the one reported. A heap's `ENOMEM` is
+/// `policy.uncached` and the system has one, then from the `linux,cma` heap
+/// when there is one, and from the system heap when there is none or the CMA
+/// pool cannot fit the buffer. With `policy.contiguous`, from the CMA heaps
+/// only, under any of the names in [`CMA_HEAP_PATHS`]. When both heaps
+/// fail, the CMA heap's error is the one reported. A heap's `ENOMEM` is
 /// reported as [`Error::AllocationFailed`].
 #[cfg(all(target_os = "linux", not(miri)))]
 fn heap_allocate(
@@ -145,7 +157,7 @@ fn heap_allocate(
     if test_hooks::REFUSE_HEAPS.get() {
         return Err(Error::AllocationFailed { bytes: size });
     }
-    heap_allocate_from(size, policy, UNCACHED_CMA_HEAP_PATH)
+    heap_allocate_from(size, policy, &UNCACHED_CMA_HEAP_PATHS)
 }
 
 #[cfg(test)]
@@ -247,14 +259,14 @@ fn check_fits_memory(size: usize, physical: Option<usize>) -> Result<()> {
     }
 }
 
-/// [`heap_allocate`] with the uncached heap at `uncached_path`. A request
-/// larger than physical memory fails with [`Error::AllocationFailed`] without
-/// opening a heap.
+/// [`heap_allocate`] with the uncached heap at the first of `uncached_paths`
+/// that opens. A request larger than physical memory fails with
+/// [`Error::AllocationFailed`] without opening a heap.
 #[cfg(all(target_os = "linux", not(miri)))]
 fn heap_allocate_from(
     size: usize,
     policy: HeapPolicy,
-    uncached_path: &str,
+    uncached_paths: &[&'static str],
 ) -> Result<(std::os::fd::OwnedFd, crate::Contiguity)> {
     use crate::Contiguity;
     check_fits_memory(size, physical_memory())?;
@@ -269,14 +281,16 @@ fn heap_allocate_from(
     let contiguous = policy.contiguous;
 
     if policy.uncached {
-        let uncached = dma_heap::HeapKind::Custom(uncached_path.into());
-        match dma_heap::Heap::new(uncached).and_then(|heap| heap.allocate(size)) {
-            Ok(fd) => {
-                log::debug!("allocated {size} bytes from {uncached_path}");
+        match open_cma_heap(uncached_paths)
+            .and_then(|(heap, path)| Ok((heap.allocate(size)?, path)))
+        {
+            Ok((fd, path)) => {
+                log::debug!("allocated {size} bytes from {path}");
                 return Ok((fd, Contiguity::Contiguous));
             }
             Err(e) => log::debug!(
-                "{uncached_path} cannot allocate {size} bytes ({e}); trying the cached heaps"
+                "no uncached heap in {uncached_paths:?} can allocate {size} bytes ({e}); \
+                 trying the cached heaps"
             ),
         }
     }
@@ -1211,6 +1225,50 @@ mod tests {
         open_cma_heap(&CMA_HEAP_PATHS).is_ok()
     }
 
+    fn names_a_cma_heap(message: &str) -> bool {
+        CMA_HEAP_PATHS.iter().any(|path| message.contains(path))
+    }
+
+    /// With no node present, the error is `NotFound` and names every path.
+    #[test]
+    #[cfg(not(miri))]
+    fn open_heap_names_every_path_it_tried() {
+        let paths = [
+            "/dev/dma_heap/no-such-heap-a",
+            "/dev/dma_heap/no-such-heap-b",
+        ];
+        let Err(e) = open_cma_heap(&paths) else {
+            panic!("a heap opened");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        for path in paths {
+            assert!(e.to_string().contains(path), "{path} missing from: {e}");
+        }
+    }
+
+    /// A node that exists but does not open is passed over for the next.
+    #[test]
+    #[cfg(not(miri))]
+    fn open_heap_tries_the_next_node_after_one_that_does_not_open() {
+        let (_, path) = open_cma_heap(&["/dev/null/heap", "/dev/null"]).expect("second node");
+        assert_eq!(path, "/dev/null");
+    }
+
+    /// When no node opens, the error is that of the node that exists but
+    /// does not open, and names every path.
+    #[test]
+    #[cfg(not(miri))]
+    fn open_heap_reports_the_node_that_does_not_open() {
+        let paths = ["/dev/null/heap", "/dev/dma_heap/no-such-heap"];
+        let Err(e) = open_cma_heap(&paths) else {
+            panic!("a heap opened");
+        };
+        assert_ne!(e.kind(), std::io::ErrorKind::NotFound);
+        for path in paths {
+            assert!(e.to_string().contains(path), "{path} missing from: {e}");
+        }
+    }
+
     const CONTIGUOUS: HeapPolicy = HeapPolicy {
         contiguous: true,
         uncached: false,
@@ -1290,12 +1348,12 @@ mod tests {
         if !crate::test_support::dma_or_skip(NAME) {
             return;
         }
-        let missing = "/dev/dma_heap/no-such-uncached-heap";
+        let missing = ["/dev/dma_heap/no-such-uncached-heap"];
         let uncached = HeapPolicy {
             contiguous: false,
             uncached: true,
         };
-        let (fd, _) = heap_allocate_from(4096, uncached, missing).expect("fallback");
+        let (fd, _) = heap_allocate_from(4096, uncached, &missing).expect("fallback");
         if let Some(name) = exporter(&fd) {
             assert!(!name.ends_with("-uncached"), "exporter {name}");
         }
@@ -1303,7 +1361,7 @@ mod tests {
             contiguous: true,
             uncached: true,
         };
-        match heap_allocate_from(4096, contiguous, missing) {
+        match heap_allocate_from(4096, contiguous, &missing) {
             Ok((fd, contiguity)) => {
                 assert!(cma_heap_present(), "contiguous memory without a CMA heap");
                 assert_eq!(contiguity, crate::Contiguity::Contiguous);
@@ -1311,13 +1369,13 @@ mod tests {
                     assert!(
                         CMA_HEAP_PATHS
                             .iter()
-                            .any(|p| p.rsplit('/').next() == Some(&name)),
+                            .any(|p| p.ends_with(&format!("/{name}"))),
                         "exporter {name}"
                     );
                 }
             }
             Err(e) => assert!(
-                e.to_string().contains(CMA_HEAP_PATHS[0]),
+                names_a_cma_heap(&e.to_string()),
                 "error does not name the CMA heap: {e}"
             ),
         }
@@ -1511,7 +1569,7 @@ mod tests {
                 assert_eq!(t.contiguity, crate::Contiguity::Contiguous);
             }
             Err(e) => assert!(
-                e.to_string().contains(CMA_HEAP_PATHS[0]),
+                names_a_cma_heap(&e.to_string()),
                 "error does not name the CMA heap: {e}"
             ),
         }
@@ -1564,7 +1622,7 @@ mod tests {
                 assert_eq!(t.memory(), TensorMemory::DmaBuf);
                 assert_eq!(t.contiguity(), crate::Contiguity::Contiguous);
             }
-            Err(e) => assert!(e.to_string().contains(CMA_HEAP_PATHS[0]), "{e}"),
+            Err(e) => assert!(names_a_cma_heap(&e.to_string()), "{e}"),
         }
     }
 

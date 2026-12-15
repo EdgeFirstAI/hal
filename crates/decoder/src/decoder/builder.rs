@@ -1185,7 +1185,21 @@ impl DecoderBuilder {
     ) -> Result<Lowered, DecoderError> {
         schema.validate()?;
         let input_dims = schema.input.as_ref().and_then(input_dims_from_spec);
+        let nc1hwc2 = schema
+            .outputs
+            .iter()
+            .any(|o| o.layout.is_some() || o.outputs.iter().any(|c| c.layout.is_some()));
+        let nc1hwc2_unsupported = || {
+            DecoderError::NotSupported(
+                "`layout: nc1hwc2` is decoded only on per-scale split heads, whose boxes and \
+                 scores outputs have per-stride children"
+                    .into(),
+            )
+        };
         if let Some(semantic) = Self::semantic_from_schema(&schema)? {
+            if nc1hwc2 {
+                return Err(nc1hwc2_unsupported());
+            }
             return Ok(Lowered {
                 config: ConfigOutputs::default(),
                 decode_program: None,
@@ -1200,6 +1214,9 @@ impl DecoderBuilder {
         }
         // A schema the per-scale subsystem claims gets no merge program.
         let per_scale = PerScalePlan::try_from_schema(&schema, decode_dtype)?;
+        if per_scale.is_none() && nc1hwc2 {
+            return Err(nc1hwc2_unsupported());
+        }
         let program = if per_scale.is_some() {
             None
         } else {

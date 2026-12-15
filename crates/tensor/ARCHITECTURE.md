@@ -358,7 +358,7 @@ CPU involvement is the one thing the caller declares, as a `CpuAccess` parameter
 - `Write` — decode targets and CPU-drawn overlays; write-combined mapping where the platform supports it, no cache clean on unlock; on Linux a DMA-BUF comes from the uncached CMA heap where there is one.
 - `ReadWrite` — both directions; the default (`CpuAccess::default()`, `ImageDesc::new`, the Python and C builders).
 
-**Android and the `ReadWrite` default.** A `ReadWrite` gralloc allocation requests `CPU_READ_OFTEN | CPU_WRITE_OFTEN`, which may give linear, CPU-cached memory and forfeits vendor tiling and compression. A caller that never maps a buffer on the CPU should pass `CpuAccess::None` so gralloc can keep a tiled or compressed allocation. **Linux and uncached memory.** A DMA-BUF declared `None` or `Write` is allocated from `/dev/dma_heap/linux,cma-uncached` when the system has it, then from the cached CMA heap, then the system heap (`dma::HeapPolicy`, which `Tensor::image`, `ImageDesc` and `image_with_stride` build from the declaration); `Read` and `ReadWrite` keep the cached heaps. A device that maps a cached buffer (G2D, a compositor's blit, a GPU import) cleans and invalidates the CPU cache over all of it on every access; an uncached buffer needs no cache maintenance, and CPU writes to it are write-combined. CPU reads of uncached memory are slow, which is why the choice follows the declaration: the HAL enforces it on every CPU map, its own passes included, so such a buffer is never read by the CPU. `tests/write_only_destinations.rs` (image crate) checks that the CPU convert never reads a `Write` destination it maps, and `tests/uncached_device_import.rs` that GL and G2D render into and read from uncached images. The heap that served each allocation is logged at debug level.
+**Android and the `ReadWrite` default.** A `ReadWrite` gralloc allocation requests `CPU_READ_OFTEN | CPU_WRITE_OFTEN`, which may give linear, CPU-cached memory and forfeits vendor tiling and compression. A caller that never maps a buffer on the CPU should pass `CpuAccess::None` so gralloc can keep a tiled or compressed allocation. **Linux and uncached memory.** A DMA-BUF declared `None` or `Write` is allocated from `/dev/dma_heap/linux,cma-uncached` (`cma-uncached` on Rockchip kernels) when the system has it, then from the cached CMA heap, then the system heap (`dma::HeapPolicy`, which `Tensor::image`, `ImageDesc` and `image_with_stride` build from the declaration); `Read` and `ReadWrite` keep the cached heaps. A device that maps a cached buffer (G2D, a compositor's blit, a GPU import) cleans and invalidates the CPU cache over all of it on every access; an uncached buffer needs no cache maintenance, and CPU writes to it are write-combined. CPU reads of uncached memory are slow, which is why the choice follows the declaration: the HAL enforces it on every CPU map, its own passes included, so such a buffer is never read by the CPU. `tests/write_only_destinations.rs` (image crate) checks that the CPU convert never reads a `Write` destination it maps, and `tests/uncached_device_import.rs` that GL and G2D render into and read from uncached images. The heap that served each allocation is logged at debug level.
 
 `map()` is access-typed: `map_with(access)` is the one required trait method, with `map()` and `map_mut()` (`ReadWrite`), `map_read()` and `map_write()` provided. Because `map()` asks for `ReadWrite`, it fails on a `Read`- or `Write`-declared tensor: read such a tensor with `map_read()` and fill it with `map_for_write()`. Every `TensorMap` variant carries a `writable` flag and rejects mutable access through a read map with one uniform assert on all platforms.
 
@@ -770,12 +770,14 @@ value, same `EF_STORAGE_KIND_DMA_BUF=2` over the C ABI — but the underlying
 storage type differs:
 
 - **Linux**: `TensorStorage::Dma(DmaTensor<T>)` backed by a DMA-BUF fd
-  from `/dev/dma_heap/*`. `heap_allocate` tries the CMA heap and falls
-  back to the system heap, and records which one served the buffer as the
-  tensor's `Contiguity` (`Unknown` for `from_fd` imports, where the heap
+  from `/dev/dma_heap/*`. `heap_allocate` tries the `linux,cma` heap and
+  falls back to the system heap, and records which one served the buffer as
+  the tensor's `Contiguity` (`Unknown` for `from_fd` imports, where the heap
   cannot be known). A `contiguous` request, from
-  `ImageDesc::with_contiguous`, skips the fallback and fails with an
-  `IoError` naming the CMA heap.
+  `ImageDesc::with_contiguous`, skips the fallback, also accepts a CMA heap
+  named `reserved` or `cma` (`dma::CMA_HEAP_PATHS`, tried in that
+  order), and fails with an `IoError` naming every CMA heap it tried. A heap
+  node that exists but does not open is passed over for the next name.
 - **macOS**: `TensorStorage::Dma(IoSurfaceTensor<T>)` backed by an
   `IOSurfaceRef` from the IOSurface framework.
 - **Windows**: `TensorStorage::Dma(D3d11TextureTensor<T>)` backed by an

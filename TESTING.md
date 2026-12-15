@@ -419,6 +419,7 @@ Every DMA test skips on a host without a usable heap, and the library falls back
 | `system` | a working `system` heap |
 | `cma` | a working `linux,cma` heap |
 | `reserved` | a working `reserved` heap, the name the kernel gives a CMA area sized by `cma=` on its command line, and the system heap |
+| `rockchip` | working `cma`, `cma-uncached` and `system` heaps |
 | `cma-broken` | a `linux,cma` node that is `/dev/null`, and a working `system` heap |
 | `uncached-broken` | a `linux,cma-uncached` node that is `/dev/null`, and a working `linux,cma` heap |
 
@@ -766,7 +767,7 @@ job per board entry:
 
 A board entry is a runner label, or labels joined by `+` that one runner must
 all carry (`imx95-frdm+ara240`). The default, `imx8mp-evk, imx95-evk, rpi5,
-orin-nano, iq9075-evk, sl1680-luna`, is one board per SoC for general HAL work: the EVK
+orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588`, is one board per SoC for general HAL work: the EVK
 where a family has other carriers, since FRDM boards are kept for Ara240 work
 and vendor carriers for vendor tests. The summary names the runner that ran
 each entry. An entry no online runner can serve is listed as unavailable

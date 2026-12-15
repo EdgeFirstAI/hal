@@ -378,6 +378,7 @@ mod logical_output {
     // input document for `#[serde(flatten)]`, a buffer that grows with that object, and aborts
     // when that allocation fails.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[non_exhaustive]
     pub struct LogicalOutput {
         /// Logical output name (optional at the logical level).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,7 +395,8 @@ mod logical_output {
         /// produces).
         pub shape: Vec<usize>,
 
-        /// Named dimensions ordered to match `shape`.
+        /// Named dimensions ordered to match `shape`, unless `layout` is set:
+        /// then they name the logical axes as [`TensorLayout`] describes.
         #[serde(
             default,
             deserialize_with = "deserialize_dshape",
@@ -466,6 +468,13 @@ mod logical_output {
         /// inherit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub activation_required: Option<Activation>,
+
+        /// Memory layout of this output, as handed to the decoder, when it
+        /// has no children; `None` means `shape` and `dshape` give it. A
+        /// logical output with children declares the layout on each child
+        /// instead. See [`TensorLayout`] for who sets it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub layout: Option<TensorLayout>,
 
         /// Semantic segmentation decode fields (`decoder: semantic` and the
         /// mask-classification types). Serialized flat on the logical output.
@@ -570,9 +579,10 @@ impl LogicalOutput {
 /// Physical output: a concrete tensor produced by the converter.
 ///
 /// Physical outputs carry only tensor-level fields (`dtype`,
-/// `quantization`, `stride`, `activation_applied`/`activation_required`).
-/// Semantic fields live on the [`LogicalOutput`] parent.
+/// `quantization`, `stride`, `activation_applied`/`activation_required`,
+/// `layout`). Semantic fields live on the [`LogicalOutput`] parent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PhysicalOutput {
     /// Physical tensor name as produced by the converter. This name is
     /// used to bind the metadata to the tensor returned by the inference
@@ -590,7 +600,8 @@ pub struct PhysicalOutput {
     pub shape: Vec<usize>,
 
     /// Named dimensions ordered to match `shape`; they give the NHWC or
-    /// NCHW layout of this child.
+    /// NCHW layout of this child. When `layout` is set they name the
+    /// logical axes instead, as [`TensorLayout`] describes.
     #[serde(
         default,
         deserialize_with = "deserialize_dshape",
@@ -624,6 +635,11 @@ pub struct PhysicalOutput {
     /// tensor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation_required: Option<Activation>,
+
+    /// Memory layout of this child, as handed to the decoder; `None` means
+    /// `shape` and `dshape` give it. See [`TensorLayout`] for who sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<TensorLayout>,
 }
 
 /// Quantization parameters for a quantized tensor.
@@ -906,6 +922,130 @@ pub enum Activation {
     Sigmoid,
     Softmax,
     Tanh,
+}
+
+/// Memory layout of an output tensor, as handed to the decoder, whose
+/// elements are not in the order its `dshape` names.
+///
+/// An output without a `layout` is laid out as its `shape` and `dshape`
+/// state, outermost axis first. A permutation of the axes, such as NCHW
+/// against NHWC, is stated by the order of `dshape` and never by `layout`.
+///
+/// The layout belongs to the tensor an inference engine returns, not to the
+/// model: one model can return a different layout on each of its runtime's
+/// I/O paths. A model's `edgefirst.json` describes its logical outputs
+/// without `layout`; the engine that binds an output in a native layout sets
+/// `layout` and the physical `shape` on it before building the decoder.
+///
+/// Readers that predate a layout ignore the field. A layout whose physical
+/// rank equals the logical rank must therefore come with a `schema_version`
+/// increase, so that those readers refuse the file instead of decoding it in
+/// the wrong order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum TensorLayout {
+    /// Channel-blocked `[N, C1, H, W, C2]`: the channels are split into
+    /// `C1` blocks of `C2`, and logical element `(n, c, h, w)` is at
+    /// `(((n * C1 + c / C2) * H + h) * W + w) * C2 + c % C2`. Channels past
+    /// the logical count up to `C1 * C2` are padding and are never read.
+    ///
+    /// `shape` is the physical `[N, C1, H, W, C2]`; `dshape` names the four
+    /// logical axes in the order batch, channel (`num_features`,
+    /// `num_classes`, `num_protos` or `box_coords`), height, width, with
+    /// their logical sizes. This is the native output layout of Rockchip
+    /// RKNN NPUs.
+    #[serde(rename = "nc1hwc2")]
+    Nc1hwc2,
+}
+
+/// Geometry of an [`TensorLayout::Nc1hwc2`] tensor, from its `shape` and
+/// `dshape`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nc1hwc2Geometry {
+    pub(crate) batch: usize,
+    /// Logical channel count, from the `dshape` channel axis.
+    pub(crate) channels: usize,
+    pub(crate) c1: usize,
+    pub(crate) height: usize,
+    pub(crate) width: usize,
+    pub(crate) c2: usize,
+}
+
+impl Nc1hwc2Geometry {
+    /// Validate an NC1HWC2 `shape` and `dshape` and return their geometry.
+    ///
+    /// `shape` must be `[N, C1, H, W, C2]` with every axis non-zero and
+    /// `dshape` must name batch, one channel axis, height and width in that
+    /// order, with `N`, `H` and `W` equal to the shape's and a channel count
+    /// of at least 1 and at most `C1 * C2`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecoderError::InvalidConfig`] naming `name` when a rule fails.
+    pub(crate) fn from_dims(
+        name: &str,
+        shape: &[usize],
+        dshape: &[(DimName, usize)],
+    ) -> DecoderResult<Self> {
+        let invalid =
+            |what: String| DecoderError::InvalidConfig(format!("nc1hwc2 output `{name}`: {what}"));
+        let &[n, c1, h, w, c2] = shape else {
+            return Err(invalid(format!(
+                "shape {shape:?} must have five axes [N, C1, H, W, C2]"
+            )));
+        };
+        if shape.contains(&0) {
+            return Err(invalid(format!("shape {shape:?} has a zero axis")));
+        }
+        let channel_axis = |d: DimName| {
+            matches!(
+                d,
+                DimName::NumFeatures
+                    | DimName::NumClasses
+                    | DimName::NumProtos
+                    | DimName::BoxCoords
+            )
+        };
+        let &[(DimName::Batch, batch), (axis, channels), (DimName::Height, height), (DimName::Width, width)] =
+            dshape
+        else {
+            return Err(invalid(format!(
+                "dshape {dshape:?} must name batch, a channel axis, height and width, in that order"
+            )));
+        };
+        if !channel_axis(axis) {
+            return Err(invalid(format!(
+                "dshape axis 1 is {axis}; expected num_features, num_classes, num_protos or box_coords"
+            )));
+        }
+        if (batch, height, width) != (n, h, w) {
+            return Err(invalid(format!(
+                "dshape batch, height and width ({batch}, {height}, {width}) differ from shape {shape:?}"
+            )));
+        }
+        let slots = c1
+            .checked_mul(c2)
+            .ok_or_else(|| invalid(format!("C1 * C2 overflows for shape {shape:?}")))?;
+        if channels == 0 || channels > slots {
+            return Err(invalid(format!(
+                "{channels} logical channels do not fit {c1} blocks of {c2} ({slots} slots)"
+            )));
+        }
+        Ok(Self {
+            batch,
+            channels,
+            c1,
+            height,
+            width,
+            c2,
+        })
+    }
+
+    /// Element offset of logical `(n, c, h, w)`.
+    #[cfg(test)]
+    pub(crate) fn offset(&self, n: usize, c: usize, h: usize, w: usize) -> usize {
+        (((n * self.c1 + c / self.c2) * self.height + h) * self.width + w) * self.c2 + c % self.c2
+    }
 }
 
 /// Decoder framework for a logical output.
@@ -1320,6 +1460,11 @@ impl SchemaV2 {
     /// - For a `boxes` logical output with `encoding: dfl`, every
     ///   physical child shape has a `num_features` (or last) dimension
     ///   divisible by 4 (the box-coordinate count).
+    /// - An output with `layout: nc1hwc2` has a five-axis `shape`
+    ///   `[N, C1, H, W, C2]` and a `dshape` naming batch, a channel axis,
+    ///   height and width in that order, whose channel count is at most
+    ///   `C1 * C2` (see [`TensorLayout::Nc1hwc2`]). A logical output with
+    ///   children declares the layout on its children, not on itself.
     pub fn validate(&self) -> DecoderResult<()> {
         if self.schema_version == 0 || self.schema_version > MAX_SUPPORTED_SCHEMA_VERSION {
             return Err(DecoderError::InvalidConfig(format!(
@@ -1391,6 +1536,21 @@ fn validate_preprocessing(input: &InputSpec, pre: &Preprocessing) -> DecoderResu
 }
 
 fn validate_logical(logical: &LogicalOutput) -> DecoderResult<()> {
+    let logical_name = logical.name.as_deref().unwrap_or("<anonymous>");
+    if logical.layout == Some(TensorLayout::Nc1hwc2) {
+        if logical.is_split() {
+            return Err(DecoderError::InvalidConfig(format!(
+                "logical `{logical_name}` declares `layout` and has physical children; \
+                 declare the layout on each child"
+            )));
+        }
+        Nc1hwc2Geometry::from_dims(logical_name, &logical.shape, &logical.dshape)?;
+    }
+    for child in &logical.outputs {
+        if child.layout == Some(TensorLayout::Nc1hwc2) {
+            Nc1hwc2Geometry::from_dims(&child.name, &child.shape, &child.dshape)?;
+        }
+    }
     if logical.outputs.is_empty() {
         return Ok(());
     }
@@ -1515,6 +1675,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
                 outputs: Vec::new(),
                 activation_applied: None,
                 activation_required: None,
+                layout: None,
                 semantic: Default::default(),
             })
         }
@@ -1535,6 +1696,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::Scores(s) => Ok(LogicalOutput {
@@ -1554,6 +1716,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::Protos(p) => Ok(LogicalOutput {
@@ -1573,6 +1736,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::MaskCoefficients(m) => Ok(LogicalOutput {
@@ -1591,6 +1755,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::Segmentation(seg) => Ok(LogicalOutput {
@@ -1609,6 +1774,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::Mask(m) => Ok(LogicalOutput {
@@ -1627,6 +1793,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
         ConfigOutput::Classes(c) => Ok(LogicalOutput {
@@ -1645,6 +1812,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             outputs: Vec::new(),
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }),
     }
@@ -1785,10 +1953,15 @@ fn logical_to_legacy_config_output(logical: &LogicalOutput) -> DecoderResult<Con
         .as_ref()
         .map(quantization_to_legacy)
         .transpose()?;
-    // Squeeze `padding` dims, except on ModelPack outputs.
-    let (shape, dshape) = match logical.decoder {
-        Some(DecoderKind::ModelPack) => (logical.shape.clone(), logical.dshape.clone()),
-        _ => squeeze_padding_dims(logical.shape.clone(), logical.dshape.clone()),
+    // Squeeze `padding` dims, except on ModelPack outputs. An NC1HWC2
+    // output takes its logical NCHW shape from the dshape.
+    let (shape, dshape) = match (logical.layout, logical.decoder) {
+        (Some(TensorLayout::Nc1hwc2), _) => (
+            crate::alloc::try_collect(logical.dshape.iter().map(|&(_, size)| size))?,
+            logical.dshape.clone(),
+        ),
+        (None, Some(DecoderKind::ModelPack)) => (logical.shape.clone(), logical.dshape.clone()),
+        (None, _) => squeeze_padding_dims(logical.shape.clone(), logical.dshape.clone()),
     };
 
     let ty = logical.type_.ok_or_else(|| {
@@ -2587,6 +2760,7 @@ mod tests {
                 outputs: vec![],
                 activation_applied: None,
                 activation_required: None,
+                layout: None,
                 semantic: Default::default(),
             }],
             nms: Some(NmsMode::ClassAgnostic),
@@ -2774,6 +2948,7 @@ mod tests {
                     outputs: vec![],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
                 LogicalOutput {
@@ -2792,6 +2967,7 @@ mod tests {
                     outputs: vec![],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
             ],
@@ -2835,6 +3011,7 @@ mod tests {
                 outputs: vec![],
                 activation_applied: None,
                 activation_required: None,
+                layout: None,
                 semantic: Default::default(),
             }],
             nms: None,
@@ -3049,6 +3226,164 @@ mod tests {
         s.validate().unwrap();
     }
 
+    /// A boxes logical output with one NC1HWC2 child of the given shape and dshape.
+    fn nc1hwc2_boxes(shape: &str, dshape: &str) -> String {
+        format!(
+            r#"{{
+              "schema_version": 2,
+              "outputs": [{{
+                "name":"boxes","type":"boxes","shape":[1,64,6400],
+                "encoding":"dfl","decoder":"ultralytics",
+                "outputs": [{{
+                  "name":"boxes_stride_8","type":"boxes","stride":8,"scale_index":0,
+                  "shape":{shape},"dshape":{dshape},"layout":"nc1hwc2","dtype":"int8",
+                  "quantization":{{"scale":0.1177,"zero_point":-58,"dtype":"int8"}}
+                }}]
+              }}]
+            }}"#
+        )
+    }
+
+    #[test]
+    fn nc1hwc2_child_parses_and_validates() {
+        let child = r#"{
+          "name": "boxes_stride_8", "type": "boxes", "stride": 8, "scale_index": 0,
+          "shape": [1, 4, 80, 80, 16],
+          "dshape": [{"batch": 1}, {"num_features": 64}, {"height": 80}, {"width": 80}],
+          "layout": "nc1hwc2",
+          "dtype": "int8",
+          "quantization": {"scale": 0.1177, "zero_point": -58, "dtype": "int8"}
+        }"#;
+        let out: PhysicalOutput = serde_json::from_str(child).unwrap();
+        assert_eq!(out.layout, Some(TensorLayout::Nc1hwc2));
+        assert_eq!(last_feature_axis(&out), Some(64));
+        let g = Nc1hwc2Geometry::from_dims(&out.name, &out.shape, &out.dshape).unwrap();
+        assert_eq!(
+            g,
+            Nc1hwc2Geometry {
+                batch: 1,
+                channels: 64,
+                c1: 4,
+                height: 80,
+                width: 80,
+                c2: 16
+            }
+        );
+        let round_trip = serde_json::to_value(&out).unwrap();
+        assert_eq!(round_trip["layout"], "nc1hwc2");
+
+        let dshape = r#"[{"batch":1},{"num_features":64},{"height":80},{"width":80}]"#;
+        SchemaV2::parse_json(&nc1hwc2_boxes("[1,4,80,80,16]", dshape))
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+
+    /// 80 classes in 6 blocks of 16 and 1 channel in 2 blocks are valid
+    /// padded geometries.
+    #[test]
+    fn nc1hwc2_padded_geometries_validate() {
+        for (c, c1) in [(80, 6), (1, 2), (32, 2), (64, 4)] {
+            let dshape = [
+                (DimName::Batch, 1),
+                (DimName::NumClasses, c),
+                (DimName::Height, 80),
+                (DimName::Width, 80),
+            ];
+            let g = Nc1hwc2Geometry::from_dims("s", &[1, c1, 80, 80, 16], &dshape).unwrap();
+            assert_eq!((g.channels, g.c1 * g.c2), (c, c1 * 16));
+        }
+    }
+
+    #[test]
+    fn nc1hwc2_bad_geometries_are_rejected() {
+        let good = r#"[{"batch":1},{"num_features":64},{"height":80},{"width":80}]"#;
+        let cases = [
+            ("[1,80,80,64]", good, "five axes"),
+            ("[1,4,80,80,16,1]", good, "five axes"),
+            ("[1,3,80,80,16]", good, "do not fit"),
+            ("[1,4,80,80,0]", good, "zero axis"),
+            ("[1,4,40,80,16]", good, "differ from shape"),
+            (
+                "[1,4,80,80,16]",
+                r#"[{"batch":1},{"height":80},{"width":80},{"num_features":64}]"#,
+                "in that order",
+            ),
+            (
+                "[1,4,80,80,16]",
+                r#"[{"batch":1},{"num_features":64},{"height":80}]"#,
+                "in that order",
+            ),
+            (
+                "[1,4,80,80,16]",
+                r#"[{"batch":1},{"num_boxes":64},{"height":80},{"width":80}]"#,
+                "expected num_features",
+            ),
+            (
+                "[1,4,80,80,16]",
+                r#"[{"batch":1},{"num_features":0},{"height":80},{"width":80}]"#,
+                "do not fit",
+            ),
+        ];
+        for (shape, dshape, needle) in cases {
+            let err = SchemaV2::parse_json(&nc1hwc2_boxes(shape, dshape))
+                .unwrap()
+                .validate()
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, DecoderError::InvalidConfig(_))
+                    && msg.contains("boxes_stride_8")
+                    && msg.contains(needle),
+                "{shape} {dshape}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_layout_is_a_parse_error() {
+        let dshape = r#"[{"batch":1},{"num_features":64},{"height":80},{"width":80}]"#;
+        let j = nc1hwc2_boxes("[1,4,80,80,16]", dshape).replace("nc1hwc2", "nc1hwc4");
+        assert!(SchemaV2::parse_json(&j).is_err());
+    }
+
+    #[test]
+    fn nc1hwc2_on_a_split_logical_is_rejected() {
+        let dshape = r#"[{"batch":1},{"num_features":64},{"height":80},{"width":80}]"#;
+        let j = nc1hwc2_boxes("[1,4,80,80,16]", dshape).replacen(
+            r#""encoding":"dfl","#,
+            r#""encoding":"dfl","layout":"nc1hwc2","#,
+            1,
+        );
+        let err = SchemaV2::parse_json(&j).unwrap().validate().unwrap_err();
+        assert!(
+            err.to_string().contains("declare the layout on each child"),
+            "{err}"
+        );
+    }
+
+    /// A flat NC1HWC2 output converts to its logical NCHW shape.
+    #[test]
+    fn nc1hwc2_logical_converts_to_its_logical_shape() {
+        let j = r#"{
+          "schema_version": 2,
+          "outputs": [{
+            "name":"protos","type":"protos","stride":4,
+            "shape":[1,2,160,160,16],
+            "dshape":[{"batch":1},{"num_protos":32},{"height":160},{"width":160}],
+            "layout":"nc1hwc2","dtype":"int8",
+            "quantization":{"scale":0.02,"zero_point":-83,"dtype":"int8"}
+          }]
+        }"#;
+        let s = SchemaV2::parse_json(j).unwrap();
+        s.validate().unwrap();
+        let legacy = s.to_legacy_config_outputs().unwrap();
+        let ConfigOutput::Protos(p) = &legacy.outputs[0] else {
+            panic!("expected protos: {:?}", legacy.outputs[0]);
+        };
+        assert_eq!(p.shape, vec![1, 32, 160, 160]);
+    }
+
     #[test]
     fn validate_accepts_ara2_xy_wh() {
         let j = r#"{
@@ -3197,6 +3532,7 @@ outputs:
             outputs: vec![],
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         }
     }

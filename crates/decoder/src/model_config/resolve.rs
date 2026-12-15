@@ -206,6 +206,7 @@ pub(crate) fn empty_logical() -> LogicalOutput {
         outputs: Vec::new(),
         activation_applied: None,
         activation_required: None,
+        layout: None,
         semantic: Default::default(),
     }
 }
