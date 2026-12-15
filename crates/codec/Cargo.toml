@@ -18,7 +18,7 @@ documentation = "https://docs.rs/edgefirst-codec"
 # Windows, and videotoolbox to macOS and iOS. nvjpeg loads libnvjpeg.so.12
 # and media-foundation loads mfplat.dll at runtime.
 default = ["v4l2", "nvjpeg", "png", "media-foundation", "videotoolbox"]
-v4l2 = ["dep:edgefirst-v4l2", "dep:libc"]
+v4l2 = ["dep:edgefirst-v4l2", "dep:libc", "dep:dma-heap"]
 media-foundation = ["dep:windows", "dep:libloading"]
 videotoolbox = []
 png = ["dep:zune-png"]
@@ -44,8 +44,10 @@ turbojpeg = { version = "1.4", optional = true }
 zune-png = { workspace = true, optional = true }
 
 # Hardware JPEG decode and video (v4l2 feature), Linux only: device
-# discovery, the buffer queues and events, and the media controller graph.
+# discovery, the buffer queues and events, the media controller graph, and
+# buffers from a named DMA heap.
 [target.'cfg(target_os = "linux")'.dependencies]
+dma-heap = { workspace = true, optional = true }
 edgefirst-v4l2 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
@@ -79,6 +81,10 @@ harness = false
 
 [[test]]
 name = "known_issue_codec"
+required-features = ["known-issues"]
+
+[[test]]
+name = "known_issue_v4l2_synaptics"
 required-features = ["known-issues"]
 
 [[example]]

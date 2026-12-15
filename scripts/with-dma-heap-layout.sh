@@ -13,13 +13,15 @@
 #   not-a-heap       a system heap node that is not a DMA heap (/dev/null)
 #   system           the system heap only
 #   cma              a CMA heap only
+#   reserved         a CMA heap under the name the kernel gives a CMA area
+#                    sized on its command line, and the system heap
 #   cma-broken       a CMA heap node that is not a DMA heap, and the system heap
 #   uncached-broken  an uncached CMA heap node that is not a DMA heap, and a
 #                    CMA heap
 #
 # A layout with a heap mounts one heap of this host, the first of
-# /dev/dma_heap/system and /dev/dma_heap/linux,cma that this user can open,
-# under each heap name it uses.
+# /dev/dma_heap/system, /dev/dma_heap/linux,cma and /dev/dma_heap/reserved that
+# this user can open, under each heap name it uses.
 #
 # A layout without a heap runs the command directly, with the same variables,
 # when this user can open no heap and either /dev/dma_heap is missing or a
@@ -29,7 +31,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 missing|closed|not-a-heap|system|cma|cma-broken|uncached-broken <command> [args...]" >&2
+    echo "usage: $0 missing|closed|not-a-heap|system|cma|reserved|cma-broken|uncached-broken <command> [args...]" >&2
     exit 2
 }
 
@@ -42,7 +44,7 @@ case "${layout}" in
         export HAL_TEST_REQUIRE_NO_DMA=1
         unset HAL_TEST_REQUIRE_DMA
         ;;
-    system | cma | cma-broken | uncached-broken)
+    system | cma | reserved | cma-broken | uncached-broken)
         export HAL_TEST_REQUIRE_DMA=1
         unset HAL_TEST_REQUIRE_NO_DMA
         ;;
@@ -51,7 +53,7 @@ esac
 export HAL_TEST_DMA_HEAP_LAYOUT="${layout}"
 
 source_heap=""
-for node in /dev/dma_heap/system /dev/dma_heap/linux,cma; do
+for node in /dev/dma_heap/system /dev/dma_heap/linux,cma /dev/dma_heap/reserved; do
     if [[ -r "${node}" && -w "${node}" ]]; then
         source_heap="${node}"
         break
@@ -93,6 +95,10 @@ unshare --user --map-root-user --mount --propagation private bash -euo pipefail 
         not-a-heap) node system /dev/null ;;
         system) node system "${source_heap}" ;;
         cma) node linux,cma "${source_heap}" ;;
+        reserved)
+            node reserved "${source_heap}"
+            node system "${source_heap}"
+            ;;
         cma-broken)
             node linux,cma /dev/null
             node system "${source_heap}"

@@ -7134,6 +7134,29 @@ mod gl_tests {
         );
     }
 
+    #[test]
+    fn float_import_refused_truth_table() {
+        use super::super::processor::float_import_refused;
+        // (adreno, omits RGBA16F import, zero-copy backend) -> refused
+        let table = [
+            ((false, false, false), false),
+            ((false, false, true), false),
+            ((false, true, false), false),
+            ((false, true, true), true),
+            ((true, false, false), false),
+            ((true, false, true), true),
+            ((true, true, false), false),
+            ((true, true, true), true),
+        ];
+        for ((adreno, omits_f16, zero_copy), refused) in table {
+            assert_eq!(
+                float_import_refused(adreno, omits_f16, zero_copy),
+                refused,
+                "adreno {adreno}, omits RGBA16F {omits_f16}, zero-copy {zero_copy}"
+            );
+        }
+    }
+
     // ── float_pbo_eligible unit tests ────────────────────────────────────────
     // Pure-logic predicate; no GPU required.
 
@@ -7302,6 +7325,53 @@ mod gl_tests {
             ),
             FloatRenderPath::None
         );
+    }
+
+    /// A display that leaves the RGBA16F buffer format off its importable
+    /// formats refuses an RGBA16F DMA-BUF import.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_display_omitting_rgba16f_refuses_its_import() {
+        const NAME: &str = "a_display_omitting_rgba16f_refuses_its_import";
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{NAME} - OpenGL not available"));
+            return;
+        }
+        let gl = GLProcessorThreaded::new(None).unwrap();
+        gl.with_st(|st| {
+            if !st.omits_f16_import {
+                crate::test_support::report_skip(&format!(
+                    "{NAME} - the display lists RGBA16F or no import formats"
+                ));
+                return;
+            }
+            let Some(dst) = crate::test_support::gpu_buffer_allocated(
+                TensorDyn::image(
+                    640,
+                    640,
+                    PixelFormat::PlanarRgb,
+                    DType::F16,
+                    Some(TensorMemory::DmaBuf),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                ),
+                NAME,
+            ) else {
+                return;
+            };
+            let (w, h) = super::super::processor::packed_planar_layout(640, 640, 3).unwrap();
+            let import = st.get_or_create_egl_image_rgb(
+                dst.as_f16().unwrap(),
+                PixelFormat::PlanarRgb,
+                w as usize,
+                h as usize,
+                crate::opengl_headless::platform::PackedImportFormat::Rgba16161616F,
+            );
+            assert!(
+                import.is_err(),
+                "the display imports an RGBA16F DMA-BUF without listing the format, \
+                 so F16 and F32 destinations run on the CPU"
+            );
+        });
     }
 
     // ── packed_planar_layout unit tests ─────────────────────────────────────
@@ -10189,6 +10259,7 @@ mod gl_tests {
             worker.convert(&src, &mut dst, None).unwrap();
         }
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
         let recreated = worker.with_st(|g| g.recreates_uploaded_nv_textures());
         assert_eq!(recreated, worker.recreates_uploaded_nv_textures());
         let want: Vec<_> = warm

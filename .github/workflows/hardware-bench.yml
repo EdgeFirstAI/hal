@@ -31,7 +31,7 @@ on:
       boards:
         description: Board entries, comma-separated; `+` joins labels one runner must all carry
         type: string
-        default: imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk
+        default: imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk, sl1680-luna
       cases:
         description: Benchmark cases, comma-separated (empty runs all; see scripts/on-target-bench.sh)
         type: string

@@ -172,6 +172,19 @@ fn engines_that_cannot_run_a_video_codec_are_refused() {
     }
 }
 
+/// Whether the V4L2 encoder at `node` reads in place only sources from a
+/// heap of its vendor's, which a default DMA-BUF is not.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+fn takes_only_registered_sources(node: &str) -> bool {
+    edgefirst_v4l2::device::Device::open(node)
+        .is_ok_and(|d| d.capabilities().driver == "berlin-h1-venc")
+}
+
+#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+fn takes_only_registered_sources(_node: &str) -> bool {
+    false
+}
+
 #[test]
 fn an_encoder_reports_its_engine_and_how_sources_reach_it() {
     let _sessions = sessions::take(1);
@@ -211,7 +224,11 @@ fn an_encoder_reports_its_engine_and_how_sources_reach_it() {
     }
     let after = encoder.info();
     match after.engine {
-        Engine::V4l2 => assert_eq!(after.transfer, Transfer::ZeroCopy),
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+        Engine::V4l2 if takes_only_registered_sources(&info.device) => {
+            assert_eq!(after.transfer, Transfer::CpuCopy)
+        }
+        Engine::V4l2 => assert_eq!(after.transfer, info.transfer),
         // A hardware encoder on D3D11 reads native NV12 sources in place or
         // copies them on the GPU; a software one takes system memory.
         Engine::MediaFoundation if after.hardware => {

@@ -62,6 +62,9 @@ pub(crate) struct PlatformCaps {
     /// Whether an uploaded NV source goes into freshly created luma and
     /// chroma textures on every upload.
     pub(crate) recreates_uploaded_nv_textures: bool,
+    /// Whether the driver keeps fence descriptors open across converts and
+    /// closes them later in batches.
+    pub(crate) defers_fence_fd_close: bool,
 }
 
 /// Platform-neutral identity of a packed render surface: the float paths
@@ -266,6 +269,13 @@ pub(super) trait GlPlatform {
     /// memory order R, G, B: the HAL's packed `Rgb`) among its importable
     /// buffer formats.
     fn lists_packed_rgb_import(_display: &Self::Display) -> bool {
+        false
+    }
+
+    /// Whether the display lists its importable buffer formats and leaves
+    /// the buffer format of `format` off the list; `false` where the list
+    /// cannot be read.
+    fn omits_packed_import(_display: &Self::Display, _format: PackedImportFormat) -> bool {
         false
     }
 

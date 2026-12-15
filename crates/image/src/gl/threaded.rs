@@ -1868,6 +1868,13 @@ impl GLProcessorThreaded {
         self.caps.recreates_uploaded_nv_textures
     }
 
+    /// Whether the driver keeps fence descriptors open across converts and
+    /// closes them later in batches.
+    #[doc(hidden)]
+    pub fn defers_fence_fd_close(&self) -> bool {
+        self.caps.defers_fence_fd_close
+    }
+
     /// Returns the active transfer backend.
     pub(crate) fn transfer_backend(&self) -> TransferBackend {
         self.caps.transfer_backend

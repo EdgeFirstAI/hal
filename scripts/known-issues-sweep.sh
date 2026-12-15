@@ -31,9 +31,9 @@
 # A board whose runner is executing a job, or that another on-target run has
 # locked, is reported as BUSY and left alone. The runner units a run stopped
 # are enabled and started again when the run ends, however it ends, with one
-# exception: when a probe hung the board (the report carries `needs_reboot`),
-# or an ALLOW_HANG=1 run was interrupted or ended without a readable report,
-# the units stay disabled and the board is reported as NEEDS-REBOOT. Reboot it,
+# exception: when a probe left the board needing a reboot (the report carries
+# `needs_reboot`), or an ALLOW_HANG=1 run was interrupted or ended without a
+# readable report, the units stay disabled and the board is reported as NEEDS-REBOOT. Reboot it,
 # check it, then enable the units by hand.
 #
 # Writes <OUT>/<board>/report.json and logs/. Exits
@@ -216,7 +216,7 @@ for r in json.load(open(sys.argv[1]))["results"]:
     tally[r["verdict"]] = tally.get(r["verdict"], 0) + 1
 print(", ".join("%d %s" % (n, v) for v, n in sorted(tally.items())) or "no probes")' "${out_dir}/report.json")"
   if [[ -n "${hung}" ]]; then
-    KEEP_STOPPED="probe ${hung} hung the board"
+    KEEP_STOPPED="probe ${hung} left the board needing a reboot"
     SUMMARY+=("${board}|NEEDS-REBOOT|${counts}"); overall=1; continue
   fi
   KEEP_STOPPED=""

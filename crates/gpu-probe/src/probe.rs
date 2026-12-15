@@ -136,7 +136,11 @@ pub fn run_probes(ctx: &GpuContext) {
     // -----------------------------------------------------------------
     println!("=== DMA Heap ===");
 
-    let dma_heap_paths = ["/dev/dma_heap/linux,cma", "/dev/dma_heap/system"];
+    let dma_heap_paths = [
+        "/dev/dma_heap/linux,cma",
+        "/dev/dma_heap/reserved",
+        "/dev/dma_heap/system",
+    ];
     for path in &dma_heap_paths {
         println!("  {:42} {}", path, yn(Path::new(path).exists()));
     }

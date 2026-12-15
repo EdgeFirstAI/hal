@@ -60,7 +60,7 @@ jobs:
         --exclude edgefirst-python-image --exclude edgefirst-python-decoder
         --exclude edgefirst-python-tracker --exclude edgefirst-python-kernels --exclude edgefirst-python-common
       # One job per board identity.
-      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano,iq9075-evk
+      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano,iq9075-evk,sl1680-luna
       archive-glibc: "2.35"
       lfs: true
       python: false

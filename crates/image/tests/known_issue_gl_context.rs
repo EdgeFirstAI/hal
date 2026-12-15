@@ -935,3 +935,75 @@ fn known_issue_rewritten_source_is_converted_again() {
         );
     }
 }
+
+/// The descriptors the process holds, and how many of them are sync files.
+#[cfg(target_os = "linux")]
+fn held_descriptors() -> (usize, usize) {
+    let mut held = 0;
+    let mut sync_files = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").expect("fd dir") {
+        held += 1;
+        let target = entry.ok().and_then(|e| std::fs::read_link(e.path()).ok());
+        if target.is_some_and(|t| t.to_string_lossy() == "anon_inode:sync_file") {
+            sync_files += 1;
+        }
+    }
+    (held, sync_files)
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/386
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_fence_fds_closed_in_batches() {
+    let Some(mut gl) = gl_or_skip(None, None) else {
+        return;
+    };
+    let src = TensorDyn::image(
+        1920,
+        1080,
+        PixelFormat::Nv12,
+        DType::U8,
+        Some(TensorMemory::Mem),
+        CpuAccess::ReadWrite,
+    )
+    .expect("NV12 image");
+    let mut dst = TensorDyn::image(
+        640,
+        640,
+        PixelFormat::Rgb,
+        DType::U8,
+        Some(TensorMemory::Mem),
+        CpuAccess::ReadWrite,
+    )
+    .expect("RGB image");
+    let mut cycle = |gl: &mut GLProcessorThreaded| {
+        gl.release_buffers().expect("release");
+        gl.convert(&src, &mut dst, None)
+            .unwrap_or_else(|e| panic!("GL convert failed: {e:?}"));
+    };
+    cycle(&mut gl);
+    let (start, start_sync) = held_descriptors();
+    let mut changed = Vec::new();
+    let mut most_sync = start_sync;
+    for n in 2..=50 {
+        cycle(&mut gl);
+        let (held, sync_files) = held_descriptors();
+        most_sync = most_sync.max(sync_files);
+        if held != start {
+            changed.push((n, held));
+        }
+    }
+    probe::note(&format!(
+        "{start} descriptors after the first cycle, {start_sync} of them sync files; \
+         at most {most_sync} sync files after a later cycle"
+    ));
+    probe::metric("cycles_with_other_count", changed.len() as f64);
+    if !changed.is_empty() {
+        changed.truncate(8);
+        probe::bug(
+            "fence-fds-held",
+            &format!("{start} descriptors after the first cycle; (cycle, held): {changed:?}"),
+        );
+    }
+}

@@ -16,11 +16,17 @@ use edgefirst_codec::video::{
     access_units, DecodeEvent, DecodedFrame, DecoderConfig, EncodedFrame, EncoderConfig,
     FrameOptions, OutputMemory, OutputPool, StreamInfo, VideoDecoder, VideoEncoder,
 };
-use edgefirst_codec::{CodecError, Engine, Transfer};
-use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+use edgefirst_codec::{CodecError, Engine, Transfer, UnsupportedFeature};
+use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Tensor, TensorDyn, TensorMemory};
 
+#[path = "common/reference.rs"]
+mod reference;
 #[path = "common/sessions.rs"]
 mod sessions;
+
+use reference::{
+    picture_hash, testdata, RESOLUTION_CHANGE, RESOLUTION_CHANGE_FILE, RESOLUTION_CHANGE_IDRS,
+};
 
 /// 30 frames of 1920x1080 Main profile with two B-frames between
 /// references, GOP 15 (x264).
@@ -58,32 +64,6 @@ const MAIN_BFRAMES: [u64; 30] = [
     0x9af53f3a1e11ce92,
 ];
 
-/// 10 frames of 640x480 then 10 of 1280x720, Baseline profile, each part
-/// starting with its own SPS, PPS and IDR (x264).
-const RESOLUTION_CHANGE_FILE: &str = "h264_resolution_change.h264";
-const RESOLUTION_CHANGE: [u64; 20] = [
-    0xa1bf4f84cdf2b986,
-    0xfca591ffd85329b5,
-    0x2004b49ed594567d,
-    0xee49c411d81e999f,
-    0x5071c5bca7fda7cf,
-    0x5b7436a0a696718d,
-    0x92f26f3fa2166e96,
-    0x33839395f3d42a9e,
-    0xe14b0deafbfa2387,
-    0x9ff5cdb1638a095c,
-    0x338dab745595f627,
-    0xf8572ab0727cc038,
-    0xd944b446041ec3dd,
-    0xa7e631c3f6624e4d,
-    0x780dec02b9ca0304,
-    0xd893a8335c816c48,
-    0x83d0f094f35fc4eb,
-    0x865a9002bce7cc55,
-    0x50131b5fbe969272,
-    0xf07d7d444f1f9dd6,
-];
-
 /// Encodes `src`. On VideoToolbox, submits it again while the encoder
 /// refuses it with [`CodecError::Timeout`].
 fn encode(
@@ -110,21 +90,6 @@ fn skip(test: &str, why: &str) {
 #[path = "../../tensor/tests/support/dma_require.rs"]
 mod dma_require;
 
-fn testdata(name: &str) -> Vec<u8> {
-    let root = std::env::var("EDGEFIRST_TESTDATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("testdata")
-        });
-    let path = root.join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
-}
-
 /// Opens a decoder, or `None` (after printing why) when the platform has
 /// none.
 fn open(test: &str, config: DecoderConfig) -> Option<VideoDecoder> {
@@ -138,40 +103,13 @@ fn open(test: &str, config: DecoderConfig) -> Option<VideoDecoder> {
             skip(test, &why);
             None
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+        Err(e @ CodecError::Unsupported(UnsupportedFeature::DmaBufImport)) => {
+            skip(test, &e.to_string());
+            None
+        }
         Err(e) => panic!("decoder open failed: {e}"),
     }
-}
-
-/// FNV-1a over the visible NV12 bytes of a frame: luma rows, then chroma
-/// rows, without row padding. The chroma plane is a tensor of its own, or
-/// follows the luma rows in the same buffer.
-fn picture_hash(t: &TensorDyn) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    let mut eat = |bytes: &[u8]| {
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    let (w, rows) = (t.width().unwrap(), t.height().unwrap());
-    let stride = t.effective_row_stride().unwrap();
-    let luma = t.map_bytes(CpuAccess::Read).unwrap();
-    for y in 0..rows {
-        eat(&luma[y * stride..y * stride + w]);
-    }
-    let Some(chroma) = t.chroma_dyn() else {
-        let planes = PixelFormat::Nv12.plane_table(w, rows, stride).unwrap();
-        let start = planes[1].offset as usize;
-        for y in 0..rows.div_ceil(2) {
-            eat(&luma[start + y * stride..start + y * stride + w]);
-        }
-        return h;
-    };
-    let cstride = chroma.effective_row_stride().unwrap();
-    let cmap = chroma.map_bytes(CpuAccess::Read).unwrap();
-    for y in 0..rows.div_ceil(2) {
-        eat(&cmap[y * cstride..y * cstride + w]);
-    }
-    h
 }
 
 /// Whether the decoder copies pictures into a provided pool, which then holds
@@ -181,9 +119,11 @@ fn copies_into_provided_pools() -> bool {
 }
 
 /// `n` buffers for a provided pool that holds `w`x`h` pictures. A device
-/// that decodes in place takes plain DMA-BUFs larger than its NV12 buffer
-/// (1.5 bytes per pixel of a padded picture). Where pictures
-/// are copied into the pool, each is an NV12 image of exactly that size.
+/// that decodes in place takes multiplane NV12 tensors of two DMA-BUFs: a
+/// device that writes one buffer uses the first, sized for a whole padded
+/// picture, and one that writes chroma to a buffer of its own uses both.
+/// Where pictures are copied into the pool, each is an NV12 image of exactly
+/// that size.
 fn provided_pool(n: usize, (w, h): (usize, usize)) -> Vec<TensorDyn> {
     (0..n)
         .map(|_| {
@@ -196,13 +136,28 @@ fn provided_pool(n: usize, (w, h): (usize, usize)) -> Vec<TensorDyn> {
                     Some(TensorMemory::DmaBuf),
                     CpuAccess::ReadWrite,
                 )
+                .unwrap()
             } else {
-                let size = w.next_multiple_of(128) * h.next_multiple_of(32) * 2;
-                TensorDyn::new(&[size], DType::U8, Some(TensorMemory::DmaBuf), None)
+                let (stride, rows) = (w.next_multiple_of(128), h.next_multiple_of(32));
+                let luma = pool_buffer(&[rows * 2, stride]);
+                let chroma = pool_buffer(&[rows, stride]);
+                TensorDyn::from(Tensor::from_planes(luma, chroma, PixelFormat::Nv12).unwrap())
             }
-            .unwrap()
         })
         .collect()
+}
+
+/// A DMA-BUF of `shape` bytes for a provided pool.
+fn pool_buffer(shape: &[usize]) -> Tensor<u8> {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+    #[cfg(all(target_os = "linux", feature = "v4l2"))]
+    if let Ok(heap) = dma_heap::Heap::new(dma_heap::HeapKind::Custom(
+        "/dev/dma_heap/CMA-CUST-reserved".into(),
+    )) {
+        let fd = heap.allocate(shape.iter().product()).unwrap();
+        return Tensor::<u8>::from_fd(fd, shape, None).unwrap();
+    }
+    Tensor::<u8>::new(shape, Some(TensorMemory::DmaBuf), None).unwrap()
 }
 
 /// Everything a decode run produced.
@@ -259,6 +214,51 @@ fn decode_all(decoder: &mut VideoDecoder, stream: &[u8], run: &mut Run, first_pt
     n
 }
 
+/// Compares the pictures of `run` with a reference decode, all of them, or
+/// on a decoder whose inter-predicted pictures differ from run to run the
+/// IDRs (`idrs`) exactly and the others as a note.
+fn assert_pictures(decoder: &VideoDecoder, run: &Run, reference: &[u64], idrs: &[usize]) {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/378
+    if decoder_driver(decoder).as_deref() == Some("syna-v4g-vdec")
+        && !edgefirst_tensor::known_issue::workaround_off(378)
+    {
+        assert_eq!(
+            run.hashes.len(),
+            reference.len(),
+            "one picture per access unit"
+        );
+        for (n, (got, want)) in run.hashes.iter().zip(reference).enumerate() {
+            if got != want {
+                assert!(
+                    !idrs.contains(&n),
+                    "IDR picture {n} differs from the reference decode"
+                );
+                eprintln!("known-issue 378: picture {n} differs");
+            }
+        }
+        return;
+    }
+    assert_eq!(
+        run.hashes, reference,
+        "pictures differ from the reference decode"
+    );
+}
+
+/// The `VIDIOC_QUERYCAP` driver name of a V4L2 decoder's node.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+fn decoder_driver(decoder: &VideoDecoder) -> Option<String> {
+    if decoder.engine() != Engine::V4l2 {
+        return None;
+    }
+    let dev = edgefirst_v4l2::device::Device::open(decoder.device()).ok()?;
+    Some(dev.capabilities().driver.clone())
+}
+
+#[cfg(not(all(target_os = "linux", feature = "v4l2")))]
+fn decoder_driver(_decoder: &VideoDecoder) -> Option<String> {
+    None
+}
+
 /// Every PTS in `first..first + n` came back exactly once.
 fn assert_each_pts_once(pts: &[u64], first: u64, n: usize) {
     let got: BTreeSet<u64> = pts.iter().copied().collect();
@@ -313,7 +313,7 @@ fn follows_a_mid_stream_resolution_change() {
     let units = decode_all(&mut decoder, &stream, &mut run, 0);
 
     assert_eq!(run.hashes.len(), units);
-    assert_eq!(run.hashes, RESOLUTION_CHANGE);
+    assert_pictures(&decoder, &run, &RESOLUTION_CHANGE, &RESOLUTION_CHANGE_IDRS);
     let sizes: Vec<(usize, usize)> = run.infos.iter().map(|i| (i.width, i.height)).collect();
     assert_eq!(sizes, vec![(640, 480), (1280, 720)]);
     assert!(run.sizes[..10].iter().all(|&s| s == (640, 480)));
@@ -422,7 +422,7 @@ fn rejects_a_provided_pool_too_small_for_the_stream() {
         provided_pool(8, (640, 480))
     } else {
         (0..8)
-            .map(|_| TensorDyn::new(&[4096], DType::U8, Some(TensorMemory::DmaBuf), None).unwrap())
+            .map(|_| TensorDyn::from(pool_buffer(&[4096])))
             .collect()
     };
     let config = DecoderConfig::h264().with_output(OutputPool::Provided(pool));

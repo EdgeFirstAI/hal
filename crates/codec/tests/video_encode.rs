@@ -39,6 +39,7 @@ mod dma_require;
 /// Opens an encoder, or `None` (after printing why) when the platform has
 /// none.
 fn open(test: &str, config: EncoderConfig) -> Option<VideoEncoder> {
+    let _ = env_logger::builder().is_test(true).try_init();
     if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), test) {
         return None;
     }
@@ -322,6 +323,10 @@ fn a_source_from_create_source_is_read_in_place() {
     ) else {
         return;
     };
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
+    if enc.info().engine == Engine::V4l2 && enc.info().transfer == Transfer::CpuCopy {
+        return skip(TEST, "the device copies every source");
+    }
     let src = enc.create_source().unwrap();
     assert_eq!((src.width(), src.height()), (Some(1920), Some(1080)));
     assert_eq!(src.format(), Some(PixelFormat::Nv12));
@@ -348,6 +353,44 @@ fn a_source_from_create_source_is_read_in_place() {
     assert!(
         db > 30.0,
         "the decoded picture is {db:.1} dB from the source"
+    );
+}
+
+#[test]
+fn an_explicit_level_is_encoded_or_refused() {
+    let _sessions = sessions::take(1);
+    const TEST: &str = "an_explicit_level_is_encoded_or_refused";
+    if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
+        return;
+    }
+    let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+    config.profile = Some(H264Profile::Baseline);
+    config.level = Some(H264Level::L4_0);
+    let mut enc = match VideoEncoder::new(config) {
+        Ok(e) => e,
+        Err(CodecError::NoDevice(why)) => return skip(TEST, &why),
+        Err(CodecError::InvalidConfig(why)) => {
+            eprintln!("{TEST}: level 4.0 refused: {why}");
+            return;
+        }
+        Err(e) => panic!("encoder open failed: {e}"),
+    };
+    let src = nv12(1920, 1080);
+    let mut out = Vec::new();
+    for i in 0..3 {
+        paint(&src, i);
+        let opts = FrameOptions {
+            pts: i as u64,
+            ..FrameOptions::default()
+        };
+        out.extend(enc.encode(&src, &opts).unwrap());
+    }
+    out.extend(enc.flush().unwrap());
+    assert_eq!(
+        sps_profile_and_level(&out[0].data).map(|(_, level)| level),
+        Some(40),
+        "Baseline level 4.0 from {}",
+        enc.device()
     );
 }
 

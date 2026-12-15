@@ -940,7 +940,7 @@ def test_setitem_on_a_readwrite_map_still_works(mem):
     assert m[0] == 7
 
 
-CMA_HEAP = "/dev/dma_heap/linux,cma"
+CMA_HEAPS = ("/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved")
 
 
 def test_host_memory_contiguity_is_unknown():
@@ -956,7 +956,7 @@ def test_contiguous_image_is_cma_dma_or_an_error():
     except RuntimeError as exc:
         assert "linux,cma" in str(exc)
         return
-    assert os.path.exists(CMA_HEAP)
+    assert any(os.path.exists(p) for p in CMA_HEAPS)
     assert t.memory == TensorMemory.DMABUF
     assert t.contiguity == "contiguous"
 

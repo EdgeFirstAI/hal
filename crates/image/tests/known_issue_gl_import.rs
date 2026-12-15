@@ -1342,9 +1342,10 @@ fn known_issue_adreno_two_buffer_nv12_import() {
 }
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/379
 #[test]
 #[ignore = "known-issue probe"]
-fn known_issue_adreno_egl_image_sibling_orphan() {
+fn known_issue_egl_image_sibling_orphan() {
     let Some(mut gl) = gl_or_skip() else { return };
     if !imports_dma_or_skip(&mut gl) {
         return;
@@ -1602,6 +1603,86 @@ fn known_issue_vivante_packed_rgb_row_limit() {
         "the imported Rgb source converts wrongly: {}",
         d.describe()
     );
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/372
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_powervr_clear_only_pass() {
+    let Some(mut gl) = gl_or_skip() else { return };
+    if !logged("GL_RENDERER")
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains("powervr"))
+    {
+        probe::skip("GL_RENDERER is not a PowerVR GPU");
+        return;
+    }
+    let (w, h) = (320, 240);
+    let mut findings = Vec::new();
+    for round in 0..3 {
+        let Some(mut dst) = dma_image(w, h, PixelFormat::Rgba) else {
+            return;
+        };
+        dst.as_u8()
+            .unwrap()
+            .map_mut()
+            .unwrap()
+            .as_mut_slice()
+            .fill(0xA5);
+        gl.draw_decoded_masks(&mut dst, &[], &[], Default::default())
+            .expect("mask draw");
+        let m = dst.as_u8().unwrap().map().unwrap();
+        let stale = m.as_slice().iter().filter(|&&b| b != 0).count();
+        if stale > 0 {
+            findings.push(format!(
+                "clear-only pass {round}: {stale} of {} bytes not cleared",
+                w * h * 4
+            ));
+        }
+    }
+    probe::note(&format!(
+        "three clear-only mask draws into {w}x{h} Rgba DMA-BUF images"
+    ));
+    if !findings.is_empty() {
+        wrong("stale-pixels", &findings.join("; "));
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/373
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_powervr_bg24_render_target() {
+    let Some(mut gl) = gl_or_skip() else { return };
+    if !logged("GL_RENDERER")
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains("powervr"))
+    {
+        probe::skip("GL_RENDERER is not a PowerVR GPU");
+        return;
+    }
+    let (w, h) = (256, 256);
+    let Some(mut dst) = dma_image(w, h, PixelFormat::Rgb) else {
+        return;
+    };
+    dst.as_u8()
+        .unwrap()
+        .map_mut()
+        .unwrap()
+        .as_mut_slice()
+        .fill(0xA5);
+    gl.draw_decoded_masks(&mut dst, &[], &[], Default::default())
+        .expect("mask draw");
+    let m = dst.as_u8().unwrap().map().unwrap();
+    let stale = m.as_slice().iter().filter(|&&b| b != 0).count();
+    probe::note(&format!(
+        "a clear-only mask draw into a {w}x{h} Rgb DMA-BUF image"
+    ));
+    if stale > 0 {
+        wrong(
+            "stale-pixels",
+            &format!("{stale} of {} bytes not cleared", w * h * 3),
+        );
+    }
 }
 
 /// Whether the logged `GL_RENDERER` names a Mesa software rasterizer.
