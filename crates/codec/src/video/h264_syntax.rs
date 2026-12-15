@@ -193,12 +193,14 @@ pub(crate) struct ColourDescription {
 }
 
 /// The sequence parameter sets of Annex B `stream` that parse.
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
 fn sequence_parameter_sets(stream: &[u8]) -> impl Iterator<Item = Sps> + '_ {
     nal_units(stream).filter_map(|nal| Sps::parse(nal).ok())
 }
 
 /// The coded size of the first SPS in Annex B `stream` whose visible
 /// picture is `visible`.
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
 pub(crate) fn coded_size(stream: &[u8], visible: (usize, usize)) -> Option<(usize, usize)> {
     sequence_parameter_sets(stream)
         .find(|sps| (sps.visible.width, sps.visible.height) == visible)
@@ -207,6 +209,7 @@ pub(crate) fn coded_size(stream: &[u8], visible: (usize, usize)) -> Option<(usiz
 
 /// The visible size of the first SPS in Annex B `stream` whose visible
 /// picture is not `want`.
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
 pub(crate) fn other_visible_size(stream: &[u8], want: (usize, usize)) -> Option<(usize, usize)> {
     sequence_parameter_sets(stream)
         .map(|sps| (sps.visible.width, sps.visible.height))
