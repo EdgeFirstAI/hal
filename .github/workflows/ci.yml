@@ -194,7 +194,7 @@ jobs:
     with:
       lanes: ${{ needs.changes.outputs.full == 'true' && 'all' || 'hardware' }}
       # One job per board identity.
-      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano,iq9075-evk
+      boards: imx8mp-evk,imx95-evk,rpi5,orin-nano,iq9075-evk,sl1680,rk3588,mt8390
       archive-glibc: "2.35"
       lfs: true
       python: false
