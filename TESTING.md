@@ -418,7 +418,7 @@ Every DMA test skips on a host without a usable heap, and the library falls back
 | `not-a-heap` | a `system` node that is `/dev/null` |
 | `system` | a working `system` heap |
 | `cma` | a working `linux,cma` heap |
-| `reserved` | a working `reserved` heap, the name the kernel gives a CMA area sized by `cma=` on its command line |
+| `reserved` | a working `reserved` heap, the name the kernel gives a CMA area sized by `cma=` on its command line, and the system heap |
 | `cma-broken` | a `linux,cma` node that is `/dev/null`, and a working `system` heap |
 | `uncached-broken` | a `linux,cma-uncached` node that is `/dev/null`, and a working `linux,cma` heap |
 

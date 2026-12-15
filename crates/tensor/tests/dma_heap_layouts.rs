@@ -29,7 +29,8 @@ fn layout(what: &str) -> Option<Layout> {
     let (heap, contiguous) = match name.as_str() {
         "missing" | "closed" | "not-a-heap" => (None, false),
         "system" | "cma-broken" => (Some(Contiguity::NonContiguous), false),
-        "cma" | "reserved" | "uncached-broken" => (Some(Contiguity::Contiguous), true),
+        "reserved" => (Some(Contiguity::NonContiguous), true),
+        "cma" | "uncached-broken" => (Some(Contiguity::Contiguous), true),
         other => panic!("unknown HAL_TEST_DMA_HEAP_LAYOUT {other}"),
     };
     Some(Layout { heap, contiguous })

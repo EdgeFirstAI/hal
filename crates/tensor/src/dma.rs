@@ -58,19 +58,24 @@ where
 
 unsafe impl<T> Send for DmaTensor<T> where T: Num + Clone + fmt::Debug + Send + Sync {}
 /// Paths of the CMA heaps, the physically contiguous DMA heaps the CPU maps
-/// cached, in the order they are tried. The kernel names its default CMA area
-/// `linux,cma` when the device tree declares it and `reserved` when the
-/// `cma=` command-line parameter sizes it.
+/// cached, in the order a contiguous request tries them. The kernel names its
+/// default CMA area `linux,cma` when the device tree declares it and
+/// `reserved` when the `cma=` command-line parameter sizes it.
 #[cfg(all(target_os = "linux", not(miri)))]
 const CMA_HEAP_PATHS: [&str; 2] = ["/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved"];
 
-/// The first heap of [`CMA_HEAP_PATHS`] that opens, with its path. When none
-/// opens, the error of a heap node that exists but cannot be opened, else
-/// `NotFound`; the error names every path tried.
+/// The CMA heaps a request that does not need contiguous memory tries before
+/// the system heap.
 #[cfg(all(target_os = "linux", not(miri)))]
-fn open_cma_heap() -> std::io::Result<(dma_heap::Heap, &'static str)> {
+const ORDINARY_CMA_HEAP_PATHS: [&str; 1] = ["/dev/dma_heap/linux,cma"];
+
+/// The first heap of `paths` that opens, with its path. When none opens, the
+/// error of a heap node that exists but cannot be opened, else `NotFound`;
+/// the error names every path tried.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn open_cma_heap(paths: &[&'static str]) -> std::io::Result<(dma_heap::Heap, &'static str)> {
     let mut error: Option<std::io::Error> = None;
-    for path in CMA_HEAP_PATHS {
+    for &path in paths {
         match dma_heap::Heap::new(dma_heap::HeapKind::Custom(path.into())) {
             Ok(heap) => return Ok((heap, path)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -79,7 +84,7 @@ fn open_cma_heap() -> std::io::Result<(dma_heap::Heap, &'static str)> {
             }
         }
     }
-    let tried = CMA_HEAP_PATHS.join(", ");
+    let tried = paths.join(", ");
     Err(match error {
         Some(e) => std::io::Error::new(e.kind(), format!("no CMA heap opens ({tried}): {e}")),
         None => std::io::Error::new(
@@ -275,7 +280,12 @@ fn heap_allocate_from(
             ),
         }
     }
-    let cma_error = match open_cma_heap() {
+    let cma_paths: &[&'static str] = if contiguous {
+        &CMA_HEAP_PATHS
+    } else {
+        &ORDINARY_CMA_HEAP_PATHS
+    };
+    let cma_error = match open_cma_heap(cma_paths) {
         Ok((cma, path)) => match cma.allocate(size) {
             Ok(fd) => {
                 log::debug!("allocated {size} bytes from {path}");
@@ -1157,7 +1167,7 @@ mod tests {
             return;
         }
         let heaps = [
-            open_cma_heap().is_ok(),
+            open_cma_heap(&CMA_HEAP_PATHS).is_ok(),
             dma_heap::Heap::new(dma_heap::HeapKind::System).is_ok(),
         ];
         if heaps != [true, true] {
@@ -1198,7 +1208,7 @@ mod tests {
     }
 
     fn cma_heap_present() -> bool {
-        open_cma_heap().is_ok()
+        open_cma_heap(&CMA_HEAP_PATHS).is_ok()
     }
 
     const CONTIGUOUS: HeapPolicy = HeapPolicy {
@@ -1341,7 +1351,7 @@ mod tests {
     /// `ENOMEM`, or `None` after reporting a skip when `limit` buffers did not
     /// exhaust it.
     fn exhaust_cma(name: &str, chunk: usize, limit: usize) -> Option<Vec<OwnedFd>> {
-        let (cma, _) = open_cma_heap().expect("CMA heap");
+        let (cma, _) = open_cma_heap(&CMA_HEAP_PATHS).expect("CMA heap");
         let mut held = Vec::new();
         while held.len() < limit {
             match cma.allocate(chunk) {
