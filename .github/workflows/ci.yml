@@ -220,6 +220,8 @@ jobs:
         edgefirst_codec=v4l2
         v4l2_jpeg
         v4l2_jpeg_reconfigure
+        v4l2_buffer_manager
+        engines
         nvjpeg_decode
         dst_view_stride
         dma_rgb_row_stride
@@ -227,6 +229,7 @@ jobs:
         offset_source_view_alignment
         reconstructed_view_convert
         pin_convert
+        buffer_reuse
         crop_golden
         mask_golden
         odd_dim_cpu
