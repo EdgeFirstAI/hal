@@ -75,7 +75,7 @@ jobs:
         with:
           shared-key: rust-x86_64-extras
           cache-on-failure: true
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
         with:
           tool: cargo-llvm-cov@0.6.16,cargo-nextest
       - run: make test-doc
@@ -183,7 +183,7 @@ jobs:
         with:
           shared-key: rust-x86_64-dma-layouts
           cache-on-failure: true
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
         with:
           tool: cargo-nextest
       - name: Allow unprivileged user namespaces
@@ -245,7 +245,7 @@ jobs:
         with:
           shared-key: rust-x86_64
           cache-on-failure: true
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
         with:
           tool: cargo-llvm-cov@0.6.16,cargo-nextest
       - name: Probe software-GL
@@ -305,7 +305,7 @@ jobs:
           shared-key: rust-macos
           cache-on-failure: true
           cache-bin: false
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
         with:
           tool: cargo-nextest,cargo-llvm-cov@0.6.16
       - run: bash scripts/fetch-angle.sh
@@ -373,7 +373,7 @@ jobs:
           shared-key: rust-windows
           cache-on-failure: true
           cache-bin: false
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
         with:
           tool: cargo-nextest,cargo-llvm-cov@0.6.16
       - name: Clippy
