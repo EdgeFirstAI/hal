@@ -1339,10 +1339,7 @@ CI uploads merged coverage on Full and Nightly (SonarCloud). See
 
 ## CI/CD Test Matrix
 
-See [`.github/workflows/README.md`](.github/workflows/README.md) for the
-Quick / Full / Nightly tiers. Unlabelled PRs run Quick only
-(`ubuntu-24.04`). Full (host matrix, HAL extras, Sonar, scancode) and the
-board lanes run when a reviewer adds `ci:full` or `ci:hardware`.
+See [`.github/workflows/README.md`](.github/workflows/README.md) for the Quick / Full / Nightly tiers. Unlabelled PRs run Quick only (`ubuntu-24.04`). `ci:full` runs Full (host matrix, HAL extras, scancode), the board lanes and the SonarCloud scan. `ci:hardware` runs the board lanes only, with no SonarCloud scan; add `ci:full` when you need the coverage report.
 
 | Lane (Full) | Runner | Hardware |
 |-------------|--------|----------|
@@ -1356,6 +1353,7 @@ board lanes run when a reviewer adds `ci:full` or `ci:hardware`.
 | Hardware | `imx95-evk` | G2D, DMA-heap, Mali GL |
 | Hardware | `rpi5` | DMA-heap, V3D GL |
 | Hardware | `orin-nano` | DMA-heap, Tegra GL |
+| Hardware | `iq9075-evk` | DMA-heap, Adreno GL |
 
 The hardware runners are the only environments where G2D and DMA-BUF tests
 are fully exercised. Hardware-gated tests that return early on hosted

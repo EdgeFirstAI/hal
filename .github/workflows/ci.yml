@@ -9,7 +9,7 @@
 #              and the known-issues feature
 #   full       shared Full tier (rust-full.yml), including the boards
 #   hal-full   hal's own Full lanes (hal-full.yml)
-#   sonar      SonarCloud scan (sonar.yml)
+#   sonar      SonarCloud scan of a Full run, boards included (sonar.yml)
 #   ci-gate    fails unless every job above succeeded or was skipped
 #   known-issues  warns when the known-issue tags, ISSUES.md and the issue states
 #                 disagree; ci-gate does not wait on it
@@ -258,7 +258,7 @@ jobs:
     needs: [changes, full, hal-full]
     if: >-
       always() && !cancelled() &&
-      (needs.changes.outputs.full == 'true' || needs.changes.outputs.hardware == 'true') &&
+      needs.changes.outputs.full == 'true' &&
       (needs.full.result == 'success' || needs.full.result == 'skipped') &&
       (needs.hal-full.result == 'success' || needs.hal-full.result == 'skipped') &&
       (needs.full.result == 'success' || needs.hal-full.result == 'success') &&

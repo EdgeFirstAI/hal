@@ -11,7 +11,7 @@ and are pinned by commit SHA in `uses:`.
 |------|------|------|
 | **Quick** | every non-draft PR push, and push to `main` | fmt (hard gate), clippy, nextest, ruff, dependency license — one Linux job, ~20 min budget |
 | **Full** | reviewer adds `ci:full` (sticky on later pushes), `workflow_dispatch`, or merge queue | host matrix, HAL extras (iOS/Android/software-GL/C-API/Python), coverage, scancode, Sonar |
-| **Hardware** | `ci:hardware` (or `ci:full`) on a same-repo PR | on-target i.MX 8M Plus via the shared three-phase pattern |
+| **Hardware** | `ci:hardware` (or `ci:full`) on a same-repo PR | on-target tests on imx8mp-evk, imx95-evk, rpi5, orin-nano and iq9075-evk; their coverage reaches Sonar with `ci:full` |
 | **Nightly** | 03:17 UTC if `main` moved since the last nightly that reached a verdict | Full + differential + Sonar `main` baseline |
 | **Advisories** | 03:17 UTC, every night, gated or not | `cargo audit`. Ungated on purpose: the RustSec database moves whether the code does or not |
 | **Mutation** | 04:47 UTC, every night | one rotating slice of the mutant corpus on four legs (Linux x86_64/arm64, macOS, Windows), fanned across free runners; red on any legitimate survivor |
