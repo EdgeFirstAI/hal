@@ -4536,8 +4536,54 @@ mod image_tests {
         }
     }
 
+    /// An `Rgba` frame of smooth horizontal, vertical and diagonal ramps.
+    fn smooth_frame(w: usize, h: usize) -> TensorDyn {
+        let mut bytes = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                bytes[i] = (x * 255 / (w - 1)) as u8;
+                bytes[i + 1] = (y * 255 / (h - 1)) as u8;
+                bytes[i + 2] = ((x + y) * 255 / (w + h - 2)) as u8;
+                bytes[i + 3] = 255;
+            }
+        }
+        load_bytes_to_tensor(w, h, PixelFormat::Rgba, Some(TensorMemory::Mem), &bytes).unwrap()
+    }
+
+    /// The image's elements in order, without row padding.
+    fn tile_values(t: &TensorDyn) -> Vec<f64> {
+        let tight =
+            |shape: &[usize], size: usize| vec![0u8; shape.iter().product::<usize>() * size];
+        match t.dtype() {
+            DType::U8 => {
+                let t = t.as_u8().unwrap();
+                let mut b = tight(t.shape(), 1);
+                t.copy_to_flat(&mut b).unwrap();
+                b.into_iter().map(f64::from).collect()
+            }
+            DType::F16 => {
+                let t = t.as_f16().unwrap();
+                let mut b = tight(t.shape(), 2);
+                t.copy_to_flat(&mut b).unwrap();
+                b.chunks_exact(2)
+                    .map(|c| f64::from(half::f16::from_le_bytes([c[0], c[1]]).to_f32()))
+                    .collect()
+            }
+            DType::F32 => {
+                let t = t.as_f32().unwrap();
+                let mut b = tight(t.shape(), 4);
+                t.copy_to_flat(&mut b).unwrap();
+                b.chunks_exact(4)
+                    .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+                    .collect()
+            }
+            other => panic!("unsupported dtype {other:?}"),
+        }
+    }
+
     /// `tile_one` of a single-tile plan into a processor-allocated slot through the auto backend
-    /// matches `convert`.
+    /// matches `convert` exactly, and the CPU backend within two levels.
     #[test]
     fn tile_one_single_tile_auto_matches_convert() {
         let mut proc = match ImageProcessor::new() {
@@ -4550,18 +4596,26 @@ mod image_tests {
                 return;
             }
         };
+        let mut cpu = ImageProcessor::with_config(ImageProcessorConfig {
+            backend: ComputeBackend::Cpu,
+            ..Default::default()
+        })
+        .expect("the CPU backend is always available");
         let cfg = TilingConfig::new(64, 64).with_overlap(0.1);
         for (fw, fh) in [(64usize, 64usize), (60, 40)] {
-            let src = gradient_frame(fw, fh);
+            let src = smooth_frame(fw, fh);
             let plan = proc.plan_tiles(fw, fh, &cfg).unwrap();
             assert_eq!(plan.len(), 1);
+            let options = cfg.options().source(Some(Region::new(0, 0, fw, fh)));
             let cases = [
                 (PixelFormat::PlanarRgb, DType::U8),
+                (PixelFormat::PlanarRgb, DType::F16),
                 (PixelFormat::PlanarRgb, DType::F32),
                 (PixelFormat::Rgb, DType::U8),
                 (PixelFormat::Rgba, DType::U8),
             ];
             for (format, dtype) in cases {
+                let case = format!("{format:?} {dtype:?} {fw}x{fh}");
                 let slot = || {
                     proc.create_image(
                         64,
@@ -4575,32 +4629,35 @@ mod image_tests {
                 };
                 let (mut tile, mut direct) = (slot(), slot());
                 proc.tile_one(&src, &mut tile, &plan[0], &cfg)
-                    .unwrap_or_else(|e| panic!("{format:?} {dtype:?} {fw}x{fh}: {e}"));
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
                 proc.flush().unwrap();
-                let source = Region::new(0, 0, fw, fh);
-                proc.convert(&src, &mut direct, Some(cfg.options().source(Some(source))))
-                    .unwrap();
-                let bits = |t: &TensorDyn| -> Vec<u32> {
-                    match t.as_f32() {
-                        Some(f) => f
-                            .map_read()
-                            .unwrap()
-                            .as_slice()
-                            .iter()
-                            .map(|v| v.to_bits())
-                            .collect(),
-                        None => t
-                            .as_u8()
-                            .unwrap()
-                            .map_read()
-                            .unwrap()
-                            .as_slice()
-                            .iter()
-                            .map(|&v| u32::from(v))
-                            .collect(),
-                    }
-                };
-                assert_eq!(bits(&tile), bits(&direct), "{format:?} {dtype:?} {fw}x{fh}");
+                proc.convert(&src, &mut direct, Some(options)).unwrap();
+                let mut reference = TensorDyn::image(
+                    64,
+                    64,
+                    format,
+                    dtype,
+                    Some(TensorMemory::Mem),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .unwrap();
+                cpu.convert(&src, &mut reference, Some(options)).unwrap();
+
+                let got = tile_values(&tile);
+                assert_eq!(got, tile_values(&direct), "{case}: tile_one != convert");
+                let level = if dtype == DType::U8 { 1.0 } else { 1.0 / 255.0 };
+                let span = got.iter().cloned().fold(f64::MIN, f64::max)
+                    - got.iter().cloned().fold(f64::MAX, f64::min);
+                assert!(span > 128.0 * level, "{case}: flat tile, span {span}");
+                let worst = got
+                    .iter()
+                    .zip(tile_values(&reference))
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
+                assert!(
+                    worst <= 2.0 * level + 1e-3,
+                    "{case}: tile_one differs from the CPU backend by {worst}"
+                );
             }
         }
     }

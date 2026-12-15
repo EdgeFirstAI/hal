@@ -788,7 +788,7 @@ mod tests {
         assert!(a.iter().any(|v| *v < 0.0), "imagenet normalization applied");
     }
 
-    /// A single-tile plan renders into a tile-sized slot of any layout.
+    /// A single-tile plan renders into a tile-sized packed or planar slot.
     #[test]
     fn tile_one_single_tile_plan_fills_slot() {
         use edgefirst_tensor::{TensorMapTrait, TensorTrait};
