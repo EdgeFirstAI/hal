@@ -1016,6 +1016,18 @@
       "needs": ["gpu", "dma"]
     },
     {
+      "issue": 386,
+      "id": "powervr-fence-fds-closed-in-batches",
+      "kind": "probe",
+      "boards": ["sl1680-luna"],
+      "command": ["bin/known_issue_gl_context", "--exact", "known_issue_fence_fds_closed_in_batches", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: fence-fds-held"},
+      "repeat": 1,
+      "timeout_s": 120,
+      "hang_risk": false,
+      "needs": ["gpu"]
+    },
+    {
       "issue": 374,
       "id": "synaptics-vpu-dmabuf-import",
       "kind": "probe",

@@ -52,6 +52,7 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#372 PowerVR: a clear-only framebuffer pass after another clear-only pass is dropped](https://github.com/EdgeFirstAI/hal/issues/372) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#373 PowerVR: a 24-bit BG24 DMA-BUF render target is only partly written](https://github.com/EdgeFirstAI/hal/issues/373) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#379 PowerVR: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/379) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#386 PowerVR: fence descriptors are closed in batches, not after each convert](https://github.com/EdgeFirstAI/hal/issues/386) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_context.rs` |
 
 ## Mesa llvmpipe
 

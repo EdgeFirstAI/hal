@@ -325,10 +325,23 @@ fn open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd").expect("fd dir").count()
 }
 
-/// Panics when the most descriptors held after any of the second half of
-/// `counts`, taken one per cycle, exceeds the most held in the first half.
+/// Panics when a descriptor count in `counts`, taken one per cycle, differs
+/// from `start`. Where the GL driver closes fence descriptors in batches, panics
+/// instead when the most held in the second half of the cycles exceeds the most
+/// held in the first half.
 #[cfg(target_os = "linux")]
-fn assert_descriptors_bounded(counts: &[usize]) {
+fn assert_descriptors_kept(p: &ImageProcessor, start: usize, counts: &[usize]) {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/386
+    let batched = p
+        .opengl
+        .as_ref()
+        .is_some_and(|gl| gl.defers_fence_fd_close());
+    if !batched {
+        for (n, &count) in (2..).zip(counts) {
+            assert_eq!(count, start, "descriptors after cycle {n}");
+        }
+        return;
+    }
     let (early, late) = counts.split_at(counts.len() / 2);
     let (early, late) = (early.iter().max(), late.iter().max());
     assert!(
@@ -354,6 +367,7 @@ fn repeated_release_and_convert_neither_grows_nor_leaks_descriptors() {
         }
     };
     cycle(&mut p, &mut dst);
+    let start = open_fds();
     let bytes = total_bytes(&p.buffer_stats().expect("stats"));
     let mut fds = Vec::new();
     for n in 2..=50 {
@@ -365,7 +379,7 @@ fn repeated_release_and_convert_neither_grows_nor_leaks_descriptors() {
             "held bytes after cycle {n}"
         );
     }
-    assert_descriptors_bounded(&fds);
+    assert_descriptors_kept(&p, start, &fds);
 }
 
 #[test]
@@ -419,6 +433,7 @@ fn repeated_release_of_a_staged_dma_upscale_neither_grows_nor_leaks_descriptors(
         outcome::report_skip(&format!("{NAME}: the upscale was not staged"));
         return;
     }
+    let start = open_fds();
     let bytes = total_bytes(&stats);
     let mut fds = Vec::new();
     for n in 2..=50 {
@@ -426,5 +441,5 @@ fn repeated_release_of_a_staged_dma_upscale_neither_grows_nor_leaks_descriptors(
         fds.push(open_fds());
         assert_eq!(total_bytes(&stats), bytes, "held bytes after cycle {n}");
     }
-    assert_descriptors_bounded(&fds);
+    assert_descriptors_kept(&p, start, &fds);
 }

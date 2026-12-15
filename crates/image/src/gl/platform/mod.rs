@@ -62,6 +62,9 @@ pub(crate) struct PlatformCaps {
     /// Whether an uploaded NV source goes into freshly created luma and
     /// chroma textures on every upload.
     pub(crate) recreates_uploaded_nv_textures: bool,
+    /// Whether the driver keeps fence descriptors open across converts and
+    /// closes them later in batches.
+    pub(crate) defers_fence_fd_close: bool,
 }
 
 /// Platform-neutral identity of a packed render surface: the float paths

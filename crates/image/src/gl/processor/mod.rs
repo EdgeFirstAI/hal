@@ -11169,6 +11169,8 @@ impl GLProcessorST {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
             cpu_latency_qos: self.is_adreno,
             recreates_uploaded_nv_textures: self.recreates_uploaded_nv_textures(),
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/386
+            defers_fence_fd_close: self.is_powervr,
         }
     }
 }
