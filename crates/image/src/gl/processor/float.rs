@@ -48,6 +48,17 @@ fn float_src_import_disabled() -> bool {
     })
 }
 
+/// Whether a driver refuses every float DMA-BUF destination import: Adreno,
+/// or a display that does not list the RGBA16F buffer format, on a zero-copy
+/// transfer backend.
+pub(in super::super) fn float_import_refused(
+    is_adreno: bool,
+    omits_f16_import: bool,
+    zero_copy: bool,
+) -> bool {
+    (is_adreno || omits_f16_import) && zero_copy
+}
+
 /// Reportable float render support: none on Vivante or when
 /// `float_import_refused`, otherwise what the two extensions provide.
 ///

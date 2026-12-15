@@ -7134,6 +7134,29 @@ mod gl_tests {
         );
     }
 
+    #[test]
+    fn float_import_refused_truth_table() {
+        use super::super::processor::float_import_refused;
+        // (adreno, omits RGBA16F import, zero-copy backend) -> refused
+        let table = [
+            ((false, false, false), false),
+            ((false, false, true), false),
+            ((false, true, false), false),
+            ((false, true, true), true),
+            ((true, false, false), false),
+            ((true, false, true), true),
+            ((true, true, false), false),
+            ((true, true, true), true),
+        ];
+        for ((adreno, omits_f16, zero_copy), refused) in table {
+            assert_eq!(
+                float_import_refused(adreno, omits_f16, zero_copy),
+                refused,
+                "adreno {adreno}, omits RGBA16F {omits_f16}, zero-copy {zero_copy}"
+            );
+        }
+    }
+
     // ── float_pbo_eligible unit tests ────────────────────────────────────────
     // Pure-logic predicate; no GPU required.
 

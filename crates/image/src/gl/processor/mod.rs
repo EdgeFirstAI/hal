@@ -56,7 +56,9 @@ use edgefirst_tensor::TensorDyn;
 /// GL float (F16/F32) preprocessing paths.
 mod float;
 // Re-exports the float classifier/support items at the `processor` module path.
-pub(super) use float::{classify_float_render, float_render_support, FloatRenderPath};
+pub(super) use float::{
+    classify_float_render, float_import_refused, float_render_support, FloatRenderPath,
+};
 // Re-exported for the `gl::tests` unit tests.
 #[allow(unused_imports)]
 pub(super) use float::packed_planar_layout;
@@ -11129,7 +11131,11 @@ impl GLProcessorST {
     /// a zero-copy transfer backend: Adreno, and a display that does not list
     /// the RGBA16F buffer format.
     fn float_import_refused(&self) -> bool {
-        (self.is_adreno || self.omits_f16_import) && self.gl_context.transfer_backend.is_zero_copy()
+        float_import_refused(
+            self.is_adreno,
+            self.omits_f16_import,
+            self.gl_context.transfer_backend.is_zero_copy(),
+        )
     }
 
     /// The `glTexImage2D` internal format for a GL-owned render target whose
