@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.1] - 2026-12-15
+
 ### Fixed
 
 - **`tile_one` with a single-tile plan (`edgefirst-image`, `libedgefirst_image`, `edgefirst.image`).** When `plan_tiles` returned one tile, as it does for a frame that fits in a tile, `tile_one` into a tile-sized slot rendered through a view of the whole slot. It failed for a planar or semi-planar slot such as `PlanarRgb` or `Nv12`, and on OpenGL every slot other than a `u8` or `i8` DMA buffer in `Rgba`, `Bgra` or `Grey` was converted on the CPU. The tile now renders straight into the slot on the backend `convert` uses, so its pixels can differ from 0.42.0 by the rounding difference between the CPU and the GPU.
