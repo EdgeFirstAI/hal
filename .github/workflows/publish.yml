@@ -79,7 +79,7 @@ jobs:
       publishing: ${{ steps.resolve.outputs.publishing }}
     steps:
       - id: resolve
-        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@45cdcf4612a7a7b25a182e4f97e7717e15833646
+        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
         with:
           build-workflow: release.yml
           tag: ${{ inputs.tag }}
@@ -340,7 +340,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}
           components: clippy, rustfmt
@@ -475,7 +475,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
           files: dist/*

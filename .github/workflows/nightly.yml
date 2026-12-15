@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   changed:
-    uses: EdgeFirstAI/.github/.github/workflows/nightly-gate.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
+    uses: EdgeFirstAI/.github/.github/workflows/nightly-gate.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
     with:
       force: ${{ inputs.force || false }}
 
@@ -44,12 +44,12 @@ jobs:
 
   # Runs every night.
   advisories:
-    uses: EdgeFirstAI/.github/.github/workflows/advisories.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
+    uses: EdgeFirstAI/.github/.github/workflows/advisories.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
 
   nightly:
     needs: changed
     if: needs.changed.outputs.run == 'true'
-    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@45cdcf4612a7a7b25a182e4f97e7717e15833646
+    uses: EdgeFirstAI/.github/.github/workflows/rust-full.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
     with:
       lanes: all
       nightly: true
