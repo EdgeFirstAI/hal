@@ -1138,12 +1138,7 @@ single import (see [Batched preprocessing](#batched-preprocessing-building-a-bat
 `tile_into` therefore costs roughly one GPU sync for the whole frame rather
 than one per tile.
 
-`render_tile` decides batched-band versus whole-slot from the destination's
-capacity against `placement.count · tile_h`, not from `dst_h > tile_h` — a
-padded `tile_one` slot can be taller than one tile without being a tall
-parent. `TilePlacement` geometry arriving from the C and Python bindings is
-validated in `placement_to_source_region`: negative, non-finite, fractional,
-or zero-extent values are rejected rather than truncated.
+`render_tile` renders into a row band when the destination holds at least `placement.count · tile_h` rows and the band is not the whole destination; otherwise it converts into the destination directly. `TilePlacement` geometry arriving from the C and Python bindings is validated in `placement_to_source_region`: negative, non-finite, fractional, or zero-extent values are rejected rather than truncated.
 
 ### CPU cropped convert (the tiling fallback)
 

@@ -472,16 +472,15 @@ impl ImageProcessor {
             .source(Some(placement_to_source_region(placement)?));
 
         // The destination is a row-band of the tall parent when it can hold
-        // `placement.count` tiles, else the slot itself.
+        // `placement.count` tiles, else the slot itself. A band covering the
+        // whole destination is the destination.
+        let dst_w = dst.width().ok_or(Error::NotAnImage)?;
         let dst_h = dst.height().ok_or(Error::NotAnImage)?;
-        let batched = dst_h >= placement.count.saturating_mul(cfg.tile_h);
+        let band = Region::new(0, placement.index * cfg.tile_h, cfg.tile_w, cfg.tile_h);
+        let batched = dst_h >= placement.count.saturating_mul(cfg.tile_h)
+            && band != Region::new(0, 0, dst_w, dst_h);
         if batched {
-            let mut band = dst.view(Region::new(
-                0,
-                placement.index * cfg.tile_h,
-                cfg.tile_w,
-                cfg.tile_h,
-            ))?;
+            let mut band = dst.view(band)?;
             self.convert_deferred(src, &mut band, Some(options))?;
         } else {
             self.convert_deferred(src, dst, Some(options))?;
@@ -787,6 +786,71 @@ mod tests {
             .to_vec();
         assert_eq!(a, b);
         assert!(a.iter().any(|v| *v < 0.0), "imagenet normalization applied");
+    }
+
+    /// A single-tile plan renders into a tile-sized packed or planar slot.
+    #[test]
+    fn tile_one_single_tile_plan_fills_slot() {
+        use edgefirst_tensor::{TensorMapTrait, TensorTrait};
+        let mut proc = cpu();
+        let cfg = TilingConfig::new(64, 64).with_overlap(0.1);
+        for (fw, fh) in [(64usize, 64usize), (60, 40)] {
+            let src = TensorDyn::image(
+                fw,
+                fh,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            {
+                let t = src.as_u8().unwrap();
+                let mut m = t.map().unwrap();
+                for (i, v) in m.as_mut_slice().iter_mut().enumerate() {
+                    *v = (i * 7 % 251) as u8;
+                }
+            }
+            let plan = proc.plan_tiles(fw, fh, &cfg).unwrap();
+            assert_eq!(plan.len(), 1);
+            let p = plan[0];
+            for format in [PixelFormat::PlanarRgb, PixelFormat::Rgb] {
+                let image = || {
+                    TensorDyn::image(
+                        64,
+                        64,
+                        format,
+                        DType::U8,
+                        Some(TensorMemory::Mem),
+                        CpuAccess::ReadWrite,
+                    )
+                    .unwrap()
+                };
+                let mut tile = image();
+                proc.tile_one(&src, &mut tile, &p, &cfg)
+                    .unwrap_or_else(|e| panic!("{format:?} {fw}x{fh}: {e}"));
+                proc.flush().unwrap();
+                let mut direct = image();
+                let source = Region::new(0, 0, fw, fh);
+                proc.convert(&src, &mut direct, Some(cfg.options.source(Some(source))))
+                    .unwrap();
+                let a = tile
+                    .as_u8()
+                    .unwrap()
+                    .map_read()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                let b = direct
+                    .as_u8()
+                    .unwrap()
+                    .map_read()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec();
+                assert_eq!(a, b, "{format:?} {fw}x{fh}");
+            }
+        }
     }
 
     /// A tile resamples with the base options' interpolation.
