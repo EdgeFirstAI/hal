@@ -9,7 +9,7 @@ use super::configs::{self, DecoderType, DecoderVersion, DimName, ModelType};
 use super::merge::DecodeProgram;
 use super::{ConfigOutput, ConfigOutputs, Decoder};
 use crate::per_scale::{DecodeDtype, PerScalePlan};
-use crate::schema::{DecoderKind, SchemaV2};
+use crate::schema::{DecoderKind, LogicalType, SchemaV2};
 use crate::semantic::SemanticConfig;
 use crate::DecoderError;
 
@@ -1185,7 +1185,21 @@ impl DecoderBuilder {
     ) -> Result<Lowered, DecoderError> {
         schema.validate()?;
         let input_dims = schema.input.as_ref().and_then(input_dims_from_spec);
+        let nc1hwc2 = schema
+            .outputs
+            .iter()
+            .any(|o| o.layout.is_some() || o.outputs.iter().any(|c| c.layout.is_some()));
+        let nc1hwc2_unsupported = || {
+            DecoderError::NotSupported(
+                "`layout: nc1hwc2` is decoded only on per-scale split heads, whose boxes and \
+                 scores outputs have per-stride children"
+                    .into(),
+            )
+        };
         if let Some(semantic) = Self::semantic_from_schema(&schema)? {
+            if nc1hwc2 {
+                return Err(nc1hwc2_unsupported());
+            }
             return Ok(Lowered {
                 config: ConfigOutputs::default(),
                 decode_program: None,
@@ -1200,16 +1214,36 @@ impl DecoderBuilder {
         }
         // A schema the per-scale subsystem claims gets no merge program.
         let per_scale = PerScalePlan::try_from_schema(&schema, decode_dtype)?;
+        let per_scale_role = |t: Option<LogicalType>| {
+            matches!(
+                t,
+                Some(
+                    LogicalType::Boxes
+                        | LogicalType::Scores
+                        | LogicalType::MaskCoefs
+                        | LogicalType::Protos
+                )
+            )
+        };
+        let nc1hwc2_outside_per_scale = schema.outputs.iter().any(|o| {
+            !per_scale_role(o.type_)
+                && (o.layout.is_some() || o.outputs.iter().any(|c| c.layout.is_some()))
+        });
+        if nc1hwc2 && (per_scale.is_none() || nc1hwc2_outside_per_scale) {
+            return Err(nc1hwc2_unsupported());
+        }
         let program = if per_scale.is_some() {
             None
         } else {
             DecodeProgram::try_from_schema(&schema)?
         };
         let legacy = schema.to_legacy_config_outputs()?;
-        // Per-scale outputs are bound by that subsystem; merged outputs take
-        // only a lookup order.
+        // Merged outputs take only a lookup order.
         let (binding, merged_order) = match (&per_scale, &program) {
-            (Some(_), _) => (None, None),
+            (Some(_), _) => (
+                OutputBinding::new(&per_scale_configured_outputs(&schema)?)?,
+                None,
+            ),
             (None, Some(_)) => (None, binding::lookup_order(&legacy.outputs)?),
             (None, None) => (
                 OutputBinding::new(&configured_outputs(&schema, &legacy)?)?,
@@ -2389,6 +2423,42 @@ fn configured_outputs(
             role: decoded.and_then(binding::Role::of),
         })
     }))
+}
+
+/// The physical outputs of a per-scale schema in schema order: each child,
+/// or the logical output itself when it has none.
+fn per_scale_configured_outputs(schema: &SchemaV2) -> Result<Vec<ConfiguredOutput>, DecoderError> {
+    let mut outputs = Vec::new();
+    for logical in &schema.outputs {
+        let role = match logical.type_ {
+            Some(LogicalType::Boxes) => Some(binding::Role::Boxes),
+            Some(LogicalType::Scores) => Some(binding::Role::Scores),
+            Some(LogicalType::MaskCoefs) => Some(binding::Role::MaskCoefficients),
+            Some(LogicalType::Protos) => Some(binding::Role::Protos),
+            _ => None,
+        };
+        if logical.outputs.is_empty() {
+            crate::alloc::try_push(
+                &mut outputs,
+                ConfiguredOutput {
+                    name: logical.name.clone(),
+                    shape: crate::alloc::try_to_vec(&logical.shape)?,
+                    role,
+                },
+            )?;
+        }
+        for child in &logical.outputs {
+            crate::alloc::try_push(
+                &mut outputs,
+                ConfiguredOutput {
+                    name: Some(child.name.clone()),
+                    shape: crate::alloc::try_to_vec(&child.shape)?,
+                    role,
+                },
+            )?;
+        }
+    }
+    Ok(outputs)
 }
 
 /// Logs the reason a ModelPack segmentation output has no semantic view and

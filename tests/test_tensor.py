@@ -940,7 +940,7 @@ def test_setitem_on_a_readwrite_map_still_works(mem):
     assert m[0] == 7
 
 
-CMA_HEAPS = ("/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved")
+CMA_HEAPS = ("/dev/dma_heap/linux,cma", "/dev/dma_heap/reserved", "/dev/dma_heap/cma")
 
 
 def test_host_memory_contiguity_is_unknown():

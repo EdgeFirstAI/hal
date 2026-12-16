@@ -10,6 +10,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "${ROOT}"
 TEST=dma::tests::an_exhausted_cma_heap_falls_through_and_refuses_contiguous_images
 HEAP=/dev/dma_heap/linux,cma
+[ -e "${HEAP}" ] || HEAP=/dev/dma_heap/reserved
+[ -e "${HEAP}" ] || HEAP=/dev/dma_heap/cma
 
 skip() {
   echo "SKIPPED: ${TEST}: $1"

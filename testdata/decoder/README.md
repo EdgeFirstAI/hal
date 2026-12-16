@@ -112,6 +112,18 @@ python scripts/decoder_generate_semantic_fixture.py \
     --onnx segformer-b1-ade-512x672.onnx --image testdata/zidane.jpg --resize letterbox
 ```
 
+### RKNN NC1HWC2 fixture
+
+`yolov8n-det-rknn-int8_nc1hwc2.safetensors` holds one inference of a yolov8n int8 detection model converted with RKNN-Toolkit2 2.5.0 with its head split per stride before the DFL decode, run on an RK3588 with librknnrt 2.5.0 (RKNPU driver 0.9.8) on COCO val2017 image 000000046252, letterboxed to 640×640. `native.<name>` is each output's runtime buffer bound with its native attributes, in NC1HWC2 (`[1, 4, H, W, 16]` boxes, `[1, 6, H, W, 16]` scores, padding channels as the runtime left them). `nchw.<name>` is the same output as `rknn_outputs_get` returns it in NCHW, quantized back to int8; the generator checks that every logical value of the two agrees. `__metadata__` holds `schema_nchw`, the model's schema with NCHW children and no `layout`, and `schema_nc1hwc2`, the same with the native shapes and `layout: nc1hwc2` on each child, as the engine hands it to the decoder, plus the model file's SHA-256 and the runtime versions.
+
+Consumed by `crates/decoder/tests/per_scale_nc1hwc2_rknn.rs`: the two decode to the same pre-NMS outputs and detections. Regenerate from the target's dumps (`attrs.txt` and, per output, `<image>.rgb.native<i>.bin` and `<image>.rgb.float<i>.bin`) with:
+
+```bash
+python scripts/decoder_generate_rknn_fixture.py --dumps <dir> --image 000000046252 \
+    --schema edgefirst.json --model yolov8n-det-split-int8.rknn \
+    --output testdata/decoder/yolov8n-det-rknn-int8_nc1hwc2.safetensors
+```
+
 ## Pulling fixtures
 
 The fixtures are tracked under git-lfs. After cloning, run:

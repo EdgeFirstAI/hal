@@ -10,30 +10,36 @@
 use super::kernels::CpuFeatures;
 use super::{Activation, DecodeDtype};
 use crate::configs::DimName;
-use crate::schema::BoxEncoding;
 use crate::schema::{last_feature_axis, LogicalOutput, LogicalType, PhysicalOutput, SchemaV2};
+use crate::schema::{BoxEncoding, Nc1hwc2Geometry, TensorLayout};
 use crate::{DecoderError, DecoderResult};
 use edgefirst_kernels::prim::dfl_lut::DflGeom;
 use edgefirst_kernels::prim::grids::make_anchor_grid;
 
-/// Memory layout of a per-scale child tensor, derived from its dshape.
+/// Memory layout of a per-scale child tensor, from its `layout` field or,
+/// without one, its dshape.
 ///
 /// The per-scale level kernels (`level_box`, `level_score`, `level_mc`)
 /// operate on flat slices in NHWC memory order: each anchor's channel block
 /// is contiguous (`anchor * channels` indexing). The pipeline transposes an
-/// NCHW child into a scratch buffer before invoking the kernel. See
-/// [`pipeline::run`] for the routing.
+/// NCHW child into a scratch buffer before invoking the kernel, and copies
+/// the anchors of an NC1HWC2 child it decodes into rows as it reads them.
+/// See [`pipeline::run`] for the routing.
 ///
-/// The position of the channel-axis dimension (one of `BoxCoords` /
-/// `NumClasses` / `NumFeatures` / `NumProtos`) in the child's dshape
-/// determines the layout: last position is NHWC, second position (after
-/// `Batch`) is NCHW. A schema without a named channel axis is NHWC.
+/// Without a `layout` field, the position of the channel-axis dimension
+/// (one of `BoxCoords` / `NumClasses` / `NumFeatures` / `NumProtos`) in the
+/// child's dshape determines the layout: last position is NHWC, second
+/// position (after `Batch`) is NCHW. A schema without a named channel axis
+/// is NHWC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
     /// `[batch, height, width, channel]` — channels contiguous in memory.
     Nhwc,
     /// `[batch, channel, height, width]` — channels strided by `h*w`.
     Nchw,
+    /// `[batch, c1, height, width, c2]` — channels in blocks of `c2`, each
+    /// block strided by `h*w*c2`, padded past the logical channel count.
+    Nc1hwc2,
 }
 
 #[derive(Debug)]
@@ -81,12 +87,13 @@ pub(crate) struct PerScalePlan {
     pub(crate) proto_shape: Option<Box<[usize]>>,
 
     /// NHWC-normalised proto shape for buffer allocation. Identical to
-    /// `proto_shape` when the schema is NHWC; transposed from `[N,C,H,W]`
-    /// to `[N,H,W,C]` when the schema declares NCHW.
+    /// `proto_shape` when the schema is NHWC; `[N,H,W,C]` when the schema
+    /// declares NCHW `[N,C,H,W]` or NC1HWC2 `[N,C1,H,W,C2]`.
     pub(crate) proto_nhwc_shape: Option<Box<[usize]>>,
 
-    /// Memory layout of the proto tensor, detected from the schema's
-    /// dshape. The pipeline transposes NCHW proto data into the NHWC buffer.
+    /// Memory layout of the proto tensor, from its `layout` field or its
+    /// dshape. The pipeline copies NCHW and NC1HWC2 proto data into the
+    /// NHWC buffer.
     pub(crate) proto_layout: Option<Layout>,
 }
 
@@ -116,26 +123,29 @@ pub(crate) struct LevelPlan {
 
     /// Expected tensor shapes used at frame time to bind inputs by shape
     /// match. The shape is the raw schema-declared shape; `layout` records
-    /// whether it is NHWC or NCHW.
+    /// whether it is NHWC, NCHW or NC1HWC2.
     ///
     /// DFL boxes  (NHWC): `[1, h, w, 4 * reg_max]`.
     /// DFL boxes  (NCHW): `[1, 4 * reg_max, h, w]`.
     /// LTRB boxes (NHWC): `[1, h, w, 4]`.
     /// LTRB boxes (NCHW): `[1, 4, h, w]`.
+    /// Any role (NC1HWC2): `[1, c1, h, w, c2]` with `c1 * c2` at least the
+    /// role's channel count.
     pub(crate) box_shape: Box<[usize]>,
 
-    /// Score tensor shape: `[1, h, w, num_classes]` (NHWC) or
-    /// `[1, num_classes, h, w]` (NCHW).
+    /// Score tensor shape: `[1, h, w, num_classes]` (NHWC),
+    /// `[1, num_classes, h, w]` (NCHW) or `[1, c1, h, w, c2]` (NC1HWC2).
     pub(crate) score_shape: Box<[usize]>,
 
-    /// Mask-coef tensor shape: `[1, h, w, num_mask_coefs]` (NHWC) or
-    /// `[1, num_mask_coefs, h, w]` (NCHW). None if detection-only model.
+    /// Mask-coef tensor shape: `[1, h, w, num_mask_coefs]` (NHWC),
+    /// `[1, num_mask_coefs, h, w]` (NCHW) or `[1, c1, h, w, c2]` (NC1HWC2).
+    /// None if detection-only model.
     pub(crate) mc_shape: Option<Box<[usize]>>,
 
     /// Memory layout of this level's child tensors, taken from the box
-    /// child's dshape; `try_from_schema` checks that scores and mask
-    /// coefficients match. NCHW children are transposed to scratch per frame
-    /// in `pipeline::run`.
+    /// child; `try_from_schema` checks that scores and mask coefficients
+    /// match. NCHW children are transposed to scratch per frame in
+    /// `pipeline::run`; NC1HWC2 children are read in place.
     pub(crate) layout: Layout,
 }
 
@@ -207,6 +217,21 @@ impl PerScalePlan {
             .and_then(|m| m.outputs.first())
             .and_then(last_feature_axis)
             .unwrap_or(0);
+        for (role, logical, expected) in [
+            ("scores", Some(scores), num_classes),
+            ("mask_coefs", mc, num_mask_coefs),
+        ] {
+            for child in logical.map_or(&[][..], |l| &l.outputs[..]) {
+                let channels = last_feature_axis(child).unwrap_or(0);
+                if channels != expected {
+                    return Err(DecoderError::InvalidConfig(format!(
+                        "{role} child {:?} has {channels} channels; the first {role} child \
+                         has {expected}",
+                        child.name
+                    )));
+                }
+            }
+        }
 
         // The score activation is the `scores` logical's `activation_required`,
         // else its first physical child's.
@@ -226,50 +251,51 @@ impl PerScalePlan {
             }
         });
 
-        // Proto layout from the dshape, and the NHWC-normalised shape used for
-        // buffer allocation.
-        let proto_layout = protos.map(|p| {
-            let dshape = if p.outputs.is_empty() {
-                &p.dshape
-            } else {
-                &p.outputs[0].dshape
-            };
-            detect_layout_from_dshape(dshape, proto_shape.as_ref().map_or(0, |s| s.len()))
-        });
-        let proto_nhwc_shape = match (&proto_shape, proto_layout) {
-            (Some(s), Some(Layout::Nchw)) if s.len() == 4 => {
-                // [N, C, H, W] → [N, H, W, C]
-                #[allow(clippy::disallowed_macros, reason = "four dimensions")]
-                let nhwc = vec![s[0], s[2], s[3], s[1]];
-                Some(nhwc.into_boxed_slice())
+        // Proto layout from the layout field or the dshape, and the
+        // NHWC-normalised shape used for buffer allocation.
+        let mut proto_nhwc_shape = proto_shape.clone();
+        let proto_layout = match protos {
+            None => None,
+            Some(p) => {
+                let (name, layout, dshape) = match p.outputs.first() {
+                    None => (p.name.as_deref().unwrap_or("protos"), p.layout, &p.dshape),
+                    Some(c) => (c.name.as_str(), c.layout, &c.dshape),
+                };
+                let shape = proto_shape.as_deref().unwrap_or_default();
+                Some(match layout {
+                    Some(TensorLayout::Nc1hwc2) => {
+                        let g = Nc1hwc2Geometry::from_dims(name, shape, dshape)?;
+                        #[allow(clippy::disallowed_macros, reason = "four dimensions")]
+                        let nhwc = vec![g.batch, g.height, g.width, g.channels];
+                        proto_nhwc_shape = Some(nhwc.into_boxed_slice());
+                        Layout::Nc1hwc2
+                    }
+                    None => {
+                        let layout = detect_layout_from_dshape(dshape, shape.len());
+                        if let (Layout::Nchw, &[n, c, h, w]) = (layout, shape) {
+                            #[allow(clippy::disallowed_macros, reason = "four dimensions")]
+                            let nhwc = vec![n, h, w, c];
+                            proto_nhwc_shape = Some(nhwc.into_boxed_slice());
+                        }
+                        layout
+                    }
+                })
             }
-            _ => proto_shape.clone(),
         };
 
         let cpu_features = super::kernels::decoder_cpu_features()?;
 
-        // The first child's dtype of each role pre-selects the dispatches.
-        let box_dtype = boxes
-            .outputs
-            .first()
-            .and_then(|b| b.quantization.as_ref())
-            .and_then(|q| q.dtype)
-            .ok_or_else(|| {
-                DecoderError::InvalidConfig(
-                    "per-scale boxes child missing quantization dtype".into(),
-                )
+        // The first child's dtype of each role pre-selects the dispatches:
+        // its quantization dtype, else its `dtype`.
+        let box_dtype =
+            boxes.outputs.first().map(child_dtype).ok_or_else(|| {
+                DecoderError::InvalidConfig("per-scale boxes has no child".into())
             })?;
         let box_dtype = schema_dtype_to_tensor_dtype(box_dtype)?;
 
-        let score_dtype = scores
-            .outputs
-            .first()
-            .and_then(|s| s.quantization.as_ref())
-            .and_then(|q| q.dtype)
-            .ok_or_else(|| {
-                DecoderError::InvalidConfig(
-                    "per-scale scores child missing quantization dtype".into(),
-                )
+        let score_dtype =
+            scores.outputs.first().map(child_dtype).ok_or_else(|| {
+                DecoderError::InvalidConfig("per-scale scores has no child".into())
             })?;
         let score_dtype = schema_dtype_to_tensor_dtype(score_dtype)?;
 
@@ -288,16 +314,9 @@ impl PerScalePlan {
         )?;
 
         let mc_dispatch = if let Some(m) = mc {
-            let mc_dtype = m
-                .outputs
-                .first()
-                .and_then(|c| c.quantization.as_ref())
-                .and_then(|q| q.dtype)
-                .ok_or_else(|| {
-                    DecoderError::InvalidConfig(
-                        "per-scale mask_coefs child missing quantization dtype".into(),
-                    )
-                })?;
+            let mc_dtype = m.outputs.first().map(child_dtype).ok_or_else(|| {
+                DecoderError::InvalidConfig("per-scale mask_coefs has no child".into())
+            })?;
             let mc_dtype = schema_dtype_to_tensor_dtype(mc_dtype)?;
             // Mask coefficients decode to f32, whatever the box and score dtype.
             Some(super::kernels::dispatch::MaskCoefDispatch::select(
@@ -310,19 +329,13 @@ impl PerScalePlan {
         };
 
         let proto_dispatch = if let Some(p) = protos {
-            // Protos quant lives on the logical itself when no children, on
-            // the first child if it has children.
-            let proto_dtype = if p.outputs.is_empty() {
-                p.quantization.as_ref().and_then(|q| q.dtype)
-            } else {
-                p.outputs
-                    .first()
-                    .and_then(|c| c.quantization.as_ref())
-                    .and_then(|q| q.dtype)
+            // The protos dtype is the logical's own when it has no children,
+            // the first child's otherwise.
+            let proto_dtype = match p.outputs.first() {
+                Some(c) => Some(child_dtype(c)),
+                None => p.quantization.as_ref().and_then(|q| q.dtype).or(p.dtype),
             }
-            .ok_or_else(|| {
-                DecoderError::InvalidConfig("per-scale protos missing quantization dtype".into())
-            })?;
+            .ok_or_else(|| DecoderError::InvalidConfig("per-scale protos missing dtype".into()))?;
             let proto_dtype = schema_dtype_to_tensor_dtype(proto_dtype)?;
             Some(super::kernels::dispatch::ProtoDispatch::select(
                 proto_dtype,
@@ -382,6 +395,14 @@ fn schema_dtype_to_tensor_dtype(d: crate::schema::DType) -> DecoderResult<edgefi
         S::Float32 => T::F32,
         S::Int64 => T::I64,
     })
+}
+
+/// A child's element type: its quantization dtype, else its `dtype`.
+fn child_dtype(c: &PhysicalOutput) -> crate::schema::DType {
+    c.quantization
+        .as_ref()
+        .and_then(|q| q.dtype)
+        .unwrap_or(c.dtype)
 }
 
 fn find_logical_by_type(schema: &SchemaV2, t: LogicalType) -> Option<&LogicalOutput> {
@@ -504,8 +525,9 @@ fn detect_layout_from_dshape(dshape: &[(DimName, usize)], rank: usize) -> Layout
     }
 }
 
-/// Determine the memory layout of a per-scale child from its dshape by
-/// finding the position of its channel-axis dimension.
+/// Determine the memory layout of a per-scale child: NC1HWC2 when its
+/// `layout` field says so, otherwise from its dshape by finding the position
+/// of its channel-axis dimension.
 ///
 /// - Channel axis at position `len-1` → NHWC.
 /// - Channel axis at position 1 (after batch) → NCHW.
@@ -516,6 +538,10 @@ fn detect_layout_from_dshape(dshape: &[(DimName, usize)], rank: usize) -> Layout
 /// `NumProtos`.
 fn detect_layout(p: &PhysicalOutput) -> DecoderResult<Layout> {
     use DimName::*;
+    if p.layout == Some(TensorLayout::Nc1hwc2) {
+        Nc1hwc2Geometry::from_dims(&p.name, &p.shape, &p.dshape)?;
+        return Ok(Layout::Nc1hwc2);
+    }
     let channel_pos = p
         .dshape
         .iter()
@@ -537,9 +563,12 @@ fn detect_layout(p: &PhysicalOutput) -> DecoderResult<Layout> {
 /// Channel-axis size for a box child, found by name.
 fn box_channel_count(p: &PhysicalOutput) -> DecoderResult<usize> {
     use DimName::*;
-    for (i, (name, _)) in p.dshape.iter().enumerate() {
+    for (i, &(name, size)) in p.dshape.iter().enumerate() {
         if matches!(name, BoxCoords | NumFeatures) {
-            return Ok(p.shape[i]);
+            return Ok(match p.layout {
+                Some(TensorLayout::Nc1hwc2) => size,
+                None => p.shape[i],
+            });
         }
     }
     // A schema with no named channel axis is taken as NHWC: the trailing dim.
@@ -747,6 +776,73 @@ mod tests {
             plan.proto_nhwc_shape.as_deref(),
             Some(&[1, 160, 160, 32][..])
         );
+    }
+
+    /// The yolov8n fixture with every NHWC child and the protos rewritten as
+    /// NC1HWC2 `[1, ceil(C / 32) * 2, H, W, 16]`.
+    fn fixture_yolov8n_nc1hwc2_schema() -> SchemaV2 {
+        fn blocked(v: &mut serde_json::Value) {
+            let shape: Vec<usize> = serde_json::from_value(v["shape"].clone()).unwrap();
+            let &[n, h, w, c] = &shape[..] else {
+                panic!("expected NHWC: {shape:?}");
+            };
+            let axis = v["dshape"][3].clone();
+            v["shape"] = serde_json::json!([n, c.div_ceil(32) * 2, h, w, 16]);
+            v["dshape"] = serde_json::json!([{"batch": n}, axis, {"height": h}, {"width": w}]);
+            v["layout"] = "nc1hwc2".into();
+        }
+        let json =
+            edgefirst_bench::testdata::read_to_string("per_scale/synthetic_yolov8n_schema.json");
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        for logical in v["outputs"].as_array_mut().unwrap() {
+            match logical.get_mut("outputs").and_then(|c| c.as_array_mut()) {
+                Some(children) if !children.is_empty() => children.iter_mut().for_each(blocked),
+                _ => blocked(logical),
+            }
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn nc1hwc2_children_plan_with_logical_channel_counts() {
+        let schema = fixture_yolov8n_nc1hwc2_schema();
+        schema.validate().unwrap();
+        let plan = PerScalePlan::try_from_schema(&schema, DecodeDtype::F32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.num_classes, 80);
+        assert_eq!(plan.num_mask_coefs, 32);
+        assert_eq!(plan.total_anchors, 8400);
+        for lvl in &plan.levels {
+            assert_eq!(lvl.layout, Layout::Nc1hwc2);
+            assert_eq!(lvl.reg_max, 16);
+            assert_eq!(lvl.box_shape[..], [1, 4, lvl.h, lvl.w, 16]);
+            assert_eq!(lvl.score_shape[..], [1, 6, lvl.h, lvl.w, 16]);
+            assert_eq!(lvl.mc_shape.as_deref(), Some(&[1, 2, lvl.h, lvl.w, 16][..]));
+        }
+        assert_eq!(plan.proto_layout, Some(Layout::Nc1hwc2));
+        assert_eq!(plan.proto_shape.as_deref(), Some(&[1, 2, 160, 160, 16][..]));
+        assert_eq!(
+            plan.proto_nhwc_shape.as_deref(),
+            Some(&[1, 160, 160, 32][..])
+        );
+    }
+
+    /// A level whose score child is NC1HWC2 and whose box child is NHWC is rejected.
+    #[test]
+    fn nc1hwc2_mixed_with_nhwc_in_a_level_is_rejected() {
+        let mut schema = fixture_yolov8n_nc1hwc2_schema();
+        let boxes = &mut schema.outputs[0].outputs[0];
+        boxes.layout = None;
+        boxes.shape = vec![1, 80, 80, 64];
+        boxes.dshape = vec![
+            (DimName::Batch, 1),
+            (DimName::Height, 80),
+            (DimName::Width, 80),
+            (DimName::NumFeatures, 64),
+        ];
+        let err = PerScalePlan::try_from_schema(&schema, DecodeDtype::F32).unwrap_err();
+        assert!(err.to_string().contains("differs from box"), "{err}");
     }
 
     /// An NCHW plan transposes with NEON on NEON tiers and with the element loop on the scalar tier.

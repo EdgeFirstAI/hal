@@ -591,7 +591,7 @@ use half::f16;
 
 /// Input slice view, dtype-tagged. The dispatch arm matches on this
 /// to pick the right concrete kernel function.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub(crate) enum InputView<'a> {
     I8(&'a [i8]),

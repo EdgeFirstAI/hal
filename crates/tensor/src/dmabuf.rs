@@ -341,7 +341,8 @@ mod tests {
         if !crate::test_support::dma_or_skip(NAME) {
             return;
         }
-        let heap = dma_heap::Heap::new(dma_heap::HeapKind::Cma)
+        let heap = crate::dma::open_cma_heap(&crate::dma::CMA_HEAP_PATHS)
+            .map(|(heap, _)| heap)
             .or_else(|_| dma_heap::Heap::new(dma_heap::HeapKind::System))
             .expect("dma heap");
         let buf = heap.allocate(4096).expect("allocate");

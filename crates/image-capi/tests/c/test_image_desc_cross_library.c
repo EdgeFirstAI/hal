@@ -81,7 +81,9 @@ int main(void) {
     failures++;
   } else {
 #ifdef __linux__
-    int has_cma = access("/dev/dma_heap/linux,cma", F_OK) == 0;
+    int has_cma = access("/dev/dma_heap/linux,cma", F_OK) == 0 ||
+                  access("/dev/dma_heap/reserved", F_OK) == 0 ||
+                  access("/dev/dma_heap/cma", F_OK) == 0;
 #else
     int has_cma = 0; /* contiguous memory is Linux-only */
 #endif

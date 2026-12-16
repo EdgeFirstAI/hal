@@ -774,6 +774,7 @@ mod tests {
                     outputs: vec![],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
                 // Typed boxes with a single merged child (triggers program).
@@ -809,9 +810,11 @@ mod tests {
                         scale_index: None,
                         activation_applied: None,
                         activation_required: None,
+                        layout: None,
                     }],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
             ],
@@ -862,6 +865,7 @@ mod tests {
                 outputs: vec![],
                 activation_applied: None,
                 activation_required: None,
+                layout: None,
                 semantic: Default::default(),
             }],
             ..Default::default()
@@ -906,6 +910,7 @@ mod tests {
                     scale_index: None,
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                 },
                 PhysicalOutput {
                     name: "wh".into(),
@@ -922,10 +927,12 @@ mod tests {
                     scale_index: None,
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                 },
             ],
             activation_applied: None,
             activation_required: None,
+            layout: None,
             semantic: Default::default(),
         };
         // A schema whose two children have distinct shapes.
@@ -953,6 +960,7 @@ mod tests {
                     scale_index: None,
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                 },
                 PhysicalOutput {
                     name: "wh".into(),
@@ -969,6 +977,7 @@ mod tests {
                     scale_index: None,
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                 },
             ],
             ..boxes_logical
@@ -1021,6 +1030,7 @@ mod tests {
                     outputs: vec![],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
                 // A split logical.
@@ -1057,6 +1067,7 @@ mod tests {
                             scale_index: None,
                             activation_applied: None,
                             activation_required: None,
+                            layout: None,
                         },
                         PhysicalOutput {
                             name: "s1".into(),
@@ -1073,10 +1084,12 @@ mod tests {
                             scale_index: None,
                             activation_applied: None,
                             activation_required: None,
+                            layout: None,
                         },
                     ],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
             ],
@@ -1133,6 +1146,7 @@ mod tests {
                     outputs: vec![],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
                 LogicalOutput {
@@ -1169,6 +1183,7 @@ mod tests {
                             scale_index: None,
                             activation_applied: None,
                             activation_required: None,
+                            layout: None,
                         },
                         PhysicalOutput {
                             name: "b1".into(),
@@ -1185,10 +1200,12 @@ mod tests {
                             scale_index: None,
                             activation_applied: None,
                             activation_required: None,
+                            layout: None,
                         },
                     ],
                     activation_applied: None,
                     activation_required: None,
+                    layout: None,
                     semantic: Default::default(),
                 },
             ],

@@ -136,13 +136,27 @@ pub fn run_probes(ctx: &GpuContext) {
     // -----------------------------------------------------------------
     println!("=== DMA Heap ===");
 
-    let dma_heap_paths = [
-        "/dev/dma_heap/linux,cma",
-        "/dev/dma_heap/reserved",
-        "/dev/dma_heap/system",
-    ];
-    for path in &dma_heap_paths {
-        println!("  {:42} {}", path, yn(Path::new(path).exists()));
+    match std::fs::read_dir("/dev/dma_heap") {
+        Ok(entries) => {
+            let mut heaps: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            heaps.sort();
+            if heaps.is_empty() {
+                println!("  {:42} no heaps", "/dev/dma_heap");
+            }
+            for heap in &heaps {
+                let access = nix::unistd::access(
+                    heap,
+                    nix::unistd::AccessFlags::R_OK | nix::unistd::AccessFlags::W_OK,
+                );
+                let access = if access.is_ok() {
+                    "read/write"
+                } else {
+                    "no access"
+                };
+                println!("  {:42} {}", heap.display(), access);
+            }
+        }
+        Err(e) => println!("  {:42} {}", "/dev/dma_heap", e),
     }
     println!();
 

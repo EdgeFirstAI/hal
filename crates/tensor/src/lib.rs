@@ -1111,7 +1111,8 @@ crate::ef_vocabulary! {
     /// | `ReadWrite` (default) | read and write | cached |
     ///
     /// On Linux a `None` or `Write` DMA-BUF comes from
-    /// `/dev/dma_heap/linux,cma-uncached` when the system has it, and from
+    /// `/dev/dma_heap/linux,cma-uncached` (`cma-uncached` on Rockchip kernels)
+    /// when the system has it, and from
     /// the cached heaps otherwise. A write-only pass must write the whole
     /// buffer (see [`TensorTrait::map_for_write`]).
     ///

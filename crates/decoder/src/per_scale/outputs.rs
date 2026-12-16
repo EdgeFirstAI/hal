@@ -45,9 +45,15 @@ pub(crate) struct DecodedOutputBuffers {
     /// The dense parallel path's pieces and the thread count they were cut
     /// for, rebuilt when the count changes.
     pub(crate) pieces: (usize, Vec<super::pipeline::Piece>),
+
+    /// One row tile per thread of the dense parallel path, holding the
+    /// anchors of the NC1HWC2 piece the thread decodes; empty for plans
+    /// without an NC1HWC2 level.
+    pub(crate) tiles: Vec<std::sync::Mutex<LayoutScratch>>,
 }
 
-/// Per-dtype scratch for NCHW → NHWC transpose, allocated on first use.
+/// Per-dtype scratch for rows copied out of NCHW and NC1HWC2 inputs,
+/// allocated on first use.
 #[derive(Debug, Default)]
 #[allow(dead_code)]
 pub(crate) struct LayoutScratch {
@@ -166,6 +172,7 @@ impl DecodedOutputBuffers {
             dfl_tables: Vec::new(),
             score_tables: Vec::new(),
             pieces: (0, Vec::new()),
+            tiles: Vec::new(),
         })
     }
 

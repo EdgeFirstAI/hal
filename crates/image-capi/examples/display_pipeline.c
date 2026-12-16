@@ -236,7 +236,8 @@ int main(int argc, char **argv)
     snprintf(detail + strlen(detail), sizeof detail - strlen(detail), ", fd %d, stride %lld", fd,
              (long long)(stride > 0 ? stride : W * 4));
     check("canvas fd exported", fd >= 0, detail);
-    if (access("/dev/dma_heap/linux,cma-uncached", F_OK) == 0)
+    if (access("/dev/dma_heap/linux,cma-uncached", F_OK) == 0 ||
+        access("/dev/dma_heap/cma-uncached", F_OK) == 0)
         check("canvas from uncached CMA", strstr(detail, "cma-uncached") != NULL, NULL);
     if (fd >= 0)
         close(fd);

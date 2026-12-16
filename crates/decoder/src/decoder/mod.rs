@@ -1315,7 +1315,7 @@ impl Decoder {
             let mut ps = per_scale_mutex
                 .lock()
                 .map_err(|e| DecoderError::Internal(format!("per_scale mutex poisoned: {e}")))?;
-            let decoded = ps.run(outputs, Some(self.score_threshold))?;
+            let decoded = ps.run(&self.bound(outputs)?, Some(self.score_threshold))?;
             return per_scale_bridge::per_scale_to_masks(
                 &decoded,
                 output_boxes,
@@ -1412,7 +1412,7 @@ impl Decoder {
             let mut ps = per_scale_mutex
                 .lock()
                 .map_err(|e| DecoderError::Internal(format!("per_scale mutex poisoned: {e}")))?;
-            let decoded = ps.run(outputs, Some(self.score_threshold))?;
+            let decoded = ps.run(&self.bound(outputs)?, Some(self.score_threshold))?;
             return per_scale_bridge::per_scale_to_proto_data(
                 &decoded,
                 output_boxes,
@@ -1475,7 +1475,9 @@ impl Decoder {
         let mut ps = mutex.lock().map_err(|e| {
             crate::error::DecoderError::Internal(format!("per_scale mutex poisoned: {e}"))
         })?;
-        Ok(ps.run(outputs, score_threshold)?.total_anchors)
+        Ok(ps
+            .run(&self.bound(outputs)?, score_threshold)?
+            .total_anchors)
     }
 
     /// Run the per-scale pipeline and return pre-NMS buffers as owned f32.
@@ -1494,7 +1496,7 @@ impl Decoder {
             crate::error::DecoderError::Internal(format!("per_scale mutex poisoned: {e}"))
         })?;
         {
-            ps.run(outputs, None)?;
+            ps.run(&self.bound(outputs)?, None)?;
         }
         let total_anchors = ps.plan.total_anchors;
         let num_classes = ps.plan.num_classes;

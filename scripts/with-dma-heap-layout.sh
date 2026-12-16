@@ -15,6 +15,8 @@
 #   cma              a CMA heap only
 #   reserved         a CMA heap under the name the kernel gives a CMA area
 #                    sized on its command line, and the system heap
+#   rockchip         a CMA heap and an uncached CMA heap under the names
+#                    Rockchip kernels use, and the system heap
 #   cma-broken       a CMA heap node that is not a DMA heap, and the system heap
 #   uncached-broken  an uncached CMA heap node that is not a DMA heap, and a
 #                    CMA heap
@@ -31,7 +33,7 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 missing|closed|not-a-heap|system|cma|reserved|cma-broken|uncached-broken <command> [args...]" >&2
+    echo "usage: $0 missing|closed|not-a-heap|system|cma|reserved|rockchip|cma-broken|uncached-broken <command> [args...]" >&2
     exit 2
 }
 
@@ -44,7 +46,7 @@ case "${layout}" in
         export HAL_TEST_REQUIRE_NO_DMA=1
         unset HAL_TEST_REQUIRE_DMA
         ;;
-    system | cma | reserved | cma-broken | uncached-broken)
+    system | cma | reserved | rockchip | cma-broken | uncached-broken)
         export HAL_TEST_REQUIRE_DMA=1
         unset HAL_TEST_REQUIRE_NO_DMA
         ;;
@@ -97,6 +99,11 @@ unshare --user --map-root-user --mount --propagation private bash -euo pipefail 
         cma) node linux,cma "${source_heap}" ;;
         reserved)
             node reserved "${source_heap}"
+            node system "${source_heap}"
+            ;;
+        rockchip)
+            node cma "${source_heap}"
+            node cma-uncached "${source_heap}"
             node system "${source_heap}"
             ;;
         cma-broken)

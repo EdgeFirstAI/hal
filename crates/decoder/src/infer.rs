@@ -655,6 +655,7 @@ fn default_logical() -> LogicalOutput {
         outputs: Vec::new(),
         activation_applied: None,
         activation_required: None,
+        layout: None,
         semantic: Default::default(),
     }
 }
@@ -998,6 +999,7 @@ fn infer_from_meta(
         outputs: Vec::new(),
         activation_applied: None,
         activation_required: None,
+        layout: None,
         semantic: Default::default(),
     };
 

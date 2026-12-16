@@ -3,6 +3,7 @@
 
 //! Per-scale quantized decoder.
 
+pub(crate) mod blocked;
 pub mod helper;
 pub(crate) mod kernels;
 pub(crate) mod outputs;
@@ -432,6 +433,21 @@ pub mod bench {
         anchors: &mut Vec<u32>,
     ) -> DecoderResult<()> {
         super::prefilter::select_anchors(&src.view(), nc, floor, anchors, &tier.0)
+    }
+
+    /// The prefilter's anchor selection over the `nc` logical channels of
+    /// NC1HWC2 raw scores holding `count` anchors in blocks of `c2`
+    /// channels. `count` is a multiple of 16.
+    pub fn select_anchors_nc1hwc2(
+        src: Src<'_>,
+        count: usize,
+        c2: usize,
+        nc: usize,
+        floor: i32,
+        anchors: &mut Vec<u32>,
+    ) -> DecoderResult<()> {
+        let g = super::blocked::Blocked { anchors: count, c2 };
+        super::prefilter::select_anchors_blocked(&src.view(), g, nc, count, floor, anchors)
     }
 
     /// The box encoding of a [`BoxCell`].
