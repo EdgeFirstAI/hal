@@ -145,19 +145,27 @@ pub struct CacheStats {
 }
 
 /// Combined snapshot of every EGLImage cache on the GL processor
-/// (source, destination, the NV R8 source cache, and its chroma-plane view).
+/// (source, destination, the NV R8 source cache, its chroma-plane view, and
+/// the plane imports of block-tiled sources such as MM21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GlCacheStats {
     pub src: CacheStats,
     pub dst: CacheStats,
     pub nv_r8: CacheStats,
     pub nv_uv: CacheStats,
+    /// Imports of the luma and chroma planes of tiled (MM21) sources.
+    pub tiled: CacheStats,
 }
 
 impl GlCacheStats {
     /// Total imports performed (cache misses) across all caches.
     pub fn total_misses(&self) -> u64 {
-        self.src.misses + self.dst.misses + self.nv_r8.misses + self.nv_uv.misses
+        self.src.misses
+            + self.dst.misses
+            + self.nv_r8.misses
+            + self.nv_uv.misses
+            + self.tiled.misses
     }
 
     /// Peak entries summed across all caches. An upper bound on the number
@@ -168,11 +176,16 @@ impl GlCacheStats {
             + self.dst.peak_entries
             + self.nv_r8.peak_entries
             + self.nv_uv.peak_entries
+            + self.tiled.peak_entries
     }
 
     /// Evictions across all caches.
     pub fn total_evictions(&self) -> u64 {
-        self.src.evictions + self.dst.evictions + self.nv_r8.evictions + self.nv_uv.evictions
+        self.src.evictions
+            + self.dst.evictions
+            + self.nv_r8.evictions
+            + self.nv_uv.evictions
+            + self.tiled.evictions
     }
 }
 

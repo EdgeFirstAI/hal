@@ -1263,6 +1263,22 @@ mod tc_precision {
                 super::super::shaders_common::NV_RGBA_HW_NEAREST_INT8_FRAGMENT,
             ),
             (
+                "MM21_RGBA_FRAGMENT",
+                super::super::shaders_common::MM21_RGBA_FRAGMENT,
+            ),
+            (
+                "MM21_RGBA_INT8_FRAGMENT",
+                super::super::shaders_common::MM21_RGBA_INT8_FRAGMENT,
+            ),
+            (
+                "MM21_RGBA_BILINEAR_FRAGMENT",
+                super::super::shaders_common::MM21_RGBA_BILINEAR_FRAGMENT,
+            ),
+            (
+                "MM21_RGBA_BILINEAR_INT8_FRAGMENT",
+                super::super::shaders_common::MM21_RGBA_BILINEAR_INT8_FRAGMENT,
+            ),
+            (
                 "NV_RGBA_Y2Y_FRAGMENT",
                 super::super::shaders_common::NV_RGBA_Y2Y_FRAGMENT,
             ),

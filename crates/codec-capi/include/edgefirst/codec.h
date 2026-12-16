@@ -497,7 +497,8 @@ typedef struct ef_video_stream_info {
    */
   uint32_t coded_height;
   /**
-   * Pixel format of the decoded frames (`"NV12"`).
+   * Pixel format of the decoded frames (`"NV12"`, or `"MM21"` from a
+   * decoder that writes only MediaTek's tiled format).
    */
   const char *format;
   /**

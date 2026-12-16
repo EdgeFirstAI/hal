@@ -55,8 +55,11 @@ pub(crate) fn capabilities(out: &mut Vec<Capability>) -> Result<(), CodecError> 
         }
     }
     for path in candidates(decoder::ENV_DECODER)? {
-        if M2mDevice::open(&path).is_some_and(|d| decoder::decodes(&d)) {
-            out.push(entry(&path, Direction::Decode, vec![PixelFormat::Nv12]));
+        if let Some(device) = M2mDevice::open(&path) {
+            let formats = decoder::decoded_formats(&device);
+            if !formats.is_empty() {
+                out.push(entry(&path, Direction::Decode, formats));
+            }
         }
     }
     if let Some(device) = crate::jpeg::v4l2_device() {

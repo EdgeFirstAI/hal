@@ -88,6 +88,7 @@ fn pixel_format_codes_are_unchanged_by_the_macro() {
         (PixelFormat::PlanarRgb, 9),
         (PixelFormat::PlanarRgba, 10),
         (PixelFormat::Nv24, 11),
+        (PixelFormat::Mm21, 12),
     ];
     for (v, c) in expect {
         assert_eq!(v.code(), c, "{v:?}");
@@ -114,6 +115,7 @@ fn pixel_format_wire_strings_match_the_hal_format_table() {
         (PixelFormat::PlanarRgb, "rgb8_planar"),
         (PixelFormat::PlanarRgba, "rgba8_planar"),
         (PixelFormat::Nv24, "NV24"),
+        (PixelFormat::Mm21, "MM21"),
     ];
     for (v, s) in expect {
         assert_eq!(v.as_str(), s, "{v:?}");

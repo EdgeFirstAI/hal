@@ -55,6 +55,8 @@ use edgefirst_tensor::TensorDyn;
 
 /// GL float (F16/F32) preprocessing paths.
 mod float;
+mod mm21;
+pub(crate) use mm21::Mm21Layout;
 // Re-exports the float classifier/support items at the `processor` module path.
 pub(super) use float::{
     classify_float_render, float_import_refused, float_render_support, FloatRenderPath,
@@ -216,6 +218,8 @@ enum ProtoLayersData<'a> {
 struct NvUniformLocs {
     img_size: i32,
     tex_width: i32,
+    tile_cols: i32,
+    tile_group: i32,
     chroma_shift: i32,
     chroma_lines: i32,
     src_rect: i32,
@@ -401,6 +405,8 @@ struct Int8Set {
     packed_rgba8_2d: LazyProgram,
     /// In [`NvSampling::program`] order, int8 entries only.
     nv_r8: [LazyProgram<NvUniformState>; 4],
+    /// In [`NvSampling::program`] order, int8 entries only.
+    mm21: [LazyProgram<NvUniformState>; 2],
     nv_y2y: Option<LazyProgram<NvUniformState>>,
     /// In [`NvSampling::program`] order, int8 entries only.
     rgb_r8: [LazyProgram<PackedR8Locs>; 3],
@@ -461,6 +467,10 @@ impl Int8Set {
                 nv(generate_nv_to_rgba_hw_bilinear_int8_shader_2d()),
                 nv(super::shaders_common::NV_RGBA_HW_NEAREST_INT8_FRAGMENT)
                     .with_vertex(super::shaders_common::NV_HW_NEAREST_VERTEX_SHADER),
+            ],
+            mm21: [
+                nv(super::shaders_common::MM21_RGBA_INT8_FRAGMENT),
+                nv(super::shaders_common::MM21_RGBA_BILINEAR_INT8_FRAGMENT),
             ],
             nv_y2y,
             rgb_r8: [
@@ -531,6 +541,8 @@ impl NvUniformState {
                 locs: NvUniformLocs {
                     img_size: loc(c"img_size"),
                     tex_width: loc(c"tex_width"),
+                    tile_cols: loc(c"tile_cols"),
+                    tile_group: loc(c"tile_group"),
                     chroma_shift: loc(c"chroma_shift"),
                     chroma_lines: loc(c"chroma_lines"),
                     src_rect: loc(c"src_rect"),
@@ -1046,6 +1058,15 @@ pub struct GLProcessorST {
     /// output, then the pair at [`NV_HW_NEAREST_PROGRAM`].
     /// Each holds its uniform locations and last uploaded colorimetry.
     nv_r8_programs: [LazyProgram<NvUniformState>; 8],
+    /// MM21 → RGBA8 shaders, indexed by [`NvSampling::program`] for
+    /// [`NvSampling::Single`] and [`NvSampling::Shader`].
+    mm21_programs: [LazyProgram<NvUniformState>; 4],
+    /// The luma plane of an MM21 source, on unit 0.
+    mm21_luma_texture: Texture,
+    /// The chroma plane of an MM21 source, on unit 1.
+    mm21_chroma_texture: Texture,
+    /// The two plane imports of an MM21 source.
+    tiled_egl_cache: ImportCache<(PlatformImport, PlatformImport)>,
     /// The chroma plane of an NV source as (U, V) texels, for
     /// [`NvSampling::Hardware`]: an upload, or a view of the source's
     /// DMA-BUF.
@@ -2632,6 +2653,7 @@ impl GLProcessorST {
             yuyv_pairs_bilinear_2d: yuyv_pairs_bilinear_int8_program_2d,
             packed_rgba8_2d: packed_rgba8_int8_program_2d,
             nv_r8: [nv_int8, nv_bilinear_int8, nv_hw_bilinear_int8, nv_hw_nearest_int8],
+            mm21: [mm21_int8, mm21_bilinear_int8],
             nv_y2y: y2y_int8,
             rgb_r8: [rgb_int8, rgb_bilinear_int8, rgb_hw_bilinear_int8],
             yuyv_luma_r8: [yuyv_int8, yuyv_bilinear_int8, yuyv_hw_bilinear_int8],
@@ -2649,6 +2671,12 @@ impl GLProcessorST {
             nv(super::shaders_common::NV_RGBA_HW_NEAREST_FRAGMENT)
                 .with_vertex(super::shaders_common::NV_HW_NEAREST_VERTEX_SHADER),
             nv_hw_nearest_int8,
+        ];
+        let mm21_programs = [
+            nv(super::shaders_common::MM21_RGBA_FRAGMENT),
+            mm21_int8,
+            nv(super::shaders_common::MM21_RGBA_BILINEAR_FRAGMENT),
+            mm21_bilinear_int8,
         ];
         // Packed RGB from an R8 view, indexed like `nv_r8_programs`.
         let rgb_r8_programs = [
@@ -2856,6 +2884,10 @@ impl GLProcessorST {
             proto_ssbo_size: 0,
             proto_ssbo_counters: BufferCounters::new("proto_ssbo", BufferMemory::GpuTexture),
             nv_r8_programs,
+            mm21_programs,
+            mm21_luma_texture: Texture::counted("mm21_luma_texture"),
+            mm21_chroma_texture: Texture::counted("mm21_chroma_texture"),
+            tiled_egl_cache: ImportCache::new(egl_cache_capacity),
             rgb_r8_programs,
             yuyv_luma_r8_programs,
             luma_2d_program,
@@ -3125,13 +3157,14 @@ impl GLProcessorST {
         }
     }
 
-    /// Snapshot the EGLImage cache counters (src, dst, NV R8).
+    /// Snapshot the EGLImage cache counters.
     pub(crate) fn egl_cache_stats(&self) -> GlCacheStats {
         GlCacheStats {
             src: self.src_egl_cache.stats(),
             dst: self.dst_egl_cache.stats(),
             nv_r8: self.nv_r8_egl_cache.stats(),
             nv_uv: self.nv_uv_egl_cache.stats(),
+            tiled: self.tiled_egl_cache.stats(),
         }
     }
 
@@ -3181,6 +3214,8 @@ impl GLProcessorST {
             self.camera_normal_texture.stats(BACKEND),
             self.nv_r8_texture.stats(BACKEND),
             self.nv_uv_texture.stats(BACKEND),
+            self.mm21_luma_texture.stats(BACKEND),
+            self.mm21_chroma_texture.stats(BACKEND),
         ];
         entries.into_iter().flatten().collect()
     }
@@ -3207,6 +3242,8 @@ impl GLProcessorST {
         self.camera_normal_texture.recreate();
         self.nv_r8_texture.recreate();
         self.nv_uv_texture.recreate();
+        self.mm21_luma_texture.recreate();
+        self.mm21_chroma_texture.recreate();
         self.packed_rgb_intermediate_tex = Texture::new();
         self.packed_rgb_intermediate_size = (0, 0);
         self.packed_rgb_intermediate_written = (0, 0);
@@ -3542,7 +3579,7 @@ impl GLProcessorST {
             // packed Rgb DMA-BUF source takes the same route.
             let nv_src = matches!(
                 src_fmt,
-                PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24
+                PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24 | PixelFormat::Mm21
             ) || (src_fmt == PixelFormat::Rgb
                 && Platform::PACKED_R8_IMPORT
                 && src.memory() == TensorMemory::DmaBuf
@@ -4451,6 +4488,7 @@ impl GLProcessorST {
                         | PixelFormat::Nv12
                         | PixelFormat::Nv16
                         | PixelFormat::Nv24
+                        | PixelFormat::Mm21
                 )
                 || (fmt == PixelFormat::Vyuy && edgefirst_tensor::known_issue::workaround_off(305))
         } else {
@@ -4468,7 +4506,8 @@ impl GLProcessorST {
             matches!(
                 fmt,
                 PixelFormat::Rgb | PixelFormat::Rgba | PixelFormat::Grey
-            ) || (fmt == PixelFormat::Yuyv && uploads_yuv)
+            ) || (fmt == PixelFormat::Mm21 && img.memory() != TensorMemory::Pbo)
+                || (fmt == PixelFormat::Yuyv && uploads_yuv)
                 || (nv_single_plane && (img.memory() != TensorMemory::Pbo || uploads_yuv))
         }
     }
@@ -4666,6 +4705,8 @@ impl GLProcessorST {
         self.camera_eglimage_texture.invalidate_egl_binding();
         self.nv_r8_texture.invalidate_egl_binding();
         self.nv_uv_texture.invalidate_egl_binding();
+        self.mm21_luma_texture.invalidate_egl_binding();
+        self.mm21_chroma_texture.invalidate_egl_binding();
         self.camera_normal_texture.invalidate_egl_binding();
     }
 
@@ -5011,6 +5052,9 @@ impl GLProcessorST {
         );
         for (i, program) in set.nv_r8.iter_mut().enumerate() {
             swap(&mut self.nv_r8_programs[2 * i + 1], program);
+        }
+        for (i, program) in set.mm21.iter_mut().enumerate() {
+            swap(&mut self.mm21_programs[2 * i + 1], program);
         }
         for (i, program) in set.rgb_r8.iter_mut().enumerate() {
             swap(&mut self.rgb_r8_programs[2 * i + 1], program);
@@ -5984,6 +6028,18 @@ impl GLProcessorST {
     ) -> Result<(), crate::Error> {
         // A YUV source into a Grey target draws its range-expanded luma.
         let luma_only = dst_fmt == PixelFormat::Grey && src_fmt.is_yuv();
+        if src_fmt == PixelFormat::Mm21 {
+            return self.draw_mm21_source(
+                src,
+                nv_rect,
+                dst_roi,
+                rotation_offset,
+                flip,
+                is_int8,
+                luma_only,
+                convert_span,
+            );
+        }
         let zero_copy_dma =
             self.gl_context.transfer_backend.is_zero_copy() && src.memory() == TensorMemory::DmaBuf;
         if luma_only && src.is_multiplane() {
@@ -6991,6 +7047,9 @@ impl GLProcessorST {
         note("float_rgba", self.float_rgba_program.is_built());
         for p in &self.nv_r8_programs {
             note("nv_r8", p.is_built());
+        }
+        for p in &self.mm21_programs {
+            note("mm21", p.is_built());
         }
         for p in self.nv_y2y_programs.iter().flatten() {
             note("nv_y2y", p.is_built());

@@ -158,7 +158,7 @@ impl V4l2Probe {
     pub(crate) fn try_decode<T: ImagePixel>(
         &mut self,
         data: &[u8],
-        _headers: &JpegHeaders,
+        headers: &JpegHeaders,
         dst: &mut Tensor<T>,
         output_fmt: PixelFormat,
         final_w: usize,
@@ -172,6 +172,12 @@ impl V4l2Probe {
         if ctx.device.api != ApiVariant::MultiPlanar {
             // Single-planar devices are not driven.
             return Ok(None);
+        }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/390
+        if !ctx.device.takes_greyscale && headers.header.components.len() == 1 {
+            return Err(V4l2Decode::Fallback(
+                "the device is not given greyscale JPEGs".into(),
+            ));
         }
         require_copy_out_access(dst, output_fmt, final_w, final_h).map_err(V4l2Decode::Fatal)?;
 

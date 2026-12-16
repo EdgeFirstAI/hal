@@ -41,6 +41,13 @@ crate::ef_vocabulary! {
         /// image rows of W pairs = 2W bytes/row, laid out as 2H rows of W) → 3H
         /// rows total. Multiplane NV24 is not supported (see `from_planes`).
         Nv24 = 11, "NV24", NV24,
+        /// MediaTek block-tiled YUV 4:2:0 (V4L2 `MM21`), multiplane only.
+        /// Luma `[H, W]` in 16x32-pixel tiles of 512 bytes, interleaved Cb/Cr
+        /// `[ceil(H/2), W]` in 16x16-byte tiles of 256 bytes, each plane's
+        /// tiles in raster order across a row stride that is a multiple of
+        /// 16. Each plane is stored to whole tile rows; see
+        /// [`PixelFormat::tile_padded_rows`].
+        Mm21 = 12, "MM21", MM21,
     }
     // Emitted wire-code module, re-exported by `protocol::format`.
     #[doc(hidden)]
@@ -104,6 +111,44 @@ const FOURCC_VYUY: u32 = u32::from_le_bytes(*b"VYUY");
 const FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const FOURCC_NV16: u32 = u32::from_le_bytes(*b"NV16");
 const FOURCC_NV24: u32 = u32::from_le_bytes(*b"NV24");
+/// `V4L2_PIX_FMT_MM21`.
+const FOURCC_MM21: u32 = u32::from_le_bytes(*b"MM21");
+
+/// Tile geometry of a block-tiled pixel format, from
+/// [`PixelFormat::tile_layout`].
+///
+/// Each plane is a raster of tiles, each tile `width` bytes wide and stored
+/// as contiguous rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct TileLayout {
+    /// Width of a tile in bytes, in both planes.
+    pub width: usize,
+    /// Height of a luma tile in rows.
+    pub luma_height: usize,
+    /// Height of a chroma tile in rows.
+    pub chroma_height: usize,
+}
+
+impl TileLayout {
+    /// The tiles of [`PixelFormat::Mm21`]: 16x32-pixel luma tiles and
+    /// 16x16-byte interleaved Cb/Cr tiles.
+    pub const MM21: TileLayout = TileLayout {
+        width: 16,
+        luma_height: 32,
+        chroma_height: 16,
+    };
+
+    /// Bytes in one luma tile.
+    pub const fn luma_bytes(&self) -> usize {
+        self.width * self.luma_height
+    }
+
+    /// Bytes in one chroma tile.
+    pub const fn chroma_bytes(&self) -> usize {
+        self.width * self.chroma_height
+    }
+}
 
 /// Row-stride alignment, in bytes, of a DMA-BUF image plane.
 ///
@@ -130,7 +175,7 @@ impl PixelFormat {
         match self {
             Self::Rgb | Self::PlanarRgb => 3,
             Self::Rgba | Self::Bgra | Self::PlanarRgba => 4,
-            Self::Grey | Self::Nv12 | Self::Nv16 | Self::Nv24 => 1,
+            Self::Grey | Self::Nv12 | Self::Nv16 | Self::Nv24 | Self::Mm21 => 1,
             Self::Yuyv | Self::Vyuy => 2,
         }
     }
@@ -142,7 +187,7 @@ impl PixelFormat {
                 PixelLayout::Packed
             }
             Self::PlanarRgb | Self::PlanarRgba => PixelLayout::Planar,
-            Self::Nv12 | Self::Nv16 | Self::Nv24 => PixelLayout::SemiPlanar,
+            Self::Nv12 | Self::Nv16 | Self::Nv24 | Self::Mm21 => PixelLayout::SemiPlanar,
         }
     }
 
@@ -271,8 +316,8 @@ impl PixelFormat {
     ///   * NV24 (4:4:4): `3H` (a full-width `2W`-byte chroma line spans two
     ///     stride-wide buffer rows, so `2H` chroma rows).
     ///
-    /// Returns `None` for non-semi-planar formats (and unsupported SemiPlanar
-    /// variants), and when the height overflows `usize`.
+    /// Returns `None` for non-semi-planar formats, for `Mm21` (which has no
+    /// single-buffer layout), and when the height overflows `usize`.
     pub const fn combined_plane_height(&self, height: usize) -> Option<usize> {
         match self {
             PixelFormat::Nv12 => height.checked_add(height.div_ceil(2)),
@@ -298,12 +343,51 @@ impl PixelFormat {
         (self.combined_plane_height(candidate) == Some(combined)).then_some(candidate)
     }
 
+    /// Rows each plane of a block-tiled format physically holds for an image
+    /// `height` rows tall, as `(luma_rows, chroma_rows)`: the plane extended
+    /// to whole tile rows. Each plane holds `rows * row_stride` bytes.
+    ///
+    /// Returns `None` for formats that are not tiled, and when the height
+    /// overflows `usize`.
+    ///
+    /// ```
+    /// use edgefirst_tensor::PixelFormat;
+    ///
+    /// assert_eq!(PixelFormat::Mm21.tile_padded_rows(1080), Some((1088, 544)));
+    /// assert_eq!(PixelFormat::Nv12.tile_padded_rows(1080), None);
+    /// ```
+    pub const fn tile_padded_rows(&self, height: usize) -> Option<(usize, usize)> {
+        let Some(tiles) = self.tile_layout() else {
+            return None;
+        };
+        match height.checked_next_multiple_of(tiles.luma_height) {
+            Some(luma) => Some((luma, luma / tiles.luma_height * tiles.chroma_height)),
+            None => None,
+        }
+    }
+
+    /// Tile geometry of a block-tiled format, or `None` for a format stored
+    /// in rows.
+    ///
+    /// ```
+    /// use edgefirst_tensor::{PixelFormat, TileLayout};
+    ///
+    /// assert_eq!(PixelFormat::Mm21.tile_layout(), Some(TileLayout::MM21));
+    /// assert_eq!(PixelFormat::Nv12.tile_layout(), None);
+    /// ```
+    pub const fn tile_layout(&self) -> Option<TileLayout> {
+        match self {
+            PixelFormat::Mm21 => Some(TileLayout::MM21),
+            _ => None,
+        }
+    }
+
     /// Per-format semi-planar chroma addressing parameters. Returns `None` for
     /// non-semi-planar formats.
     pub const fn chroma_layout(&self) -> Option<ChromaLayout> {
         match self {
             // 4:2:0 — half horizontal & vertical chroma resolution.
-            PixelFormat::Nv12 => Some(ChromaLayout {
+            PixelFormat::Nv12 | PixelFormat::Mm21 => Some(ChromaLayout {
                 shift_x: 1,
                 shift_y: 1,
                 uv_rows_per_luma: 1,
@@ -418,7 +502,7 @@ impl PixelFormat {
     pub const fn is_yuv(&self) -> bool {
         matches!(
             self,
-            Self::Yuyv | Self::Vyuy | Self::Nv12 | Self::Nv16 | Self::Nv24
+            Self::Yuyv | Self::Vyuy | Self::Nv12 | Self::Nv16 | Self::Nv24 | Self::Mm21
         )
     }
 
@@ -444,7 +528,13 @@ impl PixelFormat {
     pub const fn is_rgb_or_hsv(&self) -> bool {
         match self {
             Self::Rgb | Self::Rgba | Self::Bgra | Self::PlanarRgb | Self::PlanarRgba => true,
-            Self::Grey | Self::Yuyv | Self::Vyuy | Self::Nv12 | Self::Nv16 | Self::Nv24 => false,
+            Self::Grey
+            | Self::Yuyv
+            | Self::Vyuy
+            | Self::Nv12
+            | Self::Nv16
+            | Self::Nv24
+            | Self::Mm21 => false,
         }
     }
 
@@ -471,6 +561,7 @@ impl PixelFormat {
             Self::Nv12 => FOURCC_NV12,
             Self::Nv16 => FOURCC_NV16,
             Self::Nv24 => FOURCC_NV24,
+            Self::Mm21 => FOURCC_MM21,
             Self::PlanarRgb | Self::PlanarRgba => 0,
         }
     }
@@ -488,6 +579,7 @@ impl PixelFormat {
             FOURCC_NV12 => Some(Self::Nv12),
             FOURCC_NV16 => Some(Self::Nv16),
             FOURCC_NV24 => Some(Self::Nv24),
+            FOURCC_MM21 => Some(Self::Mm21),
             _ => None,
         }
     }
@@ -507,6 +599,7 @@ impl fmt::Display for PixelFormat {
             Self::Nv12 => "NV12",
             Self::Nv16 => "NV16",
             Self::Nv24 => "NV24",
+            Self::Mm21 => "MM21",
             Self::PlanarRgb => "PlanarRgb",
             Self::PlanarRgba => "PlanarRgba",
         };
@@ -522,7 +615,7 @@ mod tests {
     fn chroma_layout_matches_the_subsampling_of_every_format() {
         for &fmt in PixelFormat::all() {
             let expected = match fmt {
-                PixelFormat::Nv12 => Some(ChromaLayout {
+                PixelFormat::Nv12 | PixelFormat::Mm21 => Some(ChromaLayout {
                     shift_x: 1,
                     shift_y: 1,
                     uv_rows_per_luma: 1,
@@ -541,6 +634,32 @@ mod tests {
             };
             assert_eq!(fmt.chroma_layout(), expected, "{fmt:?}");
         }
+    }
+
+    #[test]
+    fn mm21_planes_extend_to_whole_tile_rows() {
+        assert_eq!(PixelFormat::Mm21.tile_padded_rows(1080), Some((1088, 544)));
+        assert_eq!(PixelFormat::Mm21.tile_padded_rows(1088), Some((1088, 544)));
+        assert_eq!(PixelFormat::Mm21.tile_padded_rows(33), Some((64, 32)));
+        assert_eq!(PixelFormat::Mm21.tile_padded_rows(usize::MAX), None);
+        for &fmt in PixelFormat::all() {
+            if fmt != PixelFormat::Mm21 {
+                assert_eq!(fmt.tile_padded_rows(64), None, "{fmt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mm21_has_no_single_buffer_geometry() {
+        assert_eq!(PixelFormat::Mm21.combined_plane_height(1080), None);
+        assert_eq!(PixelFormat::Mm21.allocation_shape(1920, 1080), None);
+        assert_eq!(PixelFormat::Mm21.plane_table(1920, 1080, 1920), None);
+        assert_eq!(
+            PixelFormat::from_fourcc(u32::from_le_bytes(*b"MM21")),
+            Some(PixelFormat::Mm21)
+        );
+        assert_eq!(PixelFormat::Mm21.layout(), PixelLayout::SemiPlanar);
+        assert!(PixelFormat::Mm21.is_yuv());
     }
 
     #[test]

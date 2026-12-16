@@ -311,6 +311,55 @@ out vec4 color;
     };
 }
 
+/// Declarations shared by the MM21->RGBA programs, ending with `nv_rgb(x, y)`
+/// as in [`nv_rgba_header`]: the luma plane on unit 0 and the interleaved
+/// chroma plane on unit 1, each an R8 texture holding `1 << tile_group`
+/// tiles per texture row, tiles in raster order.
+macro_rules! mm21_rgba_header {
+    () => {
+        concat!(
+            "#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D src;
+uniform highp sampler2D uv_tex;
+uniform ivec2 img_size;
+// Tiles across one image row, and log2 of the tiles per texture row.
+uniform int tile_cols;
+uniform int tile_group;
+// Inclusive texel bounds (x0, y0, x1, y1) of the source crop: every tap is
+// clamped to them.
+uniform ivec4 src_rect;
+",
+            nv_colorimetry!(),
+            "in vec3 fragPos;
+in vec2 tc;
+out vec4 color;
+
+",
+            nv_yuv_to_rgb_fn!(),
+            "// The texel holding byte (x, y) of a plane of 16-byte-wide tiles
+// `1 << h_shift` rows tall.
+ivec2 mm21_texel(int x, int y, int h_shift) {
+    int t = (y >> h_shift) * tile_cols + (x >> 4);
+    int b = ((y & ((1 << h_shift) - 1)) << 4) | (x & 15);
+    int g = t & ((1 << tile_group) - 1);
+    return ivec2((g << (h_shift + 4)) | b, t >> tile_group);
+}
+
+vec3 nv_rgb(int x, int y) {
+    float yv = texelFetch(src, mm21_texel(x, y, 5), 0).r;
+    ivec2 c = mm21_texel(x & ~1, y >> 1, 4);
+    float u = texelFetch(uv_tex, c, 0).r;
+    float v = texelFetch(uv_tex, c + ivec2(1, 0), 0).r;
+    return nv_yuv_to_rgb(yv, u, v);
+}
+
+"
+        )
+    };
+}
+
 /// `main()` statements of the single-tap NV programs, for draws that map the
 /// crop 1:1: reads the texel under the fragment and leaves it in `rgb`.
 macro_rules! nv_rgb_nearest_body {
@@ -763,6 +812,40 @@ pub(crate) const NV_RGBA_BILINEAR_INT8_FRAGMENT: &str = concat!(
     "    color = vec4(quantize(rgb), 1.0);\n}\n"
 );
 
+/// MM21->RGBA fragment shader for draws that do not rescale.
+pub(crate) const MM21_RGBA_FRAGMENT: &str = concat!(
+    mm21_rgba_header!(),
+    "void main() {\n",
+    nv_rgb_nearest_body!(),
+    "    color = vec4(rgb, 1.0);\n}\n"
+);
+
+/// Int8 variant of [`MM21_RGBA_FRAGMENT`].
+pub(crate) const MM21_RGBA_INT8_FRAGMENT: &str = concat!(
+    mm21_rgba_header!(),
+    int_quantize!(),
+    "void main() {\n",
+    nv_rgb_nearest_body!(),
+    "    color = vec4(quantize(rgb), 1.0);\n}\n"
+);
+
+/// MM21->RGBA fragment shader for draws that rescale: bilinear.
+pub(crate) const MM21_RGBA_BILINEAR_FRAGMENT: &str = concat!(
+    mm21_rgba_header!(),
+    "void main() {\n",
+    nv_rgb_bilinear_body!(),
+    "    color = vec4(rgb, 1.0);\n}\n"
+);
+
+/// Int8 variant of [`MM21_RGBA_BILINEAR_FRAGMENT`].
+pub(crate) const MM21_RGBA_BILINEAR_INT8_FRAGMENT: &str = concat!(
+    mm21_rgba_header!(),
+    int_quantize!(),
+    "void main() {\n",
+    nv_rgb_bilinear_body!(),
+    "    color = vec4(quantize(rgb), 1.0);\n}\n"
+);
+
 // ---------------------------------------------------------------------------
 // Packed sources from an R8 view of the buffer: one R8 texture `row_stride`
 // texels wide and `height` rows tall, each pixel assembled from its bytes
@@ -1168,6 +1251,21 @@ mod nv_shader_golden {
             super::NV_RGBA_HW_BILINEAR_FRAGMENT,
             golden(include_str!("golden/nv_rgba_hw_bilinear_linux.glsl")).as_str(),
             "hardware-bilinear NV->RGBA shader bytes drifted from the on-target-validated golden"
+        );
+    }
+
+    /// The MM21->RGBA shader sources match their goldens byte for byte.
+    #[test]
+    fn mm21_fragment_byte_identical() {
+        assert_eq!(
+            super::MM21_RGBA_FRAGMENT,
+            golden(include_str!("golden/mm21_rgba_linux.glsl")).as_str(),
+            "MM21->RGBA shader bytes drifted from the on-target-validated golden"
+        );
+        assert_eq!(
+            super::MM21_RGBA_BILINEAR_FRAGMENT,
+            golden(include_str!("golden/mm21_rgba_bilinear_linux.glsl")).as_str(),
+            "bilinear MM21->RGBA shader bytes drifted from the on-target-validated golden"
         );
     }
 

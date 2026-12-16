@@ -151,6 +151,12 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#387 Synaptics H1: CAPTURE buffers reach the encoder with dirty cache lines that overwrite the bitstream](https://github.com/EdgeFirstAI/hal/issues/387) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
 | [#378 Synaptics V4G: H.264 Baseline decode gives different pictures from run to run](https://github.com/EdgeFirstAI/hal/issues/378) | syna-v4g-vdec, Synaptics SL1680 | `crates/codec/tests/known_issue_v4l2_synaptics.rs`, `crates/codec/tests/v4l2_buffer_manager.rs`, `crates/codec/tests/video_decode.rs` |
 
+## MediaTek codecs
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#390 mtk-jpeg: decoding a greyscale JPEG oopses the kernel](https://github.com/EdgeFirstAI/hal/issues/390) | mtk-jpeg, MediaTek Genio 700 (MT8390), RITY 25.1, kernel 6.6.92 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/jpeg/v4l2/device.rs`, `crates/codec/src/jpeg/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_mediatek.rs`, `crates/codec/tests/v4l2_jpeg.rs` |
+
 ## msm_vidc
 
 | Issue | Affects | Code |

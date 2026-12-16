@@ -2966,6 +2966,7 @@ pub enum PyPixelFormat {
     Nv12 = 7,
     Nv16 = 8,
     Nv24 = 11,
+    Mm21 = 12,
     PlanarRgb = 9,
     PlanarRgba = 10,
 }
@@ -2982,6 +2983,7 @@ const _: () = assert!(PyPixelFormat::Nv16 as u32 == PixelFormat::Nv16.code());
 const _: () = assert!(PyPixelFormat::PlanarRgb as u32 == PixelFormat::PlanarRgb.code());
 const _: () = assert!(PyPixelFormat::PlanarRgba as u32 == PixelFormat::PlanarRgba.code());
 const _: () = assert!(PyPixelFormat::Nv24 as u32 == PixelFormat::Nv24.code());
+const _: () = assert!(PyPixelFormat::Mm21 as u32 == PixelFormat::Mm21.code());
 
 #[py_guard]
 #[pymethods]
@@ -3039,6 +3041,7 @@ impl TryFrom<&str> for PyPixelFormat {
             "NV12" => Ok(PyPixelFormat::Nv12),
             "NV16" => Ok(PyPixelFormat::Nv16),
             "NV24" => Ok(PyPixelFormat::Nv24),
+            "MM21" => Ok(PyPixelFormat::Mm21),
             "Y800" | "GREY" | "GRAY" => Ok(PyPixelFormat::Grey),
             "8BPS" | "PLANAR_RGB" | "PLANARRGB" => Ok(PyPixelFormat::PlanarRgb),
             "PLANAR_RGBA" | "PLANARRGBA" => Ok(PyPixelFormat::PlanarRgba),
@@ -3059,6 +3062,7 @@ impl From<PyPixelFormat> for PixelFormat {
             PyPixelFormat::Nv12 => PixelFormat::Nv12,
             PyPixelFormat::Nv16 => PixelFormat::Nv16,
             PyPixelFormat::Nv24 => PixelFormat::Nv24,
+            PyPixelFormat::Mm21 => PixelFormat::Mm21,
             PyPixelFormat::PlanarRgb => PixelFormat::PlanarRgb,
             PyPixelFormat::PlanarRgba => PixelFormat::PlanarRgba,
         }
@@ -3079,6 +3083,7 @@ impl TryFrom<PixelFormat> for PyPixelFormat {
             PixelFormat::Nv12 => Ok(PyPixelFormat::Nv12),
             PixelFormat::Nv16 => Ok(PyPixelFormat::Nv16),
             PixelFormat::Nv24 => Ok(PyPixelFormat::Nv24),
+            PixelFormat::Mm21 => Ok(PyPixelFormat::Mm21),
             PixelFormat::PlanarRgb => Ok(PyPixelFormat::PlanarRgb),
             PixelFormat::PlanarRgba => Ok(PyPixelFormat::PlanarRgba),
             _ => Err(Error::Format(format!("unsupported pixel format: {val:?}"))),

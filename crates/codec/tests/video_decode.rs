@@ -19,6 +19,9 @@ use edgefirst_codec::video::{
 use edgefirst_codec::{CodecError, Engine, Transfer, UnsupportedFeature};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Tensor, TensorDyn, TensorMemory};
 
+#[path = "common/pictures.rs"]
+mod pictures;
+
 #[path = "common/reference.rs"]
 mod reference;
 #[path = "common/sessions.rs"]
@@ -121,8 +124,9 @@ fn copies_into_provided_pools() -> bool {
 /// `n` buffers for a provided pool that holds `w`x`h` pictures. A device
 /// that decodes in place takes multiplane NV12 tensors of two DMA-BUFs: a
 /// device that writes one buffer uses the first, sized for a whole padded
-/// picture, and one that writes chroma to a buffer of its own uses both.
-/// Where pictures are copied into the pool, each is an NV12 image of exactly
+/// picture, and one that writes chroma to a buffer of its own (`NV12M` or
+/// `MM21`) uses both. Where pictures are copied into the pool, each is an
+/// NV12 image of exactly
 /// that size.
 fn provided_pool(n: usize, (w, h): (usize, usize)) -> Vec<TensorDyn> {
     (0..n)
@@ -173,7 +177,11 @@ struct Run {
 impl Run {
     fn frame(&mut self, f: &DecodedFrame) {
         let t = f.tensor();
-        assert_eq!(t.format(), Some(PixelFormat::Nv12));
+        assert!(
+            matches!(t.format(), Some(PixelFormat::Nv12 | PixelFormat::Mm21)),
+            "{:?}",
+            t.format()
+        );
         assert_eq!(
             t.memory(),
             TensorMemory::DmaBuf,
@@ -295,7 +303,10 @@ fn decodes_main_profile_with_b_frames_exactly() {
         info.coded_height >= 1080 && info.coded_height % 16 == 0,
         "{info:?}"
     );
-    assert_eq!(info.format, PixelFormat::Nv12);
+    assert!(
+        matches!(info.format, PixelFormat::Nv12 | PixelFormat::Mm21),
+        "{info:?}"
+    );
     assert_eq!(decoder.stream_info(), Some(info));
 }
 

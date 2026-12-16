@@ -275,6 +275,20 @@ impl GlPlatform for LinuxEgl {
         new_egl_image_owned(display, egl_ext::LINUX_DMA_BUF, &attrs.to_egl_attribs())
     }
 
+    const MM21_IMPORT: bool = true;
+
+    fn import_buffer_mm21(
+        display: &GlContext,
+        img: &Tensor<u8>,
+        layout: &super::super::processor::Mm21Layout,
+    ) -> crate::Result<(EglImage, EglImage)> {
+        let (luma, chroma) = DmaImportAttrs::from_tensor_mm21(img, layout)?;
+        let import = |attrs: &DmaImportAttrs| {
+            new_egl_image_owned(display, egl_ext::LINUX_DMA_BUF, &attrs.to_egl_attribs())
+        };
+        Ok((import(&luma)?, import(&chroma)?))
+    }
+
     const NV12_DST: bool = true;
 
     /// A single-plane destination imports `Combined`, a multiplane one

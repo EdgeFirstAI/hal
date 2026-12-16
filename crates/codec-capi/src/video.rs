@@ -821,7 +821,8 @@ pub struct EfVideoStreamInfo {
     pub coded_width: u32,
     /// Height of the coded picture.
     pub coded_height: u32,
-    /// Pixel format of the decoded frames (`"NV12"`).
+    /// Pixel format of the decoded frames (`"NV12"`, or `"MM21"` from a
+    /// decoder that writes only MediaTek's tiled format).
     pub format: *const c_char,
     /// Colorimetry the device reports, packed as `ef_tensor_colorimetry`
     /// returns it; 0 when it reports none.

@@ -304,6 +304,22 @@ pub(super) trait GlPlatform {
         )))
     }
 
+    /// Whether [`Self::import_buffer_mm21`] is implemented.
+    const MM21_IMPORT: bool = false;
+
+    /// Import the luma and chroma planes of a multiplane MM21 tensor as two R8
+    /// textures in the geometry of `layout`. Platforms without it return
+    /// `NotSupported`.
+    fn import_buffer_mm21(
+        _display: &Self::Display,
+        _img: &Tensor<u8>,
+        _layout: &super::processor::Mm21Layout,
+    ) -> crate::Result<(Self::Import, Self::Import)> {
+        Err(crate::Error::NotSupported(
+            "no MM21 plane import on this platform".into(),
+        ))
+    }
+
     /// Import a packed `Yuyv` tensor as an RGBA texture of half its width,
     /// one texel per pixel pair: (Y0, U, Y1, V). Platforms without it return
     /// `NotSupported`.
