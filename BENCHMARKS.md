@@ -436,6 +436,20 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **DMA-buf** | Yes (`reserved` CMA heap and `system`; root-only until the udev rule in the README's Synaptics SL1680 on Torizon OS section) |
 | **Notes** | F16 and F32 destinations run on the CPU: the GPU does not import RGBA16F DMA-BUFs. NV12 destinations render on the GPU at every size except exact YUV copies. |
 
+### rk3588-cm3588
+
+| Property | Value |
+|----------|-------|
+| **Platform ID** | `rk3588-cm3588` |
+| **SoC** | Rockchip RK3588 (FriendlyElec CM3588 Plus) |
+| **CPU** | 4× Cortex-A76 @ 2.3–2.35 GHz + 4× Cortex-A55 @ 1.8 GHz |
+| **GPU** | Mali-G610 MC4 (`libmali` g13p0, Mali kbase driver) |
+| **RAM** | 16 GB (MemTotal 15.6 GiB, 128 MiB CMA) |
+| **OS** | Debian 13 (Linux 6.1.141, vendor kernel) |
+| **G2D** | No |
+| **DMA-buf** | Yes (`cma`, `cma-uncached` and `system` heaps; `video` group on the stock image, see the README's Rockchip RK3588 on Debian section) |
+| **Notes** | F16 DMA-BUF destinations render on the GPU; F32 destinations run on the CPU. No hardware video codec: the vendor kernel's VPU is reachable only through Rockchip's MPP, which the HAL does not use. |
+
 ### mbp-m2-max
 
 | Property | Value |
@@ -3129,6 +3143,83 @@ manual workaround) in `tests/test_tensor.py`.
 | Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
 |----------|-------------------------------|-------------------------------------------|
 | sl1680-luna | 548 us | 2.5 ms |
+
+### Rockchip RK3588 (`rk3588-cm3588`)
+
+**Data collected:** December 16, 2026, one run of `scripts/on-target-bench.sh` through `hardware-bench.yml` on one board at n=100 per cell, `conservative` CPU governor, HAL main ahead of 0.43.0. These rows come from a newer HAL than the November 3 tables above, so compare them with those tables only loosely; the next fleet capture folds this board into them. GL rows force the GL backend.
+
+#### Buffer Infrastructure
+
+##### Allocation Latency
+
+| Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
+|----------|--------|---------------|-----------------|---------------|
+| rk3588-cm3588 | MEM | 570 us | 983 us | 1.2 ms |
+| rk3588-cm3588 | SHM | 773 us | 1.8 ms | 7.7 ms |
+| rk3588-cm3588 | DMA | 304 us | 707 us | 2.7 ms |
+
+##### Map/Unmap Latency
+
+| Platform | Buffer | 720p | 1080p | 4K |
+|----------|--------|------|-------|-----|
+| rk3588-cm3588 | SHM | 4.0 us | 4.0 us | 4.0 us |
+| rk3588-cm3588 | DMA | 172 us | 367 us | 1.4 ms |
+
+#### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
+
+**1080p → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
+|----------|---------|--------|-----------|----------|-----------|-----------|-----------|
+| rk3588-cm3588 | GL | DMA | 573 us | 566 us | — | 525 us | — |
+| rk3588-cm3588 | CPU | Heap | 8.9 ms | 8.1 ms | — | 15.7 ms | 13.6 ms |
+
+**4K → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
+|----------|---------|--------|-----------|----------|-----------|
+| rk3588-cm3588 | GL | DMA | 1.6 ms | 962 us | 743 us |
+| rk3588-cm3588 | CPU | Heap | 21.8 ms | 18.9 ms | 24.1 ms |
+
+#### Format Conversion (Same Size, No Resize)
+
+**Same-size conversion:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
+|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
+| rk3588-cm3588 | GL | DMA | 2.3 ms | 1.9 ms | 1.3 ms | 1.3 ms | 1.2 ms | 1.4 ms | 1.5 ms | 695 us |
+| rk3588-cm3588 | CPU | Heap | 2.6 ms | 2.3 ms | 3.1 ms | 1.4 ms | 3.9 ms | 2.0 ms | 1.2 ms | 217 us |
+
+#### Decoder Post-Processing
+
+**YOLOv8 Detection (84×8400, 80 classes):**
+
+| Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
+|----------|-----------|-------------|-------------|----------|------------|
+| rk3588-cm3588 | i8 (quant) | 124 us | 107 us | 14 us | 1.5 ms |
+| rk3588-cm3588 | f32 | 568 us | — | — | — |
+
+**YOLOv8 Segmentation (mask coefficient → pixel decode):**
+
+| Platform | Data Type | Masks Decode |
+|----------|-----------|-------------|
+| rk3588-cm3588 | i8 (quant) | 149 us |
+| rk3588-cm3588 | f32 | 638 us |
+
+#### Mask Rendering
+
+**640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
+
+| Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
+|----------|---------|--------|-------------------------------|------------------------|---------------------------|
+| rk3588-cm3588 | GL | DMA | 891 us | 11.8 ms | 3.9 ms |
+| rk3588-cm3588 | CPU | Heap | 1.1 ms | 20.1 ms | 2.5 ms |
+
+**Mask Decode Cost (CPU-only, measured in mask_benchmark):**
+
+| Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
+|----------|-------------------------------|-------------------------------------------|
+| rk3588-cm3588 | 404 us | 3.5 ms |
 
 ## C API Preprocessing Benchmark (`bench_preproc`)
 

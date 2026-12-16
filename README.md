@@ -22,7 +22,7 @@ everywhere else.
 - **Tiled inference (SAHI)** — overlapping tile grid rendered in one GPU pass, with IoS-based merge of per-tile detections back to full-frame coordinates. See [Tiled inference (SAHI)](#tiled-inference-sahi).
 - **YOLO + ModelPack decoding** — YOLOv5 / v8 / v11 / v26 (incl. end-to-end) and ModelPack post-processing
 - **Multi-object tracking** — ByteTrack with Kalman filtering and stable per-track UUIDs
-- **Cross-platform** — Linux (i.MX 8M Plus / i.MX 95 / RPi 5 / Jetson / desktop), macOS, iOS, Android, and Windows, over CPU / GPU / zero-copy-buffer tiers
+- **Cross-platform** — Linux (i.MX 8M Plus / i.MX 95 / RPi 5 / Jetson / Qualcomm / SL1680 / RK3588 / desktop), macOS, iOS, Android, and Windows, over CPU / GPU / zero-copy-buffer tiers
 
 ## Quick Start
 
@@ -799,6 +799,9 @@ engine on ANGLE over Direct3D 11, rendering zero-copy into D3D11 texture
 tensors — see [Windows GPU Acceleration](#windows-gpu-acceleration) below.
 On Qualcomm Adreno under Linux, see [Qualcomm Adreno on Linux](#qualcomm-adreno-on-linux)
 for the device access that keeps GPU completion latency low.
+For the device access the Synaptics SL1680 and the Rockchip RK3588 need, see
+[Synaptics SL1680 on Torizon OS](#synaptics-sl1680-on-torizon-os) and
+[Rockchip RK3588 on Debian](#rockchip-rk3588-on-debian).
 
 ## macOS GPU Acceleration
 
@@ -1226,6 +1229,47 @@ For another image, add `--group-add 44`. Docker Compose takes the same nodes und
 **Check it.** `ls -l /dev/dma_heap /dev/berlin-bm /dev/synap` shows `root video` and `crw-rw----` on every node but `Secure`. As the user, `TensorDyn::image(..., Some(TensorMemory::DmaBuf), ...)` succeeds and `VideoEncoder::info().transfer` is `Transfer::ZeroCopy` for an encoder fed from `create_source`.
 
 **Undo it.** Delete the rules file and reboot. udev leaves the nodes' current owner, group and mode in place until then.
+
+## Rockchip RK3588 on Debian
+
+The OpenGL backend runs on the RK3588's Mali-G610 with Arm's `libmali` and the Mali kbase kernel driver, which the FriendlyElec CM3588 Plus Debian 13 image ships, and imports DMA-BUF buffers zero-copy. `libmali` is installed under `/usr/lib/aarch64-linux-gnu/mali`, first in the loader path, and brings up EGL through its own GBM on the display's DRM node; the GPU itself is `/dev/mali0`, with no DRM node of its own.
+
+The vendor kernel (Linux 6.1) exposes the video codecs and the RGA 2D engine only through Rockchip's MPP and librga interfaces, `/dev/mpp_service` and `/dev/rga`, which the HAL does not use. It has no V4L2 memory-to-memory codec, so `VideoEncoder` and `VideoDecoder` find no device on this board and JPEG runs on the CPU. Image conversion runs on the GPU or the CPU.
+
+### DMA heaps
+
+Rockchip kernels name the CMA heaps `/dev/dma_heap/cma` and `/dev/dma_heap/cma-uncached`, rather than `linux,cma` and `linux,cma-uncached`. The HAL takes physically contiguous memory from `cma` and buffers declared `None` or `Write` from `cma-uncached`; ordinary DMA allocations come from the `system` heap. The image reserves 128 MiB of CMA. The HAL does not use `system-dma32`, `system-uncached` or `system-uncached-dma32`.
+
+### Device access
+
+The image's udev rules give the heaps, the GPU, the VPU and the RGA to the `video` group, and udev's defaults give the DRM render nodes, the NPU's among them, to `render`. The HAL opens a heap read-only to allocate from it, so the heaps' `0664` mode is enough. Each node the HAL or an inference runtime opens on the RK3588:
+
+| Node | Stock owner and mode | Needed | Gives | Without access |
+|---|---|---|---|---|
+| `/dev/dma_heap/cma`, `/dev/dma_heap/cma-uncached`, `/dev/dma_heap/system` | `root video` `0664` | as shipped | DMA-BUF images, which the GPU reads and writes in place | Images are host memory and the GPU copies each one in and out |
+| `/dev/mali0` | `root video` `0666` | as shipped | The GPU | No OpenGL backend; images are converted on the CPU |
+| `/dev/dri/card0`, `/dev/dri/card1`, `/dev/dri/renderD128` | `root video` `0660`, `root render` `0660` | as shipped | The display controller, on which `libmali` brings up EGL | No OpenGL backend; images are converted on the CPU |
+| `/dev/dri/renderD129` | `root render` `0660` | as shipped | The NPU, for the RKNN runtime; the HAL does not open it | No NPU inference as that user |
+| `/dev/mpp_service`, `/dev/rga` | `root video` `0666` | as shipped | The VPU and the RGA, through MPP and librga; the HAL does not open them | — |
+| `/dev/cpu_dma_latency` | `root root` `0600` | as shipped | Not used on this GPU: the HAL holds a wake-latency request on Adreno only | — |
+
+**Another user.** Add the user to both groups with `sudo usermod -aG video,render <user>`, which takes effect at their next login.
+
+**A systemd service.** Run the service as a member of both groups, or add them to its unit:
+
+```ini
+[Service]
+User=edgefirst
+SupplementaryGroups=video render
+```
+
+**A container.** Pass each node through with `--device` and the host's group IDs with `--group-add`. On this image `video` is 44 and `render` is 992; `getent group video render` shows them on another image. The container also needs the board's `libmali` for the OpenGL backend.
+
+```bash
+docker run   --device /dev/dma_heap/cma --device /dev/dma_heap/cma-uncached   --device /dev/dma_heap/system --device /dev/mali0   --device /dev/dri/card0 --device /dev/dri/card1 --device /dev/dri/renderD128   --group-add 44 --group-add 992   <image> <command>
+```
+
+**Check it.** `ls -l /dev/dma_heap /dev/mali0` shows `root video` on every node. As the user, `TensorDyn::image(..., Some(TensorMemory::DmaBuf), ...)` succeeds, and with `RUST_LOG=info` an `ImageProcessor` logs `GL_RENDERER: Mali-G610`.
 
 ## iOS
 
