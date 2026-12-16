@@ -121,6 +121,9 @@ struct Check {
     repeats: usize,
     /// Source imports made for those frames.
     reimports: u64,
+    /// Frames the GPU sampled in place, and frames it copied.
+    imported: u64,
+    uploaded: u64,
     first_gl: Option<Vec<u8>>,
     first_copy: Option<Vec<u8>>,
     /// The GL backend's decline of the decoded frames, when it declines them.
@@ -144,6 +147,7 @@ impl Check {
             return;
         }
         let before = self.gl.egl_cache_stats().unwrap().total_misses();
+        let fed = self.gl.convert_stats().unwrap();
         match self.gl.convert(src, &mut self.dst, None) {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
             Ok(()) => {}
@@ -156,6 +160,9 @@ impl Check {
             Err(e) => panic!("GL converts a decoded frame: {e}"),
         }
         let imports = self.gl.egl_cache_stats().unwrap().total_misses() - before;
+        let after = self.gl.convert_stats().unwrap();
+        self.imported += after.src_imports - fed.src_imports;
+        self.uploaded += after.src_uploads - fed.src_uploads;
         if !self.seen.insert(src as *const TensorDyn as usize) {
             self.repeats += 1;
             self.reimports += imports;
@@ -202,6 +209,8 @@ fn decoded_frames_convert_on_the_gpu_without_new_imports() {
         seen: BTreeSet::new(),
         repeats: 0,
         reimports: 0,
+        imported: 0,
+        uploaded: 0,
         first_gl: None,
         first_copy: None,
         declined: None,
@@ -232,6 +241,12 @@ fn decoded_frames_convert_on_the_gpu_without_new_imports() {
         "{} of {} frames reused a buffer",
         check.repeats,
         check.frames
+    );
+    assert_eq!(
+        (check.imported, check.uploaded),
+        (check.frames as u64, 0),
+        "decoded frames reach the GPU in place: {:?}",
+        check.gl.convert_stats().unwrap()
     );
     assert_eq!(
         check.reimports,

@@ -50,7 +50,8 @@ pub struct ConvertStats {
 /// (an EGLImage over a DMA-BUF on Linux; an EGL pbuffer over an IOSurface
 /// on macOS).
 ///
-/// `luma_id` / `chroma_id` are the buffer identities.
+/// `luma_id` / `chroma_id` are the buffer identities, and `chroma_offset`
+/// the chroma plane's byte offset in its buffer.
 ///
 /// A destination `view()`/`batch()` sub-region is keyed on its parent
 /// geometry (`view_origin`) with `plane_offset = 0`: every sibling view of
@@ -66,6 +67,7 @@ pub struct ConvertStats {
 pub(super) struct BufferImportKey {
     pub(super) luma_id: u64,
     pub(super) chroma_id: Option<u64>,
+    pub(super) chroma_offset: usize,
     pub(super) plane_offset: usize,
     pub(super) width: usize,
     pub(super) height: usize,
@@ -104,6 +106,7 @@ impl BufferImportKey {
         Self {
             luma_id: img.buffer_identity().id(),
             chroma_id: img.chroma().map(|t| t.buffer_identity().id()),
+            chroma_offset: img.chroma().and_then(|t| t.plane_offset()).unwrap_or(0),
             plane_offset,
             width,
             height,
@@ -333,6 +336,7 @@ mod tests {
         BufferImportKey {
             luma_id,
             chroma_id: None,
+            chroma_offset: 0,
             plane_offset,
             width,
             height,
@@ -359,6 +363,25 @@ mod tests {
         assert_eq!(
             packed,
             plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256)
+        );
+    }
+
+    #[test]
+    fn a_source_key_carries_its_chroma_plane_offset() {
+        use edgefirst_tensor::{Tensor, TensorMemory, TensorTrait};
+        let luma = Tensor::<u8>::new(&[16, 16], Some(TensorMemory::Mem), None).unwrap();
+        let mut chroma = Tensor::<u8>::new(&[16, 16], Some(TensorMemory::Mem), None).unwrap();
+        chroma.set_logical_shape(&[8, 16]).unwrap();
+        chroma.set_plane_offset(128);
+        let nv12 = Tensor::from_planes(luma, chroma, PixelFormat::Nv12).unwrap();
+        let k = BufferImportKey::from_tensor(&nv12, PixelFormat::Nv12, false);
+        assert_eq!(k.chroma_offset, 128);
+        assert_ne!(
+            k,
+            BufferImportKey {
+                chroma_offset: 0,
+                ..k
+            }
         );
     }
 

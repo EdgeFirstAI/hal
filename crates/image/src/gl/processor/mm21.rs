@@ -36,8 +36,9 @@ pub(crate) struct Mm21Layout {
 
 impl Mm21Layout {
     /// The layout of an MM21 image `height` rows tall with a `row_stride`-byte
-    /// row stride, grouping the fewest tiles per texture row that keep both
-    /// texture dimensions within `max_texture_size`.
+    /// row stride, grouping the fewest tiles per texture row that divide the
+    /// plane's tiles and keep both texture dimensions within
+    /// `max_texture_size`.
     ///
     /// # Errors
     ///
@@ -58,16 +59,19 @@ impl Mm21Layout {
             .tile_padded_rows(height)
             .ok_or(Error::NotAnImage)?;
         let tiles = tile_cols * (luma_rows / TileLayout::MM21.luma_height);
-        (0..=tile_cols.trailing_zeros())
+        if tiles == 0 {
+            return Err(Error::NotSupported(format!(
+                "an MM21 image {height} rows tall has no tiles"
+            )));
+        }
+        (0..=tiles.trailing_zeros())
             .map(|group| Self {
                 tile_cols,
                 tiles,
                 group,
             })
-            .find(|l| {
-                let (w, h) = l.luma_dims();
-                w <= max_texture_size && h <= max_texture_size
-            })
+            .take_while(|l| l.luma_dims().0 <= max_texture_size)
+            .find(|l| l.luma_dims().1 <= max_texture_size)
             .ok_or_else(|| {
                 Error::NotSupported(format!(
                     "an MM21 image of {tiles} tiles does not fit a \
@@ -120,12 +124,20 @@ impl GLProcessorST {
             && self.gl_context.transfer_backend.is_zero_copy()
             && src.memory() == TensorMemory::DmaBuf
         {
-            self.get_or_create_mm21_egl_images(src, &layout)
-                .inspect_err(|e| log::debug!("MM21 plane import failed ({e}); uploading"))
-                .ok()
+            match self.get_or_create_mm21_egl_images(src, &layout) {
+                Ok(handles) => Some(handles),
+                Err(e) => {
+                    self.convert_stats.zero_copy_declines += 1;
+                    log::debug!("MM21 plane import failed ({e}); uploading");
+                    None
+                }
+            }
         } else {
             None
         };
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
+        let recreate = imported.is_none() && self.recreates_uploaded_nv_textures();
         if imported.is_none() && !src.cpu_access().reads() {
             return Err(Error::NotSupported(
                 "an MM21 source that neither imports nor maps for reading; converting on \
@@ -162,6 +174,9 @@ impl GLProcessorST {
                 } else {
                     &mut self.mm21_chroma_texture
                 };
+                if recreate {
+                    texture.recreate();
+                }
                 edgefirst_gl::gl::ActiveTexture(unit);
                 edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, texture.id);
                 super::super::core::set_tex_filter_clamp(
@@ -287,7 +302,12 @@ mod tests {
 
     /// A BT.601 full-range NV12 test pattern in host memory, and the same
     /// image as MM21 with a `stride`-byte row stride in `memory`, or `None`
-    /// when `memory` cannot be allocated.
+    /// when a GPU buffer cannot be allocated on a host without that backing.
+    ///
+    /// # Panics
+    ///
+    /// When host memory, or a GPU buffer on a host with that backing, cannot
+    /// be allocated.
     fn nv12_and_mm21(
         w: usize,
         h: usize,
@@ -324,9 +344,11 @@ mod tests {
         }
         nv12.set_colorimetry(colorimetry);
         let tile = |px: &[u8], rows: usize, tile_h: usize| -> Option<Tensor<u8>> {
-            let mut t =
-                Tensor::<u8>::new(&[rows.next_multiple_of(tile_h), stride], Some(memory), None)
-                    .ok()?;
+            let t = Tensor::<u8>::new(&[rows.next_multiple_of(tile_h), stride], Some(memory), None);
+            let mut t = match memory {
+                TensorMemory::Mem => t.expect("MM21 plane in host memory"),
+                _ => crate::test_support::gpu_buffer_allocated(t, "MM21 plane")?,
+            };
             {
                 let mut map = t.map_mut().unwrap();
                 let out = map.as_mut_slice();
@@ -437,8 +459,18 @@ mod tests {
     }
 
     #[test]
+    fn mm21_layout_groups_by_the_plane_tile_count() {
+        let l = Mm21Layout::new(2160, 3856, 8192).unwrap();
+        assert_eq!((l.tile_cols, l.tiles, l.group), (241, 16388, 2));
+        assert_eq!(l.luma_dims(), (2048, 4097));
+        assert_eq!(l.chroma_dims(), (1024, 4097));
+    }
+
+    #[test]
     fn mm21_layout_refuses_what_no_grouping_fits() {
-        let err = Mm21Layout::new(2160, 3840 + 16, 8192).unwrap_err();
+        let err = Mm21Layout::new(2144, 3856, 8192).unwrap_err();
+        assert!(matches!(err, Error::NotSupported(_)), "{err:?}");
+        let err = Mm21Layout::new(2160, 3856, 1024).unwrap_err();
         assert!(matches!(err, Error::NotSupported(_)), "{err:?}");
         let err = Mm21Layout::new(64, 40, 8192).unwrap_err();
         assert!(matches!(err, Error::NotSupported(_)), "{err:?}");

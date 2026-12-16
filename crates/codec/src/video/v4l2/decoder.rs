@@ -399,16 +399,23 @@ impl V4l2Decoder {
     }
 
     /// Reads the CAPTURE format the device chose, switching to the first of
-    /// [`CAPTURE_FORMATS`] it accepts where it chose something else.
+    /// [`CAPTURE_FORMATS`] it accepts where it chose something else. Where it
+    /// chose `MM21`, a linear format it lists comes first.
     fn capture_format(&self) -> Result<(uapi::v4l2_format, bool, PixelFormat)> {
         let dev = &self.device.dev;
         let mut fmt = dev.format(self.device.capture).map_err(device_error)?;
         let current = self.fourcc(&mut fmt);
-        if let Some(&(_, two, format)) = CAPTURE_FORMATS.iter().find(|&&(f, ..)| f == current) {
+        let chosen = CAPTURE_FORMATS.iter().find(|&&(f, ..)| f == current);
+        if let Some(&(_, two, format)) = chosen.filter(|&&(.., f)| f != PixelFormat::Mm21) {
             return Ok((fmt, two, format));
         }
         for &(fourcc, two, format) in &CAPTURE_FORMATS {
-            if two && !self.device.multiplanar() {
+            if fourcc == current {
+                return Ok((fmt, two, format));
+            }
+            if (two && !self.device.multiplanar())
+                || (chosen.is_some() && !writes(&self.device, fourcc, two))
+            {
                 continue;
             }
             let mut want = fmt;

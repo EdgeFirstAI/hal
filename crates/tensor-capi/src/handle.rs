@@ -180,6 +180,7 @@ pub unsafe extern "C" fn ef_tensor_plane_count(t: *const EfTensor) -> u32 {
         let i = unsafe { live(t, "plane_count") }?;
         Ok(match i.inner.format() {
             None => 1,
+            Some(edgefirst_tensor::PixelFormat::Mm21) => 2,
             Some(f) => {
                 let stride = i.inner.effective_row_stride().unwrap_or(0);
                 let shape = i.inner.shape();
@@ -263,6 +264,7 @@ pub unsafe extern "C" fn ef_tensor_plane_at(
             modifier: 0,
         };
         let plane = match i.inner.format() {
+            Some(edgefirst_tensor::PixelFormat::Mm21) => mm21_plane(&i.inner, index),
             Some(f) => {
                 let shape = i.inner.shape();
                 let (w, h) = if shape.len() >= 2 {
@@ -511,6 +513,45 @@ pub unsafe extern "C" fn ef_tensor_mark_view(t: *mut EfTensor) -> c_int {
 }
 
 /// This tensor's shareable native handle, or -1 when it has none.
+/// Plane `index` of an MM21 tensor: luma, then chroma, each in its own
+/// buffer and holding its tile-padded rows.
+fn mm21_plane(t: &TensorDyn, index: u32) -> Option<EfTensorPlane> {
+    let TensorDyn::U8(luma) = t else {
+        return None;
+    };
+    let stride = luma.effective_row_stride()?;
+    let (luma_rows, chroma_rows) =
+        edgefirst_tensor::PixelFormat::Mm21.tile_padded_rows(luma.height()?)?;
+    let (plane, rows, handle) = match index {
+        0 => (luma, luma_rows, native_handle(t)),
+        1 => {
+            let chroma = luma.chroma()?;
+            (chroma, chroma_rows, dmabuf_handle(chroma))
+        }
+        _ => return None,
+    };
+    let size = (stride * rows) as u64;
+    Some(EfTensorPlane {
+        handle,
+        offset: plane.plane_offset().unwrap_or(0) as u64,
+        stride: stride as u64,
+        size,
+        used: size,
+        modifier: 0,
+    })
+}
+
+/// The DMA-BUF fd of `t`, or -1 when it has none.
+fn dmabuf_handle(t: &edgefirst_tensor::Tensor<u8>) -> i64 {
+    #[cfg(target_os = "linux")]
+    if edgefirst_tensor::TensorTrait::memory(t) == TensorMemory::DmaBuf {
+        use std::os::fd::AsRawFd;
+        return t.dmabuf().map(|fd| fd.as_raw_fd() as i64).unwrap_or(-1);
+    }
+    let _ = t;
+    -1
+}
+
 fn native_handle(t: &TensorDyn) -> i64 {
     match t.memory() {
         #[cfg(target_os = "linux")]
@@ -1163,6 +1204,29 @@ pub(crate) mod tests {
 
         // Release both references.
         unsafe { ef_tensor_free(t) };
+        unsafe { ef_tensor_free(t) };
+    }
+
+    #[test]
+    fn mm21_planes_are_described_one_per_buffer() {
+        use edgefirst_tensor::{PixelFormat, Tensor, TensorTrait};
+        let plane = |rows: usize, visible: usize| {
+            let mut t = Tensor::<u8>::new(&[rows, 64], Some(TensorMemory::Mem), None).unwrap();
+            t.set_logical_shape(&[visible, 48]).unwrap();
+            t.set_row_stride_unchecked(64);
+            t
+        };
+        let mm21 = Tensor::from_planes(plane(64, 40), plane(32, 20), PixelFormat::Mm21).unwrap();
+        let t = into_handle(TensorDyn::from(mm21)).unwrap();
+        assert_eq!(unsafe { ef_tensor_plane_count(t) }, 2);
+        let mut planes = [EfTensorPlane::default(); 2];
+        for (index, plane) in planes.iter_mut().enumerate() {
+            assert_eq!(unsafe { ef_tensor_plane_at(t, index as u32, plane) }, 0);
+        }
+        let geometry = planes.map(|p| (p.offset, p.stride, p.size));
+        assert_eq!(geometry, [(0, 64, 64 * 64), (0, 64, 64 * 32)]);
+        let mut past = EfTensorPlane::default();
+        assert_eq!(unsafe { ef_tensor_plane_at(t, 2, &mut past) }, -1);
         unsafe { ef_tensor_free(t) };
     }
 }

@@ -85,7 +85,9 @@ fn input_candidates(format: PixelFormat) -> Vec<(u32, Layout)> {
             (uapi::V4L2_PIX_FMT_NV12M, Layout::Split),
             (uapi::V4L2_PIX_FMT_NV12, Layout::Contiguous),
         ],
-        PixelFormat::Nv16 | PixelFormat::Nv24 | PixelFormat::PlanarRgb => Vec::new(),
+        PixelFormat::Nv16 | PixelFormat::Nv24 | PixelFormat::PlanarRgb | PixelFormat::Mm21 => {
+            Vec::new()
+        }
         PixelFormat::PlanarRgba => Vec::new(),
         other => match other.to_fourcc() {
             0 => Vec::new(),
@@ -1852,6 +1854,7 @@ mod tests {
         );
         assert!(input_candidates(PixelFormat::PlanarRgb).is_empty());
         assert!(input_candidates(PixelFormat::Nv16).is_empty());
+        assert!(input_candidates(PixelFormat::Mm21).is_empty());
     }
 
     #[test]

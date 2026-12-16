@@ -4021,18 +4021,28 @@ where
             .tile_padded_rows(height)
             .ok_or(Error::InvalidSize(height))?;
         for (plane, rows, name) in [(luma, luma_rows, "luma"), (chroma, chroma_rows, "chroma")] {
-            let needed = rows
-                .checked_mul(stride)
-                .and_then(|b| b.checked_add(plane.plane_offset.unwrap_or(0)))
-                .ok_or(Error::InvalidSize(rows))?;
-            if plane.capacity_bytes() < needed {
+            let needed = rows.checked_mul(stride).ok_or(Error::InvalidSize(rows))?;
+            let available = plane.bytes_from_plane_offset();
+            if available < needed {
                 return Err(Error::InvalidArgument(format!(
-                    "MM21 {name} buffer holds {} bytes, its {rows} tile-padded rows need {needed}",
-                    plane.capacity_bytes()
+                    "MM21 {name} buffer holds {available} bytes from its plane offset, its \
+                     {rows} tile-padded rows need {needed}"
                 )));
             }
         }
         Ok((stride, chroma_rows))
+    }
+
+    /// Bytes of the allocation from this tensor's plane offset on.
+    fn bytes_from_plane_offset(&self) -> usize {
+        let capacity = self.storage.capacity_bytes();
+        match self.storage {
+            TensorStorage::Mem(_) => capacity,
+            #[cfg(target_os = "windows")]
+            TensorStorage::Dma(_) => capacity,
+            #[allow(unreachable_patterns)]
+            _ => capacity.saturating_sub(self.plane_offset.unwrap_or(0)),
+        }
     }
 
     /// Whether this tensor uses separate plane allocations.
@@ -4176,8 +4186,8 @@ where
     /// * `InvalidArgument` if no pixel format is set on this tensor
     /// * `InvalidArgument` if `stride` is less than the minimum for the
     ///   format and width
-    /// * `InvalidArgument` if the format is MM21 and `stride` is not a
-    ///   multiple of the tile width ([`TileLayout::MM21`])
+    /// * `InvalidArgument` if the format is MM21 and `stride` differs from
+    ///   the stride its planes were joined with
     pub fn set_row_stride(&mut self, stride: usize) -> Result<()> {
         let fmt = self.format.ok_or_else(|| {
             Error::InvalidArgument("cannot set row_stride without a pixel format".into())
@@ -4197,10 +4207,11 @@ where
                 "row_stride {stride} < minimum {min_stride} for {fmt:?} at width {w}"
             )));
         }
-        if fmt == PixelFormat::Mm21 && !stride.is_multiple_of(TileLayout::MM21.width * elem) {
+        if fmt == PixelFormat::Mm21 && Some(stride) != self.row_stride {
             return Err(Error::InvalidArgument(format!(
-                "row_stride {stride} is not a whole number of {}-byte MM21 tiles",
-                TileLayout::MM21.width
+                "row_stride {stride}: an MM21 image keeps the stride its planes were joined \
+                 with ({:?})",
+                self.row_stride
             )));
         }
         self.row_stride = Some(stride);
@@ -6826,6 +6837,24 @@ mod image_geometry_tests {
         assert_eq!(t.map_read().unwrap().as_slice().len(), 1088 * 1920);
         let chroma = t.chroma().unwrap();
         assert_eq!(chroma.map_read().unwrap().as_slice().len(), 544 * 1920);
+    }
+
+    #[test]
+    fn mm21_from_planes_measures_a_host_plane_from_its_offset() {
+        let (mut luma, chroma) = mm21_planes(32, 16, 16, 36, 16);
+        luma.set_plane_offset(64);
+        let t = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap();
+        assert_eq!(t.map_read().unwrap().as_slice().len(), 32 * 16);
+    }
+
+    #[test]
+    fn mm21_keeps_the_stride_its_planes_were_joined_with() {
+        let (luma, chroma) = mm21_planes(1080, 1920, 1920, 1088, 544);
+        let mut t = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap();
+        t.set_row_stride(1920).unwrap();
+        let err = t.set_row_stride(1936).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert_eq!(t.effective_row_stride(), Some(1920));
     }
 
     #[test]

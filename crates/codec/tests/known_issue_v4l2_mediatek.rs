@@ -114,10 +114,13 @@ fn known_issue_mtk_jpeg_greyscale() {
         }
         panic!("{failure}");
     }
-    if probe::mode() == Mode::On {
-        assert!(
+    match probe::mode() {
+        Mode::On => assert!(
             matches!(decoded, Err(CodecError::Unsupported(_))),
             "the V4L2 engine took a greyscale JPEG: {decoded:?}"
-        );
+        ),
+        Mode::Off => {
+            decoded.expect("the device decodes a greyscale JPEG without an oops");
+        }
     }
 }
