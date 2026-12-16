@@ -2023,6 +2023,7 @@ in the project README for the user-facing rules and validation patterns.
 | Linux NXP i.MX 95 (Mali-G310 / Panfrost) | OpenGL, G2D, CPU | F16 PBO + DMA-BUF; F32 PBO | Concurrent GL works; `EDGEFIRST_OPENGL_RENDERSURFACE=1` required for Neutron NPU DMA-BUF destinations; NV12 destinations render on GL at every size, including exact YUV copies |
 | Linux Qualcomm (Adreno) | OpenGL, CPU | — | NV12 destinations render on GL from 1920x1080 up and when resized; smaller same-size conversions and exact YUV copies run on the CPU |
 | Linux RPi 5 (V3D / Broadcom) | OpenGL, CPU | F16 PBO + DMA-BUF; F32 PBO | |
+| Linux Rockchip RK3588 (Mali-G610, vendor `libmali`) | OpenGL, CPU | F16 DMA-BUF; F32 CPU only | NV12 destinations render on GL at every size |
 | Linux Synaptics SL1680 (PowerVR Rogue GE9920) | OpenGL, CPU | CPU only (the display does not list RGBA16F imports) | NV12 destinations render on GL at every size; exact YUV copies run on the CPU; a packed source row wider than `GL_MAX_TEXTURE_SIZE` (8192) bytes runs on the CPU |
 | Linux Tegra Orin / NVIDIA (orin-nano) | OpenGL (PBO path), CPU | F16 PBO; F32 PBO — **PBO → CUDA zero-copy implemented** (`cuda_map()` maps the PBO to a device pointer on the GL worker thread; TensorRT reads directly from device memory) | DMA-buf import unsupported; PBO path provides zero-copy to CUDA |
 | Linux desktop / Mesa x86_64 | OpenGL, CPU | GPU-dependent | DMA-heap permission required for DMA path |

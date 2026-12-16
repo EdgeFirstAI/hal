@@ -1,7 +1,7 @@
 # EdgeFirst HAL - Benchmarks
 
-**Version:** 3.17
-**Last Updated:** December 8, 2026
+**Version:** 3.18
+**Last Updated:** December 16, 2026
 **Status:** two capture generations coexist in this file — read the scope note below before quoting any number.
 
 **Current-code capture, November 3, 2026.** The following sections were collected with every case of `scripts/on-target-bench.sh`, from a fat-LTO bench bundle of the `edgefirst-kernels` branch (workspace 0.38.2):
@@ -435,6 +435,20 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **G2D** | No |
 | **DMA-buf** | Yes (`reserved` CMA heap and `system`; root-only until the udev rule in the README's Synaptics SL1680 on Torizon OS section) |
 | **Notes** | F16 and F32 destinations run on the CPU: the GPU does not import RGBA16F DMA-BUFs. NV12 destinations render on the GPU at every size except exact YUV copies. |
+
+### rk3588-cm3588
+
+| Property | Value |
+|----------|-------|
+| **Platform ID** | `rk3588-cm3588` |
+| **SoC** | Rockchip RK3588 (FriendlyElec CM3588 Plus) |
+| **CPU** | 4× Cortex-A76 @ 2.3–2.35 GHz + 4× Cortex-A55 @ 1.8 GHz |
+| **GPU** | Mali-G610 MC4 (`libmali` g13p0, Mali kbase driver) |
+| **RAM** | 16 GB (MemTotal 15.6 GiB, 128 MiB CMA) |
+| **OS** | Debian 13 (Linux 6.1.141, vendor kernel) |
+| **G2D** | No |
+| **DMA-buf** | Yes (`cma`, `cma-uncached` and `system` heaps; `video` group on the stock image, see the README's Rockchip RK3588 on Debian section) |
+| **Notes** | F16 DMA-BUF destinations render on the GPU; F32 destinations run on the CPU. No hardware video codec: the vendor kernel's VPU is reachable only through Rockchip's MPP, which the HAL does not use. |
 
 ### mbp-m2-max
 
@@ -3130,6 +3144,83 @@ manual workaround) in `tests/test_tensor.py`.
 |----------|-------------------------------|-------------------------------------------|
 | sl1680-luna | 548 us | 2.5 ms |
 
+### Rockchip RK3588 (`rk3588-cm3588`)
+
+**Data collected:** December 16, 2026, one run of `scripts/on-target-bench.sh` through `hardware-bench.yml` on one board at n=100 per cell, `conservative` CPU governor, HAL main ahead of 0.43.0. These rows come from a newer HAL than the November 3 tables above, so compare them with those tables only loosely; the next fleet capture folds this board into them. GL rows force the GL backend.
+
+#### Buffer Infrastructure
+
+##### Allocation Latency
+
+| Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
+|----------|--------|---------------|-----------------|---------------|
+| rk3588-cm3588 | MEM | 570 us | 983 us | 1.2 ms |
+| rk3588-cm3588 | SHM | 773 us | 1.8 ms | 7.7 ms |
+| rk3588-cm3588 | DMA | 304 us | 707 us | 2.7 ms |
+
+##### Map/Unmap Latency
+
+| Platform | Buffer | 720p | 1080p | 4K |
+|----------|--------|------|-------|-----|
+| rk3588-cm3588 | SHM | 4.0 us | 4.0 us | 4.0 us |
+| rk3588-cm3588 | DMA | 172 us | 367 us | 1.4 ms |
+
+#### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
+
+**1080p → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
+|----------|---------|--------|-----------|----------|-----------|-----------|-----------|
+| rk3588-cm3588 | GL | DMA | 573 us | 566 us | — | 525 us | — |
+| rk3588-cm3588 | CPU | Heap | 8.9 ms | 8.1 ms | — | 15.7 ms | 13.6 ms |
+
+**4K → 640×640:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
+|----------|---------|--------|-----------|----------|-----------|
+| rk3588-cm3588 | GL | DMA | 1.6 ms | 962 us | 743 us |
+| rk3588-cm3588 | CPU | Heap | 21.8 ms | 18.9 ms | 24.1 ms |
+
+#### Format Conversion (Same Size, No Resize)
+
+**Same-size conversion:**
+
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
+|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
+| rk3588-cm3588 | GL | DMA | 2.3 ms | 1.9 ms | 1.3 ms | 1.3 ms | 1.2 ms | 1.4 ms | 1.5 ms | 695 us |
+| rk3588-cm3588 | CPU | Heap | 2.6 ms | 2.3 ms | 3.1 ms | 1.4 ms | 3.9 ms | 2.0 ms | 1.2 ms | 217 us |
+
+#### Decoder Post-Processing
+
+**YOLOv8 Detection (84×8400, 80 classes):**
+
+| Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
+|----------|-----------|-------------|-------------|----------|------------|
+| rk3588-cm3588 | i8 (quant) | 124 us | 107 us | 14 us | 1.5 ms |
+| rk3588-cm3588 | f32 | 568 us | — | — | — |
+
+**YOLOv8 Segmentation (mask coefficient → pixel decode):**
+
+| Platform | Data Type | Masks Decode |
+|----------|-----------|-------------|
+| rk3588-cm3588 | i8 (quant) | 149 us |
+| rk3588-cm3588 | f32 | 638 us |
+
+#### Mask Rendering
+
+**640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
+
+| Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
+|----------|---------|--------|-------------------------------|------------------------|---------------------------|
+| rk3588-cm3588 | GL | DMA | 891 us | 11.8 ms | 3.9 ms |
+| rk3588-cm3588 | CPU | Heap | 1.1 ms | 20.1 ms | 2.5 ms |
+
+**Mask Decode Cost (CPU-only, measured in mask_benchmark):**
+
+| Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
+|----------|-------------------------------|-------------------------------------------|
+| rk3588-cm3588 | 404 us | 3.5 ms |
+
 ## C API Preprocessing Benchmark (`bench_preproc`)
 
 This section documents results from the C API preprocessing benchmark, which measures end-to-end `ef_image_processor_convert()` latency as seen by a C caller — including EGL/DMA-buf import, GPU dispatch, readback, and any tensor lifecycle overhead.
@@ -3464,6 +3555,7 @@ The driver, OS and hardware bugs and slow paths the HAL works around are in [ISS
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 3.18 | 2026-12-16 | Added the rk3588-cm3588 Target Platforms entry and a Rockchip RK3588 results section from a single-board capture (Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering); added rk3588-cm3588 to the table generator's board lists. |
 | 3.17 | 2026-12-08 | Added the sl1680-luna Target Platforms entry and a Synaptics SL1680 results section from a single-board capture (Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering); added sl1680-luna to the table generator's board lists. |
 | 3.16 | 2026-11-03 | Fleet re-collection on the `edgefirst-kernels` branch (fat LTO) across imx8mp-frdm, imx8mp-evk, imx95-frdm, imx95-evk, rpi5-hailo, jetson-orin-nano, iq9075-evk and x86-desktop. The Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing and Mask Rendering tables were regenerated from that JSON. Added Target Platforms entries for imx8mp-evk, imx95-evk and iq9075-evk, and refreshed the OS, BSP, RAM and GPU-driver entries of the existing boards from the boards themselves. New section, Decoder NEON Tiers and `edgefirst-kernels`, covering the CPU tier per board, a branch-vs-`main` decoder table and `kernels_benchmark` tables per board. Added `kernels_benchmark` to Benchmark Binaries. |
 | 3.15 | 2026-08-15 | Response to this round's review: standardize accuracy measurement on TurboJPEG `islow` and remove `djpeg` from the measurement path. Blocking: `djpeg` retired entirely — `stb_bench`/`wuffs_bench` gained a `--parity` mode (dlopen'd `islow`, no CLI, shared via `cbench.h`) replacing the old ad hoc "measured against djpeg" doc-comment claims with real, reproducible, in-process numbers across all six corpora (stb: max&#124;Δ&#124; 3, mean 0.012–0.058; Wuffs: bit-exact on every corpus); `rgb_parity` generalized (`--engine edgefirst-accurate&#124;edgefirst-fast&#124;zune&#124;image&#124;turbo-ifast`, `--reference matched&#124;accurate`, `--yplane`) so `islow` is the single accuracy reference for every arm, `islow` never measured against itself. New Table A (conformance, matched filter class) / Table B (accuracy cost, always vs accurate `islow`) close the two previously-unmeasured coverage gaps the review flagged: EdgeFirst's 4:4:4 direct-write RGB path (52.0 dB vs `islow`, isolated to colour-conversion rounding — no chroma resampling involved on a 4:4:4 source, so this also reframes the box-upsample path's ~51 dB figure as mostly a colour-conversion cost, not a chroma-upsample one) and EdgeFirst's native YUV/Y-plane path (57.3 dB, tighter than RGB as expected with colour conversion removed). Confirmed decisions: zune-jpeg and the `image` crate both stay as separate arms (measured wrapper overhead 5.3–22.7% across all six boards, exceeding round-to-round spread on five of six); `make-coco-yuv420.sh`'s corpus-generation `djpeg&#124;cjpeg` use is out of scope (one-time, not a measurement path). **Fast-class matched sweep completed**: extended from 3 boards × 2 corpora to all 6 boards × 3 native-4:2:0 corpora — confirms the single loss cell (`imx8mp-frdm`/CLIC 4:2:0, 0.96×) and, newly measured, its recovery on the DRI corpus (1.09×), exactly the outcome predicted but not yet checked in v3.14. `orin-nano` reachable directly again (missing `libturbojpeg`, fixed via `apt install libturbojpeg0-dev`) — no longer needs the stand-in unit; re-confirmed within noise against the existing published board table. Full AWS Batch 30-job matrix re-run (fresh instances, same image, no codec change) — re-confirms the published cloud table within measurement noise on every spot-checked cell. Medium: qualified "no loss cell" inline (one clause: "against turbo's default configuration"); reframed the in-order/out-of-order discussion as two distinct mechanisms (in-order-ARM headroom; x86's mature SIMD closing the gap from the comparator's side) rather than one axis with an exception; added an explicit RGB quoting rule (matched tables, not the fancy-upsample ones, are what claims should cite) alongside the existing IDCT one. |
