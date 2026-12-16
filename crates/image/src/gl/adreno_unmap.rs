@@ -34,6 +34,12 @@ fn with_maps<R>(f: impl FnOnce(&mut GbmMaps) -> R) -> R {
     f(guard.get_or_insert_with(GbmMaps::default))
 }
 
+/// The calling thread's kernel thread id, through the raw `gettid` syscall.
+fn current_tid() -> libc::pid_t {
+    // SAFETY: `SYS_gettid` takes no arguments and always succeeds.
+    unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+}
+
 unsafe extern "C" fn gbm_mmap(
     addr: *mut c_void,
     len: usize,
@@ -46,8 +52,7 @@ unsafe extern "C" fn gbm_mmap(
     let mapped = unsafe { libc::mmap(addr, len, prot, flags, fd, offset) };
     if mapped != libc::MAP_FAILED {
         let range = (mapped as usize, len);
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
+        let tid = current_tid();
         with_maps(|maps| {
             maps.released.remove(&(range, tid));
             maps.held.insert(range);
@@ -59,8 +64,7 @@ unsafe extern "C" fn gbm_mmap(
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
 unsafe extern "C" fn gbm_munmap(addr: *mut c_void, len: usize) -> c_int {
     let range = (addr as usize, len);
-    // SAFETY: `gettid` has no preconditions.
-    let tid = unsafe { libc::gettid() };
+    let tid = current_tid();
     with_maps(|maps| {
         if maps.released.remove(&(range, tid)) {
             return 0;
@@ -73,8 +77,7 @@ unsafe extern "C" fn gbm_munmap(addr: *mut c_void, len: usize) -> c_int {
 
 unsafe extern "C" fn subdriver_munmap(addr: *mut c_void, len: usize) -> c_int {
     let range = (addr as usize, len);
-    // SAFETY: `gettid` has no preconditions.
-    let tid = unsafe { libc::gettid() };
+    let tid = current_tid();
     with_maps(|maps| {
         // SAFETY: forwards the caller's arguments unchanged.
         let result = unsafe { libc::munmap(addr, len) };
@@ -342,7 +345,7 @@ unsafe fn write_slot(slot: usize, target: usize, relro: Option<(usize, usize)>) 
 
 #[cfg(test)]
 mod tests {
-    use super::{gbm_mmap, gbm_munmap, patch_decision, subdriver_munmap, with_maps};
+    use super::{current_tid, gbm_mmap, gbm_munmap, patch_decision, subdriver_munmap, with_maps};
     use std::ffi::c_void;
 
     const LEN: usize = 16384;
@@ -375,8 +378,7 @@ mod tests {
     fn gbm_unmap_after_a_subdriver_unmap_leaves_a_new_mapping_alone() {
         let p = gbm_map();
         let range = (p as usize, LEN);
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
+        let tid = current_tid();
         // SAFETY: `p` is the mapping made above.
         assert_eq!(unsafe { subdriver_munmap(p, LEN) }, 0);
         assert!(
@@ -419,8 +421,7 @@ mod tests {
     fn gbm_unmaps_its_own_mapping() {
         let p = gbm_map();
         let range = (p as usize, LEN);
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
+        let tid = current_tid();
         assert!(with_maps(
             |maps| maps.held.contains(&range) && !maps.released.contains(&(range, tid))
         ));
@@ -448,8 +449,7 @@ mod tests {
         assert!(!with_maps(|maps| maps.held.contains(&range)));
         // SAFETY: `p` is the mapping made above.
         assert_eq!(unsafe { subdriver_munmap(p, LEN) }, 0);
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
+        let tid = current_tid();
         assert!(!with_maps(|maps| maps.released.contains(&(range, tid))));
     }
 
@@ -462,8 +462,7 @@ mod tests {
         assert_eq!(unsafe { subdriver_munmap(p, LEN) }, 0);
         let addr = p as usize;
         std::thread::spawn(move || {
-            // SAFETY: `gettid` has no preconditions.
-            let tid = unsafe { libc::gettid() };
+            let tid = current_tid();
             assert!(super::with_maps(|maps| !maps
                 .released
                 .contains(&((addr, LEN), tid))));
@@ -472,8 +471,7 @@ mod tests {
         .unwrap();
         // SAFETY: the range gbm mapped.
         assert_eq!(unsafe { gbm_munmap(p, LEN) }, 0);
-        // SAFETY: `gettid` has no preconditions.
-        let tid = unsafe { libc::gettid() };
+        let tid = current_tid();
         assert!(super::with_maps(|maps| !maps
             .released
             .contains(&((addr, LEN), tid))));
