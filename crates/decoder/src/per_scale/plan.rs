@@ -217,6 +217,21 @@ impl PerScalePlan {
             .and_then(|m| m.outputs.first())
             .and_then(last_feature_axis)
             .unwrap_or(0);
+        for (role, logical, expected) in [
+            ("scores", Some(scores), num_classes),
+            ("mask_coefs", mc, num_mask_coefs),
+        ] {
+            for child in logical.map_or(&[][..], |l| &l.outputs[..]) {
+                let channels = last_feature_axis(child).unwrap_or(0);
+                if channels != expected {
+                    return Err(DecoderError::InvalidConfig(format!(
+                        "{role} child {:?} has {channels} channels; the first {role} child \
+                         has {expected}",
+                        child.name
+                    )));
+                }
+            }
+        }
 
         // The score activation is the `scores` logical's `activation_required`,
         // else its first physical child's.

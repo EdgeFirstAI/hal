@@ -1018,6 +1018,11 @@ impl Nc1hwc2Geometry {
                 "dshape axis 1 is {axis}; expected num_features, num_classes, num_protos or box_coords"
             )));
         }
+        if batch != 1 {
+            return Err(DecoderError::NotSupported(format!(
+                "nc1hwc2 output `{name}`: batch {batch}; only batch 1 is decoded"
+            )));
+        }
         if (batch, height, width) != (n, h, w) {
             return Err(invalid(format!(
                 "dshape batch, height and width ({batch}, {height}, {width}) differ from shape {shape:?}"
@@ -1535,6 +1540,24 @@ fn validate_preprocessing(input: &InputSpec, pre: &Preprocessing) -> DecoderResu
     Ok(())
 }
 
+/// Checks an NC1HWC2 output's geometry and that its quantization, if any,
+/// is per-tensor.
+fn validate_nc1hwc2(
+    name: &str,
+    shape: &[usize],
+    dshape: &[(DimName, usize)],
+    quantization: Option<&Quantization>,
+) -> DecoderResult<()> {
+    Nc1hwc2Geometry::from_dims(name, shape, dshape)?;
+    match quantization {
+        Some(q) if q.is_per_channel() => Err(DecoderError::NotSupported(format!(
+            "nc1hwc2 output `{name}`: per-channel quantization is not supported; \
+             quantize it per tensor"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn validate_logical(logical: &LogicalOutput) -> DecoderResult<()> {
     let logical_name = logical.name.as_deref().unwrap_or("<anonymous>");
     if logical.layout == Some(TensorLayout::Nc1hwc2) {
@@ -1544,11 +1567,21 @@ fn validate_logical(logical: &LogicalOutput) -> DecoderResult<()> {
                  declare the layout on each child"
             )));
         }
-        Nc1hwc2Geometry::from_dims(logical_name, &logical.shape, &logical.dshape)?;
+        validate_nc1hwc2(
+            logical_name,
+            &logical.shape,
+            &logical.dshape,
+            logical.quantization.as_ref(),
+        )?;
     }
     for child in &logical.outputs {
         if child.layout == Some(TensorLayout::Nc1hwc2) {
-            Nc1hwc2Geometry::from_dims(&child.name, &child.shape, &child.dshape)?;
+            validate_nc1hwc2(
+                &child.name,
+                &child.shape,
+                &child.dshape,
+                child.quantization.as_ref(),
+            )?;
         }
     }
     if logical.outputs.is_empty() {

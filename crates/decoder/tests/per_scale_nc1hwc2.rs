@@ -514,3 +514,170 @@ fn nc1hwc2_float16_with_8_channel_blocks_matches_nhwc() {
         }
     }
 }
+
+/// The child names of a detection head, in schema order.
+fn child_names() -> Vec<String> {
+    ["boxes", "scores"]
+        .iter()
+        .flat_map(|role| [8, 16, 32].map(|s| format!("{role}_stride_{s}")))
+        .collect()
+}
+
+/// A copy of `t` named `name`.
+fn named(t: &TensorDyn, name: &str) -> TensorDyn {
+    let TensorDyn::I8(t) = t else {
+        panic!("not int8: {:?}", t.dtype());
+    };
+    let mut copy = Tensor::<i8>::new(t.shape(), Some(TensorMemory::Mem), Some(name)).unwrap();
+    copy.map()
+        .unwrap()
+        .as_mut_slice()
+        .copy_from_slice(t.map().unwrap().as_slice());
+    if let Some(q) = t.quantization().unwrap() {
+        copy.set_quantization(q.clone()).unwrap();
+    }
+    TensorDyn::I8(copy)
+}
+
+/// With 33 classes the score and box children of a stride have the same
+/// NC1HWC2 shape; named tensors bind to their children in any order.
+#[test]
+fn nc1hwc2_shared_box_and_score_shapes_bind_by_name() {
+    let (_, blocked) = inputs(640, 640, 33, false);
+    let decoder = decoder(schema(640, 640, 33, false, true), DecodeDtype::F32);
+    let in_order: Vec<&TensorDyn> = blocked.iter().collect();
+    let expected = decoder._testing_run_per_scale_pre_nms(&in_order).unwrap();
+
+    let renamed: Vec<TensorDyn> = blocked
+        .iter()
+        .zip(child_names())
+        .map(|(t, name)| named(t, &name))
+        .collect();
+    let reversed: Vec<&TensorDyn> = renamed.iter().rev().collect();
+    let got = decoder._testing_run_per_scale_pre_nms(&reversed).unwrap();
+    assert_eq!(expected.boxes_xywh, got.boxes_xywh, "boxes");
+    assert_eq!(expected.scores, got.scores, "scores");
+}
+
+/// Unnamed tensors that share a shape, not passed as the full set of model
+/// outputs, are an error rather than a guess.
+#[test]
+fn nc1hwc2_shared_shapes_without_names_or_order_are_rejected() {
+    let (_, blocked) = inputs(640, 640, 33, false);
+    let decoder = decoder(schema(640, 640, 33, false, true), DecodeDtype::F32);
+    let extra = tensor(&[1, 1], &[0], (1.0, 0));
+    let mut shuffled: Vec<&TensorDyn> = blocked.iter().rev().collect();
+    shuffled.push(&extra);
+    let Err(err) = decoder._testing_run_per_scale_pre_nms(&shuffled) else {
+        panic!("shared shapes bound without names or order");
+    };
+    assert!(err.to_string().contains("name the tensors"), "{err}");
+}
+
+/// `apply_schema_quant` gives each of two children of one shape its own
+/// quantization when the tensors are named, and refuses to guess otherwise.
+#[test]
+fn nc1hwc2_schema_quant_binds_shared_shapes_by_name() {
+    let schema = schema(640, 640, 33, false, true);
+    let shapes: Vec<Vec<usize>> = [64usize, 33]
+        .iter()
+        .flat_map(|&c| [8, 16, 32].map(|s| vec![1, c1_of(c), 640 / s, 640 / s, C2]))
+        .collect();
+    let fresh = |name: Option<&str>, shape: &[usize]| -> TensorDyn {
+        Tensor::<i8>::new(shape, Some(TensorMemory::Mem), name)
+            .unwrap()
+            .into()
+    };
+
+    let mut unnamed: Vec<TensorDyn> = shapes.iter().map(|s| fresh(None, s)).collect();
+    let mut refs: Vec<&mut TensorDyn> = unnamed.iter_mut().collect();
+    let err = edgefirst_decoder::per_scale::apply_schema_quant(&schema, &mut refs).unwrap_err();
+    assert!(err.to_string().contains("name the tensors"), "{err}");
+
+    let names = child_names();
+    let mut tensors: Vec<TensorDyn> = shapes
+        .iter()
+        .zip(&names)
+        .rev()
+        .map(|(s, n)| fresh(Some(n), s))
+        .collect();
+    let mut refs: Vec<&mut TensorDyn> = tensors.iter_mut().collect();
+    edgefirst_decoder::per_scale::apply_schema_quant(&schema, &mut refs).unwrap();
+    for t in &tensors {
+        let TensorDyn::I8(t) = t else { unreachable!() };
+        let q = t.quantization().unwrap().expect("quantization attached");
+        let expected = if t.name().starts_with("boxes") {
+            BOXES.quant
+        } else {
+            (1.0 / 255.0, -128)
+        };
+        assert_eq!(*q, TQ::per_tensor(expected.0, expected.1), "{}", t.name());
+    }
+}
+
+/// Builds `v` as a schema and returns the decoder build error.
+fn build_error(v: Value) -> edgefirst_decoder::DecoderError {
+    let schema: SchemaV2 = serde_json::from_value(v).unwrap();
+    DecoderBuilder::default()
+        .with_schema(schema)
+        .build()
+        .unwrap_err()
+}
+
+/// An NC1HWC2 output on a role the per-scale decoder does not read is not
+/// supported, even beside a per-scale head.
+#[test]
+fn nc1hwc2_beside_a_split_head_on_another_role_is_not_supported() {
+    let mut v = serde_json::to_value(schema(640, 640, 80, false, true)).unwrap();
+    v["outputs"].as_array_mut().unwrap().push(json!({
+        "name": "segmentation", "type": "segmentation", "decoder": "modelpack",
+        "shape": [1, 2, 160, 160, 16],
+        "dshape": [{"batch": 1}, {"num_classes": 21}, {"height": 160}, {"width": 160}],
+        "layout": "nc1hwc2", "dtype": "int8",
+        "quantization": {"scale": 0.1, "zero_point": 0, "dtype": "int8"}
+    }));
+    let err = build_error(v);
+    assert!(
+        matches!(err, edgefirst_decoder::DecoderError::NotSupported(_)),
+        "{err:?}"
+    );
+}
+
+/// Score children of one head declare one class count.
+#[test]
+fn nc1hwc2_score_children_with_different_class_counts_are_rejected() {
+    let mut v = serde_json::to_value(schema(640, 640, 80, false, true)).unwrap();
+    v["outputs"][1]["outputs"][2]["dshape"][1] = json!({"num_classes": 79});
+    let msg = build_error(v).to_string();
+    assert!(
+        msg.contains("scores_stride_32") && msg.contains("79"),
+        "{msg}"
+    );
+}
+
+/// Per-channel quantization cannot describe an NC1HWC2 tensor.
+#[test]
+fn nc1hwc2_per_channel_quantization_is_not_supported() {
+    let mut v = serde_json::to_value(schema(640, 640, 80, false, true)).unwrap();
+    v["outputs"][0]["outputs"][0]["quantization"] = json!({
+        "scale": vec![0.1; 64], "zero_point": vec![0; 64], "axis": 1, "dtype": "int8"
+    });
+    let err = build_error(v);
+    assert!(
+        matches!(err, edgefirst_decoder::DecoderError::NotSupported(_)),
+        "{err:?}"
+    );
+}
+
+/// NC1HWC2 outputs are decoded one frame at a time.
+#[test]
+fn nc1hwc2_batch_above_one_is_not_supported() {
+    let mut v = serde_json::to_value(schema(640, 640, 80, false, true)).unwrap();
+    v["outputs"][0]["outputs"][0]["shape"][0] = json!(2);
+    v["outputs"][0]["outputs"][0]["dshape"][0] = json!({"batch": 2});
+    let err = build_error(v);
+    assert!(
+        matches!(err, edgefirst_decoder::DecoderError::NotSupported(_)),
+        "{err:?}"
+    );
+}

@@ -12,37 +12,59 @@ use crate::{DecoderError, DecoderResult};
 use edgefirst_tensor::{Quantization as TQ, TensorDyn};
 
 /// Walk the schema's logical outputs and their per-scale children,
-/// attaching per-tensor `Quantization` to any matching integer tensor
-/// in `tensors` (matched by shape).
+/// attaching per-tensor `Quantization` to the matching integer tensor in
+/// `tensors`.
+///
+/// Each schema entry takes a tensor of its shape not taken by an earlier
+/// entry: the one named like the entry, else the first of its shape when no
+/// other entry has that shape.
 ///
 /// - Per-channel quantization is skipped.
 /// - Float tensors are skipped.
 /// - Tensors with no matching schema entry are left alone.
 /// - If a schema entry has a quant declaration but no tensor matches
 ///   the declared shape, returns `InvalidShape`.
+/// - If several schema entries share a shape and no tensor of that shape
+///   carries the entry's name, returns `InvalidShape`.
 ///
 /// A repeated call overwrites the attached quantization.
 pub fn apply_schema_quant(schema: &SchemaV2, tensors: &mut [&mut TensorDyn]) -> DecoderResult<()> {
+    let mut entries = Vec::new();
     for logical in &schema.outputs {
-        // Per-scale children
         for child in &logical.outputs {
             if let Some(q) = child.quantization.as_ref() {
-                attach_per_tensor_quant_by_shape(tensors, &child.shape, q)?;
+                crate::alloc::try_push(
+                    &mut entries,
+                    (Some(child.name.as_str()), &child.shape[..], q),
+                )?;
             }
         }
-        // Direct logical (no children) — quant lives on the logical itself.
         if logical.outputs.is_empty() {
             if let Some(q) = logical.quantization.as_ref() {
-                attach_per_tensor_quant_by_shape(tensors, &logical.shape, q)?;
+                crate::alloc::try_push(
+                    &mut entries,
+                    (logical.name.as_deref(), &logical.shape[..], q),
+                )?;
             }
         }
+    }
+    let mut taken = crate::alloc::try_vec_filled(tensors.len(), false)?;
+    for (i, &(name, shape, q)) in entries.iter().enumerate() {
+        let shared = entries
+            .iter()
+            .enumerate()
+            .any(|(j, &(_, other, _))| j != i && other == shape);
+        attach_per_tensor_quant(tensors, &mut taken, name, shape, shared, q)?;
     }
     Ok(())
 }
 
-fn attach_per_tensor_quant_by_shape(
+fn attach_per_tensor_quant(
     tensors: &mut [&mut TensorDyn],
+    taken: &mut [bool],
+    name: Option<&str>,
     expected_shape: &[usize],
+    shared: bool,
     schema_q: &crate::schema::Quantization,
 ) -> DecoderResult<()> {
     // An empty scale is rejected.
@@ -59,33 +81,52 @@ fn attach_per_tensor_quant_by_shape(
     let scale = schema_q.scale[0];
     let zp = schema_q.zero_point_at(0);
 
-    for t in tensors.iter_mut() {
-        if t.shape() == expected_shape {
-            // Attaches to integer variants; floats are skipped.
-            macro_rules! try_attach {
-                ($ty:ty) => {
-                    if let Some(inner) = t.as_typed_mut::<$ty>() {
-                        let tq = TQ::per_tensor(scale, zp);
-                        inner.set_quantization(tq).map_err(|e| {
-                            DecoderError::Internal(format!(
-                                "apply_schema_quant set_quantization failed: {e}"
-                            ))
-                        })?;
-                        return Ok(());
-                    }
-                };
-            }
-            try_attach!(i8);
-            try_attach!(u8);
-            try_attach!(i16);
-            try_attach!(u16);
-            // Float and other dtypes are skipped.
-            return Ok(());
+    let fits = |i: usize, t: &TensorDyn| !taken[i] && t.shape() == expected_shape;
+    let named = name.and_then(|name| {
+        tensors
+            .iter()
+            .enumerate()
+            .position(|(i, t)| fits(i, t) && t.name() == name)
+    });
+    let index = match named {
+        Some(i) => i,
+        None if shared => {
+            return Err(DecoderError::InvalidShape(format!(
+                "apply_schema_quant: several schema outputs have the shape \
+                 {expected_shape:?}; name the tensors like the schema outputs"
+            )))
         }
+        None => tensors
+            .iter()
+            .enumerate()
+            .position(|(i, t)| fits(i, t))
+            .ok_or_else(|| {
+                DecoderError::InvalidShape(format!(
+                    "apply_schema_quant: no tensor matches {expected_shape:?}"
+                ))
+            })?,
+    };
+    taken[index] = true;
+    let t = &mut tensors[index];
+    // Attaches to integer variants; floats are skipped.
+    macro_rules! try_attach {
+        ($ty:ty) => {
+            if let Some(inner) = t.as_typed_mut::<$ty>() {
+                let tq = TQ::per_tensor(scale, zp);
+                inner.set_quantization(tq).map_err(|e| {
+                    DecoderError::Internal(format!(
+                        "apply_schema_quant set_quantization failed: {e}"
+                    ))
+                })?;
+                return Ok(());
+            }
+        };
     }
-    Err(DecoderError::InvalidShape(format!(
-        "apply_schema_quant: no tensor matches {expected_shape:?}"
-    )))
+    try_attach!(i8);
+    try_attach!(u8);
+    try_attach!(i16);
+    try_attach!(u16);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -168,7 +209,7 @@ mod tests {
             .into();
         let mut refs: Vec<&mut TensorDyn> = vec![&mut td];
 
-        let err = attach_per_tensor_quant_by_shape(&mut refs, &[1, 2, 3], &bad_q)
+        let err = attach_per_tensor_quant(&mut refs, &mut [false], None, &[1, 2, 3], false, &bad_q)
             .expect_err("empty scale must be rejected");
         match err {
             DecoderError::InvalidShape(msg) => {
