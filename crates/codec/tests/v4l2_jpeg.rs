@@ -137,7 +137,7 @@ fn v4l2_parity_nv12() {
 fn v4l2_parity_grey() {
     let _sessions = sessions::take(1);
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/390
-    if jpeg_decoder_driver().as_deref() == Some("mtk-jpeg")
+    if jpeg_decoder_driver().is_some_and(|d| d.starts_with("mtk-jpeg"))
         && !edgefirst_tensor::known_issue::workaround_off(390)
     {
         return outcome::report_skip("mtk-jpeg is not given greyscale JPEGs");

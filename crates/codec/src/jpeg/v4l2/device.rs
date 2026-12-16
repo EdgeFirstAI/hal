@@ -17,7 +17,8 @@ use edgefirst_v4l2::uapi;
 const ENV_DISABLE: &str = "EDGEFIRST_DISABLE_V4L2";
 /// Environment variable pinning a specific device node (skips enumeration).
 const ENV_DEVICE: &str = "EDGEFIRST_CODEC_V4L2_DEVICE";
-/// The `VIDIOC_QUERYCAP` driver name of the MediaTek JPEG decoder.
+/// The prefix of the MediaTek JPEG decoder's `VIDIOC_QUERYCAP` driver name:
+/// `mtk-jpeg-dec`, or `mtk-jpeg` on older kernels.
 const MTK_JPEG: &str = "mtk-jpeg";
 
 /// Which V4L2 streaming API a discovered node speaks.
@@ -125,7 +126,7 @@ fn probe_node(path: &Path) -> Option<ProbedDevice> {
 /// Whether the driver `VIDIOC_QUERYCAP` names is given greyscale JPEGs.
 fn takes_greyscale(driver: &str) -> bool {
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/390
-    driver != MTK_JPEG || edgefirst_tensor::known_issue::workaround_off(390)
+    !driver.starts_with(MTK_JPEG) || edgefirst_tensor::known_issue::workaround_off(390)
 }
 
 #[cfg(test)]
@@ -134,7 +135,8 @@ mod tests {
 
     #[test]
     fn greyscale_follows_the_driver_name() {
-        assert!(!takes_greyscale(MTK_JPEG));
+        assert!(!takes_greyscale("mtk-jpeg-dec"));
+        assert!(!takes_greyscale("mtk-jpeg"));
         assert!(takes_greyscale("mxc-jpeg"));
     }
 }

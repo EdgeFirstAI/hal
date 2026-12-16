@@ -25,7 +25,7 @@ use edgefirst_v4l2::device::Device;
 #[path = "common/sessions.rs"]
 mod sessions;
 
-/// The `VIDIOC_QUERYCAP` driver name of the MediaTek JPEG decoder.
+/// The prefix of the MediaTek JPEG decoder's `VIDIOC_QUERYCAP` driver name.
 const MTK_JPEG: &str = "mtk-jpeg";
 /// The `D` (a kernel oops occurred) bit of `/proc/sys/kernel/tainted`.
 const TAINT_DIE: u64 = 1 << 7;
@@ -46,8 +46,8 @@ fn taint() -> u64 {
         .unwrap_or(0)
 }
 
-/// The node of the V4L2 JPEG decoder, when `VIDIOC_QUERYCAP` names
-/// `driver`; otherwise reports the skip and returns `None`.
+/// The node of the V4L2 JPEG decoder, when its `VIDIOC_QUERYCAP` driver
+/// name starts with `driver`; otherwise reports the skip and returns `None`.
 fn jpeg_decoder(driver: &str) -> Option<String> {
     let Some(node) = capabilities()
         .unwrap()
@@ -63,7 +63,7 @@ fn jpeg_decoder(driver: &str) -> Option<String> {
     let found = Device::open(&node)
         .map(|d| d.capabilities().driver.clone())
         .unwrap_or_default();
-    if found != driver {
+    if !found.starts_with(driver) {
         probe::skip(&format!("{node} is {found}, not {driver}"));
         return None;
     }
