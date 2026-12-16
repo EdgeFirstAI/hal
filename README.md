@@ -1263,10 +1263,16 @@ User=edgefirst
 SupplementaryGroups=video render
 ```
 
-**A container.** Pass each node through with `--device` and the host's group IDs with `--group-add`. On this image `video` is 44 and `render` is 992; `getent group video render` shows them on another image. The container also needs the board's `libmali` for the OpenGL backend.
+**A container.** Pass each node through with `--device` and the host's group IDs with `--group-add`. On this image `video` is 44 and `render` is 992; `getent group video render` shows them on another image. The container also needs the board's `libmali` for the OpenGL backend. Add `/dev/dri/renderD129` when an RKNN runtime in the same container uses the NPU.
 
 ```bash
-docker run   --device /dev/dma_heap/cma --device /dev/dma_heap/cma-uncached   --device /dev/dma_heap/system --device /dev/mali0   --device /dev/dri/card0 --device /dev/dri/card1 --device /dev/dri/renderD128   --group-add 44 --group-add 992   <image> <command>
+docker run \
+  --device /dev/dma_heap/cma --device /dev/dma_heap/cma-uncached \
+  --device /dev/dma_heap/system --device /dev/mali0 \
+  --device /dev/dri/card0 --device /dev/dri/card1 --device /dev/dri/renderD128 \
+  --device /dev/dri/renderD129 \
+  --group-add 44 --group-add 992 \
+  <image> <command>
 ```
 
 **Check it.** `ls -l /dev/dma_heap /dev/mali0` shows `root video` on every node. As the user, `TensorDyn::image(..., Some(TensorMemory::DmaBuf), ...)` succeeds, and with `RUST_LOG=info` an `ImageProcessor` logs `GL_RENDERER: Mali-G610`.
