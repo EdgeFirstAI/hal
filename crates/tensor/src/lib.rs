@@ -3890,11 +3890,12 @@ where
     ///
     /// For MM21 the luma plane is `[H, W]` and the chroma plane
     /// `[ceil(H/2), W]`; both share a row stride that is a multiple of the
-    /// tile width ([`TileLayout::MM21`]), and each buffer holds the plane to
-    /// whole tile rows ([`PixelFormat::tile_padded_rows`]) from its plane
-    /// offset. Both planes record the stride, and the chroma plane's shape
-    /// becomes its padded rows, so a CPU map of either plane covers its whole
-    /// tiles.
+    /// tile width ([`TileLayout::MM21`]), and each buffer holds at least
+    /// `stride * rows` bytes from its plane offset, where `rows` is the
+    /// plane's count from [`PixelFormat::tile_padded_rows`] (1088 luma and
+    /// 544 chroma rows for a 1080-row image), not its visible height. Both
+    /// planes record the stride, and the chroma plane's shape becomes its
+    /// padded rows, so a CPU map of either plane covers its whole tiles.
     ///
     /// # Errors
     ///

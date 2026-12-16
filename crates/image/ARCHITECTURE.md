@@ -545,7 +545,8 @@ within `GL_MAX_TEXTURE_SIZE`. The shader turns a pixel's `(x, y)` into a
 texel with shifts and masks only, then does the same YUV→RGB as Path B, so
 the nearest and bilinear programs reuse the NV bodies and an `Mm21` source
 converts exactly as the NV12 it tiles. The planes are cached per buffer in
-`mm21_egl_cache`; a host-memory source is uploaded into the same textures.
+`tiled_egl_cache` (`GlCacheStats::tiled`); a host-memory source is uploaded
+into the same textures.
 `last_nv_convert_path` is `ShaderR8`. A zero-copy planar destination takes
 the two-pass route (`TwoPassNvPlanar`), since no single-pass planar program
 reads tiles.
