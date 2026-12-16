@@ -1263,7 +1263,7 @@ User=edgefirst
 SupplementaryGroups=video render
 ```
 
-**A container.** Pass each node through with `--device` and the host's group IDs with `--group-add`. On this image `video` is 44 and `render` is 992; `getent group video render` shows them on another image. The container also needs the board's `libmali` for the OpenGL backend. Add `/dev/dri/renderD129` when an RKNN runtime in the same container uses the NPU.
+**A container.** Pass each node through with `--device` and the host's group IDs with `--group-add`. On this image `video` is 44 and `render` is 992; `getent group video render` shows them on another image. The container also needs the board's `libmali` for the OpenGL backend. The example also passes `/dev/dri/renderD129`, the NPU, for an RKNN runtime in the same container; leave it out when the container has none.
 
 ```bash
 docker run \
