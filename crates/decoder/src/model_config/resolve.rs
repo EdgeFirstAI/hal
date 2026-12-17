@@ -208,6 +208,7 @@ pub(crate) fn empty_logical() -> LogicalOutput {
         activation_required: None,
         layout: None,
         semantic: Default::default(),
+        join_axis: None,
     }
 }
 

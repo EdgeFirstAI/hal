@@ -17,7 +17,12 @@
 //! | Strategy | Trigger | Operation |
 //! |---|---|---|
 //! | [`LogicalMerge::Direct`] | logical has no children | find tensor by shape, dequantize to f32 |
-//! | [`LogicalMerge::ChannelConcat`] | children lack `stride` (e.g. ARA-2 `boxes_xy` + `boxes_wh`) | dequantize each, concat along channel axis |
+//! | [`LogicalMerge::Concat`] | children lack `stride` (e.g. ARA-2 `boxes_xy` + `boxes_wh`) | dequantize each, concat along `join_axis`, else along the channel axis |
+//!
+//! A detection output joined along its `num_boxes` axis from integer
+//! children, as the schema's only typed output, is not merged:
+//! [`DecodeProgram::bind_anchor_join`] binds its children for a decode that
+//! reads each in place.
 //!
 //! Per-scale FPN splits (children carrying `stride`) are handled by
 //! [`crate::per_scale::PerScalePlan`], not here.
@@ -47,6 +52,10 @@ use num_traits::AsPrimitive;
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeProgram {
     merges: Vec<LogicalMerge>,
+    /// The quantized children, in declaration order, when the schema's
+    /// only typed output is a detection output joined along its
+    /// `num_boxes` axis.
+    anchor_join: Option<Vec<PhysicalBinding>>,
 }
 
 /// One merge recipe per logical output.
@@ -64,13 +73,13 @@ enum LogicalMerge {
         padding_axes: Vec<usize>,
         quant: Option<Quantization>,
     },
-    /// Children share a common anchor axis and differ along the channel
-    /// dimension (e.g. ARA-2 xy + wh). Dequantize each and concat along
-    /// the channel axis.
-    ChannelConcat {
+    /// Children without `stride`, each dequantized and concatenated along
+    /// `axis`: the logical output's `join_axis`, else its channel axis
+    /// (e.g. ARA-2 xy + wh).
+    Concat {
         children: Vec<PhysicalBinding>,
         logical_shape: Vec<usize>,
-        channel_axis: usize,
+        axis: usize,
         /// Padding axis indices (descending) to squeeze from the
         /// merged tensor before emitting.
         padding_axes: Vec<usize>,
@@ -110,7 +119,42 @@ impl DecodeProgram {
                 .filter(|l| l.type_.is_some())
                 .map(plan_logical),
         )?;
-        Ok(Some(Self { merges }))
+        Ok(Some(Self {
+            merges,
+            anchor_join: plan_anchor_join(schema)?,
+        }))
+    }
+
+    /// The children of a detection output joined along its `num_boxes`
+    /// axis, each bound to the first unbound input of its exact shape in
+    /// declaration order, with its quantization.
+    ///
+    /// Returns `Ok(None)` when the program has no such output, or when a
+    /// child has no input of its exact shape or binds a float tensor.
+    pub(crate) fn bind_anchor_join<'a>(
+        &self,
+        inputs: &[&'a TensorDyn],
+    ) -> DecoderResult<Option<Vec<(&'a TensorDyn, Quantization)>>> {
+        let Some(children) = &self.anchor_join else {
+            return Ok(None);
+        };
+        let mut used = alloc::try_vec_with_capacity(children.len())?;
+        let mut bound = alloc::try_vec_with_capacity(children.len())?;
+        for child in children {
+            let Some(i) =
+                (0..inputs.len()).find(|i| !used.contains(i) && inputs[*i].shape() == child.shape)
+            else {
+                return Ok(None);
+            };
+            alloc::try_push(&mut used, i)?;
+            let t = inputs[i];
+            let float = matches!(t.dtype(), DType::F16 | DType::F32 | DType::F64);
+            let (Some(quant), false) = (child.quant, float) else {
+                return Ok(None);
+            };
+            alloc::try_push(&mut bound, (t, quant))?;
+        }
+        Ok(Some(bound))
     }
 
     /// Run the program against the provided tensors, producing one
@@ -154,20 +198,42 @@ fn plan_logical(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
             logical.name.as_deref().unwrap_or("<anonymous>")
         )))
     } else {
-        plan_channel_concat(logical)
+        plan_concat(logical)
     }
 }
 
-fn plan_channel_concat(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
+fn plan_anchor_join(schema: &SchemaV2) -> DecoderResult<Option<Vec<PhysicalBinding>>> {
+    let mut typed = schema.outputs.iter().filter(|l| l.type_.is_some());
+    let (Some(logical), None) = (typed.next(), typed.next()) else {
+        return Ok(None);
+    };
+    let joined_on_anchors = logical.type_ == Some(schema::LogicalType::Detection)
+        && logical.shape.len() == 3
+        && logical
+            .join_axis
+            .and_then(|axis| logical.dshape.get(axis))
+            .is_some_and(|(name, _)| *name == DimName::NumBoxes);
+    if !joined_on_anchors || logical.outputs.iter().any(|c| c.quantization.is_none()) {
+        return Ok(None);
+    }
+    Ok(Some(alloc::try_collect_results(
+        logical.outputs.iter().map(physical_binding),
+    )?))
+}
+
+fn plan_concat(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
     let children = alloc::try_collect_results(logical.outputs.iter().map(physical_binding))?;
-    let channel_axis = channel_axis_in_logical(logical)?;
+    let axis = match logical.join_axis {
+        Some(axis) => axis,
+        None => channel_axis_in_logical(logical)?,
+    };
     // Positions of the padding axes, descending, for the executor to drop.
     let pad = padding_axes(&logical.dshape);
     let (squeezed_shape, _) = squeeze_padding_dims(logical.shape.clone(), logical.dshape.clone());
-    Ok(LogicalMerge::ChannelConcat {
+    Ok(LogicalMerge::Concat {
         children,
         logical_shape: squeezed_shape,
-        channel_axis,
+        axis,
         padding_axes: pad,
     })
 }
@@ -245,19 +311,12 @@ fn execute_merge(
             }
             Ok(arr)
         }
-        LogicalMerge::ChannelConcat {
+        LogicalMerge::Concat {
             children,
             logical_shape,
-            channel_axis,
+            axis,
             padding_axes,
-        } => execute_channel_concat(
-            inputs,
-            children,
-            logical_shape,
-            *channel_axis,
-            padding_axes,
-            used,
-        ),
+        } => execute_concat(inputs, children, logical_shape, *axis, padding_axes, used),
     }
 }
 
@@ -529,15 +588,18 @@ fn dequantize_strided<T: AsPrimitive<f32>>(
     Ok(())
 }
 
-/// Concatenate children along a channel axis.
+/// Concatenate children along `axis`.
 ///
 /// For ARA-2: children `boxes_xy` and `boxes_wh` each shape `[1, 2,
-/// 8400, 1]`; logical shape `[1, 4, 8400, 1]`; `channel_axis = 1`.
-fn execute_channel_concat(
+/// 8400, 1]`; logical shape `[1, 4, 8400, 1]`; `axis = 1`. For a logical
+/// detection output split per stride: children `[1, 84, 6400]`,
+/// `[1, 84, 1600]` and `[1, 84, 400]`; logical shape `[1, 84, 8400]`;
+/// `axis = 2`.
+fn execute_concat(
     inputs: &[&TensorDyn],
     children: &[PhysicalBinding],
     logical_shape: &[usize],
-    channel_axis: usize,
+    axis: usize,
     padding_axes: &[usize],
     used: &mut Vec<usize>,
 ) -> DecoderResult<ArrayD<f32>> {
@@ -551,7 +613,7 @@ fn execute_channel_concat(
         )?);
     }
     let views = alloc::try_collect(parts.iter().map(|a| a.view()))?;
-    let mut merged = alloc::concatenate(Axis(channel_axis), &views)?;
+    let mut merged = alloc::concatenate(Axis(axis), &views)?;
     // Drop padding axes, in descending order.
     for &ax in padding_axes {
         if ax < merged.ndim() && merged.shape()[ax] == 1 {
@@ -560,7 +622,7 @@ fn execute_channel_concat(
     }
     if merged.shape() != logical_shape {
         return Err(DecoderError::InvalidShape(format!(
-            "channel-concat produced shape {:?} but logical expected {:?}",
+            "concat produced shape {:?} but logical expected {:?}",
             merged.shape(),
             logical_shape
         )));
@@ -776,6 +838,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
                 // Typed boxes with a single merged child (triggers program).
                 LogicalOutput {
@@ -816,6 +879,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
             ],
             ..Default::default()
@@ -867,11 +931,95 @@ mod tests {
                 activation_required: None,
                 layout: None,
                 semantic: Default::default(),
+                join_axis: None,
             }],
             ..Default::default()
         };
         let program = DecodeProgram::try_from_schema(&schema).unwrap();
         assert!(program.is_none());
+    }
+
+    fn joined_detection(join_axis: usize) -> SchemaV2 {
+        let dshape = |anchors| {
+            vec![
+                (DimName::Batch, 1),
+                (DimName::NumFeatures, 6),
+                (DimName::NumBoxes, anchors),
+            ]
+        };
+        let child = |name: &str, anchors, scale| PhysicalOutput {
+            name: name.into(),
+            type_: None,
+            shape: vec![1, 6, anchors],
+            dshape: dshape(anchors),
+            dtype: DType::Int16,
+            quantization: Some(per_tensor_q(scale, 0, DType::Int16)),
+            stride: None,
+            scale_index: None,
+            activation_applied: None,
+            activation_required: None,
+            layout: None,
+        };
+        let mut schema = SchemaV2::default();
+        schema.outputs.push(LogicalOutput {
+            name: Some("output0".into()),
+            type_: Some(LogicalType::Detection),
+            shape: vec![1, 6, 5],
+            dshape: dshape(5),
+            decoder: Some(DecoderKind::Ultralytics),
+            encoding: None,
+            score_format: None,
+            normalized: Some(true),
+            anchors: None,
+            stride: None,
+            dtype: None,
+            quantization: None,
+            outputs: vec![child("a", 3, 0.5), child("b", 2, 0.25)],
+            activation_applied: None,
+            activation_required: None,
+            layout: None,
+            semantic: Default::default(),
+            join_axis: Some(join_axis),
+        });
+        schema
+    }
+
+    #[test]
+    fn anchor_join_binds_quantized_children_in_declaration_order() {
+        let program = DecodeProgram::try_from_schema(&joined_detection(2))
+            .unwrap()
+            .unwrap();
+        let a = make_i16_tensor(&[1, 6, 3], &[0; 18]);
+        let b = make_i16_tensor(&[1, 6, 2], &[0; 12]);
+        let parts = program.bind_anchor_join(&[&b, &a]).unwrap().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0.shape(), &[1, 6, 3]);
+        assert_eq!(parts[0].1.scale, 0.5);
+        assert_eq!(parts[1].0.shape(), &[1, 6, 2]);
+        assert_eq!(parts[1].1.scale, 0.25);
+
+        let fa = make_f32_tensor(&[1, 6, 3], &[0.0; 18]);
+        let fb = make_f32_tensor(&[1, 6, 2], &[0.0; 12]);
+        assert!(program.bind_anchor_join(&[&fa, &fb]).unwrap().is_none());
+        assert!(program.bind_anchor_join(&[&a]).unwrap().is_none());
+    }
+
+    #[test]
+    fn anchor_join_needs_the_num_boxes_axis() {
+        let mut schema = joined_detection(2);
+        let logical = &mut schema.outputs[0];
+        logical.shape = vec![1, 12, 5];
+        logical.dshape[1].1 = 12;
+        logical.dshape[2].1 = 5;
+        for child in &mut logical.outputs {
+            child.shape = vec![1, 6, 5];
+            child.dshape[2].1 = 5;
+        }
+        logical.join_axis = Some(1);
+        let program = DecodeProgram::try_from_schema(&schema).unwrap().unwrap();
+        let a = make_i16_tensor(&[1, 6, 5], &[0; 30]);
+        let b = make_i16_tensor(&[1, 6, 5], &[0; 30]);
+        assert!(program.bind_anchor_join(&[&a, &b]).unwrap().is_none());
     }
 
     #[test]
@@ -934,6 +1082,7 @@ mod tests {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         };
         // A schema whose two children have distinct shapes.
         let mut schema = SchemaV2::default();
@@ -1032,6 +1181,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
                 // A split logical.
                 LogicalOutput {
@@ -1091,6 +1241,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
             ],
             ..Default::default()
@@ -1109,7 +1260,7 @@ mod tests {
         // Direct boxes: pass-through f32.
         assert!((merged[0][[0, 0, 0]] - 0.1).abs() < 1e-6);
         assert!((merged[0][[0, 3, 2]] - 1.2).abs() < 1e-6);
-        // ChannelConcat scores:
+        // Concat scores:
         //   s0 dequant 0.5 → [1.0, 2.0, 3.0]
         //   s1 dequant 0.25 → [2.0, 4.0, 6.0]
         //   merged on axis=1: channel 0 from s0, channel 1 from s1
@@ -1148,6 +1299,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
                 LogicalOutput {
                     // A second logical, which gives the schema a DecodeProgram.
@@ -1207,6 +1359,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
             ],
             ..Default::default()

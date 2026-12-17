@@ -657,6 +657,7 @@ fn default_logical() -> LogicalOutput {
         activation_required: None,
         layout: None,
         semantic: Default::default(),
+        join_axis: None,
     }
 }
 
@@ -1001,6 +1002,7 @@ fn infer_from_meta(
         activation_required: None,
         layout: None,
         semantic: Default::default(),
+        join_axis: None,
     };
 
     let mut outputs = vec![det];

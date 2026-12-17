@@ -8,7 +8,7 @@ use ndarray_stats::QuantileExt;
 use num_traits::{AsPrimitive, Float};
 
 use super::configs::{self};
-use super::{ArrayViewDQuantized, Decoder};
+use super::{tensor_bridge, ArrayViewDQuantized, Decoder};
 use crate::{
     alloc, dequantize_ndarray_on,
     instance_mask::{dequant_array, Isa},
@@ -22,6 +22,7 @@ use crate::{
         decode_yolo_det, decode_yolo_det_float, decode_yolo_split_det_float,
         decode_yolo_split_det_quant, impl_yolo_segdet_float, impl_yolo_segdet_quant,
         impl_yolo_split_segdet_quant_get_boxes, impl_yolo_split_segdet_quant_process_masks,
+        nms_and_cap, yolo_det_part_candidates,
     },
     DecoderError, DetectBox, ProtoData, Quantization, Segmentation, XYWH,
 };
@@ -276,6 +277,54 @@ impl Decoder {
         });
 
         Ok(())
+    }
+
+    /// Decodes a YOLO detection output joined along its anchor axis from
+    /// quantized `parts`, each read in place with its own quantization;
+    /// NMS runs once over the candidates of every part.
+    pub(super) fn decode_yolo_det_joined(
+        &self,
+        parts: &[(&edgefirst_tensor::TensorDyn, Quantization)],
+        boxes: &configs::Detection,
+        multi_label: bool,
+        output_boxes: &mut Vec<DetectBox>,
+    ) -> Result<(), DecoderError> {
+        let _span =
+            tracing::trace_span!("decoder.decode.yolo_quant_joined", parts = parts.len()).entered();
+        let isa = Isa::current()?;
+        let mut candidates = Vec::new();
+        for &(tensor, quant) in parts {
+            let tensor_bridge::MappedOutputs::Quantized(maps) =
+                tensor_bridge::map_tensors(&[tensor])?
+            else {
+                return Err(DecoderError::Internal(format!(
+                    "joined part is {:?}, not an integer tensor",
+                    tensor.dtype()
+                )));
+            };
+            let view = maps[0].as_view()?;
+            with_quantized!(&view, part, {
+                let part = Self::swap_axes_if_needed(part, boxes.into())?;
+                let part = part.slice(s![0, .., ..]);
+                yolo_det_part_candidates(
+                    isa,
+                    (part, quant),
+                    self.score_threshold,
+                    multi_label,
+                    &mut candidates,
+                )?;
+            });
+        }
+        let kept = nms_and_cap(
+            isa,
+            candidates,
+            self.nms,
+            self.iou_threshold,
+            self.pre_nms_top_k_for(multi_label),
+            self.max_det,
+        )?;
+        output_boxes.clear();
+        alloc::try_extend(output_boxes, kept)
     }
 
     pub(super) fn decode_yolo_segdet_quantized(

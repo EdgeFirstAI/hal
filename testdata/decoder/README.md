@@ -124,6 +124,19 @@ python scripts/decoder_generate_rknn_fixture.py --dumps <dir> --image 0000000462
     --output testdata/decoder/yolov8n-det-rknn-int8_nc1hwc2.safetensors
 ```
 
+### RKNN joined-output fixture
+
+`yolo11n-det-rknn-int8_logical_join.safetensors` holds one inference of a yolo11n int8 detection model converted with RKNN-Toolkit2 2.5.0 with its whole head on the NPU and its logical `output0` split along the anchor axis into `output_stride_8`, `output_stride_16` and `output_stride_32` (`[1, 84, 6400]`, `[1, 84, 1600]` and `[1, 84, 400]`), run on an RK3588 with librknnrt 2.5.0 (RKNPU driver 0.9.8) on COCO val2017 image 000000376322, letterboxed to 640×640. `output.<name>` is each output in its logical shape: the start of the runtime buffer bound with its native attributes, which holds the 84 logical channels followed by padding channels (96 in all for int8). The generator checks that it equals the output `rknn_outputs_get` returns. `reference.output0` is the source ONNX model's unsplit `output0` for the same input, from ONNX Runtime, as float16. `__metadata__` holds `schema`, the model's `edgefirst.json` with `join_axis: 2`, plus the model file's SHA-256 and the runtime versions.
+
+Consumed by `crates/decoder/tests/decoder_join_axis_rknn.rs`: the joined outputs decode as the host-side join of the dequantized children does, and find every ONNX Runtime detection scoring 0.5 or more. Regenerate from the target's dumps (`attrs.txt` and, per output, `<image>.rgb.native<i>.bin` and `<image>.rgb.float<i>.bin`) with:
+
+```bash
+python scripts/decoder_generate_rknn_join_fixture.py --dumps <dir> --image 000000376322 \
+    --schema edgefirst.json --model yolo11n-det-int8-logical.rk3588.rknn \
+    --reference 000000376322.npz --reference-source yolo11n-det-fp32.onnx \
+    --output testdata/decoder/yolo11n-det-rknn-int8_logical_join.safetensors
+```
+
 ## Pulling fixtures
 
 The fixtures are tracked under git-lfs. After cloning, run:

@@ -417,6 +417,42 @@ where
     )
 }
 
+/// Appends to `candidates` the candidates of one part of a YOLO detection
+/// output split along its anchor axis, with scores dequantized by the part's
+/// own quantization. Candidates keep anchor order within the part.
+///
+/// Expected shape of `part`: (4 + num_classes, num_part_boxes), boxes in
+/// XYWH.
+///
+/// # Errors
+/// Returns [`DecoderError::InvalidShape`](crate::DecoderError::InvalidShape)
+/// when boxes and scores disagree in shape, and
+/// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed)
+/// when `candidates` cannot grow.
+pub(crate) fn yolo_det_part_candidates<T: PrimInt + AsPrimitive<f32> + Send + Sync>(
+    isa: Isa,
+    part: (ArrayView2<T>, Quantization),
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<DetectBox>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<T>,
+{
+    let (output, quant) = part;
+    let (boxes, scores) = postprocess_yolo(&output);
+    let found = decode_candidates_quant::<XYWH, _, _, _>(
+        isa,
+        multi_label,
+        quantize_score_threshold(score_threshold, quant),
+        boxes,
+        scores,
+        quant,
+        |b, _| dequant_detect_box(&b, quant),
+    )?;
+    alloc::try_extend(candidates, found)
+}
+
 /// Test-only seg-det quantized decode shim.
 ///
 /// Boxes are expected to be in XYWH format. Expected shapes:

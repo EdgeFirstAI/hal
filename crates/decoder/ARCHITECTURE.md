@@ -325,6 +325,34 @@ The bound tensors are handed on in role order (`binding::Role`, declared in the 
 
 Schemas with physical children go through the merge program, which emits one logical tensor per decoded output in schema order; `binding::lookup_order` reorders those by role for the same reason, with an unread `masks` output last. The children themselves are still bound by shape in schema order (`merge::find_and_dequantize`). A per-scale schema's physical outputs, each child or a logical output without children, go through `OutputBinding` in schema order, so children that share a shape are bound by name or position: with NC1HWC2, int8 heads of 33 to 64 classes have score children shaped like their box children. The per-scale plan then takes each level's boxes, scores and mask coefficients, and the protos, by shape from the bound tensors, which come in that role order. `per_scale::apply_schema_quant` attaches quantization by the same names: a schema output whose shape another shares takes only the tensor named like it.
 
+### Children without `stride`
+
+A logical output whose children carry no `stride` is rebuilt by the merge program ([`decoder/merge.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/decoder/src/decoder/merge.rs)) and decoded as an output without children. Each child is bound by shape in schema order, dequantized to f32 with its own schema `quantization`, and the children are concatenated in declaration order along the logical output's `join_axis`, or along the channel axis its `dshape` names when it has none (ARA-2 `boxes_xy` and `boxes_wh`). The result has the logical `shape`.
+
+`join_axis` is an index into the logical `shape`. `SchemaV2::validate` requires every child to have the logical rank and the logical size on every other axis, with the children's sizes along `join_axis` adding up to the logical size, and rejects `join_axis` on an output without children or with a child that carries `stride`. A flat Ultralytics detection output split along its anchor axis, such as an RKNN model's `output0` split into one output per stride, is joined this way:
+
+```json
+{
+  "name": "output0", "type": "detection", "shape": [1, 84, 8400],
+  "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 8400}],
+  "decoder": "ultralytics", "normalized": true, "score_format": "per_class",
+  "join_axis": 2,
+  "outputs": [
+    {"name": "output_stride_8", "type": "detection", "shape": [1, 84, 6400],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 6400}],
+     "dtype": "int8", "quantization": {"scale": 0.00391, "zero_point": -128, "dtype": "int8"}},
+    {"name": "output_stride_16", "type": "detection", "shape": [1, 84, 1600],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 1600}],
+     "dtype": "int8", "quantization": {"scale": 0.00392, "zero_point": -128, "dtype": "int8"}},
+    {"name": "output_stride_32", "type": "detection", "shape": [1, 84, 400],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 400}],
+     "dtype": "int8", "quantization": {"scale": 0.00405, "zero_point": -122, "dtype": "int8"}}
+  ]
+}
+```
+
+When the schema's only typed output is such a detection output, its `num_boxes` axis is `join_axis` and every child is an integer tensor of its declared shape with `quantization`, the decoder reads each child in place instead (`Decoder::decode_yolo_det_joined`): each child yields its candidates with its own quantization, in anchor order, and NMS runs once over the candidates of every child. Nothing is dequantized or copied beyond the candidates, so the decode costs what the unsplit int8 output costs. Other joins go through the merge program.
+
 ### Quantization on output tensors
 
 The per-scale decode path reads quantization parameters **from the

@@ -1334,6 +1334,12 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
+            if let ModelType::YoloDet { boxes } = &self.model_type {
+                if let Some(parts) = program.bind_anchor_join(outputs)? {
+                    output_masks.clear();
+                    return self.decode_yolo_det_joined(&parts, boxes, multi_label, output_boxes);
+                }
+            }
             let merged = program.execute(outputs)?;
             let views = self.merged_views(&merged)?;
             return self.decode_float_impl(&views, output_boxes, output_masks, multi_label);
@@ -1430,6 +1436,12 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
+            if let ModelType::YoloDet { boxes } = &self.model_type {
+                if let Some(parts) = program.bind_anchor_join(outputs)? {
+                    self.decode_yolo_det_joined(&parts, boxes, multi_label, output_boxes)?;
+                    return Ok(None);
+                }
+            }
             let merged = program.execute(outputs)?;
             let views = self.merged_views(&merged)?;
             return self.decode_float_proto_impl(&views, output_boxes, multi_label);
