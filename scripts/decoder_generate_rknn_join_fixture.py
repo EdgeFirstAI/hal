@@ -55,7 +55,7 @@ DTYPES = {"INT8": np.int8, "UINT8": np.uint8, "INT16": np.int16, "FP16": np.floa
 
 def key_values(text: str) -> dict[str, str]:
     """The ``key=value`` tokens of ``text``, split on whitespace."""
-    return dict(tok.split("=", 1) for tok in text.split() if "=" in tok)
+    return {k: v for k, sep, v in (tok.partition("=") for tok in text.split()) if sep}
 
 
 def parse_attrs(path: Path) -> tuple[dict, dict[tuple[str, str], dict]]:
