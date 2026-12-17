@@ -20,9 +20,9 @@
 //! | [`LogicalMerge::Concat`] | children lack `stride` (e.g. ARA-2 `boxes_xy` + `boxes_wh`) | dequantize each, concat along `join_axis`, else along the channel axis |
 //!
 //! A detection output joined along its `num_boxes` axis, as the schema's only
-//! typed output besides an unsplit `protos` output, is not merged:
-//! [`DecodeProgram::bind_anchor_join`] binds its children and the protos for
-//! a decode that reads each in place.
+//! typed output besides an unsplit `protos` output without padding axes, is
+//! not merged: [`DecodeProgram::bind_anchor_join`] binds its children and the
+//! protos for a decode that reads each in place.
 //!
 //! Per-scale FPN splits (children carrying `stride`) are handled by
 //! [`crate::per_scale::PerScalePlan`], not here.
@@ -216,7 +216,7 @@ impl DecodeProgram {
 
 fn plan_logical(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
     if logical.outputs.is_empty() {
-        let pad = padding_axes(&logical.dshape);
+        let pad = dropped_padding_axes(logical);
         return Ok(LogicalMerge::Direct {
             name: logical.name.clone(),
             shape: logical.shape.clone(),
@@ -251,7 +251,9 @@ fn plan_anchor_join(schema: &SchemaV2) -> DecoderResult<Option<AnchorJoin>> {
                 detection = Some(logical);
             }
             Some(schema::LogicalType::Protos)
-                if protos_shape.is_none() && logical.outputs.is_empty() =>
+                if protos_shape.is_none()
+                    && logical.outputs.is_empty()
+                    && padding_axes(&logical.dshape).is_empty() =>
             {
                 protos_shape = Some(logical.shape.clone());
             }
@@ -281,15 +283,28 @@ fn plan_concat(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
         Some(axis) => axis,
         None => channel_axis_in_logical(logical)?,
     };
-    // Positions of the padding axes, descending, for the executor to drop.
-    let pad = padding_axes(&logical.dshape);
-    let (squeezed_shape, _) = squeeze_padding_dims(logical.shape.clone(), logical.dshape.clone());
+    let pad = dropped_padding_axes(logical);
+    let logical_shape = if pad.is_empty() {
+        logical.shape.clone()
+    } else {
+        squeeze_padding_dims(logical.shape.clone(), logical.dshape.clone()).0
+    };
     Ok(LogicalMerge::Concat {
         children,
-        logical_shape: squeezed_shape,
+        logical_shape,
         axis,
         padding_axes: pad,
     })
+}
+
+/// Positions of the `padding` axes of `logical`, descending, that the merged
+/// output drops: none on a ModelPack output, whose decoder keeps them.
+fn dropped_padding_axes(logical: &LogicalOutput) -> Vec<usize> {
+    if logical.layout.is_none() && logical.decoder == Some(schema::DecoderKind::ModelPack) {
+        Vec::new()
+    } else {
+        padding_axes(&logical.dshape)
+    }
 }
 
 fn physical_binding(p: &schema::PhysicalOutput) -> DecoderResult<PhysicalBinding> {

@@ -420,3 +420,118 @@ fn int8_children_of_their_own_quantization_decode_like_their_dequantized_values(
     }
     assert_eq!(jp.protos.dtype(), DType::I8);
 }
+
+#[cfg(feature = "tracker")]
+#[test]
+fn tracked_decode_keeps_each_mask_with_its_box() {
+    use edgefirst_tracker::ByteTrackBuilder;
+
+    let schema_json = schema(true, "float32", [None; 3]);
+    let decoder = decoder(&schema_json);
+    let frame = |values: &[f32]| {
+        let mut inputs = children(&split_values(values), f32_tensor);
+        inputs.push(f32_tensor(&[1, NP, PH, PW], &proto_values()));
+        inputs
+    };
+    let first = frame(&flat_values());
+    let mut second_values = flat_values();
+    for k in 0..2 {
+        second_values[4 * N + 1 + k] = 0.0;
+    }
+    let second = frame(&second_values);
+
+    let (expected_boxes, expected_masks) = decode(&schema_json, &second);
+    assert_eq!(expected_boxes.len(), 2);
+    let expected_mask = |label: usize| {
+        let i = expected_boxes
+            .iter()
+            .position(|b| b.label == label)
+            .unwrap();
+        &expected_masks[i]
+    };
+
+    let mut tracker = ByteTrackBuilder::new().build();
+    let (mut boxes, mut masks, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
+    for (t, inputs) in [&first, &second].into_iter().enumerate() {
+        let refs: Vec<&TensorDyn> = inputs.iter().collect();
+        decoder
+            .decode_tracked(
+                &mut tracker,
+                t as u64,
+                &refs,
+                &mut boxes,
+                &mut masks,
+                &mut tracks,
+            )
+            .expect("decode_tracked");
+    }
+    assert_eq!(boxes.len(), 3, "{boxes:?}");
+    assert_eq!(masks.len(), 2);
+    assert_eq!(boxes[2].label, 0);
+    for (b, m) in boxes.iter().zip(&masks) {
+        assert_same_masks(
+            std::slice::from_ref(m),
+            std::slice::from_ref(expected_mask(b.label)),
+            0,
+        );
+    }
+
+    let (expected_boxes, expected_proto) = decode_proto(&schema_json, &second);
+    let expected_rows = coefficients(&expected_proto, (1.0, 0));
+    let expected_row = |label: usize| {
+        let i = expected_boxes
+            .iter()
+            .position(|b| b.label == label)
+            .unwrap();
+        expected_rows[i * NP..(i + 1) * NP].to_vec()
+    };
+    let mut tracker = ByteTrackBuilder::new().build();
+    let (mut boxes, mut tracks) = (Vec::new(), Vec::new());
+    let mut proto = None;
+    for (t, inputs) in [&first, &second].into_iter().enumerate() {
+        let refs: Vec<&TensorDyn> = inputs.iter().collect();
+        proto = decoder
+            .decode_proto_tracked(&mut tracker, t as u64, &refs, &mut boxes, &mut tracks)
+            .expect("decode_proto_tracked");
+    }
+    let proto = proto.expect("proto data");
+    assert_eq!(boxes.len(), 3, "{boxes:?}");
+    assert_eq!(proto.mask_coefficients.shape(), &[2, NP]);
+    assert_eq!(boxes[2].label, 0);
+    let rows = coefficients(&proto, (1.0, 0));
+    for (i, b) in boxes.iter().take(2).enumerate() {
+        assert_eq!(rows[i * NP..(i + 1) * NP], expected_row(b.label));
+    }
+}
+
+#[test]
+fn padded_protos_decode_like_the_unpadded_protos() {
+    let values = flat_values();
+    let flat_schema = schema(false, "float32", [None; 3]);
+    let padded_schema = schema(true, "float32", [None; 3])
+        .replace(
+            &format!(r#""shape": [1, {NP}, {PH}, {PW}]"#),
+            &format!(r#""shape": [1, {NP}, {PH}, {PW}, 1]"#),
+        )
+        .replace(
+            &format!(r#"{{"width": {PW}}}]"#),
+            &format!(r#"{{"width": {PW}}}, {{"padding": 1}}]"#),
+        );
+    assert!(padded_schema.contains(r#"{"padding": 1}"#));
+    let mut padded_inputs = children(&split_values(&values), f32_tensor);
+    padded_inputs.push(f32_tensor(&[1, NP, PH, PW, 1], &proto_values()));
+    let flat_inputs = [
+        f32_tensor(&[1, FEAT, N], &values),
+        f32_tensor(&[1, NP, PH, PW], &proto_values()),
+    ];
+
+    let (pb, pm) = decode(&padded_schema, &padded_inputs);
+    let (fb, fm) = decode(&flat_schema, &flat_inputs);
+    assert_same_boxes(&pb, &fb);
+    assert_same_masks(&pm, &fm, 0);
+
+    let (pb, pp) = decode_proto(&padded_schema, &padded_inputs);
+    let (fb, fp) = decode_proto(&flat_schema, &flat_inputs);
+    assert_same_boxes(&pb, &fb);
+    assert_eq!(coefficients(&pp, (1.0, 0)), coefficients(&fp, (1.0, 0)));
+}

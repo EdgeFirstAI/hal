@@ -421,3 +421,70 @@ fn strided_children_are_rejected() {
     )));
     assert!(msg.contains("carries `stride`"), "{msg}");
 }
+
+/// ModelPack `boxes` `[1, rows, 1, 4]`, joined along `num_boxes` from
+/// children of `parts` rows when `parts` has more than one, beside unsplit
+/// `scores` `[1, rows, NC]`.
+fn modelpack_schema(parts: &[usize]) -> String {
+    let rows: usize = parts.iter().sum();
+    let dshape = |n: usize| {
+        format!(r#"[{{"batch": 1}}, {{"num_boxes": {n}}}, {{"padding": 1}}, {{"box_coords": 4}}]"#)
+    };
+    let children = if parts.len() > 1 {
+        let c: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                format!(
+                    r#"{{"name": "boxes_{i}", "type": "boxes", "shape": [1, {n}, 1, 4],
+                        "dshape": {}, "dtype": "float32"}}"#,
+                    dshape(n)
+                )
+            })
+            .collect();
+        format!(r#""join_axis": 1, "outputs": [{}]"#, c.join(","))
+    } else {
+        r#""dtype": "float32""#.to_string()
+    };
+    format!(
+        r#"{{
+            "schema_version": 2,
+            "nms": "class_agnostic",
+            "outputs": [
+                {{"name": "boxes", "type": "boxes", "decoder": "modelpack", "normalized": true,
+                  "shape": [1, {rows}, 1, 4], "dshape": {}, {children}}},
+                {{"name": "scores", "type": "scores", "decoder": "modelpack", "dtype": "float32",
+                  "shape": [1, {rows}, {NC}],
+                  "dshape": [{{"batch": 1}}, {{"num_boxes": {rows}}}, {{"num_classes": {NC}}}]}}
+            ]
+        }}"#,
+        dshape(rows)
+    )
+}
+
+#[test]
+fn modelpack_boxes_with_a_padding_axis_join_to_the_flat_output() {
+    const PARTS: [usize; 2] = [12, 4];
+    const ROWS: usize = 16;
+    let mut boxes = vec![0.0f32; ROWS * 4];
+    let mut scores = vec![0.0f32; ROWS * NC];
+    for r in [2, 13] {
+        let x = r as f32 / ROWS as f32;
+        boxes[r * 4..r * 4 + 4].copy_from_slice(&[x, 0.1, x + 0.05, 0.3]);
+        scores[r * NC + r % NC] = 0.9;
+    }
+    let children: Vec<TensorDyn> = [0..PARTS[0] * 4, PARTS[0] * 4..ROWS * 4]
+        .into_iter()
+        .zip(PARTS)
+        .map(|(range, n)| f32_tensor(&[1, n, 1, 4], &boxes[range]))
+        .chain([f32_tensor(&[1, ROWS, NC], &scores)])
+        .collect();
+    let flat = [
+        f32_tensor(&[1, ROWS, 1, 4], &boxes),
+        f32_tensor(&[1, ROWS, NC], &scores),
+    ];
+    let joined = decode(&modelpack_schema(&PARTS), &children);
+    let expected = decode(&modelpack_schema(&[ROWS]), &flat);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(joined, expected);
+}
