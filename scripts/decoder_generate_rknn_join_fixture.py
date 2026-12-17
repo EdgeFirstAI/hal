@@ -44,7 +44,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -54,15 +53,20 @@ from safetensors.numpy import save_file
 DTYPES = {"INT8": np.int8, "UINT8": np.uint8, "INT16": np.int16, "FP16": np.float16}
 
 
+def key_values(text: str) -> dict[str, str]:
+    """The ``key=value`` tokens of ``text``, split on whitespace."""
+    return dict(tok.split("=", 1) for tok in text.split() if "=" in tok)
+
+
 def parse_attrs(path: Path) -> tuple[dict, dict[tuple[str, str], dict]]:
     header: dict[str, str] = {}
     attrs: dict[tuple[str, str], dict] = {}
     for line in path.read_text().splitlines():
         if not line.startswith("ATTR "):
-            header.update(re.findall(r"(\w+)=(\S+)", line))
+            header.update(key_values(line))
             continue
         _, kind, index, name, rest = line.split(" ", 4)
-        fields = dict(re.findall(r"(\w+)=(\S+)", rest))
+        fields = key_values(rest)
         attrs[(kind, name)] = {
             "index": int(index),
             "dims": [int(d) for d in fields["dims"].split(",")],
