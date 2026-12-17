@@ -1334,10 +1334,31 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
-            if let ModelType::YoloDet { boxes } = &self.model_type {
-                if let Some(parts) = program.bind_anchor_join(outputs)? {
-                    output_masks.clear();
-                    return self.decode_yolo_det_joined(&parts, boxes, multi_label, output_boxes);
+            if let Some(joined) = program.bind_anchor_join(outputs)? {
+                match &self.model_type {
+                    ModelType::YoloDet { boxes } => {
+                        self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            None,
+                            multi_label,
+                            output_boxes,
+                            Some(output_masks),
+                        )?;
+                        return Ok(());
+                    }
+                    ModelType::YoloSegDet { boxes, protos } => {
+                        self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            Some(protos),
+                            multi_label,
+                            output_boxes,
+                            Some(output_masks),
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
                 }
             }
             let merged = program.execute(outputs)?;
@@ -1436,10 +1457,29 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
-            if let ModelType::YoloDet { boxes } = &self.model_type {
-                if let Some(parts) = program.bind_anchor_join(outputs)? {
-                    self.decode_yolo_det_joined(&parts, boxes, multi_label, output_boxes)?;
-                    return Ok(None);
+            if let Some(joined) = program.bind_anchor_join(outputs)? {
+                match &self.model_type {
+                    ModelType::YoloDet { boxes } => {
+                        return self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            None,
+                            multi_label,
+                            output_boxes,
+                            None,
+                        );
+                    }
+                    ModelType::YoloSegDet { boxes, protos } => {
+                        return self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            Some(protos),
+                            multi_label,
+                            output_boxes,
+                            None,
+                        );
+                    }
+                    _ => {}
                 }
             }
             let merged = program.execute(outputs)?;

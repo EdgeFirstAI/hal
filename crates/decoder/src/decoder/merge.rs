@@ -19,10 +19,10 @@
 //! | [`LogicalMerge::Direct`] | logical has no children | find tensor by shape, dequantize to f32 |
 //! | [`LogicalMerge::Concat`] | children lack `stride` (e.g. ARA-2 `boxes_xy` + `boxes_wh`) | dequantize each, concat along `join_axis`, else along the channel axis |
 //!
-//! A detection output joined along its `num_boxes` axis from integer
-//! children, as the schema's only typed output, is not merged:
-//! [`DecodeProgram::bind_anchor_join`] binds its children for a decode that
-//! reads each in place.
+//! A detection output joined along its `num_boxes` axis, as the schema's only
+//! typed output besides an unsplit `protos` output, is not merged:
+//! [`DecodeProgram::bind_anchor_join`] binds its children and the protos for
+//! a decode that reads each in place.
 //!
 //! Per-scale FPN splits (children carrying `stride`) are handled by
 //! [`crate::per_scale::PerScalePlan`], not here.
@@ -52,10 +52,25 @@ use num_traits::AsPrimitive;
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeProgram {
     merges: Vec<LogicalMerge>,
-    /// The quantized children, in declaration order, when the schema's
-    /// only typed output is a detection output joined along its
-    /// `num_boxes` axis.
-    anchor_join: Option<Vec<PhysicalBinding>>,
+    /// The detection output joined along its `num_boxes` axis, when the
+    /// schema has one.
+    anchor_join: Option<AnchorJoin>,
+}
+
+/// A detection output joined along its `num_boxes` axis: its children in
+/// declaration order, and the shape of the schema's unsplit `protos` output,
+/// if any.
+#[derive(Debug, Clone)]
+struct AnchorJoin {
+    children: Vec<PhysicalBinding>,
+    protos_shape: Option<Vec<usize>>,
+}
+
+/// The inputs bound to an [`AnchorJoin`]: each child's tensor with its
+/// quantization, `None` for a float child, and the protos tensor.
+pub(crate) struct JoinedInputs<'a> {
+    pub(crate) parts: Vec<(&'a TensorDyn, Option<Quantization>)>,
+    pub(crate) protos: Option<&'a TensorDyn>,
 }
 
 /// One merge recipe per logical output.
@@ -126,35 +141,60 @@ impl DecodeProgram {
     }
 
     /// The children of a detection output joined along its `num_boxes`
-    /// axis, each bound to the first unbound input of its exact shape in
-    /// declaration order, with its quantization.
+    /// axis and the schema's `protos` output, each bound to the first
+    /// unbound input of its exact shape, children in declaration order.
     ///
-    /// Returns `Ok(None)` when the program has no such output, or when a
-    /// child has no input of its exact shape or binds a float tensor.
+    /// Returns `Ok(None)` when the program has no such output, when a child
+    /// or the protos has no input of its exact shape, when the bound tensors
+    /// mix integer and float dtypes or different float dtypes, or when an
+    /// integer child has no quantization.
     pub(crate) fn bind_anchor_join<'a>(
         &self,
         inputs: &[&'a TensorDyn],
-    ) -> DecoderResult<Option<Vec<(&'a TensorDyn, Quantization)>>> {
-        let Some(children) = &self.anchor_join else {
+    ) -> DecoderResult<Option<JoinedInputs<'a>>> {
+        let Some(join) = &self.anchor_join else {
             return Ok(None);
         };
-        let mut used = alloc::try_vec_with_capacity(children.len())?;
-        let mut bound = alloc::try_vec_with_capacity(children.len())?;
-        for child in children {
-            let Some(i) =
-                (0..inputs.len()).find(|i| !used.contains(i) && inputs[*i].shape() == child.shape)
-            else {
+        let is_float = |t: &TensorDyn| matches!(t.dtype(), DType::F16 | DType::F32 | DType::F64);
+        let mut used = alloc::try_vec_with_capacity(join.children.len() + 1)?;
+        let mut take = |shape: &[usize]| -> DecoderResult<Option<&'a TensorDyn>> {
+            let found =
+                (0..inputs.len()).find(|i| !used.contains(i) && inputs[*i].shape() == shape);
+            if let Some(i) = found {
+                alloc::try_push(&mut used, i)?;
+            }
+            Ok(found.map(|i| inputs[i]))
+        };
+        let mut parts = alloc::try_vec_with_capacity(join.children.len())?;
+        for child in &join.children {
+            let Some(t) = take(&child.shape)? else {
                 return Ok(None);
             };
-            alloc::try_push(&mut used, i)?;
-            let t = inputs[i];
-            let float = matches!(t.dtype(), DType::F16 | DType::F32 | DType::F64);
-            let (Some(quant), false) = (child.quant, float) else {
-                return Ok(None);
+            let quant = match (is_float(t), child.quant) {
+                (true, _) => None,
+                (false, Some(q)) => Some(q),
+                (false, None) => return Ok(None),
             };
-            alloc::try_push(&mut bound, (t, quant))?;
+            alloc::try_push(&mut parts, (t, quant))?;
         }
-        Ok(Some(bound))
+        let protos = match &join.protos_shape {
+            Some(shape) => match take(shape)? {
+                Some(t) => Some(t),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let class = |t: &TensorDyn| is_float(t).then(|| t.dtype());
+        let first = parts.first().map(|(t, _)| class(t));
+        if parts
+            .iter()
+            .map(|(t, _)| *t)
+            .chain(protos)
+            .any(|t| Some(class(t)) != first)
+        {
+            return Ok(None);
+        }
+        Ok(Some(JoinedInputs { parts, protos }))
     }
 
     /// Run the program against the provided tensors, producing one
@@ -202,23 +242,37 @@ fn plan_logical(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
     }
 }
 
-fn plan_anchor_join(schema: &SchemaV2) -> DecoderResult<Option<Vec<PhysicalBinding>>> {
-    let mut typed = schema.outputs.iter().filter(|l| l.type_.is_some());
-    let (Some(logical), None) = (typed.next(), typed.next()) else {
+fn plan_anchor_join(schema: &SchemaV2) -> DecoderResult<Option<AnchorJoin>> {
+    let mut detection = None;
+    let mut protos_shape = None;
+    for logical in schema.outputs.iter().filter(|l| l.type_.is_some()) {
+        match logical.type_ {
+            Some(schema::LogicalType::Detection) if detection.is_none() => {
+                detection = Some(logical);
+            }
+            Some(schema::LogicalType::Protos)
+                if protos_shape.is_none() && logical.outputs.is_empty() =>
+            {
+                protos_shape = Some(logical.shape.clone());
+            }
+            _ => return Ok(None),
+        }
+    }
+    let Some(logical) = detection else {
         return Ok(None);
     };
-    let joined_on_anchors = logical.type_ == Some(schema::LogicalType::Detection)
-        && logical.shape.len() == 3
+    let joined_on_anchors = logical.shape.len() == 3
         && logical
             .join_axis
             .and_then(|axis| logical.dshape.get(axis))
             .is_some_and(|(name, _)| *name == DimName::NumBoxes);
-    if !joined_on_anchors || logical.outputs.iter().any(|c| c.quantization.is_none()) {
+    if !joined_on_anchors {
         return Ok(None);
     }
-    Ok(Some(alloc::try_collect_results(
-        logical.outputs.iter().map(physical_binding),
-    )?))
+    Ok(Some(AnchorJoin {
+        children: alloc::try_collect_results(logical.outputs.iter().map(physical_binding))?,
+        protos_shape,
+    }))
 }
 
 fn plan_concat(logical: &LogicalOutput) -> DecoderResult<LogicalMerge> {
@@ -991,16 +1045,22 @@ mod tests {
             .unwrap();
         let a = make_i16_tensor(&[1, 6, 3], &[0; 18]);
         let b = make_i16_tensor(&[1, 6, 2], &[0; 12]);
-        let parts = program.bind_anchor_join(&[&b, &a]).unwrap().unwrap();
+        let parts = program.bind_anchor_join(&[&b, &a]).unwrap().unwrap().parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].0.shape(), &[1, 6, 3]);
-        assert_eq!(parts[0].1.scale, 0.5);
+        assert_eq!(parts[0].1.unwrap().scale, 0.5);
         assert_eq!(parts[1].0.shape(), &[1, 6, 2]);
-        assert_eq!(parts[1].1.scale, 0.25);
+        assert_eq!(parts[1].1.unwrap().scale, 0.25);
 
         let fa = make_f32_tensor(&[1, 6, 3], &[0.0; 18]);
         let fb = make_f32_tensor(&[1, 6, 2], &[0.0; 12]);
-        assert!(program.bind_anchor_join(&[&fa, &fb]).unwrap().is_none());
+        let parts = program
+            .bind_anchor_join(&[&fa, &fb])
+            .unwrap()
+            .unwrap()
+            .parts;
+        assert!(parts.iter().all(|(_, q)| q.is_none()));
+        assert!(program.bind_anchor_join(&[&a, &fb]).unwrap().is_none());
         assert!(program.bind_anchor_join(&[&a]).unwrap().is_none());
     }
 

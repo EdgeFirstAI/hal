@@ -418,24 +418,29 @@ where
 }
 
 /// Appends to `candidates` the candidates of one part of a YOLO detection
-/// output split along its anchor axis, with scores dequantized by the part's
-/// own quantization. Candidates keep anchor order within the part. A part
-/// whose largest value dequantizes below `score_threshold` appends nothing.
+/// or segmentation output split along its anchor axis, each with its anchor
+/// index plus `offset`, the part's first anchor in the joined output. Scores
+/// are dequantized by the part's own quantization and candidates keep anchor
+/// order. A part whose largest value dequantizes below `score_threshold`
+/// appends nothing.
 ///
-/// Expected shape of `part`: (4 + num_classes, num_part_boxes), boxes in
-/// XYWH.
+/// Expected shape of `part`: (4 + num_classes + num_protos, num_part_boxes),
+/// boxes in XYWH.
 ///
 /// # Errors
 /// Returns [`DecoderError::InvalidShape`](crate::DecoderError::InvalidShape)
 /// when boxes and scores disagree in shape, and
 /// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed)
 /// when `candidates` cannot grow.
-pub(crate) fn yolo_det_part_candidates<T: PrimInt + AsPrimitive<f32> + Send + Sync>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn yolo_part_candidates_quant<T: PrimInt + AsPrimitive<f32> + Send + Sync>(
     isa: Isa,
     part: (ArrayView2<T>, Quantization),
+    num_protos: usize,
+    offset: usize,
     score_threshold: f32,
     multi_label: bool,
-    candidates: &mut Vec<DetectBox>,
+    candidates: &mut Vec<(DetectBox, usize)>,
 ) -> crate::DecoderResult<()>
 where
     f32: AsPrimitive<T>,
@@ -444,7 +449,7 @@ where
     if score_threshold / quant.scale + quant.zero_point as f32 > T::max_value().as_() {
         return Ok(());
     }
-    let (boxes, scores) = postprocess_yolo(&output);
+    let (boxes, scores, _) = postprocess_yolo_seg(&output, num_protos);
     let found = decode_candidates_quant::<XYWH, _, _, _>(
         isa,
         multi_label,
@@ -452,9 +457,84 @@ where
         boxes,
         scores,
         quant,
-        |b, _| dequant_detect_box(&b, quant),
+        |b, i| (dequant_detect_box(&b, quant), i + offset),
     )?;
     alloc::try_extend(candidates, found)
+}
+
+/// [`yolo_part_candidates_quant`] for a float part, compared against
+/// `score_threshold` in the part's own type.
+///
+/// # Errors
+/// As [`yolo_part_candidates_quant`].
+pub(crate) fn yolo_part_candidates_float<T: Float + AsPrimitive<f32> + Send + Sync>(
+    isa: Isa,
+    part: ArrayView2<T>,
+    num_protos: usize,
+    offset: usize,
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<(DetectBox, usize)>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<T>,
+{
+    let (boxes, scores, _) = postprocess_yolo_seg(&part, num_protos);
+    let found =
+        decode_candidates::<XYWH, _, _>(isa, multi_label, score_threshold.as_(), boxes, scores)?;
+    alloc::try_extend(candidates, found.into_iter().map(|(b, i)| (b, i + offset)))
+}
+
+/// Runs `per_part` on the survivors of each part of a joined output and
+/// returns its results in the order of `survivors`.
+///
+/// Each survivor's index is an anchor of the joined output; `offsets` holds
+/// each part's first anchor, ascending from zero. `per_part` receives the
+/// part's index and its survivors, in their order in `survivors`, with
+/// part-local anchor indices, and returns one result per survivor in that
+/// order.
+///
+/// # Errors
+/// Returns the first error of `per_part`,
+/// [`DecoderError::Internal`](crate::DecoderError::Internal) when it returns
+/// a different number of results, and
+/// [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed)
+/// when the groups cannot be allocated.
+pub(crate) fn map_by_part<R>(
+    survivors: Vec<(DetectBox, usize)>,
+    offsets: &[usize],
+    mut per_part: impl FnMut(usize, Vec<(DetectBox, usize)>) -> crate::DecoderResult<Vec<R>>,
+) -> crate::DecoderResult<Vec<R>> {
+    let n = survivors.len();
+    let mut groups = alloc::try_collect(
+        (0..offsets.len()).map(|_| (Vec::<usize>::new(), Vec::<(DetectBox, usize)>::new())),
+    )?;
+    for (position, (b, anchor)) in survivors.into_iter().enumerate() {
+        let part = offsets.partition_point(|&o| o <= anchor).saturating_sub(1);
+        let (positions, boxes) = &mut groups[part];
+        alloc::try_push(positions, position)?;
+        alloc::try_push(boxes, (b, anchor - offsets[part]))?;
+    }
+    let mut slots: Vec<Option<R>> = alloc::try_collect((0..n).map(|_| None))?;
+    for (part, (positions, boxes)) in groups.into_iter().enumerate() {
+        if boxes.is_empty() {
+            continue;
+        }
+        let results = per_part(part, boxes)?;
+        if results.len() != positions.len() {
+            return Err(crate::DecoderError::Internal(format!(
+                "part {part} returned {} results for {} survivors",
+                results.len(),
+                positions.len()
+            )));
+        }
+        for (position, r) in positions.into_iter().zip(results) {
+            slots[position] = Some(r);
+        }
+    }
+    alloc::try_collect_results(slots.into_iter().map(|r| {
+        r.ok_or_else(|| crate::DecoderError::Internal("survivor without a result".into()))
+    }))
 }
 
 /// Test-only seg-det quantized decode shim.
@@ -1172,7 +1252,7 @@ where
 }
 
 /// Appends each detection to `output_boxes` and its mask to `output_masks`.
-fn push_masks(
+pub(crate) fn push_masks(
     boxes: Vec<(DetectBox, BoundingBox, Array3<u8>)>,
     output_boxes: &mut Vec<DetectBox>,
     output_masks: &mut Vec<Segmentation>,
@@ -1979,10 +2059,34 @@ pub(crate) fn extract_proto_data_quant<
         coeff_tensor.into()
     };
 
-    let (h, w, k) = protos.dim();
+    let (protos, layout) = quant_protos_tensor(isa, protos, quant_protos, n > 0)?;
+    span.record("layout", tracing::field::debug(&layout));
+    Ok(ProtoData {
+        mask_coefficients,
+        protos,
+        layout,
+    })
+}
 
-    // With no detections the proto tensors keep their shape and dtype and
-    // skip the copy.
+/// The proto tensor of a [`ProtoData`] for quantized `protos`: i8 protos
+/// stay raw in their physical layout with the dequantization parameters
+/// attached; protos of any other integer type are dequantized to f32 NHWC.
+/// The values are copied only when `copy` is set.
+///
+/// # Errors
+/// Returns [`DecoderError::AllocationFailed`](crate::DecoderError::AllocationFailed)
+/// or a tensor error when the tensor cannot be created or mapped.
+pub(crate) fn quant_protos_tensor<
+    PROTO: PrimInt + AsPrimitive<f32> + AsPrimitive<i8> + Send + Sync + 'static,
+>(
+    isa: Isa,
+    protos: ArrayView3<PROTO>,
+    quant_protos: Quantization,
+    copy: bool,
+) -> DecoderResult<(edgefirst_tensor::TensorDyn, ProtoLayout)> {
+    use edgefirst_tensor::{Tensor, TensorMapTrait, TensorMemory, TensorTrait};
+
+    let (h, w, k) = protos.dim();
 
     // Protos of any integer type other than i8 are dequantized to f32 in
     // logical [H, W, K] order.
@@ -1990,7 +2094,7 @@ pub(crate) fn extract_proto_data_quant<
         let scale = quant_protos.scale;
         let zp = quant_protos.zero_point as f32;
         let protos_tensor = Tensor::<f32>::new(&[h, w, k], Some(TensorMemory::Mem), None)?;
-        if n > 0 {
+        if copy {
             let mut m = protos_tensor.map()?;
             let dst = m.as_mut_slice();
             if !dequant_protos(isa, &protos, quant_protos, dst) {
@@ -2000,12 +2104,7 @@ pub(crate) fn extract_proto_data_quant<
                 }
             }
         }
-        span.record("layout", tracing::field::debug(&ProtoLayout::Nhwc));
-        return Ok(ProtoData {
-            mask_coefficients,
-            protos: protos_tensor.into(),
-            layout: ProtoLayout::Nhwc,
-        });
+        return Ok((protos_tensor.into(), ProtoLayout::Nhwc));
     }
 
     // i8 protos stay raw and are copied in their physical layout, which
@@ -2023,7 +2122,7 @@ pub(crate) fn extract_proto_data_quant<
     };
 
     let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)?;
-    if n > 0 {
+    if copy {
         let mut m = protos_tensor.map()?;
         let dst = m.as_mut_slice();
         // SAFETY: `PROTO` is `i8` (checked by `TypeId` above) and a
@@ -2051,13 +2150,7 @@ pub(crate) fn extract_proto_data_quant<
         edgefirst_tensor::Quantization::per_tensor(quant_protos.scale, quant_protos.zero_point);
     let protos_tensor = protos_tensor.with_quantization(tensor_quant)?;
 
-    span.record("layout", tracing::field::debug(&proto_layout));
-
-    Ok(ProtoData {
-        mask_coefficients,
-        protos: protos_tensor.into(),
-        layout: proto_layout,
-    })
+    Ok((protos_tensor.into(), proto_layout))
 }
 
 /// Per-float-dtype construction of an [`edgefirst_tensor::TensorDyn`] from a
@@ -2528,11 +2621,22 @@ mod tests {
         let quant = Quantization::new(1.0 / 1024.0, -128);
         let isa = Isa::current().unwrap();
         let mut candidates = Vec::new();
-        yolo_det_part_candidates(isa, (part.view(), quant), 0.25, false, &mut candidates).unwrap();
-        assert!(candidates.is_empty(), "{candidates:?}");
-        yolo_det_part_candidates(isa, (part.view(), quant), 0.24, false, &mut candidates).unwrap();
+        let mut run = |threshold| {
+            yolo_part_candidates_quant(
+                isa,
+                (part.view(), quant),
+                0,
+                7,
+                threshold,
+                false,
+                &mut candidates,
+            )
+        };
+        run(0.25).unwrap();
+        run(0.24).unwrap();
         assert_eq!(candidates.len(), 1);
-        assert!((candidates[0].score - 255.0 / 1024.0).abs() < 1e-6);
+        assert!((candidates[0].0.score - 255.0 / 1024.0).abs() < 1e-6);
+        assert_eq!(candidates[0].1, 7);
     }
 
     /// Labels a kernel keeps for one anchor whose two classes both clear the
