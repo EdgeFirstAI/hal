@@ -186,8 +186,9 @@ fn assert_same_boxes(joined: &[DetectBox], flat: &[DetectBox]) {
     }
 }
 
-#[test]
-fn int8_children_join_to_the_flat_output() {
+/// The int8 children of the flat output, and the flat output holding their
+/// dequantized values.
+fn int8_children() -> (Vec<TensorDyn>, TensorDyn) {
     let parts = split_values(&flat_values());
     let quantized: Vec<Vec<i8>> = parts
         .iter()
@@ -210,11 +211,119 @@ fn int8_children_join_to_the_flat_output() {
         }
         start += n;
     }
-    let flat = vec![f32_tensor(&[1, FEAT, N], &joined_rows)];
+    (children, f32_tensor(&[1, FEAT, N], &joined_rows))
+}
 
+#[test]
+fn int8_children_join_to_the_flat_output() {
+    let (children, flat) = int8_children();
     let joined = decode(&joined_schema(true), &children);
     assert_eq!(joined.len(), SPLITS.len(), "{joined:?}");
-    assert_same_boxes(&joined, &decode(&flat_schema(), &flat));
+    assert_same_boxes(&joined, &decode(&flat_schema(), &[flat]));
+}
+
+/// `boxes` and `scores` logical outputs of the flat output's rows, each
+/// joined from float children along `join_axis` when `joined`.
+fn boxes_scores_schema(joined: bool) -> String {
+    let output = |name: &str, dim: &str, rows: usize, extra: &str| {
+        let data = if joined {
+            let parts: Vec<String> = SPLITS
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    format!(
+                        r#"{{
+                            "name": "{name}_part_{i}", "type": "{name}",
+                            "shape": [1, {rows}, {n}],
+                            "dshape": [{{"batch": 1}}, {{"{dim}": {rows}}}, {{"num_boxes": {n}}}],
+                            "dtype": "float32"
+                        }}"#
+                    )
+                })
+                .collect();
+            format!(r#""join_axis": 2, "outputs": [{}]"#, parts.join(","))
+        } else {
+            r#""dtype": "float32""#.to_string()
+        };
+        format!(
+            r#"{{
+                "name": "{name}", "type": "{name}",
+                "shape": [1, {rows}, {N}],
+                "dshape": [{{"batch": 1}}, {{"{dim}": {rows}}}, {{"num_boxes": {N}}}],
+                "decoder": "ultralytics", {extra}, {data}
+            }}"#
+        )
+    };
+    schema(&format!(
+        "{},{}",
+        output(
+            "boxes",
+            "box_coords",
+            4,
+            r#""encoding": "direct", "normalized": true"#
+        ),
+        output(
+            "scores",
+            "num_classes",
+            NC,
+            r#""score_format": "per_class""#
+        )
+    ))
+}
+
+#[test]
+fn boxes_and_scores_children_join_to_the_flat_outputs() {
+    let values = flat_values();
+    let mut children = Vec::new();
+    for (part, n) in split_values(&values).iter().zip(SPLITS) {
+        children.push(f32_tensor(&[1, 4, n], &part[..4 * n]));
+        children.push(f32_tensor(&[1, NC, n], &part[4 * n..]));
+    }
+    let flat = [
+        f32_tensor(&[1, 4, N], &values[..4 * N]),
+        f32_tensor(&[1, NC, N], &values[4 * N..]),
+    ];
+    let joined = decode(&boxes_scores_schema(true), &children);
+    assert_eq!(joined.len(), SPLITS.len(), "{joined:?}");
+    assert_same_boxes(&joined, &decode(&boxes_scores_schema(false), &flat));
+}
+
+#[cfg(feature = "tracker")]
+#[test]
+fn tracked_decode_reads_joined_children() {
+    use edgefirst_tracker::ByteTrackBuilder;
+
+    let (children, _) = int8_children();
+    let refs: Vec<&TensorDyn> = children.iter().collect();
+    let schema: SchemaV2 = serde_json::from_str(&joined_schema(true)).unwrap();
+    let decoder = DecoderBuilder::default()
+        .with_score_threshold(0.25)
+        .with_iou_threshold(0.7)
+        .with_schema(schema)
+        .build()
+        .expect("decoder builds");
+    let labels = |boxes: &[DetectBox]| {
+        let mut l: Vec<usize> = boxes.iter().map(|b| b.label).collect();
+        l.sort_unstable();
+        l
+    };
+    let expected = labels(&decode(&joined_schema(true), &children));
+
+    let mut tracker = ByteTrackBuilder::new().build();
+    let (mut boxes, mut masks, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
+    decoder
+        .decode_tracked(&mut tracker, 0, &refs, &mut boxes, &mut masks, &mut tracks)
+        .expect("decode_tracked");
+    assert_eq!(labels(&boxes), expected);
+    assert_eq!(tracks.len(), boxes.len());
+
+    let mut tracker = ByteTrackBuilder::new().build();
+    let (mut boxes, mut tracks) = (Vec::new(), Vec::new());
+    let proto = decoder
+        .decode_proto_tracked(&mut tracker, 0, &refs, &mut boxes, &mut tracks)
+        .expect("decode_proto_tracked");
+    assert!(proto.is_none());
+    assert_eq!(labels(&boxes), expected);
 }
 
 #[test]

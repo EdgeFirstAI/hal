@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tracked decoding of merged outputs (`edgefirst-decoder`).** `decode_tracked` and `decode_proto_tracked` decode a schema whose physical children are merged, such as ARA-2 `boxes_xy` and `boxes_wh` children, the way `decode` does. They read the children as the logical tensors and failed with `InvalidConfig` or `InvalidShape`.
 - **aarch64 Linux builds for glibc older than 2.30 (`edgefirst-image`).** The Adreno mapping hooks read the thread id through the `gettid` system call instead of glibc's `gettid()`, which glibc added in 2.30. A program built for an older glibc, such as a manylinux2014 wheel (glibc 2.17), failed to link with `undefined symbol: gettid` once link-time optimization merged the call into the standard library's weak reference.
 - **Float destinations on GPUs that cannot import them (`edgefirst-image`).** Where the EGL display lists its importable DMA-BUF formats without the RGBA16F format, as on PowerVR, `GLProcessorThreaded::supported_render_dtypes` reports no F16 or F32 render, and F16 and F32 destinations are converted on the CPU. They failed with `EGL(BadMatch)`.
 - **Packed sources wider than the PowerVR texture limit (`edgefirst-image`).** On PowerVR, a packed `Rgb` or `Yuyv` DMA-BUF source whose row is wider than `GL_MAX_TEXTURE_SIZE` bytes is not imported as an R8 view, and the convert falls back to the CPU. A 3840x2160 `Rgb` source failed with `OpenGl("0x502")`.

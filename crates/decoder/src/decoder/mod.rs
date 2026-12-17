@@ -2001,8 +2001,8 @@ impl Decoder {
         output_tracks: &mut Vec<edgefirst_tracker::TrackInfo>,
     ) -> Result<(), DecoderError> {
         self.warn_once_tracked_multi_label();
-        // Per-scale path: decodes, then updates the tracker.
-        if self.per_scale.is_some() {
+        // Per-scale and merge-program paths: decode, then update the tracker.
+        if self.per_scale.is_some() || self.decode_program.is_some() {
             output_tracks.clear();
             self.decode_impl(outputs, output_boxes, output_masks, false)?;
             Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
@@ -2095,9 +2095,9 @@ impl Decoder {
         output_tracks: &mut Vec<edgefirst_tracker::TrackInfo>,
     ) -> Result<Option<ProtoData>, DecoderError> {
         self.warn_once_tracked_multi_label();
-        // Per-scale path: runs `decode_proto`, then updates the tracker on the
-        // resulting boxes.
-        if self.per_scale.is_some() {
+        // Per-scale and merge-program paths: run `decode_proto`, then update
+        // the tracker on the resulting boxes.
+        if self.per_scale.is_some() || self.decode_program.is_some() {
             output_tracks.clear();
             let proto = self.decode_proto_impl(outputs, output_boxes, false)?;
             Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;

@@ -419,7 +419,8 @@ where
 
 /// Appends to `candidates` the candidates of one part of a YOLO detection
 /// output split along its anchor axis, with scores dequantized by the part's
-/// own quantization. Candidates keep anchor order within the part.
+/// own quantization. Candidates keep anchor order within the part. A part
+/// whose largest value dequantizes below `score_threshold` appends nothing.
 ///
 /// Expected shape of `part`: (4 + num_classes, num_part_boxes), boxes in
 /// XYWH.
@@ -440,6 +441,9 @@ where
     f32: AsPrimitive<T>,
 {
     let (output, quant) = part;
+    if score_threshold / quant.scale + quant.zero_point as f32 > T::max_value().as_() {
+        return Ok(());
+    }
     let (boxes, scores) = postprocess_yolo(&output);
     let found = decode_candidates_quant::<XYWH, _, _, _>(
         isa,
@@ -2517,6 +2521,19 @@ pub(crate) fn yolo_segmentation_to_mask(
 mod tests {
     use super::*;
     use ndarray::Array2;
+
+    #[test]
+    fn part_candidates_skip_a_part_whose_range_ends_below_the_threshold() {
+        let part = Array2::from_shape_vec((5, 1), vec![10i8, 10, 4, 4, 127]).unwrap();
+        let quant = Quantization::new(1.0 / 1024.0, -128);
+        let isa = Isa::current().unwrap();
+        let mut candidates = Vec::new();
+        yolo_det_part_candidates(isa, (part.view(), quant), 0.25, false, &mut candidates).unwrap();
+        assert!(candidates.is_empty(), "{candidates:?}");
+        yolo_det_part_candidates(isa, (part.view(), quant), 0.24, false, &mut candidates).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!((candidates[0].score - 255.0 / 1024.0).abs() < 1e-6);
+    }
 
     /// Labels a kernel keeps for one anchor whose two classes both clear the
     /// threshold, decoded multi-label under `nms`.

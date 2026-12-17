@@ -335,8 +335,8 @@ A logical output whose children carry no `stride` is rebuilt by the merge progra
 {
   "name": "output0", "type": "detection", "shape": [1, 84, 8400],
   "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 8400}],
-  "decoder": "ultralytics", "normalized": true, "score_format": "per_class",
-  "join_axis": 2,
+  "decoder": "ultralytics", "encoding": "direct", "normalized": true,
+  "score_format": "per_class", "join_axis": 2,
   "outputs": [
     {"name": "output_stride_8", "type": "detection", "shape": [1, 84, 6400],
      "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 6400}],
@@ -351,7 +351,7 @@ A logical output whose children carry no `stride` is rebuilt by the merge progra
 }
 ```
 
-When the schema's only typed output is such a detection output, its `num_boxes` axis is `join_axis` and every child is an integer tensor of its declared shape with `quantization`, the decoder reads each child in place instead (`Decoder::decode_yolo_det_joined`): each child yields its candidates with its own quantization, in anchor order, and NMS runs once over the candidates of every child. Nothing is dequantized or copied beyond the candidates, so the decode costs what the unsplit int8 output costs. Other joins go through the merge program.
+When the schema's only typed output is such a detection output, its `num_boxes` axis is `join_axis` and every child is an integer tensor of its declared shape with `quantization`, the decoder reads each child in place instead (`Decoder::decode_yolo_det_joined`): each child yields its candidates with its own quantization, in anchor order, a child whose largest value dequantizes below the score threshold yields none, and NMS runs once over the candidates of every child. Nothing is dequantized or copied beyond the candidates, so the decode costs what the unsplit int8 output costs. Other joins go through the merge program; `PerScalePlan::try_from_schema` declines outputs that carry `join_axis`, so joined `boxes` and `scores` outputs reach it too.
 
 ### Quantization on output tensors
 
@@ -673,7 +673,7 @@ The per-scale path calls `edgefirst_kernels::prim` functions directly, so a deco
 
 Candidate selection has an argmax and a multi-label variant for each score representation: `postprocess_boxes_{index_,}float` / `postprocess_boxes_multilabel_{index_,}float` and `postprocess_boxes_{index_,}quant` / `postprocess_boxes_multilabel_{index_,}quant`. The `index` forms keep the anchor index so seg-det paths reuse one mask-coefficient row for every class of an anchor. Like its argmax sibling, the quantized multi-label selector detects the transposed score view a DMA-BUF output produces and reads it one contiguous class column at a time (columns in parallel), then orders hits by `(anchor, class)` so both layouts give identical output. Every NMS decode path (flat, split, 2-way, fused, per-scale, ModelPack; float and quantized; `decode` and `decode_proto`) chooses between them from one `multi_label` flag. The candidates then go through the decoder's resolved NMS mode unchanged: class-aware NMS keeps every class of an anchor, and an explicit class-agnostic mode (builder or config) suppresses across the classes of the shared bbox, as Ultralytics `non_max_suppression(multi_label=True, agnostic=True)` does. `Nms::Auto` with no config mode already resolves to class-aware, so multi-label needs no mode of its own.
 
-The flag is an argument, not a field read, below the dispatchers: `decode` / `decode_proto` pass `self.multi_label` into `decode_impl` / `decode_proto_impl` and on to `decode_{float,quantized}{,_proto}_impl`. Every tracking entry point passes `false` on every branch, including the per-scale and fallback arms that reuse the untracked dispatch: `decode_tracked`, `decode_proto_tracked`, and `decode_for_tracking` (the entry point for external trackers, used by the Python `decode_tracked`). Tracking therefore always sees one box per anchor, whatever the decoder was built with. A new tracking entry point must route through one of these.
+The flag is an argument, not a field read, below the dispatchers: `decode` / `decode_proto` pass `self.multi_label` into `decode_impl` / `decode_proto_impl` and on to `decode_{float,quantized}{,_proto}_impl`. Every tracking entry point passes `false` on every branch, including the per-scale, merge-program and fallback arms that reuse the untracked dispatch: `decode_tracked`, `decode_proto_tracked`, and `decode_for_tracking` (the entry point for external trackers, used by the Python `decode_tracked`). Tracking therefore always sees one box per anchor, whatever the decoder was built with. A new tracking entry point must route through one of these.
 
 ### `pre_nms_top_k` for deployment vs. mAP evaluation
 
