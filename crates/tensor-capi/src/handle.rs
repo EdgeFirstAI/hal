@@ -512,7 +512,6 @@ pub unsafe extern "C" fn ef_tensor_mark_view(t: *mut EfTensor) -> c_int {
     })
 }
 
-/// This tensor's shareable native handle, or -1 when it has none.
 /// Plane `index` of an MM21 tensor: luma, then chroma, each in its own
 /// buffer and holding its tile-padded rows.
 fn mm21_plane(t: &TensorDyn, index: u32) -> Option<EfTensorPlane> {
@@ -552,6 +551,7 @@ fn dmabuf_handle(t: &edgefirst_tensor::Tensor<u8>) -> i64 {
     -1
 }
 
+/// This tensor's shareable native handle, or -1 when it has none.
 fn native_handle(t: &TensorDyn) -> i64 {
     match t.memory() {
         #[cfg(target_os = "linux")]
