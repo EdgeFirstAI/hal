@@ -325,6 +325,34 @@ The bound tensors are handed on in role order (`binding::Role`, declared in the 
 
 Schemas with physical children go through the merge program, which emits one logical tensor per decoded output in schema order; `binding::lookup_order` reorders those by role for the same reason, with an unread `masks` output last. The children themselves are still bound by shape in schema order (`merge::find_and_dequantize`). A per-scale schema's physical outputs, each child or a logical output without children, go through `OutputBinding` in schema order, so children that share a shape are bound by name or position: with NC1HWC2, int8 heads of 33 to 64 classes have score children shaped like their box children. The per-scale plan then takes each level's boxes, scores and mask coefficients, and the protos, by shape from the bound tensors, which come in that role order. `per_scale::apply_schema_quant` attaches quantization by the same names: a schema output whose shape another shares takes only the tensor named like it.
 
+### Children without `stride`
+
+A logical output whose children carry no `stride` is rebuilt by the merge program ([`decoder/merge.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/decoder/src/decoder/merge.rs)) and decoded as an output without children. Each child is bound by shape in schema order, dequantized to f32 with its own schema `quantization`, and the children are concatenated in declaration order along the logical output's `join_axis`, or along the channel axis its `dshape` names when it has none (ARA-2 `boxes_xy` and `boxes_wh`). The result has the logical `shape`.
+
+`join_axis` is an index into the logical `shape`. `SchemaV2::validate` requires every child to have the logical rank and the logical size on every other axis, with the children's sizes along `join_axis` adding up to the logical size, and rejects `join_axis` on an output without children or with a child that carries `stride`. A flat Ultralytics detection output split along its anchor axis, such as an RKNN model's `output0` split into one output per stride, is joined this way:
+
+```json
+{
+  "name": "output0", "type": "detection", "shape": [1, 84, 8400],
+  "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 8400}],
+  "decoder": "ultralytics", "encoding": "direct", "normalized": true,
+  "score_format": "per_class", "join_axis": 2,
+  "outputs": [
+    {"name": "output_stride_8", "type": "detection", "shape": [1, 84, 6400],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 6400}],
+     "dtype": "int8", "quantization": {"scale": 0.00391, "zero_point": -128, "dtype": "int8"}},
+    {"name": "output_stride_16", "type": "detection", "shape": [1, 84, 1600],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 1600}],
+     "dtype": "int8", "quantization": {"scale": 0.00392, "zero_point": -128, "dtype": "int8"}},
+    {"name": "output_stride_32", "type": "detection", "shape": [1, 84, 400],
+     "dshape": [{"batch": 1}, {"num_features": 84}, {"num_boxes": 400}],
+     "dtype": "int8", "quantization": {"scale": 0.00405, "zero_point": -122, "dtype": "int8"}}
+  ]
+}
+```
+
+When such a detection output is the schema's only typed output besides an unsplit `protos` output without `padding` axes, its `num_boxes` axis is `join_axis`, every child has an input of its declared shape, and the children and the protos are all integer tensors, integer children with `quantization`, or all of one float type, the decoder reads each child in place instead (`Decoder::decode_yolo_joined`). The children's candidate scans run in parallel: each child yields its candidates in anchor order, with its own quantization or in its own float type, a quantized child whose largest value dequantizes below the score threshold yields none, and NMS runs once over the candidates of every child, keeping each candidate's anchor index in the joined output. For a segmentation model the survivors' mask coefficients are read from their own children: float rows are gathered into one `[survivors, num_protos]` array for one mask pass or one `ProtoData`; integer survivors are masked per child with that child's quantization, and `decode_proto` dequantizes their coefficients to f32, since `ProtoData` carries one quantization. The protos are used as the unsplit path uses them. Nothing is dequantized or copied beyond the candidates and the survivors' coefficients. Other joins go through the merge program; `PerScalePlan::try_from_schema` declines outputs that carry `join_axis`, so joined `boxes` and `scores` outputs reach it too.
+
 ### Quantization on output tensors
 
 The per-scale decode path reads quantization parameters **from the
@@ -523,6 +551,8 @@ decoder.decode                                          [user-facing fn]
 ├── decoder.decode.yolo_float_flat
 ├── decoder.decode.yolo_quant_split
 ├── decoder.decode.yolo_float_split
+├── decoder.decode.yolo_joined                          [parts joined on the anchor axis, read in place]
+│   fields: parts
 │
 ├── decoder.decode.process_masks                        [coeff @ protos → per-detect mask, materialised path]
 │   fields: n, mode = "float" | "quant"
@@ -538,6 +568,7 @@ decoder.decode_proto                                    [user-facing fn]
 │
 ├── decoder.decode_proto.extract_proto_data             [build ProtoData; no mask materialisation]
 │   fields: n, num_protos, layout, mode = "float" | "quant"
+├── decoder.decode.yolo_joined                          [parts joined on the anchor axis, read in place]
 │
 └── decoder.decode_proto.per_scale_to_proto_data        [per-scale → ProtoData bridge]
     ├── decoder.decode_proto.per_scale_to_proto_data.get_boxes
@@ -645,7 +676,7 @@ The per-scale path calls `edgefirst_kernels::prim` functions directly, so a deco
 
 Candidate selection has an argmax and a multi-label variant for each score representation: `postprocess_boxes_{index_,}float` / `postprocess_boxes_multilabel_{index_,}float` and `postprocess_boxes_{index_,}quant` / `postprocess_boxes_multilabel_{index_,}quant`. The `index` forms keep the anchor index so seg-det paths reuse one mask-coefficient row for every class of an anchor. Like its argmax sibling, the quantized multi-label selector detects the transposed score view a DMA-BUF output produces and reads it one contiguous class column at a time (columns in parallel), then orders hits by `(anchor, class)` so both layouts give identical output. Every NMS decode path (flat, split, 2-way, fused, per-scale, ModelPack; float and quantized; `decode` and `decode_proto`) chooses between them from one `multi_label` flag. The candidates then go through the decoder's resolved NMS mode unchanged: class-aware NMS keeps every class of an anchor, and an explicit class-agnostic mode (builder or config) suppresses across the classes of the shared bbox, as Ultralytics `non_max_suppression(multi_label=True, agnostic=True)` does. `Nms::Auto` with no config mode already resolves to class-aware, so multi-label needs no mode of its own.
 
-The flag is an argument, not a field read, below the dispatchers: `decode` / `decode_proto` pass `self.multi_label` into `decode_impl` / `decode_proto_impl` and on to `decode_{float,quantized}{,_proto}_impl`. Every tracking entry point passes `false` on every branch, including the per-scale and fallback arms that reuse the untracked dispatch: `decode_tracked`, `decode_proto_tracked`, and `decode_for_tracking` (the entry point for external trackers, used by the Python `decode_tracked`). Tracking therefore always sees one box per anchor, whatever the decoder was built with. A new tracking entry point must route through one of these.
+The flag is an argument, not a field read, below the dispatchers: `decode` / `decode_proto` pass `self.multi_label` into `decode_impl` / `decode_proto_impl` and on to `decode_{float,quantized}{,_proto}_impl`. Every tracking entry point passes `false` on every branch, including the per-scale, merge-program and fallback arms that reuse the untracked dispatch: `decode_tracked`, `decode_proto_tracked`, and `decode_for_tracking` (the entry point for external trackers, used by the Python `decode_tracked`). Tracking therefore always sees one box per anchor, whatever the decoder was built with. A new tracking entry point must route through one of these.
 
 ### `pre_nms_top_k` for deployment vs. mAP evaluation
 

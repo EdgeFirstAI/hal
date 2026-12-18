@@ -189,6 +189,15 @@ impl PerScalePlan {
         let mc = find_logical_by_type(schema, LogicalType::MaskCoefs);
         let protos = find_logical_by_type(schema, LogicalType::Protos);
 
+        // Declines outputs joined along `join_axis`.
+        if [Some(boxes), Some(scores), mc, protos]
+            .into_iter()
+            .flatten()
+            .any(|o| o.join_axis.is_some())
+        {
+            return Ok(None);
+        }
+
         // Only the Dfl and Direct (LTRB) encodings get a plan.
         let box_encoding = boxes.encoding.unwrap_or(BoxEncoding::Dfl);
         if !matches!(box_encoding, BoxEncoding::Dfl | BoxEncoding::Direct) {

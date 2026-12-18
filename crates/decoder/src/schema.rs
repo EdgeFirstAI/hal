@@ -451,6 +451,15 @@ mod logical_output {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub outputs: Vec<PhysicalOutput>,
 
+        /// Axis of `shape` along which the physical children are joined, in
+        /// declaration order, to form this output. Each child has this
+        /// output's shape except along `join_axis`, where the children's
+        /// sizes add up to this output's size. The children carry no
+        /// `stride`. `None` joins children without `stride` along the
+        /// channel axis named in `dshape`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub join_axis: Option<usize>,
+
         /// Activation already applied by the model graph or runtime; the HAL
         /// does not apply it again.
         ///
@@ -1461,7 +1470,12 @@ impl SchemaV2 {
     /// - Physical children of a logical output that share a type have
     ///   pairwise distinct shapes.
     /// - Either every physical child of a logical output carries
-    ///   `stride` (per-scale split) or none does (channel sub-split).
+    ///   `stride` (per-scale split) or none does (channel sub-split, or a
+    ///   join along `join_axis`).
+    /// - A logical output with `join_axis` has physical children without
+    ///   `stride`, each with the logical shape's rank and its sizes on
+    ///   every axis but `join_axis`, whose sizes along `join_axis` add up
+    ///   to the logical size.
     /// - For a `boxes` logical output with `encoding: dfl`, every
     ///   physical child shape has a `num_features` (or last) dimension
     ///   divisible by 4 (the box-coordinate count).
@@ -1584,6 +1598,9 @@ fn validate_logical(logical: &LogicalOutput) -> DecoderResult<()> {
             )?;
         }
     }
+    if let Some(axis) = logical.join_axis {
+        validate_join(logical, logical_name, axis)?;
+    }
     if logical.outputs.is_empty() {
         return Ok(());
     }
@@ -1645,6 +1662,56 @@ fn validate_logical(logical: &LogicalOutput) -> DecoderResult<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Checks that the children of a logical output with `join_axis` make up
+/// its shape when joined along that axis.
+fn validate_join(logical: &LogicalOutput, name: &str, axis: usize) -> DecoderResult<()> {
+    if logical.outputs.is_empty() {
+        return Err(DecoderError::InvalidConfig(format!(
+            "logical `{name}` declares `join_axis` but has no physical children"
+        )));
+    }
+    let rank = logical.shape.len();
+    if axis >= rank {
+        return Err(DecoderError::InvalidConfig(format!(
+            "logical `{name}`: `join_axis` {axis} is outside its {rank}-axis shape {:?}",
+            logical.shape
+        )));
+    }
+    let mut joined = 0usize;
+    for child in &logical.outputs {
+        if child.stride.is_some() {
+            return Err(DecoderError::InvalidConfig(format!(
+                "physical child `{}` of logical `{name}` carries `stride`; children \
+                 joined along `join_axis` carry none",
+                child.name
+            )));
+        }
+        let fits = child.shape.len() == rank
+            && child
+                .shape
+                .iter()
+                .zip(&logical.shape)
+                .enumerate()
+                .all(|(i, (c, l))| i == axis || c == l);
+        if !fits {
+            return Err(DecoderError::InvalidConfig(format!(
+                "physical child `{}` has shape {:?}; joined along axis {axis} it must \
+                 match logical `{name}` shape {:?} on every other axis",
+                child.name, child.shape, logical.shape
+            )));
+        }
+        joined = joined.saturating_add(child.shape[axis]);
+    }
+    if joined != logical.shape[axis] {
+        return Err(DecoderError::InvalidConfig(format!(
+            "the physical children of logical `{name}` add up to {joined} along \
+             `join_axis` {axis}; its shape {:?} has {}",
+            logical.shape, logical.shape[axis]
+        )));
+    }
     Ok(())
 }
 
@@ -1710,6 +1777,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
                 activation_required: None,
                 layout: None,
                 semantic: Default::default(),
+                join_axis: None,
             })
         }
         ConfigOutput::Boxes(b) => Ok(LogicalOutput {
@@ -1731,6 +1799,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::Scores(s) => Ok(LogicalOutput {
             name: None,
@@ -1751,6 +1820,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::Protos(p) => Ok(LogicalOutput {
             name: None,
@@ -1771,6 +1841,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::MaskCoefficients(m) => Ok(LogicalOutput {
             name: None,
@@ -1790,6 +1861,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::Segmentation(seg) => Ok(LogicalOutput {
             name: None,
@@ -1809,6 +1881,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::Mask(m) => Ok(LogicalOutput {
             name: None,
@@ -1828,6 +1901,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
         ConfigOutput::Classes(c) => Ok(LogicalOutput {
             name: None,
@@ -1847,6 +1921,7 @@ fn logical_from_v1(v1: &ConfigOutput) -> DecoderResult<LogicalOutput> {
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }),
     }
 }
@@ -2795,6 +2870,7 @@ mod tests {
                 activation_required: None,
                 layout: None,
                 semantic: Default::default(),
+                join_axis: None,
             }],
             nms: Some(NmsMode::ClassAgnostic),
             nms_multi_label: None,
@@ -2983,6 +3059,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
                 LogicalOutput {
                     name: Some("boxes".into()),
@@ -3002,6 +3079,7 @@ mod tests {
                     activation_required: None,
                     layout: None,
                     semantic: Default::default(),
+                    join_axis: None,
                 },
             ],
             nms: None,
@@ -3046,6 +3124,7 @@ mod tests {
                 activation_required: None,
                 layout: None,
                 semantic: Default::default(),
+                join_axis: None,
             }],
             nms: None,
             nms_multi_label: None,
@@ -3567,6 +3646,7 @@ outputs:
             activation_required: None,
             layout: None,
             semantic: Default::default(),
+            join_axis: None,
         }
     }
 

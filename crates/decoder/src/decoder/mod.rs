@@ -1334,6 +1334,33 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
+            if let Some(joined) = program.bind_anchor_join(outputs)? {
+                match &self.model_type {
+                    ModelType::YoloDet { boxes } => {
+                        self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            None,
+                            multi_label,
+                            output_boxes,
+                            Some(output_masks),
+                        )?;
+                        return Ok(());
+                    }
+                    ModelType::YoloSegDet { boxes, protos } => {
+                        self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            Some(protos),
+                            multi_label,
+                            output_boxes,
+                            Some(output_masks),
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             let merged = program.execute(outputs)?;
             let views = self.merged_views(&merged)?;
             return self.decode_float_impl(&views, output_boxes, output_masks, multi_label);
@@ -1430,6 +1457,31 @@ impl Decoder {
         // Schema v2 merge path: dequantize physical children into
         // logical float32 tensors, then feed through the float dispatch.
         if let Some(program) = &self.decode_program {
+            if let Some(joined) = program.bind_anchor_join(outputs)? {
+                match &self.model_type {
+                    ModelType::YoloDet { boxes } => {
+                        return self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            None,
+                            multi_label,
+                            output_boxes,
+                            None,
+                        );
+                    }
+                    ModelType::YoloSegDet { boxes, protos } => {
+                        return self.decode_yolo_joined(
+                            &joined,
+                            boxes,
+                            Some(protos),
+                            multi_label,
+                            output_boxes,
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             let merged = program.execute(outputs)?;
             let views = self.merged_views(&merged)?;
             return self.decode_float_proto_impl(&views, output_boxes, multi_label);
@@ -1512,8 +1564,92 @@ pub use edgefirst_tracker::TrackInfo;
 #[cfg(feature = "tracker")]
 pub use edgefirst_tracker::Tracker;
 
+/// The rows `rows` of the 2-D tensor `values`, in that order, with its dtype
+/// and quantization.
+///
+/// # Errors
+/// [`DecoderError::Internal`] when `values` is not 2-D or a row is out of
+/// range, and the tensor's allocation and mapping errors.
+#[cfg(feature = "tracker")]
+fn keep_rows(
+    values: &edgefirst_tensor::TensorDyn,
+    rows: &[usize],
+) -> Result<edgefirst_tensor::TensorDyn, DecoderError> {
+    use edgefirst_tensor::{CpuAccess, TensorDyn, TensorMemory};
+    let &[n, width] = values.shape() else {
+        return Err(DecoderError::Internal(format!(
+            "mask coefficients of shape {:?}",
+            values.shape()
+        )));
+    };
+    let row_bytes = crate::alloc::mul(width, values.dtype().size())?;
+    let kept = TensorDyn::new(
+        &[rows.len(), width],
+        values.dtype(),
+        Some(TensorMemory::Mem),
+        None,
+    )?;
+    if !rows.is_empty() {
+        let src = values.map_bytes(CpuAccess::Read)?;
+        let mut dst = kept.map_bytes(CpuAccess::ReadWrite)?;
+        for (dst_row, &r) in dst.chunks_exact_mut(row_bytes).zip(rows) {
+            let src_row = (r < n)
+                .then(|| src.get(r * row_bytes..(r + 1) * row_bytes))
+                .flatten()
+                .ok_or_else(|| DecoderError::Internal(format!("row {r} of {n}")))?;
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    match values.quantization()? {
+        Some(q) => Ok(kept.with_quantization(q.clone())?),
+        None => Ok(kept),
+    }
+}
+
 #[cfg(feature = "tracker")]
 impl Decoder {
+    /// Whether a decode of this model returns one mask per box.
+    fn masks_per_box(&self) -> bool {
+        matches!(
+            self.model_type,
+            ModelType::YoloSegDet { .. }
+                | ModelType::YoloSplitSegDet { .. }
+                | ModelType::YoloSegDet2Way { .. }
+                | ModelType::YoloEndToEndSegDet { .. }
+                | ModelType::YoloSplitEndToEndSegDet { .. }
+                | ModelType::PerScale
+        )
+    }
+
+    /// Updates `tracker` with `output_boxes`, each of which owns the mask at
+    /// its position. Rewrites `output_boxes` as the boxes with a live track,
+    /// at their tracked location, followed by the last boxes of the tracks
+    /// this frame did not update, and returns the original position of each
+    /// live box.
+    fn track_masked_boxes<TR: edgefirst_tracker::Tracker<DetectBox>>(
+        tracker: &mut TR,
+        timestamp: u64,
+        output_boxes: &mut Vec<DetectBox>,
+        output_tracks: &mut Vec<edgefirst_tracker::TrackInfo>,
+    ) -> Result<Vec<usize>, DecoderError> {
+        let boxes = crate::alloc::try_collect(
+            core::mem::take(output_boxes)
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| (b, i)),
+        )?;
+        let (live, old) =
+            Self::update_tracker_yolo_segdet(tracker, timestamp, boxes, output_tracks)?;
+        let mut positions = crate::alloc::try_vec_with_capacity(live.len())?;
+        crate::alloc::reserve_output(output_boxes, live.len().saturating_add(old.len()))?;
+        for (b, i) in live {
+            output_boxes.push(b);
+            positions.push(i);
+        }
+        output_boxes.extend(old);
+        Ok(positions)
+    }
+
     /// Decode quantized model outputs into detection boxes and segmentation
     /// masks with tracking. Clears the provided output vectors before
     /// populating them.
@@ -1989,11 +2125,24 @@ impl Decoder {
         output_tracks: &mut Vec<edgefirst_tracker::TrackInfo>,
     ) -> Result<(), DecoderError> {
         self.warn_once_tracked_multi_label();
-        // Per-scale path: decodes, then updates the tracker.
-        if self.per_scale.is_some() {
+        // Per-scale and merge-program paths: decode, then update the tracker.
+        if self.per_scale.is_some() || self.decode_program.is_some() {
             output_tracks.clear();
             self.decode_impl(outputs, output_boxes, output_masks, false)?;
-            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
+            if self.masks_per_box() && output_masks.len() == output_boxes.len() {
+                let live =
+                    Self::track_masked_boxes(tracker, timestamp, output_boxes, output_tracks)?;
+                let mut masks: Vec<Option<Segmentation>> =
+                    crate::alloc::try_collect(core::mem::take(output_masks).into_iter().map(Some))?;
+                for i in live {
+                    let mask = masks.get_mut(i).and_then(Option::take).ok_or_else(|| {
+                        DecoderError::Internal(format!("no mask for tracked box {i}"))
+                    })?;
+                    crate::alloc::try_push(output_masks, mask)?;
+                }
+            } else {
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
+            }
             return Ok(());
         }
 
@@ -2083,13 +2232,20 @@ impl Decoder {
         output_tracks: &mut Vec<edgefirst_tracker::TrackInfo>,
     ) -> Result<Option<ProtoData>, DecoderError> {
         self.warn_once_tracked_multi_label();
-        // Per-scale path: runs `decode_proto`, then updates the tracker on the
-        // resulting boxes.
-        if self.per_scale.is_some() {
+        // Per-scale and merge-program paths: run `decode_proto`, then update
+        // the tracker on the resulting boxes.
+        if self.per_scale.is_some() || self.decode_program.is_some() {
             output_tracks.clear();
             let proto = self.decode_proto_impl(outputs, output_boxes, false)?;
-            Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
-            return Ok(proto);
+            let Some(proto) = proto else {
+                Self::update_tracker(tracker, timestamp, output_boxes, output_tracks)?;
+                return Ok(None);
+            };
+            let live = Self::track_masked_boxes(tracker, timestamp, output_boxes, output_tracks)?;
+            return Ok(Some(ProtoData {
+                mask_coefficients: keep_rows(&proto.mask_coefficients, &live)?,
+                ..proto
+            }));
         }
 
         let outputs = self.bound(outputs)?;

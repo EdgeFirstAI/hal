@@ -254,9 +254,8 @@ fn scores_and_mask_coefficients_of_one_shape_bind_in_configured_order() {
     );
 }
 
-/// Merged outputs of one shape bind to roles: a schema that lists the scores before boxes of the same shape decodes.
-#[test]
-fn merged_outputs_of_one_shape_bind_in_schema_order() {
+/// A schema whose boxes are split into ARA-2 `boxes_xy` and `boxes_wh` children, listing the scores before the boxes.
+fn xy_wh_schema() -> String {
     let child = |name: &str, kind: &str| {
         format!(
             r#"{{
@@ -268,7 +267,7 @@ fn merged_outputs_of_one_shape_bind_in_schema_order() {
             }}"#
         )
     };
-    let schema = format!(
+    format!(
         r#"{{
             "schema_version": 2,
             "nms": "class_agnostic",
@@ -290,9 +289,11 @@ fn merged_outputs_of_one_shape_bind_in_schema_order() {
         }}"#,
         xy = child("boxes_xy", "boxes_xy"),
         wh = child("boxes_wh", "boxes_wh"),
-    );
-    let decoder = builder().with_config_json_str(schema).build().unwrap();
+    )
+}
 
+/// The scores tensor and the quantized `boxes_xy` and `boxes_wh` tensors of [`xy_wh_schema`].
+fn xy_wh_inputs() -> [TensorDyn; 3] {
     let quantized = |rows: &[f32]| {
         let t = Tensor::<u8>::new(&[1, 2, N], Some(TensorMemory::Mem), None).unwrap();
         for (q, v) in t.map().unwrap().as_mut_slice().iter_mut().zip(rows) {
@@ -303,7 +304,47 @@ fn merged_outputs_of_one_shape_bind_in_schema_order() {
     let all = boxes_data();
     let scores = tensor(None, &[1, 4, N], &scores_data(4));
     let (xy, wh) = (quantized(&all[..2 * N]), quantized(&all[2 * N..]));
+    [scores, xy, wh]
+}
+
+/// Merged outputs of one shape bind to roles: a schema that lists the scores before boxes of the same shape decodes.
+#[test]
+fn merged_outputs_of_one_shape_bind_in_schema_order() {
+    let decoder = builder()
+        .with_config_json_str(xy_wh_schema())
+        .build()
+        .unwrap();
+    let [scores, xy, wh] = xy_wh_inputs();
     assert_planted(decode(&decoder, &[&scores, &xy, &wh]).unwrap(), 4, 0.01);
+}
+
+/// Tracked decoding merges the `boxes_xy` and `boxes_wh` children like `decode`.
+#[cfg(feature = "tracker")]
+#[test]
+fn tracked_decode_merges_split_boxes() {
+    use edgefirst_tracker::ByteTrackBuilder;
+
+    let decoder = builder()
+        .with_config_json_str(xy_wh_schema())
+        .build()
+        .unwrap();
+    let [scores, xy, wh] = xy_wh_inputs();
+    let inputs = [&scores, &xy, &wh];
+    let expected = decode(&decoder, &inputs).unwrap().len();
+    let mut tracker = ByteTrackBuilder::new().build();
+    let (mut boxes, mut masks, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
+    decoder
+        .decode_tracked(
+            &mut tracker,
+            0,
+            &inputs,
+            &mut boxes,
+            &mut masks,
+            &mut tracks,
+        )
+        .unwrap();
+    assert_eq!(boxes.len(), expected);
+    assert_eq!(tracks.len(), expected);
 }
 
 /// A tensor that carries an output's name is not taken by position for another output.
