@@ -10727,7 +10727,8 @@ mod image_tests {
             steady.total_misses(),
             "steady-state loop created new imports (warm {warm:?}, steady {steady:?})"
         );
-        let hits = |s: &GlCacheStats| s.src.hits + s.dst.hits + s.nv_r8.hits + s.nv_uv.hits;
+        let hits =
+            |s: &GlCacheStats| s.src.hits + s.dst.hits + s.nv_r8.hits + s.nv_uv.hits + s.tiled.hits;
         assert!(
             hits(&steady) - hits(&warm) >= FRAMES as u64,
             "expected at least {FRAMES} import-cache hits over the loop, got {}",

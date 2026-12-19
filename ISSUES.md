@@ -34,7 +34,7 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#310 Adreno: native BG24 import reads past the end of the buffer](https://github.com/EdgeFirstAI/hal/issues/310) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#311 Adreno: DMA-BUF imports at unaligned plane offsets are misread or misplaced](https://github.com/EdgeFirstAI/hal/issues/311) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#312 Adreno: a two-buffer NV12 source imports only the first buffer](https://github.com/EdgeFirstAI/hal/issues/312) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
-| [#313 Adreno: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/313) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#313 Adreno: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/313) | Adreno KGSL, Dragonwing IQ-9075 | `crates/image/src/gl/processor/mm21.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#341 Adreno: idle CPU cores add 1-3 ms to every GL operation's completion](https://github.com/EdgeFirstAI/hal/issues/341) | Adreno KGSL, Dragonwing IQ-9075 | `README.md`, `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/cpu_latency.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/threaded.rs`, `crates/image/tests/known_issue_gl_perf.rs` |
 
 ## V3D
@@ -51,7 +51,7 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 |---|---|---|
 | [#372 PowerVR: a clear-only framebuffer pass after another clear-only pass is dropped](https://github.com/EdgeFirstAI/hal/issues/372) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#373 PowerVR: a 24-bit BG24 DMA-BUF render target is only partly written](https://github.com/EdgeFirstAI/hal/issues/373) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
-| [#379 PowerVR: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/379) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#379 PowerVR: glTexImage2D does not orphan a texture that is an EGLImage sibling](https://github.com/EdgeFirstAI/hal/issues/379) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mm21.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#386 PowerVR: fence descriptors are closed in batches, not after each convert](https://github.com/EdgeFirstAI/hal/issues/386) | PowerVR Rogue GE9920, DDK 24.2, Synaptics SL1680 | `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/buffer_reuse.rs`, `crates/image/tests/known_issue_gl_context.rs` |
 
 ## Mesa llvmpipe
@@ -150,6 +150,12 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 | [#377 Synaptics H1: the encoder lists Main and High but encodes only Baseline](https://github.com/EdgeFirstAI/hal/issues/377) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
 | [#387 Synaptics H1: CAPTURE buffers reach the encoder with dirty cache lines that overwrite the bitstream](https://github.com/EdgeFirstAI/hal/issues/387) | berlin-h1-venc, Synaptics SL1680 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/video/v4l2/encoder.rs`, `crates/codec/src/video/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_synaptics.rs` |
 | [#378 Synaptics V4G: H.264 Baseline decode gives different pictures from run to run](https://github.com/EdgeFirstAI/hal/issues/378) | syna-v4g-vdec, Synaptics SL1680 | `crates/codec/tests/known_issue_v4l2_synaptics.rs`, `crates/codec/tests/v4l2_buffer_manager.rs`, `crates/codec/tests/video_decode.rs` |
+
+## MediaTek codecs
+
+| Issue | Affects | Code |
+|---|---|---|
+| [#390 mtk-jpeg: decoding a greyscale JPEG oopses the kernel](https://github.com/EdgeFirstAI/hal/issues/390) | mtk-jpeg, MediaTek Genio 700 (MT8390), RITY 25.1, kernel 6.6.92 | `crates/codec/ARCHITECTURE.md`, `crates/codec/src/jpeg/v4l2/device.rs`, `crates/codec/src/jpeg/v4l2/mod.rs`, `crates/codec/tests/known_issue_v4l2_mediatek.rs`, `crates/codec/tests/v4l2_jpeg.rs` |
 
 ## msm_vidc
 

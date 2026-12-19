@@ -50,7 +50,8 @@ pub struct ConvertStats {
 /// (an EGLImage over a DMA-BUF on Linux; an EGL pbuffer over an IOSurface
 /// on macOS).
 ///
-/// `luma_id` / `chroma_id` are the buffer identities.
+/// `luma_id` / `chroma_id` are the buffer identities, and `chroma_offset`
+/// the chroma plane's byte offset in its buffer.
 ///
 /// A destination `view()`/`batch()` sub-region is keyed on its parent
 /// geometry (`view_origin`) with `plane_offset = 0`: every sibling view of
@@ -66,6 +67,7 @@ pub struct ConvertStats {
 pub(super) struct BufferImportKey {
     pub(super) luma_id: u64,
     pub(super) chroma_id: Option<u64>,
+    pub(super) chroma_offset: usize,
     pub(super) plane_offset: usize,
     pub(super) width: usize,
     pub(super) height: usize,
@@ -104,6 +106,7 @@ impl BufferImportKey {
         Self {
             luma_id: img.buffer_identity().id(),
             chroma_id: img.chroma().map(|t| t.buffer_identity().id()),
+            chroma_offset: img.chroma().and_then(|t| t.plane_offset()).unwrap_or(0),
             plane_offset,
             width,
             height,
@@ -145,19 +148,27 @@ pub struct CacheStats {
 }
 
 /// Combined snapshot of every EGLImage cache on the GL processor
-/// (source, destination, the NV R8 source cache, and its chroma-plane view).
+/// (source, destination, the NV R8 source cache, its chroma-plane view, and
+/// the plane imports of block-tiled sources such as MM21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GlCacheStats {
     pub src: CacheStats,
     pub dst: CacheStats,
     pub nv_r8: CacheStats,
     pub nv_uv: CacheStats,
+    /// Imports of the luma and chroma planes of tiled (MM21) sources.
+    pub tiled: CacheStats,
 }
 
 impl GlCacheStats {
     /// Total imports performed (cache misses) across all caches.
     pub fn total_misses(&self) -> u64 {
-        self.src.misses + self.dst.misses + self.nv_r8.misses + self.nv_uv.misses
+        self.src.misses
+            + self.dst.misses
+            + self.nv_r8.misses
+            + self.nv_uv.misses
+            + self.tiled.misses
     }
 
     /// Peak entries summed across all caches. An upper bound on the number
@@ -168,11 +179,16 @@ impl GlCacheStats {
             + self.dst.peak_entries
             + self.nv_r8.peak_entries
             + self.nv_uv.peak_entries
+            + self.tiled.peak_entries
     }
 
     /// Evictions across all caches.
     pub fn total_evictions(&self) -> u64 {
-        self.src.evictions + self.dst.evictions + self.nv_r8.evictions + self.nv_uv.evictions
+        self.src.evictions
+            + self.dst.evictions
+            + self.nv_r8.evictions
+            + self.nv_uv.evictions
+            + self.tiled.evictions
     }
 }
 
@@ -320,6 +336,7 @@ mod tests {
         BufferImportKey {
             luma_id,
             chroma_id: None,
+            chroma_offset: 0,
             plane_offset,
             width,
             height,
@@ -346,6 +363,25 @@ mod tests {
         assert_eq!(
             packed,
             plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256)
+        );
+    }
+
+    #[test]
+    fn a_source_key_carries_its_chroma_plane_offset() {
+        use edgefirst_tensor::{Tensor, TensorMemory, TensorTrait};
+        let luma = Tensor::<u8>::new(&[16, 16], Some(TensorMemory::Mem), None).unwrap();
+        let mut chroma = Tensor::<u8>::new(&[16, 16], Some(TensorMemory::Mem), None).unwrap();
+        chroma.set_logical_shape(&[8, 16]).unwrap();
+        chroma.set_plane_offset(128);
+        let nv12 = Tensor::from_planes(luma, chroma, PixelFormat::Nv12).unwrap();
+        let k = BufferImportKey::from_tensor(&nv12, PixelFormat::Nv12, false);
+        assert_eq!(k.chroma_offset, 128);
+        assert_ne!(
+            k,
+            BufferImportKey {
+                chroma_offset: 0,
+                ..k
+            }
         );
     }
 

@@ -297,9 +297,12 @@ prints `SKIPPED` and passes without them. On a board it decodes the
 ffmpeg's decode of the same stream: Main profile with B-frames, and a
 mid-stream resolution change. It also covers a provided pool (including frames
 held across the change), pool exhaustion and recovery, reuse after `flush()`,
-and a stream from the hardware encoder.
+and a stream from the hardware encoder. An MM21 frame (MediaTek) is hashed
+over the same bytes, read out of its tiles (`common/pictures.rs`), and a
+decoder that writes MM21 gets a provided pool of two-plane tensors.
 `crates/image/tests/decoded_video_import.rs` checks that decoded frames convert
-on the GPU without a copy.
+on the GPU without a copy, and compares the first frame with a contiguous
+NV12 copy (for MM21, the CPU backend's detile).
 
 The Full tier's board lanes run `video_encode`, `video_decode` and
 `decoded_video_import` (`board-binaries` in `.github/workflows/ci.yml`). To run

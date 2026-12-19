@@ -1095,6 +1095,95 @@ mod cpu_tests {
         Ok(())
     }
 
+    /// An NV12 image `w`×`h` and the same image as multiplane MM21 with a
+    /// row stride of `stride`.
+    fn nv12_and_mm21(w: usize, h: usize, stride: usize) -> Result<(TensorDyn, TensorDyn)> {
+        use edgefirst_tensor::TileLayout;
+        let chroma_h = h.div_ceil(2);
+        let luma_px: Vec<u8> = (0..h * w).map(|i| (16 + i * 13 % 219) as u8).collect();
+        let chroma_px: Vec<u8> = (0..chroma_h * w)
+            .map(|i| (16 + i * 29 % 224) as u8)
+            .collect();
+        let nv12 = Tensor::<u8>::image(
+            w,
+            h,
+            PixelFormat::Nv12,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )?;
+        {
+            let mut map = nv12.map_mut()?;
+            let bytes = map.as_mut_slice();
+            let pitch = bytes.len() / (h + chroma_h);
+            for (row, px) in luma_px.chunks(w).chain(chroma_px.chunks(w)).enumerate() {
+                bytes[row * pitch..row * pitch + w].copy_from_slice(px);
+            }
+        }
+        let tile = |px: &[u8], rows: usize, tile_h: usize| -> Result<Tensor<u8>> {
+            let padded = rows.next_multiple_of(tile_h);
+            let mut t = Tensor::<u8>::new(&[padded, stride], Some(TensorMemory::Mem), None)?;
+            {
+                let mut map = t.map_mut()?;
+                let out = map.as_mut_slice();
+                for y in 0..rows {
+                    for x in 0..w {
+                        let at = (y / tile_h) * stride * tile_h
+                            + (x / TileLayout::MM21.width) * TileLayout::MM21.width * tile_h
+                            + (y % tile_h) * TileLayout::MM21.width
+                            + x % TileLayout::MM21.width;
+                        out[at] = px[y * w + x];
+                    }
+                }
+            }
+            t.set_logical_shape(&[rows, w])?;
+            t.set_row_stride_unchecked(stride);
+            Ok(t)
+        };
+        let luma = tile(&luma_px, h, TileLayout::MM21.luma_height)?;
+        let chroma = tile(&chroma_px, chroma_h, TileLayout::MM21.chroma_height)?;
+        let mm21 = Tensor::<u8>::from_planes(luma, chroma, PixelFormat::Mm21)?;
+        Ok((TensorDyn::from(nv12), TensorDyn::from(mm21)))
+    }
+
+    #[test]
+    fn mm21_converts_as_the_nv12_it_tiles() -> Result<()> {
+        for (w, h, stride) in [(64, 64, 64), (48, 40, 64), (40, 18, 48)] {
+            let (nv12, mm21) = nv12_and_mm21(w, h, stride)?;
+            for (fmt, dw, dh) in [
+                (PixelFormat::Rgba, w, h),
+                (PixelFormat::Rgb, w / 2, h / 2),
+                (PixelFormat::Grey, w, h),
+                (PixelFormat::PlanarRgb, w / 2, h / 2),
+            ] {
+                let mut want = TensorDyn::image(
+                    dw,
+                    dh,
+                    fmt,
+                    DType::U8,
+                    Some(TensorMemory::Mem),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )?;
+                let mut got = TensorDyn::image(
+                    dw,
+                    dh,
+                    fmt,
+                    DType::U8,
+                    Some(TensorMemory::Mem),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )?;
+                let mut cpu = CPUProcessor::new();
+                cpu.convert(&nv12, &mut want, None)?;
+                cpu.convert(&mm21, &mut got, None)?;
+                assert_eq!(
+                    got.as_u8().unwrap().map_read()?.as_slice(),
+                    want.as_u8().unwrap().map_read()?.as_slice(),
+                    "{w}x{h} stride {stride} to {fmt:?} {dw}x{dh}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// A multiplane NV12 destination whose luma pitch is `luma_pitch` and chroma pitch is
     /// `chroma_pitch`, with every byte set to `fill`.
     fn padded_multiplane_nv12(

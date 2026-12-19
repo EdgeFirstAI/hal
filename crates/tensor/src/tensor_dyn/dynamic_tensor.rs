@@ -122,8 +122,8 @@ impl<T: Element> Tensor<T> {
         self.inner.chroma()?.as_typed::<T>()
     }
 
-    /// Create from separate Y and UV planes (multiplane NV12/NV16). Drives
-    /// `ef_tensor_from_planes`.
+    /// Create from separate Y and UV planes (multiplane NV12, NV16 or MM21).
+    /// Drives `ef_tensor_from_planes`.
     ///
     /// Consumes `luma` and `chroma`: neither is usable afterward, on any
     /// outcome. When the library rejects the handles without consuming them (an

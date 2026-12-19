@@ -124,7 +124,7 @@ V4L2 access goes through the [`edgefirst-v4l2`](https://github.com/EdgeFirstAI/v
 | `v4l2/mod.rs`   | Capability-based discovery of stateful M2M nodes (env override, then `/dev/video*`), `M2mDevice`, busy codec nodes reported as errors |
 | `v4l2/media.rs` | Whether a video node is a codec, from the media controller graph of its device (`MEDIA_IOC_G_TOPOLOGY`) |
 | `v4l2/encoder.rs` | `V4l2Encoder` (Linux + `v4l2` feature): format and control setup, DMA-BUF import of the source planes and crops, copy of other sources into a staging buffer of the device's layout, `create_source`, PTS mapping, header caching, `ENCODER_CMD` drain and stream reset |
-| `v4l2/decoder.rs` | `V4l2Decoder` (Linux + `v4l2` feature): bitstream queue, `SOURCE_CHANGE` handling, CAPTURE pool by DMA-BUF import or export, NV12 frame tensors over the padded buffers, one access unit in flight, `DECODER_CMD` drain and queue restart, reopen on reset |
+| `v4l2/decoder.rs` | `V4l2Decoder` (Linux + `v4l2` feature): bitstream queue, `SOURCE_CHANGE` handling, CAPTURE pool by DMA-BUF import or export, NV12 or MM21 frame tensors over the padded buffers, one access unit in flight, `DECODER_CMD` drain and queue restart, reopen on reset |
 | `mf/mod.rs`     | Media Foundation platform (Windows + `media-foundation` feature): `mfplat.dll` resolved at run time, COM apartment per thread, `MFStartup` hold, transform enumeration with the environment filter, media type helpers |
 | `mf/transform.rs` | `Transform`: one synchronous or asynchronous MFT driven from the caller's thread (event polling, input credits, output sample allocation, stream-change renegotiation, drain and restart) |
 | `mf/encoder.rs` | `MfEncoder`: output and input types with the profile and level fallbacks, `ICodecAPI` rate control, tight copy of the source into a sample, forced key frames, PTS by sample time, header caching |
@@ -615,6 +615,11 @@ OUTPUT-buffer copy that happens anyway, keeping JFIF APP0 and Adobe APP14
 (whose transform flag changes component-colour interpretation). A stream that
 doesn't parse as plain marker segments is staged verbatim.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/390 -->
+### Greyscale JPEGs on mtk-jpeg
+
+MediaTek's `mtk-jpeg` lists no greyscale CAPTURE format, and after it parses a greyscale (one-component) JPEG its `G_FMT(CAPTURE)` dereferences NULL in the kernel, which leaves the device unusable until a power cycle. `probe_node()` records the driver, and `try_decode()` passes a greyscale JPEG on before anything reaches the device: `Engine::Auto` decodes it on the CPU and `Engine::V4l2` returns `Unsupported`.
+
 ### Capture targets
 
 `format.rs::classify()` maps the driver's CAPTURE FourCC to a `CapKind`
@@ -755,6 +760,8 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 ## Video Decoder
 
 `video::VideoDecoder` fronts an internal `DecoderBackend` trait in the same way. The V4L2 backend (`video/v4l2/decoder.rs`) drives a stateful decoder (`dev-decoder.rst`).
+
+- **CAPTURE formats.** The backend takes the first the device writes of `NV12` (one buffer), `NV12M` (luma and chroma in two buffers) and `MM21`, MediaTek's tiled NV12 in two buffers; `capabilities()` lists what each decoder can write. `NV12M` frames are `Nv12` tensors and `MM21` frames `Mm21` tensors, both built with `from_planes`. A device that writes two buffers needs two-plane tensors in an `OutputPool::Provided`. An `MM21` frame whose visible rectangle does not start at the origin is refused, since a tile has no row-major offset.
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/334 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/374 -->

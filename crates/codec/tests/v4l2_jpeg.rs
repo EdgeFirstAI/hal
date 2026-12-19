@@ -24,7 +24,7 @@ mod dma_require;
 #[allow(dead_code)]
 mod outcome;
 
-use edgefirst_codec::{peek_info, Engine, ImageDecoder, ImageLoad};
+use edgefirst_codec::{capabilities, peek_info, Codec, Direction, Engine, ImageDecoder, ImageLoad};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory, TensorTrait};
 
 #[path = "common/sessions.rs"]
@@ -57,6 +57,21 @@ fn has_video_device() -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// The `VIDIOC_QUERYCAP` driver name of the V4L2 JPEG decoder, when the host
+/// has one.
+fn jpeg_decoder_driver() -> Option<String> {
+    let node = capabilities()
+        .unwrap()
+        .into_iter()
+        .find(|c| {
+            c.engine == Engine::V4l2 && c.codec == Codec::Jpeg && c.direction == Direction::Decode
+        })?
+        .device;
+    edgefirst_v4l2::device::Device::open(node)
+        .ok()
+        .map(|d| d.capabilities().driver.clone())
 }
 
 /// Decode `jpeg` into a tensor of `fmt` on the CPU when `cpu` is set and on
@@ -121,6 +136,12 @@ fn v4l2_parity_nv12() {
 #[test]
 fn v4l2_parity_grey() {
     let _sessions = sessions::take(1);
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/390
+    if jpeg_decoder_driver().is_some_and(|d| d.starts_with("mtk-jpeg"))
+        && !edgefirst_tensor::known_issue::workaround_off(390)
+    {
+        return outcome::report_skip("mtk-jpeg is not given greyscale JPEGs");
+    }
     // grey.jpg is a greyscale JPEG.
     let jpeg = testdata("grey.jpg");
     let info = peek_info(&jpeg).unwrap();

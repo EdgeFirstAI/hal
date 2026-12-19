@@ -17,7 +17,7 @@ const UNKNOWN: &CStr = c"unknown";
 const BACKENDS: [&CStr; 2] = [c"cpu", c"opengl"];
 
 /// Every buffer name `ImageProcessor::buffer_stats` reports.
-const NAMES: [&CStr; 27] = [
+const NAMES: [&CStr; 30] = [
     c"resizer",
     c"widen_scratch",
     c"resize_destride_scratch",
@@ -26,6 +26,7 @@ const NAMES: [&CStr; 27] = [
     c"nv_strip_scratch",
     c"nv_strip_y_pack",
     c"nv_strip_uv_pack",
+    c"mm21_nv12",
     c"normalize_row_scratch",
     c"convert_tmp",
     c"convert_tmp2",
@@ -45,6 +46,8 @@ const NAMES: [&CStr; 27] = [
     c"source_texture",
     c"nv_luma_texture",
     c"nv_chroma_texture",
+    c"mm21_luma_texture",
+    c"mm21_chroma_texture",
 ];
 
 /// The entry of `table` spelling `s`, or [`UNKNOWN`].

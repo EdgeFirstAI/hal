@@ -9,6 +9,7 @@
     "orin-nano": "Jetson Orin Nano",
     "iq9075-evk": "Dragonwing IQ-9075 EVK",
     "sl1680-luna": "Toradex Luna SL1680",
+    "mt8390-tungsten": "Ezurio Tungsten 700 SMARC",
     "linux-x86_64": "Linux x86_64 desktop",
     "linux-aarch64-build": "aarch64 Linux build host",
     "macos": "macOS on Apple silicon",
@@ -1090,6 +1091,20 @@
       "timeout_s": 60,
       "hang_risk": false,
       "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 390,
+      "id": "mtk-jpeg-greyscale",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_jpeg_greyscale", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"both": {"ALLOW_HANG": "1"}},
+      "bug": [{"outcome": "crash", "dmesg": "Unable to handle kernel NULL pointer dereference"}, {"outcome": "hang"}, {"outcome": "fail", "output": "known-issue-bug: greyscale-oops"}],
+      "repeat": 1,
+      "timeout_s": 60,
+      "reboot_after_off": true,
+      "hang_risk": true,
+      "needs": ["v4l2"]
     },
     {
       "issue": 378,

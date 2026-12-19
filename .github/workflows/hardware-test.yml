@@ -36,7 +36,7 @@ on:
       boards:
         description: Board entries, comma-separated; `+` joins labels one runner must all carry
         type: string
-        default: imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588
+        default: imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588, mt8390-tungsten
       features:
         description: Cargo features for the test build (`<pkg>/<feature>`, space-separated)
         type: string
@@ -67,6 +67,7 @@ env:
     orin-nano=0
     sl1680-luna=1
     rk3588-cm3588=1
+    mt8390-tungsten=1
 
 jobs:
   plan:

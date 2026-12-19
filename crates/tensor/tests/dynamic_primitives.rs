@@ -246,6 +246,26 @@ fn from_planes_combines_two_independently_allocated_tensors() {
     assert_eq!(combined.format(), Some(PixelFormat::Nv12));
 }
 
+/// An MM21 image whose planes hold padded tile rows reads back its row
+/// stride, and both planes map whole.
+#[test]
+fn mm21_from_padded_planes_reads_back_its_stride() {
+    let (w, h, stride) = (48usize, 40usize, 64usize);
+    let plane = |rows: usize, visible: usize| {
+        let mut t = bare_u8(&[rows, stride]);
+        t.set_logical_shape(&[visible, w]).unwrap();
+        t.set_row_stride_unchecked(stride);
+        t
+    };
+    let combined = Tensor::<u8>::from_planes(plane(64, h), plane(32, h / 2), PixelFormat::Mm21)
+        .expect("from_planes must succeed");
+    assert_eq!(combined.format(), Some(PixelFormat::Mm21));
+    assert_eq!(combined.effective_row_stride(), Some(stride));
+    assert_eq!(combined.map().unwrap().as_slice().len(), 64 * stride);
+    let chroma = combined.chroma().expect("an MM21 image has a chroma plane");
+    assert_eq!(chroma.map().unwrap().as_slice().len(), 32 * stride);
+}
+
 /// A formatless tensor without a recorded row stride has no effective row
 /// stride, alone or as the chroma plane of a multiplane image.
 #[test]

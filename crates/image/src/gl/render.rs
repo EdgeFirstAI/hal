@@ -108,11 +108,16 @@ pub(super) fn plan_convert(
         return ConvertPlan::TwoPassNvPlanar;
     }
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
-    // A zero-copy planar destination is two-pass for NV* and packed Rgb sources.
+    // A zero-copy planar destination is two-pass for NV*, MM21 and packed Rgb
+    // sources.
     if dst_fmt.layout() == PixelLayout::Planar
         && matches!(
             src_fmt,
-            PixelFormat::Nv12 | PixelFormat::Nv16 | PixelFormat::Nv24 | PixelFormat::Rgb
+            PixelFormat::Nv12
+                | PixelFormat::Nv16
+                | PixelFormat::Nv24
+                | PixelFormat::Mm21
+                | PixelFormat::Rgb
         )
         && !(src_fmt == PixelFormat::Nv12
             && edgefirst_tensor::known_issue::workaround_part_off(301, "planar"))
@@ -505,10 +510,10 @@ mod tests {
     fn plan_convert_full_table() {
         use DstLowering::*;
         use PixelFormat::*;
-        // NV* and packed Rgb sources.
-        let nv = [Nv12, Nv16, Nv24, Rgb];
+        // NV*, MM21 and packed Rgb sources.
+        let nv = [Nv12, Nv16, Nv24, Mm21, Rgb];
         let non_nv = [Rgba, Bgra, Grey, Yuyv];
-        // Zero-copy: packed RGB destination two-pass; NV/Rgb→planar two-pass;
+        // Zero-copy: packed RGB destination two-pass; NV/MM21/Rgb→planar two-pass;
         // the rest single-pass.
         for src in nv.iter().chain(&non_nv) {
             assert_eq!(

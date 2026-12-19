@@ -591,6 +591,34 @@ impl DmaImportAttrs {
         Ok((luma, chroma))
     }
 
+    /// Import attributes for the two planes of a multiplane MM21 tensor as R8
+    /// images in the geometry of `layout`, each at its own buffer and offset.
+    ///
+    /// # Errors
+    ///
+    /// `NotSupported` for a single-plane tensor; `NotImplemented` for a plane
+    /// without a DMA-BUF.
+    pub fn from_tensor_mm21(
+        img: &Tensor<u8>,
+        layout: &super::processor::Mm21Layout,
+    ) -> Result<(Self, Self), Error> {
+        let chroma = img
+            .chroma()
+            .ok_or_else(|| Error::NotSupported("an MM21 import needs both planes".into()))?;
+        let plane = |t: &Tensor<u8>, (width, height): (usize, usize), what| {
+            Ok::<_, Error>(Self::r8_render_target(
+                dma_fd(t, what)?,
+                height,
+                width,
+                t.plane_offset().unwrap_or(0),
+            ))
+        };
+        Ok((
+            plane(img, layout.luma_dims(), "MM21 luma plane")?,
+            plane(chroma, layout.chroma_dims(), "MM21 chroma plane")?,
+        ))
+    }
+
     /// Single-plane R8 attributes over `fd`, `pitch` texels wide.
     fn r8_render_target(fd: RawFd, height: usize, pitch: usize, offset: usize) -> Self {
         DmaImportAttrs {

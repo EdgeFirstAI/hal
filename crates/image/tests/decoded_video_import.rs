@@ -3,8 +3,9 @@
 
 //! Frames from the hardware video decoder convert on the GPU without a copy:
 //! after one pass over the decoder's pool of DMA-BUF tensors every frame is
-//! an EGLImage cache hit. Also compares the GPU's read of a decoded NV12
-//! frame (over the device's padded buffer) with a contiguous copy.
+//! an EGLImage cache hit. Also compares the GPU's read of a decoded frame
+//! (over the device's padded buffer, linear NV12 or tiled MM21) with a
+//! contiguous NV12 copy.
 //!
 //! Skips (prints `SKIPPED`) without a decoder or GL, and without a DMA-BUF
 //! heap unless `HAL_TEST_REQUIRE_DMA=1`.
@@ -17,8 +18,8 @@ use std::collections::BTreeSet;
 use edgefirst_codec::video::{
     access_units, DecodeEvent, DecodedFrame, DecoderConfig, VideoDecoder,
 };
-use edgefirst_codec::CodecError;
-use edgefirst_image::{GLProcessorThreaded, ImageProcessorTrait};
+use edgefirst_codec::{capabilities, Codec, CodecError, Direction};
+use edgefirst_image::{CPUProcessor, GLProcessorThreaded, ImageProcessorTrait};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 
 #[path = "../../codec/tests/common/sessions.rs"]
@@ -49,7 +50,19 @@ fn testdata(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
-/// The visible picture of an NV12 frame in a new contiguous DMA-BUF image.
+/// Whether the H.264 decoders here write MM21 and not NV12.
+fn decodes_tiled() -> bool {
+    capabilities().is_ok_and(|caps| {
+        caps.iter()
+            .filter(|c| c.codec == Codec::H264 && c.direction == Direction::Decode)
+            .any(|c| {
+                c.formats.contains(&PixelFormat::Mm21) && !c.formats.contains(&PixelFormat::Nv12)
+            })
+    })
+}
+
+/// The visible picture of an NV12 or MM21 frame in a new contiguous NV12
+/// DMA-BUF image.
 fn contiguous_copy(src: &TensorDyn) -> TensorDyn {
     let (w, h) = (src.width().unwrap(), src.height().unwrap());
     let mut dst = TensorDyn::image(
@@ -62,6 +75,10 @@ fn contiguous_copy(src: &TensorDyn) -> TensorDyn {
     )
     .unwrap();
     dst.set_colorimetry(src.colorimetry());
+    if src.format() == Some(PixelFormat::Mm21) {
+        CPUProcessor::new().convert(src, &mut dst, None).unwrap();
+        return dst;
+    }
     let ds = dst.effective_row_stride().unwrap();
     let mut out = dst.map_bytes(CpuAccess::Write).unwrap();
     let ss = src.effective_row_stride().unwrap();
@@ -104,6 +121,9 @@ struct Check {
     repeats: usize,
     /// Source imports made for those frames.
     reimports: u64,
+    /// Frames the GPU sampled in place, and frames it copied.
+    imported: u64,
+    uploaded: u64,
     first_gl: Option<Vec<u8>>,
     first_copy: Option<Vec<u8>>,
     /// The GL backend's decline of the decoded frames, when it declines them.
@@ -126,7 +146,8 @@ impl Check {
         if self.declined.is_some() {
             return;
         }
-        let before = self.gl.egl_cache_stats().unwrap().src.misses;
+        let before = self.gl.egl_cache_stats().unwrap().total_misses();
+        let fed = self.gl.convert_stats().unwrap();
         match self.gl.convert(src, &mut self.dst, None) {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/301
             Ok(()) => {}
@@ -138,7 +159,10 @@ impl Check {
             }
             Err(e) => panic!("GL converts a decoded frame: {e}"),
         }
-        let imports = self.gl.egl_cache_stats().unwrap().src.misses - before;
+        let imports = self.gl.egl_cache_stats().unwrap().total_misses() - before;
+        let after = self.gl.convert_stats().unwrap();
+        self.imported += after.src_imports - fed.src_imports;
+        self.uploaded += after.src_uploads - fed.src_uploads;
         if !self.seen.insert(src as *const TensorDyn as usize) {
             self.repeats += 1;
             self.reimports += imports;
@@ -166,8 +190,10 @@ fn decoded_frames_convert_on_the_gpu_without_new_imports() {
         Err(CodecError::NoDevice(why)) => return skip(&why),
         Err(e) => panic!("decoder open failed: {e}"),
     };
-    // Requests the external-sampler path for both sources.
-    std::env::set_var("EDGEFIRST_NV_CONVERT_PATH", "sampler");
+    // Requests the external-sampler path for both sources, or for MM21 frames
+    // the shader path, which an NV12 copy can also take.
+    let path = if decodes_tiled() { "shader" } else { "sampler" };
+    std::env::set_var("EDGEFIRST_NV_CONVERT_PATH", path);
     let gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => return skip(&format!("GL not available: {e}")),
@@ -183,6 +209,8 @@ fn decoded_frames_convert_on_the_gpu_without_new_imports() {
         seen: BTreeSet::new(),
         repeats: 0,
         reimports: 0,
+        imported: 0,
+        uploaded: 0,
         first_gl: None,
         first_copy: None,
         declined: None,
@@ -213,6 +241,12 @@ fn decoded_frames_convert_on_the_gpu_without_new_imports() {
         "{} of {} frames reused a buffer",
         check.repeats,
         check.frames
+    );
+    assert_eq!(
+        (check.imported, check.uploaded),
+        (check.frames as u64, 0),
+        "decoded frames reach the GPU in place: {:?}",
+        check.gl.convert_stats().unwrap()
     );
     assert_eq!(
         check.reimports,

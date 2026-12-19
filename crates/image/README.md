@@ -23,7 +23,7 @@ neighbours:
 ## Features
 
 - **Multiple backends** — Automatic selection: OpenGL (GPU) → G2D (NXP i.MX) → CPU (fallback)
-- **Format conversion** — RGB/RGBA/BGRA/GREY, planar RGB(A), semi-planar NV12/NV16/NV24, packed YUYV/VYUY; NV12, NV16, YUYV and VYUY as destinations; `Bgra` sources convert on the CPU
+- **Format conversion** — RGB/RGBA/BGRA/GREY, planar RGB(A), semi-planar NV12/NV16/NV24, MediaTek's tiled MM21, packed YUYV/VYUY; NV12, NV16, YUYV and VYUY as destinations; `Bgra` sources convert on the CPU
 - **Geometric transforms** — Source crop, resize, letterbox, rotate (90° increments), flip
 - **Zero-copy integration** — Works with `edgefirst-tensor` DMA-BUF, IOSurface, AHardwareBuffer, PBO, and SHM buffers
 - **Tiled preprocessing** — SAHI grids for small-object detection in 4K frames
@@ -123,6 +123,7 @@ The CPU path (NEON on aarch64) and the GL path apply the mapping; G2D does not, 
 | `PixelFormat::Vyuy` | YUV 4:2:2 packed (VYUY order) | 2 |
 | `PixelFormat::Bgra` | 32-bit BGRA | 4 |
 | `PixelFormat::PlanarRgba` | Planar RGBA | 4 |
+| `PixelFormat::Mm21` | YUV 4:2:0 in 16x32-pixel luma and 16x16-byte chroma tiles (MediaTek decoders), source only | 1.5 |
 
 `Yuyv`, `Vyuy`, `Nv16` and `Nv12` are also conversion destinations; an `Nv12` destination must have even width and height. A YUV destination is encoded with its own colorimetry, and an untagged one is tagged with it after the conversion. The OpenGL backend renders `Nv12` into DMA-BUF (Linux) and IOSurface (macOS) destinations; which conversions it takes is described in [ARCHITECTURE.md § Backend selection](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/ARCHITECTURE.md#backend-selection).
 
@@ -410,6 +411,16 @@ processor.convert(&src, &mut dst, None)?;
 ```
 
 The OpenGL backend imports each plane's DMA-BUF fd separately for zero-copy GPU access.
+
+## MM21 (MediaTek tiled NV12)
+
+MediaTek's video decoders write MM21: NV12 laid out in 16x32-pixel luma tiles and 16x16-byte interleaved Cb/Cr tiles, each plane in a buffer of its own, padded to whole tile rows. An MM21 image is always two planes:
+
+```rust,ignore
+let img = Tensor::from_planes(y_tensor, uv_tensor, PixelFormat::Mm21)?;
+```
+
+The OpenGL backend imports both planes as `R8` textures and detiles in the fragment shader, so a decoded frame converts without a copy. The CPU backend detiles into an NV12 scratch image, then converts that. MM21 is a source format only.
 
 ## Documentation
 

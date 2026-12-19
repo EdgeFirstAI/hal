@@ -804,8 +804,10 @@ pub enum OutputPool {
     /// enough for the stream's coded picture at the row stride the device
     /// asks for; otherwise [`VideoDecoder::decode`] fails with
     /// [`CodecError::InvalidConfig`] when the stream's size becomes known. A
-    /// tensor's own shape and format are not used: the decoded frames
-    /// describe the device's layout over the same memory. Across a change of
+    /// device that writes chroma to a buffer of its own (MM21, NV12M) needs
+    /// two-plane tensors, each plane its own DMA-BUF. A tensor's own shape
+    /// and format are not used: the decoded frames describe the device's
+    /// layout over the same memory. Across a change of
     /// stream format the same tensors are used again, each once the frames
     /// still showing it have dropped.
     ///
@@ -1064,7 +1066,7 @@ impl VideoDecoder {
     /// [`DecoderConfig::engine`]) that runs the codec.
     ///
     /// On Linux the first V4L2 memory-to-memory device that decodes the
-    /// codec to NV12 is used. Setting `EDGEFIRST_CODEC_V4L2_DECODER` to a
+    /// codec to NV12 or MM21 is used. Setting `EDGEFIRST_CODEC_V4L2_DECODER` to a
     /// device node uses that node only.
     ///
     /// On Windows Microsoft's Media Foundation H.264 decoder is used.

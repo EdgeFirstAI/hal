@@ -174,13 +174,19 @@ differs from `width * bytes_per_pixel`.
 | `Nv24` | `[H*3, W]` | 4:4:4 — Y plane (H rows) + full-res CbCr (2H rows; each chroma row is 2W bytes wide spanning two stride-rows, i.e. `uv_rows_per_luma=2`). IOSurface width must be the 64-aligned pitch to avoid ANGLE addressing past the declared width. |
 
 > **NV24 multiplane** (`from_planes`) is **not yet supported** — use a
-> contiguous NV24 tensor (combined single allocation). Only NV12 and NV16
-> have multiplane paths.
+> contiguous NV24 tensor (combined single allocation). NV12, NV16 and MM21
+> have multiplane paths, and MM21 has no other.
 
 For multi-plane DMA-BUF NV12/NV16 (V4L2 `NV12M` from VPU/NeoISP), Y and UV
 live in separate allocations. `Tensor::from_planes(luma, chroma,
 PixelFormat::Nv12)` keeps each plane's fd independent for zero-copy GPU
 import via per-plane EGL attributes (`DMA_BUF_PLANE0_FD` / `DMA_BUF_PLANE1_FD`).
+
+`Mm21` (MediaTek's tiled NV12) has only the two-plane form: a luma tensor of
+`[H, W]` and a chroma tensor of `[ceil(H/2), W]`, sharing one row stride that
+is a multiple of 16. `from_planes` records the stride on both planes and
+extends the chroma plane to `align32(H) / 2` rows, so each plane maps whole
+tile rows (`PixelFormat::tile_padded_rows`).
 
 ### `create_image()` and zero-copy memory selection
 
@@ -525,6 +531,26 @@ DMA-BUF import paths, selected by format (`processor/mod.rs::convert_to`):
   Vivante GC7000UL, which is texture-fetch-bound for this kernel). This is the
   path **NV16 and NV24** use on all GPUs.
 
+### Linux MM21 → RGB convert
+
+An `Mm21` source is drawn by its own fragment programs (`MM21_RGBA_*` in
+`gl/shaders_common.rs`, through `processor/mm21.rs::draw_mm21_source`). The
+tiles are in raster order, `T = (stride / 16) * (align32(H) / 32)` of them
+per plane: 512-byte luma tiles (16x32 pixels) and 256-byte chroma tiles (16x16 bytes).
+Each plane is imported as an `R8` EGLImage that holds `2^group` tiles per
+texture row, `(512 << group) x (T >> group)` for luma and
+`(256 << group) x (T >> group)` for chroma; `group` (`Mm21Layout`) is the
+smallest power of two that divides the tile columns and keeps both sides
+within `GL_MAX_TEXTURE_SIZE`. The shader turns a pixel's `(x, y)` into a
+texel with shifts and masks only, then does the same YUV→RGB as Path B, so
+the nearest and bilinear programs reuse the NV bodies and an `Mm21` source
+converts exactly as the NV12 it tiles. The planes are cached per buffer in
+`tiled_egl_cache` (`GlCacheStats::tiled`); a host-memory source is uploaded
+into the same textures.
+`last_nv_convert_path` is `ShaderR8`. A zero-copy planar destination takes
+the two-pass route (`TwoPassNvPlanar`), since no single-pass planar program
+reads tiles.
+
 Both paths feed the dtype-appropriate output render: u8/i8
 RGB(A) into a zero-copy DMA target for the quantized NPU targets (imx8mp vx,
 imx95 Neutron), or the RGBA8→PlanarRgb-F16 packer for the F16 targets
@@ -833,7 +859,7 @@ One `convert_via_engine` executes every u8/i8 convert: the pure plan table
 | Plan | Selected when | Why |
 |------|---------------|-----|
 | `TwoPassPackedRgb` | `dst_fmt == Rgb` on a `ZeroCopy` lowering | GL has no 3-byte render format, so pass 2 packs into the destination reinterpreted as RGBA8 at `W*3/4 × H`. Texture lowerings render genuine RGB in one pass and stay `SinglePass`. |
-| `TwoPassNvPlanar` | any planar `dst_fmt` on a texture lowering (`TextureMem`/`TexturePbo`), **or** a source with no import (Mem/Shm/PBO) or an NV12/NV16/NV24 source into a planar destination on any lowering | Pass 1 is the ordinary `convert_to` packed path (which handles every source format, including a heap source, on every platform); pass 2 deinterleaves RGBA into the planes and reads back through the same `DstTarget` `SinglePass` uses. |
+| `TwoPassNvPlanar` | any planar `dst_fmt` on a texture lowering (`TextureMem`/`TexturePbo`), **or** a source with no import (Mem/Shm/PBO) or an NV12/NV16/NV24/MM21 source into a planar destination on any lowering | Pass 1 is the ordinary `convert_to` packed path (which handles every source format, including a heap source, on every platform); pass 2 deinterleaves RGBA into the planes and reads back through the same `DstTarget` `SinglePass` uses. |
 | `TwoPassGrey` | a `Grey` destination from an `Rgb`, `Rgba` or `Bgra` source | See *Grey destinations*. |
 | `ThreePassNv12` | an `Nv12` destination on a `ZeroCopy` lowering | See *NV12 destinations*. An `Nv12` destination on a texture lowering is declined to the CPU. |
 | `SinglePass` | everything else | One render pass into the bound target, then the lowering's readback. |
@@ -1039,7 +1065,7 @@ EGLImage cache key. Per backend:
 | G2D     | the tile is the destination crop rectangle of the blit | the blit's destination address and stride come from the tile; only a row stride that isn't a whole number of pixels is rejected up front, and any other tile G2D can't take fails the blit like any G2D error |
 | CPU     | a base `offset` + the **parent's** `row_stride` into the parent buffer | the writer strides by the parent pitch, not a tile-local tight stride |
 
-**Accelerated `convert()` outputs an RGB-family colour (`Grey` / `Rgb` / `Rgba` / `Bgra`), packed `HWC` or planar `CHW`, plus `Nv12` on GL** (see *NV12 destinations*) — chroma is otherwise a *source* concern, and the G2D path renders `Yuyv` destinations and declines `Nv12`/`Nv16` ones, plus a YUV-to-YUV pair with a different matrix or range (see *Backend selection*). NPUs require packed/aligned inputs and models are trained to match. (The CPU backend also renders `Yuyv` from `Yuyv`, `Nv12`, `Rgb`, `Rgba` and `Grey`, `Vyuy` from `Vyuy`, and `Nv16` and `Nv12` from `Yuyv`, `Vyuy`, `Nv12`, `Rgb`, `Rgba` and `Grey` (`Nv12` also from `Nv16` and `Nv24`), so such a convert is correct but lands on the CPU unless the GL backend takes it. The CPU backend also takes a `Bgra` source to every destination it takes from `Rgba`, by swizzling it into an `Rgba` scratch first; `Bgra` to `Bgra` stays in `Bgra`. The GL backend refuses `Bgra` sources, so under `Auto` a `Bgra` source lands on the CPU, IOSurface-backed ones included, except that G2D can take a `Bgra` to `Bgra` blit.) The `Rgb` output uses the "4-into-3" packing trick (four RGB pixels written as three RGBA texels); `Grey` renders to `GL_RED` (see *Grey destinations*).
+**Accelerated `convert()` outputs an RGB-family colour (`Grey` / `Rgb` / `Rgba` / `Bgra`), packed `HWC` or planar `CHW`, plus `Nv12` on GL** (see *NV12 destinations*) — chroma is otherwise a *source* concern, and the G2D path renders `Yuyv` destinations and declines `Nv12`/`Nv16` ones, plus a YUV-to-YUV pair with a different matrix or range (see *Backend selection*). NPUs require packed/aligned inputs and models are trained to match. (The CPU backend also renders `Yuyv` from `Yuyv`, `Nv12`, `Rgb`, `Rgba` and `Grey`, `Vyuy` from `Vyuy`, and `Nv16` and `Nv12` from `Yuyv`, `Vyuy`, `Nv12`, `Rgb`, `Rgba` and `Grey` (`Nv12` also from `Nv16` and `Nv24`), so such a convert is correct but lands on the CPU unless the GL backend takes it. The CPU backend also takes a `Bgra` source to every destination it takes from `Rgba`, by swizzling it into an `Rgba` scratch first; `Bgra` to `Bgra` stays in `Bgra`. It takes an `Mm21` source to every destination it takes from `Nv12`, by detiling it into an `Nv12` scratch first (`cpu/mm21.rs`). The GL backend refuses `Bgra` sources, so under `Auto` a `Bgra` source lands on the CPU, IOSurface-backed ones included, except that G2D can take a `Bgra` to `Bgra` blit.) The `Rgb` output uses the "4-into-3" packing trick (four RGB pixels written as three RGBA texels); `Grey` renders to `GL_RED` (see *Grey destinations*).
 
 **Packed vs planar tiles.** Both are contiguous (`N` is outermost), so a tile is
 a row-band in the *physical render target* either way:
@@ -1455,6 +1481,7 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 | `flip_rotate` | The resize output of a rotated or flipped resize, before the rotation or flip |
 | `nv_strip_scratch` | One row strip of packed RGB for the fused NV to planar path |
 | `nv_strip_y_pack`, `nv_strip_uv_pack` | Tight copies of the strip's luma and chroma rows for a fused NV to planar crop |
+| `mm21_nv12` | The NV12 image an MM21 source is detiled into before it is converted |
 | `normalize_row_scratch` | One `f32` row for the normalized `F16` output path |
 | `convert_tmp`, `convert_tmp2` | The format-converted and the resized intermediates of the multi-step convert |
 | `convert_src_sub` | A crop-sized copy of an NV source in its own format |
@@ -1473,6 +1500,7 @@ The resampler allocates its intermediate image and coefficient tables itself, wi
 | `float_render_texture` | The render target of a float destination | As `render_texture` |
 | `readback_scratch` | The RGBA staging buffer of an indirect readback | Largest size |
 | `source_texture`, `nv_luma_texture`, `nv_chroma_texture` | Source uploads | Reallocated when the dimensions change; on Adreno the NV textures are recreated for every upload |
+| `mm21_luma_texture`, `mm21_chroma_texture` | Uploads of the tiled planes of an MM21 source that is not imported | Reallocated when the dimensions change |
 | `proto_texture`, `proto_dequant_texture`, `proto_ssbo` | Mask prototypes, their dequantized copy, and the compute path's prototype buffer | Reallocated when the dimensions change |
 | `segmentation_texture` | Segmentation masks | Reallocated when the dimensions change; recreated when a ModelPack mask follows an instance mask or the reverse |
 

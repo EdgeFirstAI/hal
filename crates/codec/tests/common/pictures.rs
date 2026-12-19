@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! NV12 test pictures: allocation, a moving gradient, region extraction
-//! and comparison.
+//! (from NV12 or tiled MM21 frames) and comparison.
 
 #![allow(dead_code)]
 
@@ -58,8 +58,49 @@ pub fn paint(img: &TensorDyn, frame: usize) {
     }
 }
 
-/// The dense NV12 bytes of `region` of `img`.
+/// The dense luma rows and the dense interleaved chroma rows of an MM21
+/// image, in NV12 order.
+pub fn mm21_planes(img: &TensorDyn) -> (Vec<u8>, Vec<u8>) {
+    let (w, h) = (img.width().unwrap(), img.height().unwrap());
+    let stride = img.effective_row_stride().unwrap();
+    let detile = |plane: &[u8], rows: usize, tile_h: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * w);
+        for y in 0..rows {
+            for x in 0..w {
+                out.push(
+                    plane[(y / tile_h) * stride * tile_h
+                        + (x / 16) * 16 * tile_h
+                        + (y % tile_h) * 16
+                        + x % 16],
+                );
+            }
+        }
+        out
+    };
+    let luma = detile(&img.map_bytes(CpuAccess::Read).unwrap(), h, 32);
+    let chroma = img.chroma_dyn().unwrap();
+    let chroma = detile(
+        &chroma.map_bytes(CpuAccess::Read).unwrap(),
+        h.div_ceil(2),
+        16,
+    );
+    (luma, chroma)
+}
+
+/// The dense NV12 bytes of `region` of `img`, an NV12 or MM21 image.
 pub fn nv12_region(img: &TensorDyn, r: Region) -> Vec<u8> {
+    if img.format() == Some(PixelFormat::Mm21) {
+        let w = img.width().unwrap();
+        let (luma, chroma) = mm21_planes(img);
+        let mut out = Vec::with_capacity(r.width * r.height * 3 / 2);
+        for y in r.y..r.y + r.height {
+            out.extend_from_slice(&luma[y * w + r.x..y * w + r.x + r.width]);
+        }
+        for y in r.y / 2..(r.y + r.height) / 2 {
+            out.extend_from_slice(&chroma[y * w + r.x..y * w + r.x + r.width]);
+        }
+        return out;
+    }
     let (stride, chroma_tensor, chroma, cstride) = nv12_planes(img);
     let luma = img.map_bytes(CpuAccess::Read).unwrap();
     let mut out = Vec::with_capacity(r.width * r.height * 3 / 2);

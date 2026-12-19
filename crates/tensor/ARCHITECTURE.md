@@ -700,6 +700,18 @@ all hit this path. The tensor crate also supports multi-plane formats
 allocations) via `Tensor::from_planes(luma, chroma, PixelFormat::Nv12)`.
 Each plane keeps its own DMA-BUF fd and per-plane stride / offset.
 
+MediaTek's tiled `Mm21` exists only in this form. Its planes are laid out in
+16x32-pixel luma tiles and 16x16-byte chroma tiles (`TileLayout::MM21`, from
+`PixelFormat::tile_layout`), padded to whole tile rows, so
+`set_format` refuses it on one buffer, `plane_table` and
+`combined_plane_height` have no answer for it, and `copy_to_flat` refuses it.
+`from_planes` checks that the chroma plane is `ceil(H/2)` rows, that both
+planes share a row stride that is a multiple of 16 and no smaller than the
+width, and that each buffer holds its tile-padded rows
+(`PixelFormat::tile_padded_rows`: `align32(H)` and `align32(H) / 2`). It then
+records the stride on both planes and extends the chroma plane's shape to its
+padded rows, so `map` of either plane covers every tile.
+
 The C API exposes this through `ef_tensor_from_planes` in
 [`edgefirst/tensor.h`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor-capi/include/edgefirst/tensor.h),
 which takes two plane tensors and combines them via `from_planes`.

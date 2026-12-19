@@ -61,8 +61,13 @@ pub fn testdata(name: &str) -> Vec<u8> {
 
 /// FNV-1a over the visible NV12 bytes of a frame: luma rows, then chroma
 /// rows, without row padding. The chroma plane is a tensor of its own, or
-/// follows the luma rows in the same buffer.
+/// follows the luma rows in the same buffer. An MM21 frame hashes the same
+/// bytes, read out of its tiles.
 pub fn picture_hash(t: &TensorDyn) -> u64 {
+    if t.format() == Some(PixelFormat::Mm21) {
+        let (luma, chroma) = super::pictures::mm21_planes(t);
+        return fnv1a(fnv1a(FNV_OFFSET, &luma), &chroma);
+    }
     let (w, rows) = (t.width().unwrap(), t.height().unwrap());
     let stride = t.effective_row_stride().unwrap();
     let luma = t.map_bytes(CpuAccess::Read).unwrap();

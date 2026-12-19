@@ -10,7 +10,8 @@
 //! pictures of the old format have drained. Pictures are decoded into
 //! DMA-BUFs the decoder (or the caller) allocated and imports, or, where the
 //! device cannot import, into its own buffers exported as DMA-BUFs. Either
-//! way each buffer is wrapped once as an NV12 tensor of the visible picture,
+//! way each buffer is wrapped once as an NV12 or MM21 tensor of the visible
+//! picture,
 //! and a frame lends that tensor to the caller until it is dropped.
 //!
 //! Each access unit is tagged with a sequence number, and the caller's PTS
@@ -58,25 +59,42 @@ const MAX_EVENTS: usize = 16;
 /// Timestamps kept for pictures the device has not returned.
 const MAX_TIMESTAMPS: usize = 256;
 
-/// The NV12 formats a decoder can write, in order of preference, and
-/// whether each keeps its chroma in a second buffer.
-const CAPTURE_FORMATS: [(u32, bool); 2] = [
-    (uapi::V4L2_PIX_FMT_NV12, false),
-    (uapi::V4L2_PIX_FMT_NV12M, true),
+/// `V4L2_PIX_FMT_MM21`.
+const V4L2_PIX_FMT_MM21: u32 = u32::from_le_bytes(*b"MM21");
+
+/// The formats a decoder can write, in order of preference: the V4L2 code,
+/// whether the chroma plane is in a second buffer, and the tensor format.
+const CAPTURE_FORMATS: [(u32, bool, PixelFormat); 3] = [
+    (uapi::V4L2_PIX_FMT_NV12, false, PixelFormat::Nv12),
+    (uapi::V4L2_PIX_FMT_NV12M, true, PixelFormat::Nv12),
+    (V4L2_PIX_FMT_MM21, true, PixelFormat::Mm21),
 ];
 
-/// Whether `device` decodes H.264 to NV12.
-pub(crate) fn decodes(device: &M2mDevice) -> bool {
-    device.lists(device.output, uapi::V4L2_PIX_FMT_H264)
-        && CAPTURE_FORMATS.iter().any(|&(fourcc, two)| {
-            (!two || device.multiplanar()) && device.lists(device.capture, fourcc)
-        })
+/// Whether `device` can write CAPTURE format `fourcc`.
+fn writes(device: &M2mDevice, fourcc: u32, two_buffers: bool) -> bool {
+    (!two_buffers || device.multiplanar()) && device.lists(device.capture, fourcc)
+}
+
+/// The tensor formats `device` decodes H.264 to, in order of preference;
+/// empty when it decodes none of them.
+pub(crate) fn decoded_formats(device: &M2mDevice) -> Vec<PixelFormat> {
+    let mut formats = Vec::new();
+    if device.lists(device.output, uapi::V4L2_PIX_FMT_H264) {
+        for &(fourcc, two, format) in &CAPTURE_FORMATS {
+            if writes(device, fourcc, two) && !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+    }
+    formats
 }
 
 /// How the pictures of one stream format are laid out in the buffers.
 #[derive(Debug, Clone, PartialEq)]
 struct Layout {
-    /// The chroma plane is in a buffer of its own (`NV12M`).
+    /// The tensor format of the pictures.
+    format: PixelFormat,
+    /// The chroma plane is in a buffer of its own (`NV12M`, `MM21`).
     two_buffers: bool,
     /// `bytesperline` of the luma and chroma planes.
     strides: [usize; 2],
@@ -87,8 +105,12 @@ struct Layout {
     crop: Region,
 }
 
-/// Byte offsets of the visible luma and chroma planes in their buffers.
+/// Byte offsets of the visible luma and chroma planes in their buffers. A
+/// tiled picture starts at the start of its buffers.
 fn plane_offsets(layout: &Layout) -> [usize; 2] {
+    if layout.format == PixelFormat::Mm21 {
+        return [0, 0];
+    }
     let Region { x, y, .. } = layout.crop;
     let [luma, chroma] = layout.strides;
     let chroma_base = if layout.two_buffers {
@@ -99,30 +121,36 @@ fn plane_offsets(layout: &Layout) -> [usize; 2] {
     [y * luma + x, chroma_base + (y / 2) * chroma + x]
 }
 
-/// An NV12 tensor of the visible picture over a buffer's memory. `fds` holds
-/// the luma buffer and, for `NV12M`, the chroma buffer.
+/// A tensor of the visible picture over a buffer's memory. `fds` holds the
+/// luma buffer and, for `NV12M` and `MM21`, the chroma buffer.
 fn frame_tensor(
     mut fds: Vec<OwnedFd>,
     layout: &Layout,
     colorimetry: Option<Colorimetry>,
 ) -> Result<TensorDyn> {
     let (w, h) = (layout.crop.width, layout.crop.height);
+    if layout.format == PixelFormat::Mm21 && (layout.crop.x, layout.crop.y) != (0, 0) {
+        return Err(CodecError::InvalidConfig(format!(
+            "an MM21 picture cropped at ({}, {}) does not start at a tile",
+            layout.crop.x, layout.crop.y
+        )));
+    }
     let [luma_offset, chroma_offset] = plane_offsets(layout);
     let chroma_fd = if layout.two_buffers {
         fds.pop().ok_or_else(|| {
-            CodecError::InvalidConfig("NV12M buffer without a chroma plane".into())
+            CodecError::InvalidConfig("two-buffer picture without a chroma plane".into())
         })?
     } else {
         fds[0].try_clone()?
     };
     let luma_fd = fds.swap_remove(0);
-    let luma = Tensor::<u8>::from_fd(luma_fd, &[h, w], None)?;
-    // The chroma plane takes its stride unchecked; the luma plane's is
-    // checked once the planes are joined as NV12.
+    let mut luma = Tensor::<u8>::from_fd(luma_fd, &[h, w], None)?;
+    luma.set_row_stride_unchecked(layout.strides[0]);
+    // The plane strides are checked once the planes are joined.
     let mut chroma = Tensor::<u8>::from_fd(chroma_fd, &[h.div_ceil(2), w], None)?;
     chroma.set_row_stride_unchecked(layout.strides[1]);
     chroma.set_plane_offset(chroma_offset);
-    let mut t = Tensor::from_planes(luma, chroma, PixelFormat::Nv12)?;
+    let mut t = Tensor::from_planes(luma, chroma, layout.format)?;
     t.set_row_stride(layout.strides[0])?;
     t.set_plane_offset(luma_offset);
     t.set_colorimetry(colorimetry);
@@ -190,7 +218,7 @@ pub(crate) struct V4l2Decoder {
 }
 
 impl V4l2Decoder {
-    /// Opens the first device that decodes H.264 to NV12.
+    /// Opens the first device that decodes H.264 to NV12 or MM21.
     pub fn open(config: DecoderConfig) -> Result<Self> {
         let mut busy = None;
         let mut refused = None;
@@ -207,10 +235,11 @@ impl V4l2Decoder {
             if !device.lists(device.output, uapi::V4L2_PIX_FMT_H264) {
                 continue;
             }
-            if !CAPTURE_FORMATS.iter().any(|&(fourcc, two)| {
-                (!two || device.multiplanar()) && device.lists(device.capture, fourcc)
-            }) {
-                log::debug!("{} does not decode to NV12", path.display());
+            if !CAPTURE_FORMATS
+                .iter()
+                .any(|&(fourcc, two, _)| writes(&device, fourcc, two))
+            {
+                log::debug!("{} does not decode to NV12 or MM21", path.display());
                 continue;
             }
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
@@ -369,17 +398,24 @@ impl V4l2Decoder {
             .unwrap_or(1)
     }
 
-    /// Reads the CAPTURE format the device chose, switching to NV12 where it
-    /// chose something else.
-    fn capture_format(&self) -> Result<(uapi::v4l2_format, bool)> {
+    /// Reads the CAPTURE format the device chose, switching to the first of
+    /// [`CAPTURE_FORMATS`] it accepts where it chose something else. Where it
+    /// chose `MM21`, a linear format it lists comes first.
+    fn capture_format(&self) -> Result<(uapi::v4l2_format, bool, PixelFormat)> {
         let dev = &self.device.dev;
         let mut fmt = dev.format(self.device.capture).map_err(device_error)?;
         let current = self.fourcc(&mut fmt);
-        if let Some(&(_, two)) = CAPTURE_FORMATS.iter().find(|&&(f, _)| f == current) {
-            return Ok((fmt, two));
+        let chosen = CAPTURE_FORMATS.iter().find(|&&(f, ..)| f == current);
+        if let Some(&(_, two, format)) = chosen.filter(|&&(.., f)| f != PixelFormat::Mm21) {
+            return Ok((fmt, two, format));
         }
-        for &(fourcc, two) in &CAPTURE_FORMATS {
-            if two && !self.device.multiplanar() {
+        for &(fourcc, two, format) in &CAPTURE_FORMATS {
+            if fourcc == current {
+                return Ok((fmt, two, format));
+            }
+            if (two && !self.device.multiplanar())
+                || (chosen.is_some() && !writes(&self.device, fourcc, two))
+            {
                 continue;
             }
             let mut want = fmt;
@@ -394,7 +430,7 @@ impl V4l2Decoder {
                 }
             }
             if dev.set_format(&mut want).is_ok() && self.fourcc(&mut want) == fourcc {
-                return Ok((want, two));
+                return Ok((want, two, format));
             }
         }
         Err(CodecError::UnsupportedFormat(PixelFormat::Nv12))
@@ -416,6 +452,7 @@ impl V4l2Decoder {
         &self,
         fmt: &mut uapi::v4l2_format,
         two_buffers: bool,
+        format: PixelFormat,
     ) -> (Layout, Option<Colorimetry>) {
         // SAFETY: the buffer type selects the union member.
         #[allow(clippy::disallowed_macros, reason = "one plane")]
@@ -463,6 +500,7 @@ impl V4l2Decoder {
             .then(|| Colorimetry::from_v4l2(c.0, c.1, c.2, c.3, false));
         (
             Layout {
+                format,
                 two_buffers,
                 strides,
                 sizes,
@@ -501,8 +539,8 @@ impl V4l2Decoder {
     /// Sets up the CAPTURE side for the format the device reports, and
     /// queues a [`DecodeEvent::Reconfigured`].
     fn setup_capture(&mut self) -> Result<()> {
-        let (mut fmt, two_buffers) = self.capture_format()?;
-        let (layout, colorimetry) = self.layout(&mut fmt, two_buffers);
+        let (mut fmt, two_buffers, format) = self.capture_format()?;
+        let (layout, colorimetry) = self.layout(&mut fmt, two_buffers, format);
         let min = self.min_capture_buffers();
         let want = match &self.pool {
             // The device minimum, the caller's count and one buffer to decode into.
@@ -593,7 +631,7 @@ impl V4l2Decoder {
             crop: layout.crop,
             coded_width,
             coded_height,
-            format: PixelFormat::Nv12,
+            format: layout.format,
             colorimetry,
             buffers: capture.slots.len(),
             memory: match capture.slots.first().map(|s| &s.backing) {
@@ -1125,7 +1163,8 @@ fn register_pool(pool: &[TensorDyn]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// A slot over `planes` (luma buffer, then the chroma buffer of `NV12M`),
+/// A slot over `planes` (luma buffer, then the chroma buffer of `NV12M` and
+/// `MM21`),
 /// queued by import.
 fn import_slot<T: std::borrow::Borrow<TensorDyn>>(
     planes: &[T],
@@ -1342,6 +1381,7 @@ mod tests {
 
     fn layout(two_buffers: bool, crop: Region) -> Layout {
         Layout {
+            format: PixelFormat::Nv12,
             two_buffers,
             strides: [2048, 2048],
             sizes: vec![2048 * 1088 * 3 / 2],
@@ -1363,6 +1403,15 @@ mod tests {
             plane_offsets(&l),
             [8 * 2048 + 16, 2048 * 1088 + 4 * 2048 + 16]
         );
+    }
+
+    #[test]
+    fn tiled_planes_start_at_their_buffers() {
+        let l = Layout {
+            format: PixelFormat::Mm21,
+            ..layout(true, Region::new(0, 0, 1920, 1080))
+        };
+        assert_eq!(plane_offsets(&l), [0, 0]);
     }
 
     #[test]

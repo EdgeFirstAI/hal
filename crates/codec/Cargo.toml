@@ -87,6 +87,10 @@ required-features = ["known-issues"]
 name = "known_issue_v4l2_synaptics"
 required-features = ["known-issues"]
 
+[[test]]
+name = "known_issue_v4l2_mediatek"
+required-features = ["known-issues"]
+
 [[example]]
 name = "video-encode"
 path = "examples/video_encode.rs"

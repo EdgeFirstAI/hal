@@ -17,6 +17,9 @@ use edgefirst_v4l2::uapi;
 const ENV_DISABLE: &str = "EDGEFIRST_DISABLE_V4L2";
 /// Environment variable pinning a specific device node (skips enumeration).
 const ENV_DEVICE: &str = "EDGEFIRST_CODEC_V4L2_DEVICE";
+/// The prefix of the MediaTek JPEG decoder's `VIDIOC_QUERYCAP` driver name:
+/// `mtk-jpeg-dec`, or `mtk-jpeg` on older kernels.
+const MTK_JPEG: &str = "mtk-jpeg";
 
 /// Which V4L2 streaming API a discovered node speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +37,8 @@ pub enum ApiVariant {
 pub struct ProbedDevice {
     pub dev: Device,
     pub api: ApiVariant,
+    /// Whether the device is given greyscale (one-component) JPEGs.
+    pub takes_greyscale: bool,
 }
 
 impl ProbedDevice {
@@ -110,5 +115,28 @@ fn probe_node(path: &Path) -> Option<ProbedDevice> {
         .ok()?
         .iter()
         .any(|f| f.fourcc == uapi::V4L2_PIX_FMT_JPEG || f.fourcc == uapi::V4L2_PIX_FMT_MJPEG);
-    has_jpeg.then_some(ProbedDevice { dev, api })
+    let takes_greyscale = takes_greyscale(&caps.driver);
+    has_jpeg.then_some(ProbedDevice {
+        dev,
+        api,
+        takes_greyscale,
+    })
+}
+
+/// Whether the driver `VIDIOC_QUERYCAP` names is given greyscale JPEGs.
+fn takes_greyscale(driver: &str) -> bool {
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/390
+    !driver.starts_with(MTK_JPEG) || edgefirst_tensor::known_issue::workaround_off(390)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greyscale_follows_the_driver_name() {
+        assert!(!takes_greyscale("mtk-jpeg-dec"));
+        assert!(!takes_greyscale("mtk-jpeg"));
+        assert!(takes_greyscale("mxc-jpeg"));
+    }
 }

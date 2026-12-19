@@ -161,7 +161,9 @@ pub use blob::{
     BlobError, BlobHeader, BlobPlane, BlobStrings, BlobView, Regions, TransportMode, HEADER_LEN,
     PLANE_RECORD_LEN,
 };
-pub use format::{ChromaLayout, PixelFormat, PixelLayout, PlaneGeometry, DMA_ROW_ALIGNMENT};
+pub use format::{
+    ChromaLayout, PixelFormat, PixelLayout, PlaneGeometry, TileLayout, DMA_ROW_ALIGNMENT,
+};
 pub use lens::Element;
 use num_traits::Num;
 pub use pin::HostPin;
@@ -3613,7 +3615,8 @@ where
     /// Returns `Error::InvalidShape` if the tensor shape is incompatible with
     /// the format's layout (packed expects `[H, W, C]`, planar expects
     /// `[C, H, W]`, semi-planar expects `[H*k, W]` with format-specific
-    /// height constraints).
+    /// height constraints), and for [`PixelFormat::Mm21`], which has no
+    /// single-buffer layout (build it with [`Tensor::from_planes`]).
     pub fn set_format(&mut self, format: PixelFormat) -> Result<()> {
         let shape = self.shape();
         match format.layout() {
@@ -3662,6 +3665,11 @@ where
                             "NV24 contiguous shape[0] must be a multiple of 3 (= 3H), got {}",
                             shape[0]
                         )));
+                    }
+                    PixelFormat::Mm21 => {
+                        return Err(Error::InvalidShape(
+                            "MM21 has no single-buffer layout; build it with from_planes".into(),
+                        ));
                     }
                     _ => {}
                 }
@@ -3878,8 +3886,28 @@ where
         }
     }
 
-    /// Create from separate Y and UV planes (multiplane NV12/NV16).
-    pub fn from_planes(luma: Tensor<T>, chroma: Tensor<T>, format: PixelFormat) -> Result<Self> {
+    /// Create from separate Y and UV planes (multiplane NV12, NV16 or MM21).
+    ///
+    /// For MM21 the luma plane is `[H, W]` and the chroma plane
+    /// `[ceil(H/2), W]`; both share a row stride that is a multiple of the
+    /// tile width ([`TileLayout::MM21`]), and each buffer holds at least
+    /// `stride * rows` bytes from its plane offset, where `rows` is the
+    /// plane's count from [`PixelFormat::tile_padded_rows`] (1088 luma and
+    /// 544 chroma rows for a 1080-row image), not its visible height. Both
+    /// planes record the stride, and the chroma plane's shape becomes its
+    /// padded rows, so a CPU map of either plane covers its whole tiles.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] if the format is not semi-planar, the plane
+    /// shapes do not match it, or an MM21 plane's stride or buffer cannot
+    /// hold its tiles; [`Error::InvalidSize`] if an MM21 plane's padded size
+    /// overflows `usize`.
+    pub fn from_planes(
+        mut luma: Tensor<T>,
+        mut chroma: Tensor<T>,
+        format: PixelFormat,
+    ) -> Result<Self> {
         if format.layout() != PixelLayout::SemiPlanar {
             return Err(Error::InvalidArgument(format!(
                 "from_planes requires a semi-planar format, got {format:?}"
@@ -3927,11 +3955,18 @@ where
                     )));
                 }
             }
+            PixelFormat::Mm21 => {
+                let (stride, chroma_rows) = Self::check_mm21_planes(&luma, &chroma)?;
+                let width = luma_shape[1];
+                luma.row_stride = Some(stride);
+                chroma.row_stride = Some(stride);
+                chroma.set_logical_shape(&[chroma_rows, width])?;
+            }
             // Multiplane NV24 is not supported.
             _ => {
                 return Err(Error::InvalidArgument(format!(
-                    "from_planes only supports NV12 and NV16 (NV24 multiplane not yet \
-                     supported — use a contiguous NV24 tensor), got {format:?}"
+                    "from_planes only supports NV12, NV16 and MM21 (NV24 multiplane not \
+                     yet supported — use a contiguous NV24 tensor), got {format:?}"
                 )));
             }
         }
@@ -3952,6 +3987,62 @@ where
             view_origin: None,
             view_marked: false,
         })
+    }
+
+    /// Checks the plane geometry [`from_planes`](Self::from_planes) requires
+    /// of MM21, returning the row stride and the chroma plane's padded rows.
+    fn check_mm21_planes(luma: &Tensor<T>, chroma: &Tensor<T>) -> Result<(usize, usize)> {
+        let (luma_shape, chroma_shape) = (luma.shape(), chroma.shape());
+        let (height, width) = (luma_shape[0], luma_shape[1]);
+        if chroma_shape[0] != height.div_ceil(2) {
+            return Err(Error::InvalidArgument(format!(
+                "MM21 chroma height {} != ceil(luma height / 2) ({})",
+                chroma_shape[0],
+                height.div_ceil(2)
+            )));
+        }
+        let elem = std::mem::size_of::<T>();
+        let stride_of = |t: &Tensor<T>| t.row_stride.unwrap_or(width * elem);
+        let stride = stride_of(luma);
+        if stride_of(chroma) != stride {
+            return Err(Error::InvalidArgument(format!(
+                "MM21 chroma stride {} != luma stride {stride}",
+                stride_of(chroma)
+            )));
+        }
+        if !stride.is_multiple_of(TileLayout::MM21.width * elem) || stride < width * elem {
+            return Err(Error::InvalidArgument(format!(
+                "MM21 row stride {stride} must be a multiple of {} and at least \
+                 the width {width}",
+                TileLayout::MM21.width
+            )));
+        }
+        let (luma_rows, chroma_rows) = PixelFormat::Mm21
+            .tile_padded_rows(height)
+            .ok_or(Error::InvalidSize(height))?;
+        for (plane, rows, name) in [(luma, luma_rows, "luma"), (chroma, chroma_rows, "chroma")] {
+            let needed = rows.checked_mul(stride).ok_or(Error::InvalidSize(rows))?;
+            let available = plane.bytes_from_plane_offset();
+            if available < needed {
+                return Err(Error::InvalidArgument(format!(
+                    "MM21 {name} buffer holds {available} bytes from its plane offset, its \
+                     {rows} tile-padded rows need {needed}"
+                )));
+            }
+        }
+        Ok((stride, chroma_rows))
+    }
+
+    /// Bytes of the allocation from this tensor's plane offset on.
+    fn bytes_from_plane_offset(&self) -> usize {
+        let capacity = self.storage.capacity_bytes();
+        match self.storage {
+            TensorStorage::Mem(_) => capacity,
+            #[cfg(target_os = "windows")]
+            TensorStorage::Dma(_) => capacity,
+            #[allow(unreachable_patterns)]
+            _ => capacity.saturating_sub(self.plane_offset.unwrap_or(0)),
+        }
     }
 
     /// Whether this tensor uses separate plane allocations.
@@ -4004,7 +4095,17 @@ where
     ///
     /// `dst.len()` must equal the tight byte footprint (`shape` product ×
     /// element size). On a tight tensor this is one copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidOperation`] for an MM21 image, whose bytes are tiles
+    /// rather than rows.
     pub fn copy_to_flat(&self, dst: &mut [u8]) -> Result<()> {
+        if self.format == Some(PixelFormat::Mm21) {
+            return Err(Error::InvalidOperation(
+                "copy_to_flat: an MM21 image is tiled, not row-major".into(),
+            ));
+        }
         let tight_bytes = crate::ahardwarebuffer_layout::checked_shape_bytes::<T>(self.shape())?;
         if dst.len() != tight_bytes {
             return Err(Error::InvalidArgument(format!(
@@ -4085,6 +4186,8 @@ where
     /// * `InvalidArgument` if no pixel format is set on this tensor
     /// * `InvalidArgument` if `stride` is less than the minimum for the
     ///   format and width
+    /// * `InvalidArgument` if the format is MM21 and `stride` differs from
+    ///   the stride its planes were joined with
     pub fn set_row_stride(&mut self, stride: usize) -> Result<()> {
         let fmt = self.format.ok_or_else(|| {
             Error::InvalidArgument("cannot set row_stride without a pixel format".into())
@@ -4102,6 +4205,13 @@ where
         if stride < min_stride {
             return Err(Error::InvalidArgument(format!(
                 "row_stride {stride} < minimum {min_stride} for {fmt:?} at width {w}"
+            )));
+        }
+        if fmt == PixelFormat::Mm21 && Some(stride) != self.row_stride {
+            return Err(Error::InvalidArgument(format!(
+                "row_stride {stride}: an MM21 image keeps the stride its planes were joined \
+                 with ({:?})",
+                self.row_stride
             )));
         }
         self.row_stride = Some(stride);
@@ -5015,6 +5125,11 @@ where
     })?;
     let per_image = match fmt.layout() {
         PixelLayout::Planar => dims[0] * dims[1],
+        PixelLayout::SemiPlanar if fmt == PixelFormat::Mm21 => {
+            fmt.tile_padded_rows(dims[0])
+                .ok_or(Error::InvalidSize(dims[0]))?
+                .0
+        }
         PixelLayout::Packed | PixelLayout::SemiPlanar => dims[0],
     };
     let batch: usize = shape[..shape.len() - dims.len()].iter().product();
@@ -6691,6 +6806,87 @@ mod image_geometry_tests {
             mem_image::<u8>(320, 241, PixelFormat::Nv12).height(),
             Some(241)
         );
+    }
+
+    /// MM21 planes `[h, w]` and `[ceil(h/2), w]` in host memory holding
+    /// `luma_rows` and `chroma_rows` rows of `stride` bytes.
+    fn mm21_planes(
+        h: usize,
+        w: usize,
+        stride: usize,
+        luma_rows: usize,
+        chroma_rows: usize,
+    ) -> (Tensor<u8>, Tensor<u8>) {
+        let mut luma =
+            Tensor::<u8>::new(&[luma_rows, stride], Some(TensorMemory::Mem), None).unwrap();
+        luma.set_logical_shape(&[h, w]).unwrap();
+        luma.set_row_stride_unchecked(stride);
+        let mut chroma =
+            Tensor::<u8>::new(&[chroma_rows, stride], Some(TensorMemory::Mem), None).unwrap();
+        chroma.set_logical_shape(&[h.div_ceil(2), w]).unwrap();
+        chroma.set_row_stride_unchecked(stride);
+        (luma, chroma)
+    }
+
+    #[test]
+    fn mm21_from_planes_accepts_tile_padded_planes() {
+        let (luma, chroma) = mm21_planes(1080, 1920, 1920, 1088, 544);
+        let t = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap();
+        assert_eq!(t.format(), Some(PixelFormat::Mm21));
+        assert_eq!((t.width(), t.height()), (Some(1920), Some(1080)));
+        assert_eq!(t.map_read().unwrap().as_slice().len(), 1088 * 1920);
+        let chroma = t.chroma().unwrap();
+        assert_eq!(chroma.map_read().unwrap().as_slice().len(), 544 * 1920);
+    }
+
+    #[test]
+    fn mm21_from_planes_measures_a_host_plane_from_its_offset() {
+        let (mut luma, chroma) = mm21_planes(32, 16, 16, 36, 16);
+        luma.set_plane_offset(64);
+        let t = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap();
+        assert_eq!(t.map_read().unwrap().as_slice().len(), 32 * 16);
+    }
+
+    #[test]
+    fn mm21_keeps_the_stride_its_planes_were_joined_with() {
+        let (luma, chroma) = mm21_planes(1080, 1920, 1920, 1088, 544);
+        let mut t = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap();
+        t.set_row_stride(1920).unwrap();
+        let err = t.set_row_stride(1936).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert_eq!(t.effective_row_stride(), Some(1920));
+    }
+
+    #[test]
+    fn mm21_from_planes_refuses_planes_without_their_tile_rows() {
+        let (luma, chroma) = mm21_planes(1080, 1920, 1920, 1080, 544);
+        let err = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap_err();
+        assert!(err.to_string().contains("luma buffer"), "{err}");
+        let (luma, chroma) = mm21_planes(1080, 1920, 1920, 1088, 540);
+        let err = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap_err();
+        assert!(err.to_string().contains("chroma buffer"), "{err}");
+    }
+
+    #[test]
+    fn mm21_from_planes_refuses_a_stride_that_is_not_whole_tiles() {
+        let (luma, chroma) = mm21_planes(64, 40, 40, 64, 32);
+        let err = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap_err();
+        assert!(err.to_string().contains("multiple of 16"), "{err}");
+    }
+
+    #[test]
+    fn mm21_from_planes_refuses_a_chroma_plane_of_the_wrong_height() {
+        let (luma, _) = mm21_planes(64, 32, 32, 64, 32);
+        let mut chroma = Tensor::<u8>::new(&[16, 32], Some(TensorMemory::Mem), None).unwrap();
+        chroma.set_row_stride_unchecked(32);
+        let err = Tensor::from_planes(luma, chroma, PixelFormat::Mm21).unwrap_err();
+        assert!(err.to_string().contains("ceil(luma height / 2)"), "{err}");
+    }
+
+    #[test]
+    fn mm21_has_no_single_buffer_tensor() {
+        let mut t = Tensor::<u8>::new(&[1632, 1920], Some(TensorMemory::Mem), None).unwrap();
+        assert!(t.set_format(PixelFormat::Mm21).is_err());
     }
 
     #[test]

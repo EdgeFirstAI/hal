@@ -14,6 +14,7 @@ use edgefirst_tensor::{DetectBox, ProtoData, Segmentation};
 
 mod convert;
 mod masks;
+mod mm21;
 mod normalize;
 mod resize;
 mod simd;
@@ -121,6 +122,9 @@ pub struct CPUProcessor {
     packed_yuv_rgb: ScratchImage,
     /// RGBA copy of a BGRA source converted by [`Self::convert_format_pf`].
     bgra_rgba: ScratchImage,
+    /// NV12 copy of an MM21 source, holding the source with its tiles
+    /// rearranged into rows.
+    mm21_nv12: ScratchImage,
 }
 
 /// Name of the resizer's internal buffers in [`CPUProcessor::buffer_stats`].
@@ -155,6 +159,7 @@ impl CPUProcessor {
             bgra_src_scratch: ScratchImage::new("bgra_src_scratch"),
             packed_yuv_rgb: ScratchImage::new("packed_yuv_rgb"),
             bgra_rgba: ScratchImage::new("bgra_rgba"),
+            mm21_nv12: ScratchImage::new("mm21_nv12"),
         }
     }
 
@@ -191,6 +196,7 @@ impl CPUProcessor {
             self.bgra_src_scratch.stats(BACKEND),
             self.packed_yuv_rgb.stats(BACKEND),
             self.bgra_rgba.stats(BACKEND),
+            self.mm21_nv12.stats(BACKEND),
         ];
         stats
     }
@@ -216,6 +222,7 @@ impl CPUProcessor {
         self.bgra_src_scratch.release();
         self.packed_yuv_rgb.release();
         self.bgra_rgba.release();
+        self.mm21_nv12.release();
     }
 }
 
@@ -565,6 +572,9 @@ impl CPUProcessor {
 
     pub(crate) fn support_conversion_pf(src: PixelFormat, dst: PixelFormat) -> bool {
         use PixelFormat::*;
+        if src == Mm21 {
+            return Self::support_conversion_pf(Nv12, dst);
+        }
         matches!(
             (src, dst),
             (Nv12, Rgb)
@@ -715,6 +725,10 @@ impl CPUProcessor {
 
             // BGRA destination: convert to RGBA layout, then swap R and B
             (Bgra, Bgra) => Self::copy_image(src, dst),
+            (Mm21, d) if Self::support_conversion_pf(Nv12, d) => {
+                let nv12 = self.detile_mm21(src)?;
+                self.convert_format_pf(&nv12, dst, Nv12, d, cp)
+            }
             (Bgra, d) if Self::support_conversion_pf(Bgra, d) => {
                 let mut rgba = Self::scratch_image(
                     &mut self.bgra_rgba,
@@ -1242,6 +1256,18 @@ impl CPUProcessor {
     }
 
     /// A `w` x `h` U8 image in `fmt` over `scratch`, in host memory.
+    /// An NV12 copy of the MM21 image `src`, in the processor's scratch.
+    fn detile_mm21(&mut self, src: &Tensor<u8>) -> Result<Tensor<u8>> {
+        let nv12 = Self::scratch_image(
+            &mut self.mm21_nv12,
+            src.width().ok_or(Error::NotAnImage)?,
+            src.height().ok_or(Error::NotAnImage)?,
+            PixelFormat::Nv12,
+        )?;
+        Self::detile_mm21_to_nv12(src, &nv12)?;
+        Ok(nv12)
+    }
+
     fn scratch_image(
         scratch: &mut ScratchImage,
         w: usize,
@@ -1388,6 +1414,13 @@ impl CPUProcessor {
                     height: dst_h,
                 }
             });
+
+        if src_fmt == Mm21 {
+            let nv12 = self.detile_mm21(src)?;
+            return self.convert_u8(
+                &nv12, dst, Nv12, dst_fmt, rotation, flip, crop, src_params, dst_params,
+            );
+        }
 
         if src_fmt == Bgra && dst_fmt != Bgra && Self::support_conversion_pf(Bgra, dst_fmt) {
             let mut rgba =

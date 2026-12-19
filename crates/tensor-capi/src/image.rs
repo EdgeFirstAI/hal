@@ -234,7 +234,8 @@ pub unsafe extern "C" fn ef_tensor_batch(t: *const EfTensor, n: u64) -> *mut EfT
 }
 
 /// Combine separate luma and chroma plane tensors into one semi-planar
-/// (NV12/NV16) tensor. See [`edgefirst_tensor::Tensor::from_planes`].
+/// (NV12, NV16 or MM21) tensor. See
+/// [`edgefirst_tensor::Tensor::from_planes`].
 ///
 /// Consumes both `luma` and `chroma` once the precondition checks pass:
 /// from that point both handles are invalid whether the call succeeds or
@@ -249,8 +250,8 @@ pub unsafe extern "C" fn ef_tensor_batch(t: *const EfTensor, n: u64) -> *mut EfT
 ///         `ef_tensor_retain`/`ef_tensor_map` on either handle.
 /// @retval `NULL` with `errno` set, `luma`/`chroma` consumed -- every
 ///         precondition above passed but `Tensor::from_planes` refused (it
-///         accepts only NV12/NV16, matching luma/chroma widths, and the
-///         format-specific height ratio), with the errno that failure maps
+///         accepts only NV12, NV16 and MM21, matching luma/chroma widths, and
+///         the format-specific plane geometry), with the errno that failure maps
 ///         to; or `ENOMEM` when the handle cannot be allocated.
 /// @retval `NULL` with `errno` set to `EIO` on an internal error.
 ///
@@ -357,7 +358,7 @@ pub unsafe extern "C" fn ef_tensor_from_planes(
 
 /// Whether `t` was assembled from separate luma/chroma allocations.
 ///
-/// @retval 1 `t` is a two-allocation NV12/NV16 tensor (`Tensor::from_planes`).
+/// @retval 1 `t` is a two-allocation NV12, NV16 or MM21 tensor (`Tensor::from_planes`).
 /// @retval 0 `t` is a single contiguous buffer.
 /// @retval -1 with `errno` set: `EINVAL` for a `NULL` `t`, `EIO` on an
 ///         internal error.

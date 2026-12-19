@@ -1251,6 +1251,11 @@ class PixelFormat(enum.Enum):
     """Semi-planar YUV 4:4:4 [H*3, W] (full chroma). Emitted by the JPEG
     decoder for 4:4:4 sources."""
 
+    Mm21: PixelFormat
+    """MediaTek block-tiled YUV 4:2:0, luma and chroma in separate planes:
+    16x32-pixel luma tiles and 16x16-byte interleaved Cb/Cr tiles. Emitted
+    by MediaTek video decoders; a conversion source only."""
+
     PlanarRgb: PixelFormat
     """Planar RGB, channels-first [3, H, W]"""
 

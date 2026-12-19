@@ -13,10 +13,13 @@ crates/image/
 │   │   ├── tests.rs        # CPU backend conversion + mask tests
 │   │   ├── convert.rs      # fast_image_resize-based format conversion
 │   │   ├── resize.rs       # Resize kernels + filter-halo unit tests
+│   │   ├── mm21.rs         # MM21 detile unit tests
 │   │   └── masks.rs        # CPU mask materialization (f16 hot path)
 │   ├── g2d.rs              # G2D backend tests (gated on /dev/galcore)
 │   └── gl/
 │       ├── render.rs       # plan_convert / lower_dst / plan_batch tables (host, no GL)
+│       ├── processor/mm21.rs  # MM21 texture layout tables; GL draws of MM21
+│       │                   # planes (host and DMA-BUF) match the NV12 they tile
 │       └── tests.rs        # OpenGL backend tests (gated via OnceLock probe)
 ├── tests/
 │   ├── crop_golden.rs      # Frozen per-architecture cropped-convert fixtures
