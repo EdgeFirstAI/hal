@@ -376,8 +376,10 @@ mod tests {
         Some((TensorDyn::from(nv12), TensorDyn::from(mm21)))
     }
 
-    /// The largest byte difference between two images of the same format.
-    fn max_diff(a: &TensorDyn, b: &TensorDyn) -> u8 {
+    /// Where two images of the same format differ most: the byte index, the
+    /// image length in bytes and the two bytes there, or `None` when they
+    /// are identical.
+    fn largest_diff(a: &TensorDyn, b: &TensorDyn) -> Option<(usize, usize, u8, u8)> {
         let read = |t: &TensorDyn| -> Vec<u8> {
             match t.dtype() {
                 DType::I8 => {
@@ -392,9 +394,10 @@ mod tests {
         assert_eq!(a.len(), b.len());
         a.iter()
             .zip(&b)
-            .map(|(x, y)| x.abs_diff(*y))
-            .max()
-            .unwrap_or(0)
+            .enumerate()
+            .filter(|(_, (x, y))| x != y)
+            .max_by_key(|(_, (x, y))| x.abs_diff(**y))
+            .map(|(at, (&x, &y))| (at, a.len(), x, y))
     }
 
     #[test]
@@ -413,7 +416,12 @@ mod tests {
             (PixelFormat::Rgb, DType::I8, 2),
             (PixelFormat::PlanarRgb, DType::U8, 1),
         ];
-        for memory in [TensorMemory::Mem, TensorMemory::DmaBuf] {
+        let memories: &[TensorMemory] = if cfg!(target_os = "linux") {
+            &[TensorMemory::Mem, TensorMemory::DmaBuf]
+        } else {
+            &[TensorMemory::Mem]
+        };
+        for &memory in memories {
             for (w, h, stride) in [(320, 240, 320), (200, 90, 256)] {
                 let Some((nv12, mm21)) = nv12_and_mm21(w, h, stride, memory) else {
                     crate::test_support::report_skip(&format!("no {memory:?} MM21 planes"));
@@ -432,11 +440,12 @@ mod tests {
                         gl.convert(&mm21, &mut got, None).unwrap();
                         assert_eq!(gl.last_nv_convert_path, NvConvertPath::ShaderR8);
                     });
-                    let diff = max_diff(&want, &got);
-                    assert_eq!(
-                        diff, 0,
-                        "{memory:?} {w}x{h} stride {stride} to {fmt:?} {dtype:?} {dw}x{dh}"
-                    );
+                    if let Some((at, len, a, b)) = largest_diff(&want, &got) {
+                        panic!(
+                            "{memory:?} {w}x{h} stride {stride} to {fmt:?} {dtype:?} {dw}x{dh}: \
+                             byte {at} of {len} is {b}, the NV12 draw wrote {a}"
+                        );
+                    }
                 }
             }
         }
