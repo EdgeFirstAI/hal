@@ -445,19 +445,21 @@ fn a_source_from_create_source_is_read_in_place() {
     if enc.info().engine == Engine::V4l2 && enc.info().transfer == Transfer::CpuCopy {
         return skip(TEST, "the device copies every source");
     }
-    let src = enc.create_source().unwrap();
-    assert_eq!((src.width(), src.height()), (Some(1920), Some(1080)));
-    assert_eq!(src.format(), Some(PixelFormat::Nv12));
-    paint(&src, 0);
-    let want = nv12_region(&src, Region::new(0, 0, 1920, 1080));
+    // One source per frame: VideoToolbox may read a source after `encode` returns.
+    let sources: Vec<_> = (0..5).map(|_| enc.create_source().unwrap()).collect();
+    for (i, src) in sources.iter().enumerate() {
+        assert_eq!((src.width(), src.height()), (Some(1920), Some(1080)));
+        assert_eq!(src.format(), Some(PixelFormat::Nv12));
+        paint(src, i);
+    }
+    let want = nv12_region(&sources[0], Region::new(0, 0, 1920, 1080));
     let mut out = Vec::new();
-    for i in 0..5 {
-        paint(&src, i as usize);
+    for (i, src) in sources.iter().enumerate() {
         let opts = FrameOptions {
-            pts: i,
+            pts: i as u64,
             ..FrameOptions::default()
         };
-        out.extend(encode(&mut enc, &src, &opts).unwrap());
+        out.extend(encode(&mut enc, src, &opts).unwrap());
         if enc.info().engine == Engine::V4l2 {
             assert_eq!(enc.info().transfer, Transfer::ZeroCopy, "frame {i}");
         }

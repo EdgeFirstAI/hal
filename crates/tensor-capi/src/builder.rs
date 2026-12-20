@@ -506,16 +506,23 @@ pub unsafe extern "C" fn ef_tensor_builder_fence(b: *mut EfTensorBuilder, fd: c_
 
 /// Finish the builder, producing a tensor, under the sticky-error discipline.
 ///
-/// Runs `body`, then [`apply_metadata`], then `finish`. A failure is recorded
+/// Runs `body`, then [`apply_metadata`], then `finish`, then allocates the C
+/// handle, and runs `adopt` once all of them succeeded. A failure is recorded
 /// on the builder and `NULL` is returned with `errno` set. The builder is
 /// not consumed.
-fn terminal<F, G>(b: *mut EfTensorBuilder, body: F, finish: G) -> *mut crate::handle::EfTensor
+fn terminal<F, G, A>(
+    b: *mut EfTensorBuilder,
+    body: F,
+    finish: G,
+    adopt: A,
+) -> *mut crate::handle::EfTensor
 where
     F: FnOnce(&EfTensorBuilder) -> Result<edgefirst_tensor::TensorDyn, c_int>,
     G: FnOnce(
         &EfTensorBuilder,
         edgefirst_tensor::TensorDyn,
     ) -> Result<edgefirst_tensor::TensorDyn, c_int>,
+    A: FnOnce(&EfTensorBuilder),
 {
     shield_ptr(|| {
         if b.is_null() {
@@ -531,6 +538,7 @@ where
             .and_then(|t| apply_metadata(b, t))
             .and_then(|t| finish(b, t))
             .and_then(crate::handle::into_handle)
+            .inspect(|_| adopt(b))
             .inspect_err(|e| b.note_failure(*e, before))
     })
 }
@@ -674,6 +682,7 @@ pub unsafe extern "C" fn ef_tensor_builder_alloc(
                 .map_err(|e| fail("builder_alloc", &e))
         },
         |_, t| Ok(t),
+        |_| (),
     )
 }
 
@@ -746,7 +755,7 @@ pub unsafe extern "C" fn ef_tensor_builder_wrap(
             {
                 let fd = i32::try_from(first.handle).map_err(|_| libc::EINVAL)?;
                 // The tensor is built on a duplicate of the caller's fd;
-                // `finish` closes the caller's fd.
+                // `adopt` closes the caller's fd.
                 // SAFETY: `fd` is a valid open fd, borrowed for the duplicate.
                 let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 let owned = borrowed.try_clone_to_owned().map_err(|_| libc::EINVAL)?;
@@ -771,17 +780,19 @@ pub unsafe extern "C" fn ef_tensor_builder_wrap(
                 if first.offset > 0 {
                     t.set_plane_offset(first.offset as usize);
                 }
-                // Close the caller's fd; the tensor holds the duplicate made
-                // in `body`.
-                #[cfg(unix)]
-                {
-                    use std::os::fd::FromRawFd;
-                    // SAFETY: `body` validated the handle as an open fd that
-                    // fits an `int`.
-                    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(first.handle as i32) });
-                }
             }
             Ok(t)
+        },
+        |_b| {
+            // Close the caller's fd; the tensor holds the duplicate made in
+            // `body`.
+            #[cfg(unix)]
+            if let Some(first) = _b.planes.first() {
+                use std::os::fd::FromRawFd;
+                // SAFETY: `body` validated the handle as an open fd that fits
+                // an `int`.
+                drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(first.handle as i32) });
+            }
         },
     )
 }
@@ -1019,15 +1030,17 @@ mod tests {
         }
     }
 
-    /// The `(dev, inode)` an open fd refers to, or `None` once it is closed.
+    /// The `(dev, inode, size)` an open fd refers to, or `None` once it is
+    /// closed. On macOS every shared memory fd has device 0 and inode 0, and
+    /// only the size tells two of them apart.
     #[cfg(unix)]
-    fn fd_identity(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+    fn fd_identity(fd: i32) -> Option<(libc::dev_t, libc::ino_t, libc::off_t)> {
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `st` is a valid out-pointer for one `stat`.
         (unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0).then(|| {
             // SAFETY: `fstat` succeeded, so `st` is initialised.
             let st = unsafe { st.assume_init() };
-            (st.st_dev, st.st_ino)
+            (st.st_dev, st.st_ino, st.st_size)
         })
     }
 
@@ -1076,7 +1089,9 @@ mod tests {
             crate::artifacts::skip("SHM not available");
             return;
         }
-        let handle = shm_fd(16);
+        // No other test in this binary allocates shared memory of this size.
+        const UNIQUE_LEN: usize = 41 * 16384;
+        let handle = shm_fd(UNIQUE_LEN);
         let before = fd_identity(handle as i32).expect("open fd");
         let p = b();
         let dims = [4u64, 4];
@@ -1097,6 +1112,40 @@ mod tests {
         assert_eq!(unsafe { libc::close(handle as i32) }, 0);
     }
 
+    /// A failure to allocate the C handle, after the tensor was built, leaves
+    /// the caller's handle open.
+    #[cfg(unix)]
+    #[test]
+    fn wrap_leaves_the_handle_open_when_the_c_handle_cannot_be_allocated() {
+        if !edgefirst_tensor::is_shm_available() {
+            crate::artifacts::skip("SHM not available");
+            return;
+        }
+        // No other test in this binary allocates shared memory of this size.
+        const UNIQUE_LEN: usize = 43 * 16384;
+        let handle = shm_fd(UNIQUE_LEN);
+        let before = fd_identity(handle as i32).expect("open fd");
+        let p = b();
+        let dims = [4u64, 4];
+        unsafe {
+            ef_tensor_builder_dtype(p, 0); // U8
+            ef_tensor_builder_shape(p, dims.as_ptr(), 2);
+            assert_eq!(ef_tensor_builder_add_plane(p, handle, 0, 0, 0, 0, 0), 0);
+            crate::handle::REFUSE_CACHES.with(|r| r.set(true));
+            let t = ef_tensor_builder_wrap(p);
+            crate::handle::REFUSE_CACHES.with(|r| r.set(false));
+            assert!(t.is_null());
+            assert_eq!(ef_tensor_builder_error(p), libc::ENOMEM);
+            ef_tensor_builder_free(p);
+        }
+        assert_eq!(
+            fd_identity(handle as i32),
+            Some(before),
+            "wrap closed a handle it refused"
+        );
+        assert_eq!(unsafe { libc::close(handle as i32) }, 0);
+    }
+
     /// On success the caller's handle is adopted: it no longer names the
     /// buffer's file.
     #[cfg(unix)]
@@ -1106,7 +1155,9 @@ mod tests {
             crate::artifacts::skip("SHM not available");
             return;
         }
-        let handle = shm_fd(16);
+        // No other test in this binary allocates shared memory of this size.
+        const UNIQUE_LEN: usize = 37 * 16384;
+        let handle = shm_fd(UNIQUE_LEN);
         let before = fd_identity(handle as i32).expect("open fd");
         let p = b();
         let dims = [4u64, 4];
