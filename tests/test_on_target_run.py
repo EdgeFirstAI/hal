@@ -75,15 +75,31 @@ exit 97
 """
 
 
-# Stands in for dma-heap-setup.sh on a board whose heap probe cannot allocate.
-DMA_PROBE_FAILS = """\
-echo "HAL_CI_DMA_STATE=unavailable" >> "${GITHUB_ENV}"
+# Stands in for hal-preflight on a board whose DMA heap refuses permission.
+DMA_CHECK_DENIED = """\
+[[ "$1" == dma-heap ]] || exit 2
+echo "/dev/dma_heap/system: Permission denied (os error 13)"
+exit 3
 """
 
-# Stands in for dma-heap-setup.sh on a board whose heap probe allocates.
-DMA_PROBE_ALLOCATES = """\
-echo "HAL_CI_DMA_STATE=required" >> "${GITHUB_ENV}"
-echo "HAL_TEST_REQUIRE_DMA=1" >> "${GITHUB_ENV}"
+# Stands in for hal-preflight on a board with no DMA heap.
+DMA_CHECK_ABSENT = """\
+[[ "$1" == dma-heap ]] || exit 2
+echo "/dev/dma_heap/system: No such file or directory (os error 2)"
+exit 4
+"""
+
+# Stands in for hal-preflight on a board whose DMA heap is present but fails.
+DMA_CHECK_FAILING = """\
+[[ "$1" == dma-heap ]] || exit 2
+echo "/dev/dma_heap/system: Inappropriate ioctl for device (os error 25)"
+exit 1
+"""
+
+# Stands in for hal-preflight on a board whose DMA heap allocates.
+DMA_CHECK_ALLOCATES = """\
+[[ "$1" == dma-heap ]] || exit 2
+echo "/dev/dma_heap/system"
 """
 
 # Stands in for a test binary that reports the DMA gate it was given.
@@ -107,15 +123,16 @@ def _run(
     with_wheels=True,
     binary=LIBTEST_BINARY,
     tools=None,
-    dma_setup=DMA_PROBE_FAILS,
+    dma_check=DMA_CHECK_DENIED,
 ):
     """Run the runner over a stand-in bundle, with `binary` as its test binary,
-    `tools` ({name: body}) as extra programs on PATH and `dma_setup` as the DMA
-    heap probe; return (process, results dir)."""
+    `tools` ({name: body}) as extra programs on PATH and `dma_check` as the
+    bundle's hal-preflight (None for a bundle without one); return (process, results dir)."""
     bundle = tmp_path / "bundle"
     (bundle / "scripts").mkdir(parents=True)
     shutil.copy(RUNNER, bundle / "scripts" / "on-target-run.sh")
-    _stub(bundle / "scripts" / "dma-heap-setup.sh", dma_setup)
+    if dma_check is not None:
+        _stub(bundle / "tools" / "hal-preflight", dma_check)
     _stub(
         bundle / "scripts" / "check-single-home.sh",
         "echo '  PASS  the libraries share one tensor implementation'\n",
@@ -318,18 +335,56 @@ def test_a_required_dma_heap_that_cannot_allocate_fails_the_run(tmp_path):
     assert proc.returncode == 1, proc.stdout + proc.stderr
     result, detail = _summary_txt(results)
     assert result == "NO-DMA"
-    assert "dma unavailable" in detail
+    assert "no DMA heap allocates" in detail
+    assert "/dev/dma_heap/system: Permission denied" in detail
     summary = json.loads((results / "summary.json").read_text())
     assert summary["result"] == "NO-DMA"
     assert not (results / "edgefirst_fake-0123456789abcdef.log").exists()
 
 
-def test_an_unrequired_dma_heap_that_cannot_allocate_lets_dma_tests_skip(tmp_path):
+def test_a_bundle_without_the_dma_check_fails_a_run_that_requires_dma(tmp_path):
+    proc, results = _run(
+        tmp_path,
+        NO_PYTHON,
+        env={"HAL_ONTARGET_REQUIRE_DMA": "1"},
+        binary=DMA_GATE_BINARY,
+        dma_check=None,
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    result, detail = _summary_txt(results)
+    assert result == "NO-DMA"
+    assert "the bundle has no tools/hal-preflight" in detail
+
+
+def test_an_unrequired_dma_heap_that_refuses_permission_warns_and_lets_dma_tests_skip(
+    tmp_path,
+):
     proc, results = _run(tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY)
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _summary_txt(results)[0] == "PASS"
     assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=unset"
+    assert "WARNING: no permission to use a DMA heap" in proc.stdout, proc.stdout
+
+
+def test_a_board_without_a_dma_heap_lets_dma_tests_skip_without_a_warning(tmp_path):
+    proc, results = _run(
+        tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY, dma_check=DMA_CHECK_ABSENT
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=unset"
+    assert "WARNING: no permission" not in proc.stdout, proc.stdout
+
+
+def test_a_dma_heap_that_is_present_but_fails_requires_the_dma_tests(tmp_path):
+    proc, results = _run(
+        tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY, dma_check=DMA_CHECK_FAILING
+    )
+
+    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=1"
+    assert "dma failing" in proc.stdout, proc.stdout
 
 
 @pytest.mark.parametrize("required", ["0", "1"])
@@ -339,7 +394,7 @@ def test_a_dma_heap_that_allocates_requires_the_dma_tests(tmp_path, required):
         NO_PYTHON,
         env={"HAL_ONTARGET_REQUIRE_DMA": required},
         binary=DMA_GATE_BINARY,
-        dma_setup=DMA_PROBE_ALLOCATES,
+        dma_check=DMA_CHECK_ALLOCATES,
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr

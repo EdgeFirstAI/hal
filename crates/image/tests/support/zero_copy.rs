@@ -27,7 +27,7 @@ fn required_with_gl() -> bool {
 pub fn expect() -> outcome::Expect {
     let served = dma_require::decide(
         edgefirst_tensor::is_gpu_buffer_available(),
-        dma_require::required(),
+        dma_require::required().as_deref(),
         &outcome::current_test(),
         "no platform zero-copy buffer (no usable DMA heap, IOSurface or D3D11 device)",
     );

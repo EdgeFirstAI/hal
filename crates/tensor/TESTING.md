@@ -116,7 +116,9 @@ cargo test -p edgefirst-tensor --features ndarray
 
 ## DMA require gate
 
-`crates/tensor/tests/support/dma_require.rs` is the guard, mirroring `tests/support/cuda_require.rs`: under `HAL_TEST_REQUIRE_DMA=1` a DMA test that would skip for want of a usable heap fails instead, naming the test and the reason. Without the variable it skips and writes `WARNING: SKIPPED: <test> - <reason>` straight to stderr, so test capture cannot hide it.
+`crates/tensor/tests/support/dma_require.rs` is the guard, mirroring `tests/support/cuda_require.rs`: a DMA test that would skip for want of a usable heap fails instead, naming the test, the reason and why the DMA tests must run: `HAL_TEST_REQUIRE_DMA=1` is set, or a DMA heap on this host allocates or is present but fails. A heap that refuses this user permission, or no heap, leaves the skip a skip. Otherwise it skips and writes `WARNING: SKIPPED: <test> - <reason>` straight to stderr, so test capture cannot hide it.
+
+A binary that includes `dma_require.rs` or `support/no_dma_require.rs` also checks the host when it starts, through `edgefirst-test-env` (`crates/test-env`), which allocates, maps and reads back one page from the `linux,cma` or `system` heap without going through this crate. Under `HAL_TEST_REQUIRE_DMA=1` with no heap that passes, or `HAL_TEST_REQUIRE_NO_DMA=1` with one, the binary runs no tests: it prints one `ENVIRONMENT:` line with the reason and exits with status 1. Outside either lane, a heap that refuses this user permission gets one `WARNING:` line and the DMA tests skip.
 
 - Unit tests in `src/` call `crate::test_support::dma_or_skip("<test name>")`, which `#[path]`-includes the same support module and feeds it `is_dma_available()`.
 - Integration tests in `tests/` include `support/dma_require.rs` with `#[path]` and call `dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), "<test name>")`.
@@ -124,7 +126,7 @@ cargo test -p edgefirst-tensor --features ndarray
 
 A test that needs a DMA heap should return early through one of these, never through a hand-rolled `if !is_dma_available() { return; }`.
 
-CI arms the gate with `.github/scripts/dma-heap-setup.sh` only where a probe allocation from the heap succeeds (the Linux mutation legs, the Linux extras and software-GL lanes, and the hosted Linux lanes and board pre-command through `ci-setup.sh`); see root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips). macOS and Windows have no DMA heap and leave it unset. The opposite gate, `HAL_TEST_REQUIRE_NO_DMA=1`, covers `tests/no_dma.rs`; and `tests/dma_heap_layouts.rs` runs under each `/dev/dma_heap` layout; see root [TESTING.md § DMA heap layouts](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#dma-heap-layouts).
+CI also exports `HAL_TEST_REQUIRE_DMA=1` with `.github/scripts/dma-heap-setup.sh` where `hal-preflight dma-heap`, the same check run from a shell, finds a heap that allocates or fails (the Linux mutation legs, the Linux extras and software-GL lanes, and the hosted Linux lanes and board pre-command through `ci-setup.sh`); see root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips). macOS and Windows have no DMA heap and leave it unset. The opposite gate, `HAL_TEST_REQUIRE_NO_DMA=1`, covers `tests/no_dma.rs`; and `tests/dma_heap_layouts.rs` runs under each `/dev/dma_heap` layout; see root [TESTING.md § DMA heap layouts](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#dma-heap-layouts).
 
 To confirm the gate fails loudly on a workstation that does have a heap, hide the node in a private mount namespace:
 

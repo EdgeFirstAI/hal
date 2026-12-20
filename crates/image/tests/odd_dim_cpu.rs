@@ -35,7 +35,7 @@ fn strided_image(w: usize, h: usize, fmt: PixelFormat, stride: usize) -> Option<
     let expect = if cfg!(target_os = "linux") {
         outcome::expect_dma(dma_require::decide(
             edgefirst_tensor::is_dma_available(),
-            dma_require::required(),
+            dma_require::required().as_deref(),
             &outcome::current_test(),
             "no usable DMA heap for a padded-stride image",
         ))

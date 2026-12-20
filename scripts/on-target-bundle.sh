@@ -23,8 +23,9 @@
 #                         Python codec tests
 #   python-cpXY/          with PYTHON_WHEELS: the unpacked wheels built for
 #                         one CPython version only, such as numpy
-#   scripts/              on-target-run.sh, check-single-home.sh,
-#                         dma-heap-setup.sh
+#   scripts/              on-target-run.sh, check-single-home.sh
+#   tools/                hal-preflight, the DMA heap check on-target-run.sh
+#                         makes before the tests
 #   testdata/             testdata/ merged with every crates/*/testdata
 #   MANIFEST              commit, arch, glibc floor, features
 # bench bundle:
@@ -157,6 +158,19 @@ build_benches() {
   return 0
 }
 
+# Builds hal-preflight (crates/test-env).
+build_preflight() {
+  echo "==> building hal-preflight for ${TRIPLE}"
+  local plog="${LOGS}/preflight-${ARCH}.log"
+  if ! cargo-zigbuild zigbuild --release --target "${TRIPLE}" \
+        -p edgefirst-test-env --bin hal-preflight > "${plog}" 2>&1; then
+    echo "BUILD FAILED for hal-preflight (${TRIPLE}); last lines of ${plog}:" >&2
+    tail -30 "${plog}" >&2
+    return 1
+  fi
+  return 0
+}
+
 # Builds the C-API libraries (debug), test_two_library_user and
 # test_codec_api.
 build_libs() {
@@ -266,6 +280,9 @@ mkdir -p "${OUT}/bin" "${OUT}/scripts"
 if [[ "${MODE}" == tests ]]; then
   build_tests
   build_libs
+  build_preflight
+  mkdir -p "${OUT}/tools"
+  cp "target/${ARCH}-unknown-linux-gnu/release/hal-preflight" "${OUT}/tools/"
   while IFS= read -r bin; do
     [[ -n "${bin}" ]] && cp "${bin}" "${OUT}/bin/"
   done < "${LOGS}/tests-${ARCH}.txt"
@@ -278,8 +295,7 @@ if [[ "${MODE}" == tests ]]; then
     mkdir -p "${OUT}/crates/${c}"
     cp -a "crates/${c}/src" "crates/${c}/include" "${OUT}/crates/${c}/"
   done
-  cp scripts/on-target-run.sh scripts/check-single-home.sh \
-     .github/scripts/dma-heap-setup.sh "${OUT}/scripts/"
+  cp scripts/on-target-run.sh scripts/check-single-home.sh "${OUT}/scripts/"
   if [[ -n "${PYTHON_WHEELS}" ]]; then
     bundle_python "${PYTHON_WHEELS}"
   fi

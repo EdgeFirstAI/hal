@@ -394,6 +394,7 @@ dependencies = [
  "edgefirst-alloc-fault",
  "edgefirst-bench",
  "edgefirst-tensor",
+ "edgefirst-test-env",
  "edgefirst-v4l2",
  "env_logger",
  "image",
@@ -503,6 +504,7 @@ dependencies = [
  "edgefirst-gl",
  "edgefirst-kernels",
  "edgefirst-tensor",
+ "edgefirst-test-env",
  "edgefirst-tracker",
  "enum_dispatch",
  "env_logger",
@@ -669,6 +671,7 @@ dependencies = [
  "edgefirst-bench",
  "edgefirst-tensor-abi",
  "edgefirst-tensor-ffi",
+ "edgefirst-test-env",
  "edgefirst-v4l2",
  "env_logger",
  "half",
@@ -698,6 +701,15 @@ name = "edgefirst-tensor-ffi"
 version = "0.42.1"
 dependencies = [
  "edgefirst-tensor-abi",
+]
+
+[[package]]
+name = "edgefirst-test-env"
+version = "0.42.1"
+dependencies = [
+ "ctor",
+ "dma-heap",
+ "nix 0.31.4",
 ]
 
 [[package]]

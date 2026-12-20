@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "edgefirst-test-env"
+description = "Checks, made when a HAL test binary starts, that the host offers what the test lane requires"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hal-preflight"
+path = "src/main.rs"
+
+[dependencies]
+ctor = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dma-heap = { workspace = true }
+nix = { workspace = true }

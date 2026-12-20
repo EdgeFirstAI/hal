@@ -6,12 +6,15 @@
 //! Such tests return early when `is_dma_available()` is true.
 //! `HAL_TEST_REQUIRE_NO_DMA=1` turns that skip into a failure naming the test.
 //!
-//! This file has no crate references; each compilation unit that includes it
-//! passes its own `is_dma_available()` result in.
+//! A binary that includes this file runs `edgefirst_test_env::launch_check`
+//! when it starts. Each compilation unit that includes it passes its own
+//! `is_dma_available()` result in.
+
+edgefirst_test_env::launch_check!();
 
 /// `true` when `HAL_TEST_REQUIRE_NO_DMA=1` is set.
 pub fn required() -> bool {
-    std::env::var("HAL_TEST_REQUIRE_NO_DMA").as_deref() == Ok("1")
+    edgefirst_test_env::no_dma_required()
 }
 
 /// `true` when the caller should run; `false` when it should return early,

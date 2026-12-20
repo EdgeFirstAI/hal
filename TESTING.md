@@ -397,9 +397,20 @@ short-circuits on missing devices) is documented in
 
 A DMA test that finds no usable heap skips and reports `ok`, so a lane that lost its heap looks exactly like one that tested it. `HAL_TEST_REQUIRE_DMA=1` turns that skip into a failure naming the test and the reason, the way `HAL_TEST_REQUIRE_GL=1` does for GL and `HAL_TEST_REQUIRE_CUDA=1` for CUDA. The mechanism is described in [`crates/tensor/TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#special-requirements).
 
-CI sets it through `.github/scripts/dma-heap-setup.sh`, which opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw` where it can), allocates and maps one page through the heap ioctl, and exports `HAL_TEST_REQUIRE_DMA=1` only when that probe succeeds. The step summary says which: `DMA: required (system heap, host-coherent)` or `DMA: unavailable — DMA tests skipped (<reason>)`. It runs on the Linux mutation legs, the Linux extras and software-GL lanes in `hal-full.yml` and, through `.github/scripts/ci-setup.sh`, on the hosted Linux Quick/Full lanes and the board pre-command.
+Every Rust test binary that includes the DMA gate checks the host when it starts, before its first test, through `edgefirst-test-env` (`crates/test-env`). The check allocates, maps and reads back one page from `/dev/dma_heap/linux,cma` or else `/dev/dma_heap/system`, the heaps a DMA-BUF allocation tries, without going through `edgefirst-tensor`, and finds one of four states:
 
-Arming the gate from the probe means a host whose heap stops allocating, for example after a BSP update, skips its DMA tests with a warning and stays green. On boards that must have a working heap, `scripts/on-target-run.sh` takes `HAL_ONTARGET_REQUIRE_DMA=1` (`REQUIRE_DMA=1` through `scripts/on-target-test.sh`). It then sets `HAL_TEST_REQUIRE_DMA=1` for every test whatever the probe found, and fails the run up front as `NO-DMA` when the probe cannot allocate. `hardware-test.yml` sets it per board entry from its `BOARD_DMA` table. The hosted lanes, the mutation legs and the CI board lane keep the probe-armed behaviour.
+| State | Meaning | DMA tests | At launch |
+|-------|---------|-----------|-----------|
+| usable | a heap allocates | run; one that would skip fails | runs |
+| failing | a heap is present but fails to allocate, map or read back | run, and fail | runs |
+| denied | a heap refuses this user permission | skip | prints `WARNING: <binary>: no permission to use a DMA heap, so its DMA tests skip (<reason>)` |
+| absent | there is no heap | skip | runs |
+
+`HAL_TEST_REQUIRE_DMA=1` makes the DMA tests run whatever the state, and a binary whose heap is not usable runs no tests: it prints `ENVIRONMENT: <binary> cannot run its tests on this host: <reason>`, naming each heap and why it failed, and exits with status 1. `HAL_TEST_REQUIRE_NO_DMA=1` refuses a usable heap the same way, and lets every other state skip. Listing the tests (`--list`) makes no check. None of this needs Python.
+
+CI also exports the variable, for the Python tests and the step summary, through `.github/scripts/dma-heap-setup.sh`. It opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw` where it can), runs the same check from the shell as `hal-preflight dma-heap` (the binary `$HAL_PREFLIGHT` names, or one built from the checkout with cargo), and exports `HAL_TEST_REQUIRE_DMA=1` when the heap is usable or failing. The step summary gives the state: `DMA: required (<heap>, host-coherent)`, `DMA: failing — DMA tests run and fail (<reason>)`, `DMA: denied — DMA tests skipped (<reason>)` with a warning annotation, `DMA: unavailable — DMA tests skipped (<reason>)`, or, on a host with neither `hal-preflight` nor cargo, `DMA: not checked here`. `hal-preflight dma-heap` exits 0, 1, 3 or 4 for usable, failing, denied and absent. It runs on the Linux mutation legs, the Linux extras and software-GL lanes in `hal-full.yml` and, through `.github/scripts/ci-setup.sh`, on the hosted Linux Quick/Full lanes and the board pre-command.
+
+A host whose heap disappears or stops opening for the job user, for example after a BSP update, skips its DMA tests with a warning and stays green. On boards that must have a working heap, `scripts/on-target-run.sh` takes `HAL_ONTARGET_REQUIRE_DMA=1` (`REQUIRE_DMA=1` through `scripts/on-target-test.sh`). It then sets `HAL_TEST_REQUIRE_DMA=1` for every test whatever the check found, and fails the run up front as `NO-DMA` when the bundle's `tools/hal-preflight dma-heap` finds no usable heap, with its reason in the summary and in `dma-heap.log`. `hardware-test.yml` sets it per board entry from its `BOARD_DMA` table. The hosted lanes, the mutation legs and the CI board lane keep the behaviour the table describes.
 
 The V4L2 capture-import tests (`crates/tensor/tests/vivid_capture_import.rs`) need the kernel's virtual capture driver, vivid. `.github/scripts/vivid-setup.sh`, also run from `ci-setup.sh`, installs `linux-modules-extra` for the hosted runner's kernel, loads vivid, opens its nodes and exports `HAL_TEST_REQUIRE_VIVID=1` only when they appear. When the archive has no modules package for the runner's kernel the tests skip and the step summary says why. It does nothing on boards and other self-hosted machines. Locally: `sudo modprobe vivid n_devs=2 node_types=0x1,0x1 multiplanar=1,2`.
 
@@ -739,10 +750,11 @@ A few details worth knowing:
   Override for a one-off with `GLIBC=<version>`.
 - **Per-host behaviour is probed, not named.** The run arms the gates the CI
   board lane arms from what the host has: `HAL_TEST_REQUIRE_GL=1` on a host
-  with a DRM render node, and `HAL_TEST_REQUIRE_DMA=1` when
-  `.github/scripts/dma-heap-setup.sh` allocates from the DMA heap, so a GL
-  stack or heap that should work and does not fails the run instead of
-  skipping. `REQUIRE_GPU=1` also fails a host with no render node at all, as
+  with a DRM render node, and `HAL_TEST_REQUIRE_DMA=1` when the bundle's
+  `tools/hal-preflight dma-heap` finds a DMA heap that allocates or one
+  that is present but fails, so a GL stack or heap that should work and
+  does not fails the run instead of skipping. A heap that refuses
+  permission prints a warning and lets the DMA tests skip. `REQUIRE_GPU=1` also fails a host with no render node at all, as
   `NO-GPU`, where every GPU test would otherwise skip. `REQUIRE_DMA=1` does the
   same for the DMA heap: it arms `HAL_TEST_REQUIRE_DMA=1` whatever the probe
   found and fails a host whose probe cannot allocate as `NO-DMA`. Without it,
@@ -825,8 +837,8 @@ concluding anything — hardware absence is common and not always obvious:
   exists. A udev rule granting a group access fixes it.
 - On a **Synaptics SL1680 under Torizon OS** every heap is root-only, and
   the CMA heap is named `reserved`. The README's Synaptics SL1680 on
-  Torizon OS section has the udev rule; with it, `dma-heap-setup.sh`'s
-  probe allocates and the run sets `HAL_TEST_REQUIRE_DMA=1`. The board has
+  Torizon OS section has the udev rule; with it, the DMA heap check
+  allocates and the run sets `HAL_TEST_REQUIRE_DMA=1`. The board has
   no `nm`, `readelf` or `c++filt`, so `check-single-home.sh` reports a skip.
 
 In both cases the DMA tests skip and the suite still reports green.

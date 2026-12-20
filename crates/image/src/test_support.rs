@@ -20,7 +20,7 @@ mod dma_require;
 pub(crate) fn is_dma_available() -> bool {
     dma_require::decide(
         edgefirst_tensor::is_dma_available(),
-        dma_require::required(),
+        dma_require::required().as_deref(),
         &current_test(),
         "no usable DMA heap (no /dev/dma_heap node, or it is not openable by this user)",
     )

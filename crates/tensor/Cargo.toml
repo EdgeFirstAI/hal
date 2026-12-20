@@ -59,6 +59,8 @@ windows = { workspace = true }
 [dev-dependencies]
 # `tests/alloc_failure.rs` installs its failing global allocator.
 edgefirst-alloc-fault = { path = "../alloc-fault" }
+# The DMA test gates in `crates/tensor/tests/support/` check the host when a test binary starts.
+edgefirst-test-env = { path = "../test-env" }
 mutants = { workspace = true }
 ctor = { workspace = true }
 env_logger = { workspace = true }

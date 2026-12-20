@@ -18,8 +18,8 @@
 #                               summary.json for the fleet roll-up
 #   HAL_ONTARGET_REQUIRE_GPU    1 to fail, as NO-GPU, on a board without a
 #                               DRM render node
-#   HAL_ONTARGET_REQUIRE_DMA    1 to fail, as NO-DMA, on a board whose DMA
-#                               heap probe cannot allocate, and to set
+#   HAL_ONTARGET_REQUIRE_DMA    1 to fail, as NO-DMA, on a board where no DMA
+#                               heap allocates, and to set
 #                               HAL_TEST_REQUIRE_DMA=1 for every test
 #   HAL_ONTARGET_TEST_THREADS   test threads per binary; unset uses libtest's
 #                               default, one per CPU
@@ -36,8 +36,10 @@
 #
 # Sets the test gates from what the board has: HAL_TEST_REQUIRE_GL with a
 # render node, HAL_TEST_REQUIRE_G2D with libg2d.so.2,
-# and HAL_TEST_REQUIRE_DMA when dma-heap-setup.sh's probe allocation
-# succeeds or HAL_ONTARGET_REQUIRE_DMA=1.
+# and HAL_TEST_REQUIRE_DMA when HAL_ONTARGET_REQUIRE_DMA=1 or the bundle's
+# `tools/hal-preflight dma-heap` finds a heap that allocates or one that is
+# present but fails. A heap that refuses permission is a warning, and no heap
+# a skip.
 #
 # Writes one log per binary, check-single-home.log,
 # test_two_library_user.log, test_codec_api.log, python-codec.log,
@@ -167,19 +169,29 @@ if compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2
   extra_env+=(HAL_TEST_REQUIRE_G2D=1)
 fi
 
-# Runs dma-heap-setup.sh with GITHUB_ENV pointed at a temporary file and
-# reads the DMA gate back from it.
-dma_env="$(mktemp)"
-GITHUB_ENV="${dma_env}" GITHUB_STEP_SUMMARY="" bash scripts/dma-heap-setup.sh \
-  > "${RESULTS}/dma-heap-setup.log" 2>&1
-dma_state="$(sed -n 's/^HAL_CI_DMA_STATE=//p' "${dma_env}" | tail -n 1)"
+# Checks each DMA heap: allocates, maps and reads back one page.
+dma_state=unavailable
 dma_allocated=no
-grep -q '^HAL_TEST_REQUIRE_DMA=1$' "${dma_env}" && dma_allocated=yes
-if [[ "${REQUIRE_DMA}" == "1" || "${dma_allocated}" == yes ]]; then
+if [[ -x tools/hal-preflight ]]; then
+  tools/hal-preflight dma-heap > "${RESULTS}/dma-heap.log" 2>&1
+  case $? in
+    0) dma_state=required; dma_allocated=yes ;;
+    3) dma_state=denied ;;
+    4) dma_state=unavailable ;;
+    *) dma_state=failing ;;
+  esac
+else
+  echo "the bundle has no tools/hal-preflight" > "${RESULTS}/dma-heap.log"
+fi
+dma_reason="$(tail -n 1 "${RESULTS}/dma-heap.log")"
+dma_reason="${dma_reason:-hal-preflight printed no reason}"
+if [[ "${REQUIRE_DMA}" == "1" || "${dma_state}" == required || "${dma_state}" == failing ]]; then
   extra_env+=(HAL_TEST_REQUIRE_DMA=1)
 fi
-rm -f "${dma_env}"
-echo "    gates: ${extra_env[*]:-none} (dma ${dma_state:-unknown})"
+if [[ "${dma_state}" == denied ]]; then
+  echo "    WARNING: no permission to use a DMA heap; DMA tests skip (${dma_reason})"
+fi
+echo "    gates: ${extra_env[*]:-none} (dma ${dma_state}: ${dma_reason})"
 
 # Writes summary.txt and summary.json.
 write_summary() {
@@ -189,7 +201,7 @@ write_summary() {
   [[ -e "${logs[0]}" ]] || logs=()
   # Passes the values to awk through the environment.
   SUMMARY_RESULT="${result}" SUMMARY_DETAIL="${detail}" SUMMARY_ARCH="${arch}" \
-    SUMMARY_CAPS="${caps}" SUMMARY_DMA="${dma_state:-unknown}" \
+    SUMMARY_CAPS="${caps}" SUMMARY_DMA="${dma_state}" \
     SUMMARY_HOST="$(uname -n)" SUMMARY_MANIFEST="${BUNDLE}/MANIFEST" \
     awk '
       function json(s,    out, i, c) {
@@ -244,8 +256,8 @@ if [[ "${REQUIRE_GPU}" == "1" && "${render}" -eq 0 ]]; then
   exit 1
 fi
 if [[ "${REQUIRE_DMA}" == "1" && "${dma_allocated}" != yes ]]; then
-  echo "     NO-DMA: the DMA heap probe did not allocate (dma ${dma_state:-unknown}); see dma-heap-setup.log"
-  write_summary NO-DMA "the DMA heap probe did not allocate (dma ${dma_state:-unknown}); DMA tests cannot run"
+  echo "     NO-DMA: no DMA heap allocates (${dma_reason}); see dma-heap.log"
+  write_summary NO-DMA "no DMA heap allocates (${dma_reason}); DMA tests cannot run"
   exit 1
 fi
 
