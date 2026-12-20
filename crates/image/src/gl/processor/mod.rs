@@ -7767,12 +7767,6 @@ impl GLProcessorST {
                 &[-2.0 / 3.0, 0.0, 2.0 / 3.0]
             };
             let planes = y_centers.len() as f32;
-            let swizzles = [
-                edgefirst_gl::gl::RED,
-                edgefirst_gl::gl::GREEN,
-                edgefirst_gl::gl::BLUE,
-                edgefirst_gl::gl::ALPHA,
-            ];
 
             // The source ROI is the region pass 1 wrote.
             let (u, v) = self.intermediate_extent();
@@ -7832,18 +7826,22 @@ impl GLProcessorST {
 
                 let vertices_index: [u32; 4] = [0, 1, 2, 3];
 
-                edgefirst_gl::gl::TexParameteri(
-                    texture_target,
-                    edgefirst_gl::gl::TEXTURE_SWIZZLE_R,
-                    swizzles[i] as i32,
-                );
-                if let (3, Some(alpha_id)) = (i, alpha_program) {
+                let plane_program = if let (3, Some(alpha_id)) = (i, alpha_program) {
                     // Integer alpha is drawn by the u8 program.
                     self.set_plane_quant(program.id, None);
                     edgefirst_gl::gl::UseProgram(alpha_id);
+                    alpha_id
                 } else {
                     self.set_plane_quant(program.id, Some(i));
-                }
+                    program.id
+                };
+                let mut pick = [0.0f32; 4];
+                pick[i] = 1.0;
+                edgefirst_gl::gl::Uniform4fv(
+                    edgefirst_gl::gl::GetUniformLocation(plane_program, c"pick".as_ptr()),
+                    1,
+                    pick.as_ptr(),
+                );
 
                 edgefirst_gl::gl::DrawElements(
                     edgefirst_gl::gl::TRIANGLE_FAN,
@@ -7855,12 +7853,6 @@ impl GLProcessorST {
             if !(int8 && alpha) {
                 self.set_plane_quant(program.id, None);
             }
-            // Reset the texture swizzle to identity.
-            edgefirst_gl::gl::TexParameteri(
-                texture_target,
-                edgefirst_gl::gl::TEXTURE_SWIZZLE_R,
-                edgefirst_gl::gl::RED as i32,
-            );
             check_gl_error(function!(), line!())?;
         }
         Ok(())

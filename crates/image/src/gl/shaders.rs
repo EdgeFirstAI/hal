@@ -314,31 +314,34 @@ void main(){
 }
 
 /// 2D-sampler variant of [`generate_planar_rgb_shader`]. Uses `sampler2D`
-/// to source from intermediate RGBA textures.
+/// to source from intermediate RGBA textures, and writes the channel the
+/// one-hot `pick` selects to every output channel.
 pub(super) fn generate_planar_rgb_shader_2d() -> &'static str {
     "\
 #version 300 es
 precision mediump float;
 uniform sampler2D tex;
+uniform vec4 pick;
 in vec3 fragPos;
 in highp vec2 tc;
 
 out vec4 color;
 
 void main(){
-    color = texture(tex, tc);
+    color = vec4(dot(texture(tex, tc), pick));
 }
 "
 }
 
 /// Int8 variant of [`generate_planar_rgb_shader_2d`]. Applies XOR 0x80 bias
-/// to each RGB channel (uint8 → int8 conversion) using the bit-exact
-/// quantize+mod approach: `floor(v * 255 + 0.5) + 128 mod 256 / 255`.
+/// to the channel the one-hot `pick` selects (uint8 → int8 conversion) using
+/// the bit-exact quantize+mod approach: `floor(v * 255 + 0.5) + 128 mod 256 / 255`.
 pub(super) fn generate_planar_rgb_int8_shader_2d() -> &'static str {
     "\
 #version 300 es
 precision highp float;
 uniform sampler2D tex;
+uniform vec4 pick;
 in vec3 fragPos;
 in highp vec2 tc;
 
@@ -364,7 +367,7 @@ highp vec3 quantize(highp vec3 v) {
 #endif
 
 void main(){
-    vec4 c = texture(tex, tc);
+    vec4 c = vec4(dot(texture(tex, tc), pick));
     color = vec4(quantize(c.rgb), c.a);
 }
 "

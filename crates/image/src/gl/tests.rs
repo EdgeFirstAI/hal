@@ -1035,6 +1035,103 @@ mod gl_tests {
         }
     }
 
+    /// Planar draws after a packed RGB draw on a zero-copy destination match the
+    /// same draws on a processor that never drew packed RGB, plane by plane.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn planar_draws_after_a_packed_rgb_draw_keep_each_plane_s_channel() {
+        use crate::opengl_headless::render::ConvertPlan;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - GL not available", function!()));
+            return;
+        }
+        if !is_dma_available() {
+            crate::test_support::report_skip(&format!("{} - no DMA heap", function!()));
+            return;
+        }
+        let (Ok(mixed), Ok(fresh)) = (
+            GLProcessorThreaded::new(None),
+            GLProcessorThreaded::new(None),
+        ) else {
+            crate::test_support::report_skip(&format!("{} - GL not available", function!()));
+            return;
+        };
+        let (sw, sh, dw, dh) = (96usize, 72usize, 64usize, 48usize);
+        let mut bytes = rgba_gradient(sw, sh, 5);
+        for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+            px[3] = (i * 7) as u8;
+        }
+        let src = load_raw_image(sw, sh, PixelFormat::Rgba, Some(TensorMemory::Mem), &bytes)
+            .expect("host source");
+        let raw = |t: &TensorDyn| -> Vec<u8> {
+            match t.dtype() {
+                DType::I8 => t
+                    .as_i8()
+                    .unwrap()
+                    .map()
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .map(|&v| v as u8)
+                    .collect(),
+                _ => t.as_u8().unwrap().map().unwrap().as_slice().to_vec(),
+            }
+        };
+        let image = |fmt: PixelFormat, dtype: DType, memory: TensorMemory| {
+            TensorDyn::image(
+                dw,
+                dh,
+                fmt,
+                dtype,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .expect("destination")
+        };
+        for dtype in [DType::U8, DType::I8] {
+            for fmt in [PixelFormat::PlanarRgb, PixelFormat::PlanarRgba] {
+                let case = format!("{fmt:?} {dtype:?}");
+                let mut want = image(fmt, dtype, TensorMemory::Mem);
+                fresh
+                    .with_st(|gl| gl.convert(&src, &mut want, None))
+                    .unwrap_or_else(|e| panic!("{case}: reference convert: {e}"));
+                let mut packed = image(PixelFormat::Rgb, dtype, TensorMemory::DmaBuf);
+                let plan = mixed.with_st(|gl| {
+                    gl.last_plan = None;
+                    gl.convert(&src, &mut packed, None).map(|()| gl.last_plan)
+                });
+                if plan.as_ref().ok() != Some(&Some(ConvertPlan::TwoPassPackedRgb)) {
+                    crate::test_support::report_skip(&format!(
+                        "{} - {case}: the packed RGB draw ran as {plan:?}, so only repeated \
+                         planar draws are checked",
+                        function!()
+                    ));
+                }
+                for draw in 1..=3 {
+                    let mut got = image(fmt, dtype, TensorMemory::Mem);
+                    let plan = mixed.with_st(|gl| {
+                        gl.last_plan = None;
+                        gl.convert(&src, &mut got, None).map(|()| gl.last_plan)
+                    });
+                    assert_eq!(
+                        plan.unwrap_or_else(|e| panic!("{case}: planar draw {draw}: {e}")),
+                        Some(ConvertPlan::TwoPassNvPlanar),
+                        "{case}: planar draw {draw}"
+                    );
+                    let (w, g) = (raw(&want), raw(&got));
+                    for (plane, (a, b)) in w.chunks(dw * dh).zip(g.chunks(dw * dh)).enumerate() {
+                        let off = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                        assert_eq!(
+                            off, 0,
+                            "{case}: planar draw {draw} after a packed RGB draw differs in plane {plane} at {off} of {} bytes",
+                            a.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// RGBA gradient bytes (w*h*4) with distinct R/G/B functions and a salt.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn rgba_gradient(w: usize, h: usize, salt: u8) -> Vec<u8> {
