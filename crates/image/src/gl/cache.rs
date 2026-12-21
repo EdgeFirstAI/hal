@@ -11,6 +11,35 @@ pub(super) enum CacheKind {
     Dst,
 }
 
+/// Destination imports that are not imported again, each while the tensor
+/// it was refused for is alive.
+#[derive(Debug, Default)]
+pub(super) struct RefusedImports {
+    entries: Vec<(BufferImportKey, std::sync::Weak<()>)>,
+}
+
+impl RefusedImports {
+    /// Refuse imports under `key`, in any packed surface, while `backing`,
+    /// the [`edgefirst_tensor::BufferIdentity::weak`] guard of the tensor
+    /// `key` was built from, is alive. Drops the entries whose tensors are
+    /// gone.
+    pub(super) fn refuse(&mut self, key: BufferImportKey, backing: std::sync::Weak<()>) {
+        self.entries.retain(|(_, b)| b.strong_count() > 0);
+        let key = key.unpacked();
+        if !self.entries.iter().any(|(k, _)| *k == key) {
+            self.entries.push((key, backing));
+        }
+    }
+
+    /// Whether imports under `key`, in any packed surface, are refused.
+    pub(super) fn refuses(&self, key: &BufferImportKey) -> bool {
+        let key = key.unpacked();
+        self.entries
+            .iter()
+            .any(|(k, b)| *k == key && b.strong_count() > 0)
+    }
+}
+
 /// A cached buffer import, retained until evicted by the LRU bound.
 ///
 /// Generic over the platform's owned import object `I` — an `EglImage`
@@ -53,13 +82,13 @@ pub struct ConvertStats {
 /// `luma_id` / `chroma_id` are the buffer identities, and `chroma_offset`
 /// the chroma plane's byte offset in its buffer.
 ///
-/// A destination `view()`/`batch()` sub-region is keyed on its parent
-/// geometry (`view_origin`) with `plane_offset = 0`: every sibling view of
-/// one buffer shares a single key. A source, and a non-view tensor carrying
-/// a byte offset, is keyed by its own `plane_offset`.
+/// A destination is keyed on the geometry and offset of the import
+/// `dst_import` resolves: every sibling `view()`/`batch()` sub-region of one
+/// buffer shares a single key. A source is keyed by its own geometry and
+/// `plane_offset`.
 ///
 /// `width` / `height` / `row_stride` / `format` are the geometry the import
-/// was made with (the parent's for a destination view).
+/// was made with (the import's, for a destination with a band).
 ///
 /// `packed_surface` is the surface a packed destination import reinterprets
 /// the buffer as, and `None` for an import in the tensor's own format.
@@ -90,13 +119,21 @@ impl BufferImportKey {
     where
         T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
     {
-        // A destination view keys on its parent's geometry and row stride at
-        // offset 0. A source view or a whole tensor keys on its own geometry
-        // and plane offset.
-        let view_origin = if for_dst { img.view_origin() } else { None };
-        let (width, height, row_stride, plane_offset) = match view_origin {
-            Some(vo) => (vo.parent_width, vo.parent_height, vo.parent_row_stride, 0),
-            None => (
+        // A destination keys on the geometry and offset of the import
+        // `dst_import` resolves. A source keys on its own geometry and plane
+        // offset.
+        let dst_import = for_dst.then(|| super::render::dst_import(img, format));
+        let (width, height, row_stride, plane_offset) = match dst_import {
+            Some(super::render::DstImport {
+                offset,
+                band: Some(vo),
+            }) => (
+                vo.parent_width,
+                vo.parent_height,
+                vo.parent_row_stride,
+                offset,
+            ),
+            _ => (
                 img.width().unwrap_or(0),
                 img.height().unwrap_or(0),
                 img.effective_row_stride().unwrap_or(0),
@@ -130,6 +167,14 @@ impl BufferImportKey {
                 width,
                 height,
             }),
+            ..self
+        }
+    }
+
+    /// This key for an import in the tensor's own format.
+    pub(super) fn unpacked(self) -> Self {
+        Self {
+            packed_surface: None,
             ..self
         }
     }
@@ -285,6 +330,21 @@ impl<I> ImportCache<I> {
         });
     }
 
+    /// Drop the entry for `key` and the entries of every packed surface of
+    /// the same import, deleting their renderbuffers.
+    pub(super) fn forget_key(&mut self, key: &BufferImportKey) {
+        let import = key.unpacked();
+        self.entries.retain(|k, entry| {
+            if k.unpacked() != import {
+                return true;
+            }
+            if let Some(rbo) = entry.renderbuffer {
+                unsafe { edgefirst_gl::gl::DeleteRenderbuffers(1, &rbo) };
+            }
+            false
+        });
+    }
+
     /// Evict the least recently used entry. Returns `true` if an entry was evicted.
     pub(super) fn evict_lru(&mut self) -> bool {
         if let Some((&evict_id, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used) {
@@ -383,6 +443,66 @@ mod tests {
                 ..k
             }
         );
+    }
+
+    /// Forgetting a key drops its packed-surface entries too, and no other import.
+    #[test]
+    fn forgetting_a_key_drops_every_packed_surface_of_its_import() {
+        use super::super::platform::PackedImportFormat;
+        use super::ImportCache;
+        let plain = key(0xBEEF, 0, 256, 256, 768, PixelFormat::Rgb);
+        let packed = plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256);
+        let wide = plain.with_packed_surface(PackedImportFormat::Rgba16161616F, 192, 256);
+        let other = key(0xCAFE, 0, 256, 256, 768, PixelFormat::Rgb);
+        let other_packed = other.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256);
+
+        let mut cache: ImportCache<u32> = ImportCache::new(8);
+        for (i, k) in [plain, packed, wide, other, other_packed]
+            .into_iter()
+            .enumerate()
+        {
+            cache.insert(k, i as u32, None);
+        }
+        cache.forget_key(&plain);
+        let mut left: Vec<u32> = cache.entries.values().map(|e| e.import).collect();
+        left.sort_unstable();
+        assert_eq!(left, [3, 4]);
+
+        cache.forget_key(&other_packed);
+        assert!(cache.entries.is_empty());
+    }
+
+    /// A refusal lasts while its tensor lives, however many follow it, and
+    /// ends with the tensor; it covers the key's packed surfaces.
+    #[test]
+    fn a_refusal_lasts_while_its_tensor_lives() {
+        use super::super::platform::PackedImportFormat;
+        use super::RefusedImports;
+        use std::sync::Arc;
+        let mut refused = RefusedImports::default();
+        let first = key(1, 0, 16, 16, 64, PixelFormat::Rgba);
+        let first_tensor = Arc::new(());
+        refused.refuse(first, Arc::downgrade(&first_tensor));
+        let others: Vec<Arc<()>> = (0..200).map(|_| Arc::new(())).collect();
+        for (i, tensor) in others.iter().enumerate() {
+            refused.refuse(
+                key(2 + i as u64, 0, 16, 16, 64, PixelFormat::Rgba),
+                Arc::downgrade(tensor),
+            );
+        }
+        assert!(refused.refuses(&first));
+        assert!(refused.refuses(&first.with_packed_surface(PackedImportFormat::Rgba8888, 4, 16)));
+        assert!(!refused.refuses(&key(1, 64, 16, 16, 64, PixelFormat::Rgba)));
+
+        drop(first_tensor);
+        assert!(!refused.refuses(&first), "a dead tensor's refusal ends");
+        drop(others);
+        let last = Arc::new(());
+        refused.refuse(
+            key(9999, 0, 16, 16, 64, PixelFormat::Rgba),
+            Arc::downgrade(&last),
+        );
+        assert_eq!(refused.entries.len(), 1, "dead entries are pruned");
     }
 
     /// Source views whose offsets share a 64-byte-aligned base but differ in remainder key apart.

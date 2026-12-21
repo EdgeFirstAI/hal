@@ -15,7 +15,7 @@
 //!   chunk) or one import per tile.
 
 use crate::Region;
-use edgefirst_tensor::{PixelFormat, PixelLayout, TensorMemory};
+use edgefirst_tensor::{PixelFormat, PixelLayout, Tensor, TensorMemory, ViewOrigin};
 
 /// How a convert's destination is realized on the GPU. One lowering per
 /// destination memory class.
@@ -136,6 +136,110 @@ pub(super) struct Viewport {
     pub(super) h: i32,
 }
 
+/// Where a destination's zero-copy import starts in its buffer, and the band
+/// of that import the destination fills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DstImport {
+    /// The byte offset of the import's first row.
+    pub offset: usize,
+    /// The destination's band in the import, in pixels; `None` when the
+    /// destination fills the import.
+    pub band: Option<ViewOrigin>,
+}
+
+/// The zero-copy import of `dst` as a `dst_fmt` destination.
+///
+/// A `view()`/`batch()` destination imports its root parent from the
+/// parent's own byte offset, with the view as its band. A whole tensor
+/// imports itself from its plane offset. On Linux, an import that would
+/// start at a byte offset that is not 64-byte aligned starts at the aligned
+/// offset below it instead, widened by the difference, with the destination
+/// as its band, wherever [`super::dma_import::resolve_dst_base`] can move it
+/// and the elements are bytes.
+pub(super) fn dst_import<T>(dst: &Tensor<T>, dst_fmt: PixelFormat) -> DstImport
+where
+    T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+{
+    let plane_offset = dst.plane_offset().unwrap_or(0);
+    let placed = match dst.view_origin() {
+        Some(vo) => {
+            let bpp = dst_fmt.channels() * std::mem::size_of::<T>();
+            let within =
+                vo.y.saturating_mul(vo.parent_row_stride)
+                    .saturating_add(vo.x.saturating_mul(bpp));
+            DstImport {
+                offset: plane_offset.saturating_sub(within),
+                band: Some(vo),
+            }
+        }
+        None => DstImport {
+            offset: plane_offset,
+            band: None,
+        },
+    };
+    #[cfg(target_os = "linux")]
+    {
+        rebase_dst_import(placed, dst, dst_fmt)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        placed
+    }
+}
+
+/// `placed` moved to the base [`super::dma_import::resolve_dst_base`] gives
+/// for its offset, with its band shifted right by the difference.
+#[cfg(target_os = "linux")]
+fn rebase_dst_import<T>(placed: DstImport, dst: &Tensor<T>, dst_fmt: PixelFormat) -> DstImport
+where
+    T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+{
+    if std::mem::size_of::<T>() != 1 {
+        return placed;
+    }
+    let band = match placed.band {
+        Some(vo) => vo,
+        None => {
+            let (Some(width), Some(height), Some(pitch)) =
+                (dst.width(), dst.height(), dst.effective_row_stride())
+            else {
+                return placed;
+            };
+            ViewOrigin {
+                parent_width: width,
+                parent_height: height,
+                parent_row_stride: pitch,
+                x: 0,
+                y: 0,
+            }
+        }
+    };
+    let rows = if dst_fmt.layout() == PixelLayout::Planar {
+        band.parent_height.saturating_mul(dst_fmt.channels())
+    } else {
+        band.parent_height
+    };
+    let base = super::dma_import::resolve_dst_base(
+        dst_fmt,
+        band.parent_width,
+        rows,
+        band.parent_row_stride,
+        placed.offset,
+        edgefirst_tensor::TensorTrait::capacity_bytes(dst),
+    );
+    if base.shift == 0 {
+        return placed;
+    }
+    DstImport {
+        offset: base.offset,
+        band: Some(ViewOrigin {
+            parent_width: base.width,
+            x: band.x + base.shift,
+            ..band
+        }),
+    }
+}
+
 /// Lower a destination tile to its GL band rectangle on a top-down target (GL
 /// framebuffer row 0 == memory row 0): the band's GL `y` is `region.y`. Used
 /// for both the band `glViewport` and the matching `glScissor`.
@@ -147,6 +251,24 @@ pub(super) fn region_to_viewport_top_down(region: Region) -> Viewport {
         w: region.width as i32,
         h: region.height as i32,
     }
+}
+
+/// The GL rectangle of planes `[first, first + planes)` of a planar
+/// destination at `origin` in a top-down target, each plane `width` pixels
+/// wide and `height` rows tall.
+pub(super) fn planar_planes_rect(
+    origin: (usize, usize),
+    width: usize,
+    height: usize,
+    first: usize,
+    planes: usize,
+) -> Viewport {
+    region_to_viewport_top_down(Region::new(
+        origin.0,
+        origin.1 + first * height,
+        width,
+        planes * height,
+    ))
 }
 
 /// Lower a top-left `region` of an image `parent_h` rows tall to a bottom-left
@@ -375,6 +497,182 @@ mod tests {
 
     fn region(x: usize, y: usize, w: usize, h: usize) -> Region {
         Region::new(x, y, w, h)
+    }
+
+    fn image(w: usize, h: usize, fmt: PixelFormat) -> Tensor<u8> {
+        Tensor::<u8>::image(
+            w,
+            h,
+            fmt,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .expect("image")
+    }
+
+    #[test]
+    fn a_whole_destination_imports_from_its_aligned_plane_offset() {
+        let mut dst = image(16, 16, PixelFormat::Rgba);
+        assert_eq!(
+            dst_import(&dst, PixelFormat::Rgba),
+            DstImport {
+                offset: 0,
+                band: None
+            }
+        );
+        dst.set_plane_offset(2048);
+        assert_eq!(
+            dst_import(&dst, PixelFormat::Rgba),
+            DstImport {
+                offset: 2048,
+                band: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_view_destination_imports_its_parent_from_the_parent_s_offset() {
+        let parent = image(64, 64, PixelFormat::Rgba);
+        let view = parent.view(Region::new(8, 8, 16, 16)).expect("view");
+        let got = dst_import(&view, PixelFormat::Rgba);
+        assert_eq!(got.offset, 0);
+        assert_eq!(got.band, view.view_origin());
+
+        let mut parent = image(64, 64, PixelFormat::Rgba);
+        parent.set_plane_offset(4096);
+        let view = parent.view(Region::new(8, 8, 16, 16)).expect("view");
+        assert_eq!(view.plane_offset(), Some(4096 + 8 * 256 + 8 * 4));
+        let got = dst_import(&view, PixelFormat::Rgba);
+        assert_eq!(got.offset, 4096, "the import starts where the parent does");
+        assert_eq!(got.band, view.view_origin());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unaligned_destination_imports_from_the_aligned_base_below_it() {
+        // 16 pixels in a 64-pixel pitch, 8 pixels past a 64-byte boundary.
+        let mut whole = image(16, 16, PixelFormat::Rgba);
+        whole.set_row_stride_unchecked(256);
+        whole.set_plane_offset(2080);
+        assert_eq!(
+            dst_import(&whole, PixelFormat::Rgba),
+            DstImport {
+                offset: 2048,
+                band: Some(ViewOrigin {
+                    parent_width: 24,
+                    parent_height: 16,
+                    parent_row_stride: 256,
+                    x: 8,
+                    y: 0,
+                }),
+            }
+        );
+
+        let mut grey = image(16, 16, PixelFormat::Grey);
+        grey.set_row_stride_unchecked(64);
+        grey.set_plane_offset(2049);
+        assert_eq!(
+            dst_import(&grey, PixelFormat::Grey),
+            DstImport {
+                offset: 2048,
+                band: Some(ViewOrigin {
+                    parent_width: 17,
+                    parent_height: 16,
+                    parent_row_stride: 64,
+                    x: 1,
+                    y: 0,
+                }),
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_planar_destination_rebases_every_plane_by_one_shift() {
+        let mut planar = image(32, 8, PixelFormat::PlanarRgb);
+        planar.set_row_stride_unchecked(64);
+        planar.set_plane_offset(32);
+        assert_eq!(
+            dst_import(&planar, PixelFormat::PlanarRgb),
+            DstImport {
+                offset: 0,
+                band: Some(ViewOrigin {
+                    parent_width: 64,
+                    parent_height: 8,
+                    parent_row_stride: 64,
+                    x: 32,
+                    y: 0,
+                }),
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_destination_that_cannot_widen_keeps_its_offset() {
+        // No room left in the pitch.
+        let mut tight = image(16, 16, PixelFormat::PlanarRgb);
+        tight.set_plane_offset(32);
+        assert_eq!(
+            dst_import(&tight, PixelFormat::PlanarRgb),
+            DstImport {
+                offset: 32,
+                band: None
+            }
+        );
+        // A format the rebase does not cover.
+        let mut rgb = image(16, 16, PixelFormat::Rgb);
+        rgb.set_row_stride_unchecked(256);
+        rgb.set_plane_offset(2080);
+        assert_eq!(
+            dst_import(&rgb, PixelFormat::Rgb),
+            DstImport {
+                offset: 2080,
+                band: None
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_view_of_an_unaligned_parent_rebases_the_parent() {
+        let mut parent = image(32, 32, PixelFormat::Rgba);
+        parent.set_row_stride_unchecked(256);
+        parent.set_plane_offset(32);
+        let view = parent.view(Region::new(4, 2, 8, 8)).expect("view");
+        assert_eq!(
+            dst_import(&view, PixelFormat::Rgba),
+            DstImport {
+                offset: 0,
+                band: Some(ViewOrigin {
+                    parent_width: 40,
+                    parent_height: 32,
+                    parent_row_stride: 256,
+                    x: 12,
+                    y: 2,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn planar_plane_rects_start_at_the_destination_s_origin() {
+        let vp = |x, y, w, h| Viewport { x, y, w, h };
+        // A 32-pixel-wide destination 32 pixels into its import, 16 rows per plane.
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 1), vp(32, 0, 32, 16));
+        assert_eq!(
+            planar_planes_rect((32, 0), 32, 16, 1, 1),
+            vp(32, 16, 32, 16)
+        );
+        assert_eq!(
+            planar_planes_rect((32, 0), 32, 16, 2, 1),
+            vp(32, 32, 32, 16)
+        );
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 3), vp(32, 0, 32, 48));
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 4), vp(32, 0, 32, 64));
+        // A destination that fills its target.
+        assert_eq!(planar_planes_rect((0, 0), 32, 16, 3, 1), vp(0, 48, 32, 16));
+        assert_eq!(planar_planes_rect((0, 0), 32, 16, 0, 3), vp(0, 0, 32, 48));
     }
 
     #[test]
