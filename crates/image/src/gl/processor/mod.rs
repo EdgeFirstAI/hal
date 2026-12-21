@@ -941,6 +941,10 @@ pub struct GLProcessorST {
     /// convert framebuffer (`setup_renderbuffer_dma`).
     #[cfg(test)]
     pub(super) fail_dst_attach: bool,
+    /// Test hook: raises a GL error before the first write into a zero-copy
+    /// destination import (`begin_dst_write`).
+    #[cfg(test)]
+    pub(super) pend_gl_error_before_dst_write: bool,
     /// Test hook: fails the render into the intermediate texture
     /// (`render_to_intermediate`) with a GL error.
     #[cfg(test)]
@@ -2876,6 +2880,8 @@ impl GLProcessorST {
             #[cfg(test)]
             fail_dst_attach: false,
             #[cfg(test)]
+            pend_gl_error_before_dst_write: false,
+            #[cfg(test)]
             fail_intermediate: false,
             #[cfg(test)]
             fail_nv12_programs: false,
@@ -4064,7 +4070,7 @@ impl GLProcessorST {
             .map(|c| BufferImportKey::from_tensor(c, PixelFormat::Nv12, true));
         let refused = std::iter::once(dst_key)
             .chain(chroma_key)
-            .any(|key| self.dst_draw_refused.contains(&key));
+            .any(|key| self.dst_import_refused(&key).is_err());
         let places = places && !software_faults && !refused;
         // The `image.convert.gl` span, captured before the engine span is
         // entered.
@@ -4867,12 +4873,32 @@ impl GLProcessorST {
         self.dst_draw_refused.push_back(key);
     }
 
+    /// `NotSupported` when a destination import under `key`, in any packed
+    /// surface, is one [`Self::refuse_dst_import`] keeps from being imported.
+    fn dst_import_refused(&self, key: &BufferImportKey) -> crate::Result<()> {
+        let import = key.unpacked();
+        if self.dst_draw_refused.iter().any(|k| k.unpacked() == import) {
+            return Err(Error::NotSupported(
+                "a draw into this zero-copy destination import failed; the destination is \
+                 not imported again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Mark the commands that follow as writes into the attached zero-copy
     /// destination import, once per convert. A GL error pending before them
     /// is returned here, outside the writes. A no-op while no zero-copy
     /// destination is attached.
     fn begin_dst_write(&self) -> crate::Result<()> {
         if self.dst_import_bound && !self.dst_draw_started.get() {
+            #[cfg(test)]
+            if self.pend_gl_error_before_dst_write {
+                // SAFETY: on the GL thread; `0` is not a capability, so GL
+                // records `INVALID_ENUM`.
+                unsafe { edgefirst_gl::gl::Enable(0) };
+            }
             check_gl_error(function!(), line!())?;
             self.dst_draw_started.set(true);
         }
@@ -7871,6 +7897,7 @@ impl GLProcessorST {
                     edgefirst_gl::gl::ALPHA,
                 ]
             };
+            let mut began = Ok(());
             // starts from bottom
             for (i, y_center) in y_centers.iter().enumerate() {
                 edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::ARRAY_BUFFER, self.vertex_buffer.id);
@@ -7943,7 +7970,10 @@ impl GLProcessorST {
                     self.set_plane_quant(program_id, Some(i));
                 }
 
-                self.begin_dst_write()?;
+                began = self.begin_dst_write();
+                if began.is_err() {
+                    break;
+                }
                 edgefirst_gl::gl::DrawElements(
                     edgefirst_gl::gl::TRIANGLE_FAN,
                     vertices_index.len() as i32,
@@ -7960,6 +7990,7 @@ impl GLProcessorST {
                 edgefirst_gl::gl::TEXTURE_SWIZZLE_R,
                 edgefirst_gl::gl::RED as i32,
             );
+            began?;
             check_gl_error(function!(), line!())?;
         }
         Ok(())
@@ -8013,6 +8044,7 @@ impl GLProcessorST {
                 bottom: 0.0,
             };
 
+            let mut began = Ok(());
             for (i, y_center) in y_centers.iter().enumerate() {
                 edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::ARRAY_BUFFER, self.vertex_buffer.id);
                 edgefirst_gl::gl::EnableVertexAttribArray(self.vertex_buffer.buffer_index);
@@ -8079,7 +8111,10 @@ impl GLProcessorST {
                     pick.as_ptr(),
                 );
 
-                self.begin_dst_write()?;
+                began = self.begin_dst_write();
+                if began.is_err() {
+                    break;
+                }
                 edgefirst_gl::gl::DrawElements(
                     edgefirst_gl::gl::TRIANGLE_FAN,
                     vertices_index.len() as i32,
@@ -8090,6 +8125,7 @@ impl GLProcessorST {
             if !(int8 && alpha) {
                 self.set_plane_quant(program.id, None);
             }
+            began?;
             check_gl_error(function!(), line!())?;
         }
         Ok(())
@@ -8578,17 +8614,20 @@ impl GLProcessorST {
             );
 
             let vertices_index: [u32; 4] = [0, 1, 2, 3];
-            self.begin_dst_write()?;
-            edgefirst_gl::gl::DrawElements(
-                edgefirst_gl::gl::TRIANGLE_FAN,
-                vertices_index.len() as i32,
-                edgefirst_gl::gl::UNSIGNED_INT,
-                vertices_index.as_ptr() as *const c_void,
-            );
+            let began = self.begin_dst_write();
+            if began.is_ok() {
+                edgefirst_gl::gl::DrawElements(
+                    edgefirst_gl::gl::TRIANGLE_FAN,
+                    vertices_index.len() as i32,
+                    edgefirst_gl::gl::UNSIGNED_INT,
+                    vertices_index.as_ptr() as *const c_void,
+                );
+            }
             // Restores the identity swizzle on the shared external texture.
             if luma {
                 set_external_gb_swizzle(edgefirst_gl::gl::GREEN, edgefirst_gl::gl::BLUE);
             }
+            began?;
         }
         check_gl_error(function!(), line!())?;
         if let (Some(colorimetry), Some(programs)) = (y2y, self.nv_y2y_programs.as_ref()) {
@@ -9493,6 +9532,9 @@ impl GLProcessorST {
         // the import `dst_import` resolves.
         let id = BufferImportKey::from_tensor(img, img_fmt, cache == CacheKind::Dst);
         let luma_id = id.luma_id;
+        if cache == CacheKind::Dst {
+            self.dst_import_refused(&id)?;
+        }
 
         let egl_cache = match cache {
             CacheKind::Src => &mut self.src_egl_cache,
@@ -9685,6 +9727,7 @@ impl GLProcessorST {
         }
         let id = BufferImportKey::from_tensor(img, img_fmt, true)
             .with_packed_surface(packed, width, height);
+        self.dst_import_refused(&id)?;
 
         if let Some(cached) = self.dst_egl_cache.lookup(&id) {
             log::trace!("ImportCache dst (RGB) hit: id={:#x}", id.luma_id);
@@ -9750,6 +9793,9 @@ impl GLProcessorST {
         let chroma_key = dst
             .chroma()
             .map(|c| BufferImportKey::from_tensor(c, PixelFormat::Nv12, true));
+        for key in std::iter::once(&luma_key).chain(chroma_key.as_ref()) {
+            self.dst_import_refused(key)?;
+        }
         let luma_cached = self.dst_egl_cache.lookup(&luma_key).is_some();
         let chroma_cached = chroma_key
             .as_ref()

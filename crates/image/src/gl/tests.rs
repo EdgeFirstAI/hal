@@ -15628,6 +15628,147 @@ mod gl_tests {
         }
     }
 
+    /// A GL error pending before a zero-copy Grey source is drawn into a
+    /// zero-copy destination leaves the shared external texture sampling a
+    /// later colour source in colour.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_error_before_a_grey_draw_keeps_colour_sources_in_colour() {
+        const W: usize = 64;
+        const H: usize = 16;
+        const COLOUR: [u8; 4] = [200, 50, 10, 255];
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!("{} - no zero-copy import", function!()));
+            return;
+        }
+        let Some((_grey_buf, grey)) = blank_dma_destination(PixelFormat::Grey, (W, H), W, 0, 100)
+        else {
+            return;
+        };
+        let Some((colour_buf, colour)) =
+            blank_dma_destination(PixelFormat::Rgba, (W, H), W * 4, 0, 0)
+        else {
+            return;
+        };
+        for px in colour_buf
+            .map()
+            .expect("map source")
+            .as_mut_slice()
+            .chunks_exact_mut(4)
+        {
+            px.copy_from_slice(&COLOUR);
+        }
+        let Some((dst_buf, mut dst)) =
+            blank_dma_destination(PixelFormat::Rgba, (W, H), W * 4, 0, 0)
+        else {
+            return;
+        };
+        let imports =
+            |gl: &GLProcessorThreaded| gl.convert_stats().expect("convert stats").src_imports;
+        let before = imports(&gl);
+        gl.convert(&grey, &mut dst, None).expect("Grey convert");
+        if imports(&gl) == before || !gl.with_st(|g| g.dst_import_bound) {
+            crate::test_support::report_skip(&format!(
+                "{} - the Grey source did not render zero-copy into a zero-copy destination",
+                function!()
+            ));
+            return;
+        }
+
+        gl.with_st(|g| g.pend_gl_error_before_dst_write = true);
+        let failed = gl.convert(&grey, &mut dst, None);
+        gl.with_st(|g| g.pend_gl_error_before_dst_write = false);
+        assert!(
+            failed.is_err(),
+            "the pending GL error must fail the convert"
+        );
+
+        gl.convert(&colour, &mut dst, None).expect("colour convert");
+        let m = dst_buf.map().expect("map destination");
+        let px = &m.as_slice()[(H / 2 * W + W / 2) * 4..][..4];
+        assert!(
+            px.iter().zip(COLOUR).all(|(&a, b)| a.abs_diff(b) <= 2),
+            "the colour source rendered as {px:?}, not {COLOUR:?}"
+        );
+    }
+
+    /// An overlay drawn onto a destination whose zero-copy import failed a
+    /// convert's draw does not import it again and draws through the
+    /// mapped-texture readback.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overlay_on_a_refused_destination_does_not_import_it() {
+        const W: usize = 64;
+        const H: usize = 16;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        let src = load_raw_image(
+            W,
+            H,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            &[90u8; W * H * 4],
+        )
+        .expect("host source");
+        let Some((dst_buf, mut dst)) =
+            blank_dma_destination(PixelFormat::Rgba, (W, H), W * 4, 0, 0)
+        else {
+            return;
+        };
+        let others = gl.with_st(|g| g.dst_imports_cached());
+        gl.convert(&src, &mut dst, None).expect("convert");
+        if gl.with_st(|g| g.dst_imports_cached()) != others + 1 {
+            crate::test_support::report_skip(&format!(
+                "{} - the destination did not render zero-copy",
+                function!()
+            ));
+            return;
+        }
+        gl.with_st(|g| g.fail_dst_draw = true);
+        let outcome = gl.convert(&src, &mut dst, None);
+        gl.with_st(|g| g.fail_dst_draw = false);
+        assert!(
+            outcome.is_ok(),
+            "the failed draw must complete through the readback: {outcome:?}"
+        );
+        assert_eq!(gl.with_st(|g| g.dst_imports_cached()), others);
+
+        let detect = crate::DetectBox {
+            bbox: [0.25, 0.25, 0.75, 0.75].into(),
+            score: 0.9,
+            label: 0,
+        };
+        gl.draw_decoded_masks(&mut dst, &[detect], &[], Default::default())
+            .expect("overlay through the readback");
+        let cached = gl.with_st(|g| g.dst_imports_cached());
+        assert_eq!(
+            cached, others,
+            "the overlay imported the refused destination again"
+        );
+        let m = dst_buf.map().expect("map destination");
+        assert!(
+            m.as_slice()
+                .chunks_exact(4)
+                .any(|px| px[..3] != [90, 90, 90]),
+            "the overlay left the destination unchanged"
+        );
+    }
+
     /// A GL error from drawing into a zero-copy NV12 destination returns
     /// `NotSupported` with one fallback, drops the destination's imports,
     /// and the next convert does not import it again.
