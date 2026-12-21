@@ -233,7 +233,7 @@ impl GLProcessorST {
                 edgefirst_gl::gl::Uniform1f(locs.c_ub, coeffs.c_ub);
             }
 
-            self.draw_sample_rect_quad(src_rect, (src_w, src_h), dst_roi, rotation_offset, flip);
+            self.draw_sample_rect_quad(src_rect, (src_w, src_h), dst_roi, rotation_offset, flip)?;
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE1);
             edgefirst_gl::gl::BindTexture(edgefirst_gl::gl::TEXTURE_2D, 0);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);

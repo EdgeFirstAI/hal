@@ -139,7 +139,7 @@
       "bug": {"outcome": "fail", "output": "known-issue-bug: (zeros-sampled|wrong-pixels)"},
       "repeat": 1,
       "timeout_s": 120,
-      "hang_risk": false,
+      "hang_risk": true,
       "needs": ["gpu", "dma"]
     },
     {
@@ -151,7 +151,7 @@
       "bug": {"outcome": "fail", "output": "known-issue-bug: (destination-fault|wrong-pixels)"},
       "repeat": 1,
       "timeout_s": 120,
-      "hang_risk": false,
+      "hang_risk": true,
       "needs": ["gpu", "dma"]
     },
     {

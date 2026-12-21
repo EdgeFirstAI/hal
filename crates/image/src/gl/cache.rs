@@ -141,6 +141,14 @@ impl BufferImportKey {
             ..self
         }
     }
+
+    /// This key for an import in the tensor's own format.
+    pub(super) fn unpacked(self) -> Self {
+        Self {
+            packed_surface: None,
+            ..self
+        }
+    }
 }
 
 /// Snapshot of one EGLImage cache's hit/miss counters.
@@ -293,13 +301,19 @@ impl<I> ImportCache<I> {
         });
     }
 
-    /// Drop the entry for `key`, deleting its renderbuffer.
+    /// Drop the entry for `key` and the entries of every packed surface of
+    /// the same import, deleting their renderbuffers.
     pub(super) fn forget_key(&mut self, key: &BufferImportKey) {
-        if let Some(entry) = self.entries.remove(key) {
+        let import = key.unpacked();
+        self.entries.retain(|k, entry| {
+            if k.unpacked() != import {
+                return true;
+            }
             if let Some(rbo) = entry.renderbuffer {
                 unsafe { edgefirst_gl::gl::DeleteRenderbuffers(1, &rbo) };
             }
-        }
+            false
+        });
     }
 
     /// Evict the least recently used entry. Returns `true` if an entry was evicted.
@@ -400,6 +414,33 @@ mod tests {
                 ..k
             }
         );
+    }
+
+    /// Forgetting a key drops its packed-surface entries too, and no other import.
+    #[test]
+    fn forgetting_a_key_drops_every_packed_surface_of_its_import() {
+        use super::super::platform::PackedImportFormat;
+        use super::ImportCache;
+        let plain = key(0xBEEF, 0, 256, 256, 768, PixelFormat::Rgb);
+        let packed = plain.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256);
+        let wide = plain.with_packed_surface(PackedImportFormat::Rgba16161616F, 192, 256);
+        let other = key(0xCAFE, 0, 256, 256, 768, PixelFormat::Rgb);
+        let other_packed = other.with_packed_surface(PackedImportFormat::Rgba8888, 192, 256);
+
+        let mut cache: ImportCache<u32> = ImportCache::new(8);
+        for (i, k) in [plain, packed, wide, other, other_packed]
+            .into_iter()
+            .enumerate()
+        {
+            cache.insert(k, i as u32, None);
+        }
+        cache.forget_key(&plain);
+        let mut left: Vec<u32> = cache.entries.values().map(|e| e.import).collect();
+        left.sort_unstable();
+        assert_eq!(left, [3, 4]);
+
+        cache.forget_key(&other_packed);
+        assert!(cache.entries.is_empty());
     }
 
     /// Source views whose offsets share a 64-byte-aligned base but differ in remainder key apart.

@@ -114,7 +114,6 @@ pub(super) struct DstBase {
     pub width: usize,
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
 /// The import of a `width_px`-pixel destination of `rows` rows that starts
 /// at byte `offset` with row `pitch`, in a buffer `buffer_len` bytes long.
 ///
@@ -130,7 +129,8 @@ pub(super) struct DstBase {
 ///   no shift, `width_px` wide.
 ///
 /// Covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose
-/// planes import as one R8 surface.
+/// planes import as one R8 surface. The offset is unchanged while the
+/// workaround for issue 306 or 311 is turned off.
 pub(super) fn resolve_dst_base(
     dst_fmt: PixelFormat,
     width_px: usize,
@@ -138,6 +138,30 @@ pub(super) fn resolve_dst_base(
     pitch: usize,
     offset: usize,
     buffer_len: usize,
+) -> DstBase {
+    resolve_dst_base_when(
+        dst_fmt,
+        width_px,
+        rows,
+        pitch,
+        offset,
+        buffer_len,
+        edgefirst_tensor::known_issue::workaround_off,
+    )
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/311
+/// [`resolve_dst_base`] with `workaround_off` reporting whether the
+/// workaround for an issue is turned off.
+fn resolve_dst_base_when(
+    dst_fmt: PixelFormat,
+    width_px: usize,
+    rows: usize,
+    pitch: usize,
+    offset: usize,
+    buffer_len: usize,
+    workaround_off: impl Fn(u32) -> bool,
 ) -> DstBase {
     let unmoved = DstBase {
         offset,
@@ -150,8 +174,7 @@ pub(super) fn resolve_dst_base(
         PixelFormat::PlanarRgb | PixelFormat::PlanarRgba => (1, PLANAR_IMPORT_WIDTH_ALIGN),
         _ => return unmoved,
     };
-    if offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN)
-        || edgefirst_tensor::known_issue::workaround_off(306)
+    if offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN) || workaround_off(306) || workaround_off(311)
     {
         return unmoved;
     }
@@ -1777,6 +1800,30 @@ mod tests {
                 assert_eq!(got, unmoved(offset, 32), "offset {offset}");
             }
         }
+    }
+
+    /// Turning off the workaround for issue 306 or 311 leaves every
+    /// destination at its own offset; another issue's does not.
+    #[test]
+    fn the_destination_rebase_is_off_with_the_306_or_311_workaround() {
+        let rgba = |off: fn(u32) -> bool| {
+            super::resolve_dst_base_when(PixelFormat::Rgba, 16, 16, 256, 2080, 0, off)
+        };
+        let moved = DstBase {
+            offset: 2048,
+            shift: 8,
+            width: 24,
+        };
+        assert_eq!(rgba(|_| false), moved);
+        assert_eq!(rgba(|issue| issue == 312), moved);
+        assert_eq!(rgba(|issue| issue == 306), unmoved(2080, 16));
+        assert_eq!(rgba(|issue| issue == 311), unmoved(2080, 16));
+        assert_eq!(
+            super::resolve_dst_base_when(PixelFormat::PlanarRgb, 32, 24, 64, 1, 0, |issue| {
+                issue == 311
+            }),
+            unmoved(1, 32)
+        );
     }
 
     /// A packed or Grey import widens by its shift alone and needs no buffer

@@ -431,7 +431,7 @@ fn rgba_offset_destinations_place_their_tile_at_aligned_and_unaligned_offsets() 
             failures.push(format!("({x0},{y0}) offset {offset}: convert failed: {e}"));
             continue;
         }
-        imported.push(dst_import_lookups(&gl) > imports_before);
+        let looked_up = dst_import_lookups(&gl) > imports_before;
         // Destination-import fallbacks this convert took: 0 when the driver
         // imported the destination, 1 when the mapped-texture readback served it.
         let took = gl
@@ -439,6 +439,7 @@ fn rgba_offset_destinations_place_their_tile_at_aligned_and_unaligned_offsets() 
             .expect("convert stats")
             .dst_import_fallbacks
             - before;
+        imported.push(looked_up && took == 0);
         if took > 1 {
             failures.push(format!(
                 "({x0},{y0}) offset {offset}: {took} destination-import fallbacks for \
