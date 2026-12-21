@@ -11,6 +11,35 @@ pub(super) enum CacheKind {
     Dst,
 }
 
+/// Destination imports that are not imported again, each while the tensor
+/// it was refused for is alive.
+#[derive(Debug, Default)]
+pub(super) struct RefusedImports {
+    entries: Vec<(BufferImportKey, std::sync::Weak<()>)>,
+}
+
+impl RefusedImports {
+    /// Refuse imports under `key`, in any packed surface, while `backing`,
+    /// the [`edgefirst_tensor::BufferIdentity::weak`] guard of the tensor
+    /// `key` was built from, is alive. Drops the entries whose tensors are
+    /// gone.
+    pub(super) fn refuse(&mut self, key: BufferImportKey, backing: std::sync::Weak<()>) {
+        self.entries.retain(|(_, b)| b.strong_count() > 0);
+        let key = key.unpacked();
+        if !self.entries.iter().any(|(k, _)| *k == key) {
+            self.entries.push((key, backing));
+        }
+    }
+
+    /// Whether imports under `key`, in any packed surface, are refused.
+    pub(super) fn refuses(&self, key: &BufferImportKey) -> bool {
+        let key = key.unpacked();
+        self.entries
+            .iter()
+            .any(|(k, b)| *k == key && b.strong_count() > 0)
+    }
+}
+
 /// A cached buffer import, retained until evicted by the LRU bound.
 ///
 /// Generic over the platform's owned import object `I` — an `EglImage`
@@ -441,6 +470,39 @@ mod tests {
 
         cache.forget_key(&other_packed);
         assert!(cache.entries.is_empty());
+    }
+
+    /// A refusal lasts while its tensor lives, however many follow it, and
+    /// ends with the tensor; it covers the key's packed surfaces.
+    #[test]
+    fn a_refusal_lasts_while_its_tensor_lives() {
+        use super::super::platform::PackedImportFormat;
+        use super::RefusedImports;
+        use std::sync::Arc;
+        let mut refused = RefusedImports::default();
+        let first = key(1, 0, 16, 16, 64, PixelFormat::Rgba);
+        let first_tensor = Arc::new(());
+        refused.refuse(first, Arc::downgrade(&first_tensor));
+        let others: Vec<Arc<()>> = (0..200).map(|_| Arc::new(())).collect();
+        for (i, tensor) in others.iter().enumerate() {
+            refused.refuse(
+                key(2 + i as u64, 0, 16, 16, 64, PixelFormat::Rgba),
+                Arc::downgrade(tensor),
+            );
+        }
+        assert!(refused.refuses(&first));
+        assert!(refused.refuses(&first.with_packed_surface(PackedImportFormat::Rgba8888, 4, 16)));
+        assert!(!refused.refuses(&key(1, 64, 16, 16, 64, PixelFormat::Rgba)));
+
+        drop(first_tensor);
+        assert!(!refused.refuses(&first), "a dead tensor's refusal ends");
+        drop(others);
+        let last = Arc::new(());
+        refused.refuse(
+            key(9999, 0, 16, 16, 64, PixelFormat::Rgba),
+            Arc::downgrade(&last),
+        );
+        assert_eq!(refused.entries.len(), 1, "dead entries are pruned");
     }
 
     /// Source views whose offsets share a 64-byte-aligned base but differ in remainder key apart.

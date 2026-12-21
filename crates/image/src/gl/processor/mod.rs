@@ -976,9 +976,9 @@ pub struct GLProcessorST {
     /// attached zero-copy destination import; see
     /// [`GLProcessorST::begin_dst_write`].
     dst_draw_started: std::cell::Cell<bool>,
-    /// The latest [`DST_DRAW_REFUSED_CAP`] destination imports a convert
-    /// failed to draw into; they are not imported again.
-    dst_draw_refused: std::collections::VecDeque<BufferImportKey>,
+    /// Destination imports a convert failed to draw into; each is not
+    /// imported again while its tensor is alive.
+    dst_draw_refused: super::cache::RefusedImports,
     /// Whether the GPU is a Verisilicon/Vivante core (detected via GL_RENDERER).
     pub(super) is_vivante: bool,
     /// Whether the GPU is an Arm Mali core (GL_RENDERER).
@@ -2324,9 +2324,6 @@ pub(super) fn nv12_dst_decline(
 /// drivers that misplace unaligned offsets.
 pub(super) const DMA_IMPORT_OFFSET_ALIGN: usize = 64;
 
-/// How many refused destination imports a processor remembers.
-const DST_DRAW_REFUSED_CAP: usize = 64;
-
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
 /// `GL_RENDERER` substrings of the Mali GPUs that fault rendering into a
 /// DMA-BUF imported at a plane offset that is not 64-byte aligned.
@@ -2895,7 +2892,7 @@ impl GLProcessorST {
             dst_import_warned: std::collections::HashSet::new(),
             dst_import_bound: false,
             dst_draw_started: std::cell::Cell::new(false),
-            dst_draw_refused: std::collections::VecDeque::new(),
+            dst_draw_refused: super::cache::RefusedImports::default(),
             is_vivante,
             is_mali,
             is_virtual_gpu,
@@ -4112,8 +4109,10 @@ impl GLProcessorST {
             {
                 self.dst_import_bound = false;
                 self.dst_draw_started.set(false);
-                for key in std::iter::once(dst_key).chain(chroma_key) {
-                    self.refuse_dst_import(key);
+                let chroma = dst.chroma().filter(|_| chroma_key.is_some());
+                self.refuse_dst_import(dst_key, dst.buffer_identity().weak());
+                if let (Some(key), Some(chroma)) = (chroma_key, chroma) {
+                    self.refuse_dst_import(key, chroma.buffer_identity().weak());
                 }
                 self.invalidate_dst_textures();
                 if dst_fmt == PixelFormat::Nv12 {
@@ -4355,15 +4354,15 @@ impl GLProcessorST {
             None
         };
 
-        let is_dma = match memory {
+        let dst_band = match memory {
             TensorMemory::DmaBuf => match self.setup_draw_renderbuffer_dma(dst, dst_fmt) {
-                Ok(()) => {
+                Ok(band) => {
                     if log::log_enabled!(log::Level::Trace) {
                         log::trace!(
                             "draw_decoded_masks: DMA fast path (setup_draw_renderbuffer_dma OK)"
                         );
                     }
-                    true
+                    Some(band)
                 }
                 Err(e) => {
                     warn_slow_path_once("draw_decoded_masks", "setup_draw_renderbuffer_dma", &e);
@@ -4372,7 +4371,7 @@ impl GLProcessorST {
                     } else {
                         self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                     }
-                    false
+                    None
                 }
             },
             _ if pbo_buffer_id.is_some() => {
@@ -4380,20 +4379,20 @@ impl GLProcessorST {
                     log::trace!("draw_decoded_masks: PBO path");
                 }
                 self.setup_renderbuffer_from_pbo(dst, dst_fmt, pbo_buffer_id.unwrap())?;
-                false
+                None
             }
             _ => {
                 if log::log_enabled!(log::Level::Trace) {
                     log::trace!("draw_decoded_masks: non-DMA fallback (memory={memory:?})");
                 }
                 self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
-                false
+                None
             }
         };
 
         self.draw_overlay_layers(
             (dst_w, dst_h),
-            is_dma,
+            dst_band,
             background,
             opacity,
             detect,
@@ -4402,7 +4401,7 @@ impl GLProcessorST {
         )?;
 
         edgefirst_gl::finish();
-        if !is_dma {
+        if dst_band.is_none() {
             let format = match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
                 PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA,
@@ -4471,15 +4470,15 @@ impl GLProcessorST {
             None
         };
 
-        let is_dma = match memory {
+        let dst_band = match memory {
             TensorMemory::DmaBuf => match self.setup_draw_renderbuffer_dma(dst, dst_fmt) {
-                Ok(()) => {
+                Ok(band) => {
                     if log::log_enabled!(log::Level::Trace) {
                         log::trace!(
                             "draw_proto_masks: DMA fast path (setup_draw_renderbuffer_dma OK)"
                         );
                     }
-                    true
+                    Some(band)
                 }
                 Err(e) => {
                     warn_slow_path_once("draw_proto_masks", "setup_draw_renderbuffer_dma", &e);
@@ -4488,7 +4487,7 @@ impl GLProcessorST {
                     } else {
                         self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                     }
-                    false
+                    None
                 }
             },
             _ if pbo_buffer_id.is_some() => {
@@ -4496,20 +4495,20 @@ impl GLProcessorST {
                     log::trace!("draw_proto_masks: PBO path");
                 }
                 self.setup_renderbuffer_from_pbo(dst, dst_fmt, pbo_buffer_id.unwrap())?;
-                false
+                None
             }
             _ => {
                 if log::log_enabled!(log::Level::Trace) {
                     log::trace!("draw_proto_masks: non-DMA fallback (memory={memory:?})");
                 }
                 self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
-                false
+                None
             }
         };
 
         self.draw_overlay_layers(
             (dst_w, dst_h),
-            is_dma,
+            dst_band,
             background,
             opacity,
             detect,
@@ -4518,7 +4517,7 @@ impl GLProcessorST {
         )?;
 
         edgefirst_gl::finish();
-        if !is_dma {
+        if dst_band.is_none() {
             let format = match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
                 PixelFormat::Rgba | PixelFormat::Bgra => edgefirst_gl::gl::RGBA,
@@ -4550,11 +4549,15 @@ impl GLProcessorST {
     /// Write the base layer into the bound framebuffer, then draw the boxes
     /// and `masks` over it with blending.
     ///
+    /// `dst_band` is the viewport of a zero-copy destination's band of its
+    /// import, `None` for a destination rendered through a texture.
+    ///
     /// - background + zero-copy destination: draw bg into the destination
     ///   framebuffer (see `draw_background_into_bound_fbo`).
     /// - background + non-DMA destination: upload bg pixels into the
     ///   `cpu_render_texture` that backs the FBO.
-    /// - no background: glClear(0x00000000) on the framebuffer.
+    /// - no background: glClear(0x00000000) on the framebuffer, scissored to
+    ///   `dst_band`.
     ///
     /// Blending is off on return. On an error the GL work issued has
     /// completed.
@@ -4562,7 +4565,7 @@ impl GLProcessorST {
     fn draw_overlay_layers(
         &mut self,
         (dst_w, dst_h): (usize, usize),
-        is_dma: bool,
+        dst_band: Option<super::render::Viewport>,
         background: Option<(&Tensor<u8>, PixelFormat)>,
         opacity: f32,
         detect: &[DetectBox],
@@ -4577,13 +4580,20 @@ impl GLProcessorST {
         }
         let drawn = (|| -> crate::Result<()> {
             match background {
-                Some((bg, bg_fmt)) if is_dma => self.draw_background_into_bound_fbo(bg, bg_fmt)?,
+                Some((bg, bg_fmt)) if dst_band.is_some() => {
+                    self.draw_background_into_bound_fbo(bg, bg_fmt)?
+                }
                 Some((bg, bg_fmt)) => {
                     self.upload_pixels_to_render_texture(bg, bg_fmt, dst_w, dst_h)?
                 }
                 None => unsafe {
                     edgefirst_gl::gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+                    if let Some(vp) = dst_band {
+                        edgefirst_gl::gl::Scissor(vp.x, vp.y, vp.w, vp.h);
+                        edgefirst_gl::gl::Enable(edgefirst_gl::gl::SCISSOR_TEST);
+                    }
                     edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
+                    edgefirst_gl::gl::Disable(edgefirst_gl::gl::SCISSOR_TEST);
                     // known-issue: https://github.com/EdgeFirstAI/hal/issues/372
                     if self.reads_back_after_clear() {
                         check_gl_error(function!(), line!())?;
@@ -4860,24 +4870,19 @@ impl GLProcessorST {
         self.draw_render_texture.invalidate_egl_binding();
     }
 
-    /// Drop the destination import cached under `key` and keep the latest
-    /// [`DST_DRAW_REFUSED_CAP`] such keys from being imported again.
-    fn refuse_dst_import(&mut self, key: BufferImportKey) {
+    /// Drop the destination import cached under `key` and keep `key` from
+    /// being imported again while `backing`, the
+    /// [`edgefirst_tensor::BufferIdentity::weak`] guard of the tensor it was
+    /// built from, is alive.
+    fn refuse_dst_import(&mut self, key: BufferImportKey, backing: std::sync::Weak<()>) {
         self.dst_egl_cache.forget_key(&key);
-        if self.dst_draw_refused.contains(&key) {
-            return;
-        }
-        if self.dst_draw_refused.len() == DST_DRAW_REFUSED_CAP {
-            self.dst_draw_refused.pop_front();
-        }
-        self.dst_draw_refused.push_back(key);
+        self.dst_draw_refused.refuse(key, backing);
     }
 
     /// `NotSupported` when a destination import under `key`, in any packed
     /// surface, is one [`Self::refuse_dst_import`] keeps from being imported.
     fn dst_import_refused(&self, key: &BufferImportKey) -> crate::Result<()> {
-        let import = key.unpacked();
-        if self.dst_draw_refused.iter().any(|k| k.unpacked() == import) {
+        if self.dst_draw_refused.refuses(key) {
             return Err(Error::NotSupported(
                 "a draw into this zero-copy destination import failed; the destination is \
                  not imported again"
@@ -5123,14 +5128,28 @@ impl GLProcessorST {
 
         self.dst_import_bound = true;
 
-        // A banded destination renders into its band of the import via
-        // `glViewport`; the band spans every plane of a planar destination.
-        // A destination with no band fills the import.
-        let vp = match super::render::dst_import(dst, dst_fmt).band {
+        let vp = Self::dst_band_viewport(dst, dst_fmt, width, height);
+        unsafe {
+            edgefirst_gl::gl::Viewport(vp.x, vp.y, vp.w, vp.h);
+        }
+        Ok(())
+    }
+
+    /// The rectangle of `dst`'s zero-copy import that a `width` x `height`
+    /// pixel render into `dst` covers: its band of the import, which spans
+    /// every plane of a planar destination, or the whole import when the
+    /// destination fills it.
+    fn dst_band_viewport(
+        dst: &Tensor<u8>,
+        dst_fmt: PixelFormat,
+        width: i32,
+        height: i32,
+    ) -> super::render::Viewport {
+        match super::render::dst_import(dst, dst_fmt).band {
             Some(vo) => super::render::region_to_viewport_top_down(crate::Region::new(
                 vo.x,
                 vo.y,
-                dst_w,
+                width as usize,
                 height as usize,
             )),
             None => super::render::Viewport {
@@ -5139,21 +5158,18 @@ impl GLProcessorST {
                 w: width,
                 h: height,
             },
-        };
-        unsafe {
-            edgefirst_gl::gl::Viewport(vp.x, vp.y, vp.w, vp.h);
         }
-        Ok(())
     }
 
     /// Variant of [`setup_renderbuffer_dma`] used by the draw operations
     /// (`draw_decoded_masks`, `draw_proto_masks`), with a dedicated FBO
-    /// (`draw_fbo`) and texture (`draw_render_texture`).
+    /// (`draw_fbo`) and texture (`draw_render_texture`). Returns the viewport
+    /// it sets: the destination's band of the import.
     fn setup_draw_renderbuffer_dma(
         &mut self,
         dst: &Tensor<u8>,
         dst_fmt: PixelFormat,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<super::render::Viewport> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/373
         if dst_fmt == PixelFormat::Rgb && self.draws_rgb_through_texture() {
             return Err(Error::NotSupported(
@@ -5216,10 +5232,11 @@ impl GLProcessorST {
             },
         }
 
+        let vp = Self::dst_band_viewport(dst, dst_fmt, width, height);
         unsafe {
-            edgefirst_gl::gl::Viewport(0, 0, width, height);
+            edgefirst_gl::gl::Viewport(vp.x, vp.y, vp.w, vp.h);
         }
-        Ok(())
+        Ok(vp)
     }
 
     /// Upload `q` to one program's `quantize()` uniforms, with the rounding

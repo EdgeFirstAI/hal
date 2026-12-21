@@ -484,12 +484,15 @@ impl GLProcessorST {
             );
             edgefirst_gl::gl::EnableVertexAttribArray(self.texture_buffer.buffer_index);
             let quad_index: [u32; 4] = [0, 1, 2, 3];
-            edgefirst_gl::gl::DrawElements(
-                edgefirst_gl::gl::TRIANGLE_FAN,
-                quad_index.len() as i32,
-                edgefirst_gl::gl::UNSIGNED_INT,
-                quad_index.as_ptr() as *const c_void,
-            );
+            let began = self.begin_dst_write();
+            if began.is_ok() {
+                edgefirst_gl::gl::DrawElements(
+                    edgefirst_gl::gl::TRIANGLE_FAN,
+                    quad_index.len() as i32,
+                    edgefirst_gl::gl::UNSIGNED_INT,
+                    quad_index.as_ptr() as *const c_void,
+                );
+            }
             // Restores the attrib pointers to the engine's dynamic buffers.
             edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::ARRAY_BUFFER, self.vertex_buffer.id);
             edgefirst_gl::gl::VertexAttribPointer(
@@ -509,6 +512,7 @@ impl GLProcessorST {
                 0,
                 std::ptr::null(),
             );
+            began?;
             check_gl_error(function!(), line!())?;
         }
         Ok(())
@@ -1055,6 +1059,8 @@ impl GLProcessorST {
         T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
     {
         // ── Import the destination as a renderable float surface ──
+        self.dst_import_bound = false;
+        self.dst_draw_started.set(false);
         self.convert_fbo.bind();
         let (dest_egl, dest_rbo) = self.get_or_create_egl_image_rgb(
             dst,
@@ -1099,6 +1105,7 @@ impl GLProcessorST {
             }
             check_gl_error(function!(), line!())?;
         }
+        self.dst_import_bound = true;
 
         // ── Float draw: viewport = the packed surface, program, uniforms,
         // quad ──
@@ -1115,11 +1122,41 @@ impl GLProcessorST {
             dst_image_size,
         );
 
+        let drawn = drawn.and_then(|()| check_gl_error(function!(), line!()));
+        #[cfg(test)]
+        let drawn = match drawn {
+            Ok(()) if self.fail_dst_draw && self.dst_draw_started.get() => {
+                Err(crate::Error::OpenGl(
+                    "EDGEFIRST test hook: zero-copy destination draw failed".into(),
+                ))
+            }
+            other => other,
+        };
+
         // Waits for the render into the destination buffer to complete unless
         // a deferred convert leaves it to the batch's sync.
         self.wait_unless_deferred(drawn.is_err(), finish_via_fence);
-        drawn?;
-        check_gl_error(function!(), line!())?;
+        // A GL error from the draw into the import drops the import, which is
+        // not drawn into again, and returns `NotSupported`. An error from
+        // preparing the draw returns unchanged.
+        match drawn {
+            Err(e @ crate::Error::OpenGl(_))
+                if self.dst_draw_started.get() && !self.probe_dst_import_only =>
+            {
+                self.dst_import_bound = false;
+                self.dst_draw_started.set(false);
+                self.refuse_dst_import(
+                    BufferImportKey::from_tensor(dst, dst_fmt, true),
+                    dst.buffer_identity().weak(),
+                );
+                self.invalidate_dst_textures();
+                return Err(crate::Error::NotSupported(format!(
+                    "GL float render-to-DMA: the draw into the {packed:?} import failed ({e}); \
+                     using CPU fallback"
+                )));
+            }
+            other => other?,
+        }
         convert_span.record("dst_feed", "zero_copy");
         Ok(())
     }
