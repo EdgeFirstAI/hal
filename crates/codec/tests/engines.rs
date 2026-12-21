@@ -75,8 +75,10 @@ fn video_capabilities_are_the_platform_engine() {
             "no video engine here",
         );
     }
+    // A V4L2 decoder that writes only MediaTek's tiled MM21 lists MM21.
     for c in video.iter().filter(|c| c.direction == Direction::Decode) {
-        assert!(c.formats.contains(&PixelFormat::Nv12), "{c:?}");
+        let tiled = c.engine == Engine::V4l2 && c.formats == [PixelFormat::Mm21];
+        assert!(c.formats.contains(&PixelFormat::Nv12) || tiled, "{c:?}");
     }
     // Media Foundation and VideoToolbox have no MJPEG encoder, so they list
     // none and refuse.

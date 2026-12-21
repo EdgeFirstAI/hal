@@ -1107,6 +1107,66 @@
       "needs": ["v4l2"]
     },
     {
+      "issue": 9991,
+      "id": "mtk-vdec-source-change-without-last",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_vdec_source_change_without_last", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: no-last-buffer"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 9992,
+      "id": "mtk-venc-padded-rows",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_padded_rows", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: rows-misread"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 9993,
+      "id": "mtk-venc-early-frame-interval",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_early_frame_interval", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: profile-not-applied"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 9994,
+      "id": "mtk-venc-level-floor",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_level_floor", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: level-raised"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 9995,
+      "id": "mtk-jpeg-enc-full-last-buffer",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_jpeg_enc_full_last_buffer", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: empty-last-picture"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
       "issue": 378,
       "id": "synaptics-vdec-baseline-pictures",
       "kind": "probe",

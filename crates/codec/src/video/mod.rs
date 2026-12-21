@@ -183,6 +183,75 @@ pub enum H264Profile {
     High,
 }
 
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", feature = "v4l2"),
+        all(windows, feature = "media-foundation"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox")
+    )),
+    allow(dead_code)
+)]
+impl H264Profile {
+    /// Every profile, lowest first.
+    const RANKED: [Self; 4] = [
+        Self::ConstrainedBaseline,
+        Self::Baseline,
+        Self::Main,
+        Self::High,
+    ];
+
+    /// The position of `self` in [`Self::RANKED`].
+    const fn rank(self) -> usize {
+        match self {
+            Self::ConstrainedBaseline => 0,
+            Self::Baseline => 1,
+            Self::Main => 2,
+            Self::High => 3,
+        }
+    }
+
+    /// The profiles to try for a request of `self`, in order: `self`, each
+    /// lower profile from the highest down, then each higher profile from
+    /// the lowest up.
+    pub(crate) fn candidates(self) -> [Self; 4] {
+        let rank = self.rank();
+        let lower = Self::RANKED[..rank].iter().rev();
+        let higher = Self::RANKED[rank + 1..].iter();
+        let mut order = [self; 4];
+        for (slot, &p) in order[1..].iter_mut().zip(lower.chain(higher)) {
+            *slot = p;
+        }
+        order
+    }
+}
+
+/// Logs at debug level that `device` writes `used` rather than the profile
+/// `requested`; `None` for `used` is the device's default. Logs nothing
+/// when they are the same.
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", feature = "v4l2"),
+        all(windows, feature = "media-foundation"),
+        all(any(target_os = "macos", target_os = "ios"), feature = "videotoolbox")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn log_profile_fallback(
+    device: &str,
+    requested: H264Profile,
+    used: Option<H264Profile>,
+) {
+    match used {
+        Some(used) if used == requested => {}
+        Some(used) => {
+            log::debug!("{device}: H.264 profile {requested:?} not available, writing {used:?}")
+        }
+        None => log::debug!(
+            "{device}: H.264 profile {requested:?} not available, writing the device default"
+        ),
+    }
+}
+
 /// H.264 level (ITU-T H.264 Table A-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[allow(missing_docs)]
@@ -329,7 +398,8 @@ fn open_decoder(engine: Engine, config: DecoderConfig) -> Result<Box<dyn Decoder
 /// Configuration of a [`VideoEncoder`].
 ///
 /// Start from [`EncoderConfig::new`] or [`EncoderConfig::h264`] and set the
-/// fields to change.
+/// fields to change. The profile and level are requests: a device may write
+/// others, and [`EncoderInfo`] reports the ones the stream carries.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct EncoderConfig {
@@ -354,11 +424,16 @@ pub struct EncoderConfig {
     pub repeat_headers: bool,
     /// Profile. `None` selects High where the device offers it, and keeps
     /// the device default where it does not. See
-    /// [`EncoderConfig::target_profile`].
+    /// [`EncoderConfig::target_profile`]. A profile asked for is a request:
+    /// a device that does not offer it writes the highest profile it offers
+    /// below it, else the lowest it offers above it, else its default, in
+    /// the order Constrained Baseline, Baseline, Main, High.
+    /// [`EncoderInfo::profile`] reports the profile used.
     pub profile: Option<H264Profile>,
     /// Level. `None` selects the lowest level that covers the stream where
     /// the device offers it, and keeps the device default where it does not.
-    /// See [`EncoderConfig::target_level`].
+    /// See [`EncoderConfig::target_level`]. A device that does not write the
+    /// level asked for writes another; [`EncoderInfo::level`] reports it.
     pub level: Option<H264Level>,
     /// JPEG quality of MJPEG pictures, 1 (smallest) to 100 (best). `None`
     /// uses [`DEFAULT_JPEG_QUALITY`](crate::DEFAULT_JPEG_QUALITY).
@@ -429,9 +504,16 @@ impl EncoderConfig {
     /// in the [target profile](Self::target_profile). `None` when no level
     /// covers them.
     pub fn target_level(&self) -> Option<H264Level> {
+        self.level_in(self.target_profile())
+    }
+
+    /// The level to request for a stream in `profile`: [`EncoderConfig::level`],
+    /// or the lowest that covers the size, frame rate and target bitrate in
+    /// `profile`.
+    pub(crate) fn level_in(&self, profile: H264Profile) -> Option<H264Level> {
         self.level.or_else(|| {
             H264Level::lowest_for(
-                self.target_profile(),
+                profile,
                 self.width,
                 self.height,
                 self.frame_rate,
@@ -613,7 +695,22 @@ pub struct EncoderInfo {
     /// the last frame was read in place under the rule
     /// [`VideoEncoder::encode`] states.
     pub transfer: Transfer,
+    /// The H.264 profile of the stream. Once [`VideoEncoder::encode`] or
+    /// [`VideoEncoder::flush`] has returned a sequence parameter set, the
+    /// profile the latest one carries; before that, the profile the encoder
+    /// was set to, which can differ from [`EncoderConfig::profile`]. `None`
+    /// for MJPEG, for a profile this type does not name, and before the
+    /// first sequence parameter set when the encoder chooses the profile
+    /// itself.
+    pub profile: Option<H264Profile>,
+    /// The H.264 level of the stream, reported as [`profile`](Self::profile)
+    /// is. It can differ from [`EncoderConfig::level`]: the level the
+    /// encoder writes is the one the stream carries.
+    pub level: Option<H264Level>,
 }
+
+/// An H.264 profile and level, each `None` when not known.
+pub(crate) type Coding = (Option<H264Profile>, Option<H264Level>);
 
 /// What a video encoder backend implements.
 pub(crate) trait EncoderBackend: Send {
@@ -631,6 +728,9 @@ pub(crate) trait EncoderBackend: Send {
 /// [`flush`](Self::flush) at the end of the stream.
 pub struct VideoEncoder {
     backend: Box<dyn EncoderBackend>,
+    codec: Codec,
+    /// The profile and level of the latest sequence parameter set returned.
+    stream_coding: Option<Coding>,
 }
 
 impl std::fmt::Debug for VideoEncoder {
@@ -670,8 +770,11 @@ impl VideoEncoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
         config.validate()?;
         let engine = pick(config.engine, config.codec, Direction::Encode)?;
+        let codec = config.codec;
         Ok(Self {
             backend: open_encoder(engine, config)?,
+            codec,
+            stream_coding: None,
         })
     }
 
@@ -719,13 +822,32 @@ impl VideoEncoder {
     /// taken because the encoder has too many frames waiting; the caller may
     /// submit it again later.
     pub fn encode(&mut self, src: &TensorDyn, opts: &FrameOptions) -> Result<Option<EncodedFrame>> {
-        self.backend.encode(src, opts)
+        let frame = self.backend.encode(src, opts)?;
+        if let Some(frame) = &frame {
+            self.observe(frame);
+        }
+        Ok(frame)
     }
 
     /// Drains the encoder: returns every access unit not yet returned, in
     /// order. The encoder accepts new frames afterwards.
     pub fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
-        self.backend.flush()
+        let frames = self.backend.flush()?;
+        for frame in &frames {
+            self.observe(frame);
+        }
+        Ok(frames)
+    }
+
+    /// Records the profile and level of the sequence parameter set at the
+    /// head of `frame`, when it is an H.264 key frame that carries one.
+    fn observe(&mut self, frame: &EncodedFrame) {
+        if self.codec != Codec::H264 || !frame.keyframe {
+            return;
+        }
+        if let Some(sps) = h264_syntax::leading_sps(&frame.data) {
+            self.stream_coding = Some((sps.profile(), sps.level()));
+        }
     }
 
     /// The device that encodes, for logs (a device node on Linux).
@@ -733,9 +855,15 @@ impl VideoEncoder {
         self.backend.device()
     }
 
-    /// The engine and device that encode, and how sources reach them.
+    /// The engine and device that encode, how sources reach them, and the
+    /// profile and level of the stream.
     pub fn info(&self) -> EncoderInfo {
-        self.backend.info()
+        let mut info = self.backend.info();
+        if let Some((profile, level)) = self.stream_coding {
+            info.profile = profile;
+            info.level = level;
+        }
+        info
     }
 
     /// Allocates a source image of the configured size and input format in
@@ -1192,6 +1320,84 @@ mod tests {
         EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0)
     }
 
+    /// A backend whose `flush` returns `frames` and whose `info` reports
+    /// `coding`.
+    struct Replay {
+        frames: Vec<EncodedFrame>,
+        coding: Coding,
+    }
+
+    impl EncoderBackend for Replay {
+        fn encode(&mut self, _: &TensorDyn, _: &FrameOptions) -> Result<Option<EncodedFrame>> {
+            Ok(None)
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedFrame>> {
+            Ok(std::mem::take(&mut self.frames))
+        }
+
+        fn device(&self) -> String {
+            "replay".into()
+        }
+
+        fn info(&self) -> EncoderInfo {
+            EncoderInfo {
+                engine: Engine::Auto,
+                device: self.device(),
+                hardware: false,
+                transfer: Transfer::CpuCopy,
+                profile: self.coding.0,
+                level: self.coding.1,
+            }
+        }
+
+        fn create_source(&self) -> Result<TensorDyn> {
+            Err(CodecError::NoDevice("replay".into()))
+        }
+    }
+
+    #[test]
+    fn the_profile_and_level_follow_the_latest_key_frame_sps() {
+        /// A Main profile, level 4.0 SPS.
+        const SPS: &[u8] = &[
+            0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xec, 0xa0, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x22,
+            0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x78, 0x1e, 0x30, 0x63, 0x2c,
+        ];
+        const SLICE: &[u8] = &[0, 0, 0, 1, 0x65, 0x88, 0x84];
+        let set = (Some(H264Profile::High), Some(H264Level::L3_1));
+        let frame = |keyframe: bool, sps: bool| EncodedFrame {
+            data: [if sps { SPS } else { &[] }, SLICE].concat(),
+            keyframe,
+            pts: 0,
+        };
+        let open = |codec: Codec, frames: Vec<EncodedFrame>| VideoEncoder {
+            backend: Box::new(Replay {
+                frames,
+                coding: set,
+            }),
+            codec,
+            stream_coding: None,
+        };
+        let coding = |e: &VideoEncoder| {
+            let info = e.info();
+            (info.profile, info.level)
+        };
+
+        let mut enc = open(Codec::H264, vec![frame(false, true), frame(true, false)]);
+        assert_eq!(coding(&enc), set);
+        enc.flush().unwrap();
+        assert_eq!(coding(&enc), set);
+
+        let mut enc = open(Codec::H264, vec![frame(true, true), frame(true, false)]);
+        enc.flush().unwrap();
+        let main_4_0 = (Some(H264Profile::Main), Some(H264Level::L4_0));
+        assert_eq!(coding(&enc), main_4_0);
+
+        let mut enc = open(Codec::Mjpeg, vec![frame(true, true)]);
+        enc.flush().unwrap();
+        assert_eq!(coding(&enc), set);
+    }
+
     #[test]
     fn default_h264_config_is_valid() {
         let c = nv12_1080p();
@@ -1314,6 +1520,37 @@ mod tests {
         c.level = Some(H264Level::L5_1);
         assert_eq!(c.target_profile(), H264Profile::Main);
         assert_eq!(c.target_level(), Some(H264Level::L5_1));
+    }
+
+    #[test]
+    fn a_profile_falls_back_to_lower_profiles_then_higher_ones() {
+        use H264Profile::{Baseline, ConstrainedBaseline, High, Main};
+        assert_eq!(
+            High.candidates(),
+            [High, Main, Baseline, ConstrainedBaseline]
+        );
+        assert_eq!(
+            Main.candidates(),
+            [Main, Baseline, ConstrainedBaseline, High]
+        );
+        assert_eq!(
+            Baseline.candidates(),
+            [Baseline, ConstrainedBaseline, Main, High]
+        );
+        assert_eq!(
+            ConstrainedBaseline.candidates(),
+            [ConstrainedBaseline, Baseline, Main, High]
+        );
+    }
+
+    #[test]
+    fn the_level_in_a_profile_follows_its_bitrate_factor() {
+        let mut c = nv12_1080p();
+        c.bitrate = Bitrate::Bps(25_000_000);
+        assert_eq!(c.level_in(H264Profile::High), Some(H264Level::L4_0));
+        assert_eq!(c.level_in(H264Profile::Main), Some(H264Level::L4_1));
+        c.level = Some(H264Level::L3_1);
+        assert_eq!(c.level_in(H264Profile::Main), Some(H264Level::L3_1));
     }
 
     #[test]

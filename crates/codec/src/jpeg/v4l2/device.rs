@@ -39,6 +39,10 @@ pub struct ProbedDevice {
     pub api: ApiVariant,
     /// Whether the device is given greyscale (one-component) JPEGs.
     pub takes_greyscale: bool,
+    /// Whether the device reports the geometry of a JPEG queued on a
+    /// streaming session with `V4L2_EVENT_SOURCE_CHANGE` while no CAPTURE
+    /// buffer is queued.
+    pub reports_change_unprompted: bool,
 }
 
 impl ProbedDevice {
@@ -116,11 +120,19 @@ fn probe_node(path: &Path) -> Option<ProbedDevice> {
         .iter()
         .any(|f| f.fourcc == uapi::V4L2_PIX_FMT_JPEG || f.fourcc == uapi::V4L2_PIX_FMT_MJPEG);
     let takes_greyscale = takes_greyscale(&caps.driver);
+    let reports_change_unprompted = reports_change_unprompted(&caps.driver);
     has_jpeg.then_some(ProbedDevice {
         dev,
         api,
         takes_greyscale,
+        reports_change_unprompted,
     })
+}
+
+/// Whether the driver `VIDIOC_QUERYCAP` names reports a new geometry on a
+/// streaming session before a CAPTURE buffer is queued.
+fn reports_change_unprompted(driver: &str) -> bool {
+    !driver.starts_with(MTK_JPEG)
 }
 
 /// Whether the driver `VIDIOC_QUERYCAP` names is given greyscale JPEGs.
@@ -138,5 +150,11 @@ mod tests {
         assert!(!takes_greyscale("mtk-jpeg-dec"));
         assert!(!takes_greyscale("mtk-jpeg"));
         assert!(takes_greyscale("mxc-jpeg"));
+    }
+
+    #[test]
+    fn a_change_report_without_capture_follows_the_driver_name() {
+        assert!(!reports_change_unprompted("mtk-jpeg-dec"));
+        assert!(reports_change_unprompted("mxc-jpeg"));
     }
 }

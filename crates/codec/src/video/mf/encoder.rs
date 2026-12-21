@@ -48,8 +48,8 @@ use super::{
 use crate::video::copy::{self, Plane};
 use crate::video::h264::{self, AccessUnit};
 use crate::video::{
-    check_source, EncodedFrame, EncoderBackend, EncoderConfig, EncoderInfo, FrameOptions,
-    H264Level, H264Profile,
+    check_source, log_profile_fallback, Coding, EncodedFrame, EncoderBackend, EncoderConfig,
+    EncoderInfo, FrameOptions, H264Level, H264Profile,
 };
 use crate::{CodecError, Engine, Result, Transfer};
 
@@ -112,21 +112,45 @@ fn level_value(level: H264Level) -> u32 {
     }
 }
 
-/// The profile and level of each output type to try, in order: the
-/// requested pair, then, for whichever of the two the caller left unset,
-/// the encoder's own default.
-#[allow(clippy::disallowed_macros, reason = "at most three attempts")]
-fn output_attempts(config: &EncoderConfig) -> Vec<(Option<H264Profile>, Option<H264Level>)> {
-    let profile = config.target_profile();
-    let level = config.target_level();
-    let strict_level = config.level.is_some();
-    let mut attempts = vec![(Some(profile), level)];
-    if !strict_level && level.is_some() {
-        attempts.push((Some(profile), None));
+/// The profile and level of each output type to try, in order.
+///
+/// For a profile the caller asked for: each of its
+/// [candidates](H264Profile::candidates) at the target level in that
+/// profile, then at the encoder's default level; for a level the caller
+/// asked for, the encoder's default profile at that level; and the
+/// encoder's defaults for both.
+///
+/// For a profile the caller left unset: High at the target level; for a
+/// level the caller asked for, the encoder's default profile at that level;
+/// High at the encoder's default level; and the encoder's defaults for both.
+fn output_attempts(config: &EncoderConfig) -> Vec<Coding> {
+    let mut attempts = Vec::new();
+    match config.profile {
+        Some(asked) => {
+            for profile in asked.candidates() {
+                let level = config.level_in(profile);
+                attempts.push((Some(profile), level));
+                if level.is_some() {
+                    attempts.push((Some(profile), None));
+                }
+            }
+            if config.level.is_some() {
+                attempts.push((None, config.level));
+            }
+        }
+        None => {
+            let profile = config.target_profile();
+            let level = config.target_level();
+            attempts.push((Some(profile), level));
+            if config.level.is_some() {
+                attempts.push((None, level));
+            }
+            if level.is_some() {
+                attempts.push((Some(profile), None));
+            }
+        }
     }
-    if config.profile.is_none() {
-        attempts.push((None, if strict_level { level } else { None }));
-    }
+    attempts.push((None, None));
     attempts
 }
 
@@ -163,6 +187,9 @@ pub(crate) struct MfEncoder {
     device: String,
     /// The transform's name.
     name: String,
+    /// The profile and level of the output type, `None` for the encoder's
+    /// default.
+    coding: Coding,
     hardware: bool,
     /// One frame period in 100 ns units.
     duration: i64,
@@ -233,7 +260,7 @@ impl MfEncoder {
             match Transform::activate(candidate)
                 .and_then(|t| Self::configure(&platform, t, &config, subtype, manager.as_ref()))
             {
-                Ok((transform, codec_api, d3d)) => {
+                Ok((transform, codec_api, d3d, coding)) => {
                     let textures = if d3d {
                         // SAFETY: a live device; its immediate context lives
                         // as long as it does.
@@ -273,6 +300,7 @@ impl MfEncoder {
                     let mut enc = Self {
                         transform,
                         name,
+                        coding,
                         hardware,
                         codec_api,
                         textures,
@@ -307,14 +335,15 @@ impl MfEncoder {
     }
 
     /// Applies `config` to `transform`, on HAL's device when it takes
-    /// `manager`. Returns whether it reads D3D11 textures.
+    /// `manager`. Returns whether it reads D3D11 textures, and the profile
+    /// and level of the output type it took.
     fn configure(
         platform: &Platform,
         mut transform: Transform,
         config: &EncoderConfig,
         subtype: GUID,
         manager: Option<&IMFDXGIDeviceManager>,
-    ) -> Result<(Transform, Option<ICodecAPI>, bool)> {
+    ) -> Result<(Transform, Option<ICodecAPI>, bool, Coding)> {
         // Set the device manager before the media types.
         let d3d = manager.is_some_and(|m| transform.set_device_manager(m));
         let codec_api = transform.mft().cast::<ICodecAPI>().ok();
@@ -341,10 +370,8 @@ impl MfEncoder {
         }
         let Some((profile, level)) = chosen else {
             return Err(CodecError::InvalidConfig(format!(
-                "{} rejects H.264 {:?} at level {:?}, {}x{} at {} fps, {} bps: {}",
+                "{} takes no H.264 output type for {}x{} at {} fps, {} bps: {}",
                 transform.name(),
-                config.target_profile(),
-                config.target_level(),
                 config.width,
                 config.height,
                 config.frame_rate,
@@ -352,16 +379,13 @@ impl MfEncoder {
                 last.map(|e| e.message()).unwrap_or_default()
             )));
         };
-        if profile.is_none() || level.is_none() {
-            log::debug!(
-                "{}: encoding with its default {}",
-                transform.name(),
-                if profile.is_none() {
-                    "profile and level"
-                } else {
-                    "level"
-                }
-            );
+        match (config.profile, profile) {
+            (Some(asked), used) => log_profile_fallback(transform.name(), asked, used),
+            (None, None) => log::debug!("{}: encoding with its default profile", transform.name()),
+            (None, Some(_)) => {}
+        }
+        if level.is_none() {
+            log::debug!("{}: encoding with its default level", transform.name());
         }
 
         let input = video_type(platform, subtype, config)?;
@@ -380,7 +404,7 @@ impl MfEncoder {
         let (w, h) = (config.width as usize, config.height as usize);
         transform.set_min_output_size((w * h * 3 / 2).max(1 << 16));
         transform.begin()?;
-        Ok((transform, codec_api, d3d))
+        Ok((transform, codec_api, d3d, (profile, level)))
     }
 
     /// The SPS and PPS the output type carries, if the encoder sets them
@@ -819,6 +843,8 @@ impl EncoderBackend for MfEncoder {
             device: self.name.clone(),
             hardware: self.hardware,
             transfer,
+            profile: self.coding.0,
+            level: self.coding.1,
         }
     }
 }
@@ -962,29 +988,64 @@ mod tests {
     }
 
     #[test]
-    fn a_requested_profile_or_level_is_never_dropped() {
+    fn a_requested_profile_walks_its_candidates_then_the_encoder_default() {
+        use H264Level as L;
+        use H264Profile::{Baseline, ConstrainedBaseline, High, Main};
         let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
-        config.profile = Some(H264Profile::Main);
+        config.profile = Some(Main);
         assert_eq!(
             output_attempts(&config),
             vec![
-                (Some(H264Profile::Main), Some(H264Level::L4_0)),
-                (Some(H264Profile::Main), None),
+                (Some(Main), Some(L::L4_0)),
+                (Some(Main), None),
+                (Some(Baseline), Some(L::L4_0)),
+                (Some(Baseline), None),
+                (Some(ConstrainedBaseline), Some(L::L4_0)),
+                (Some(ConstrainedBaseline), None),
+                (Some(High), Some(L::L4_0)),
+                (Some(High), None),
+                (None, None),
             ]
         );
-        config.level = Some(H264Level::L4_1);
+        config.profile = Some(High);
+        config.level = Some(L::L4_1);
         assert_eq!(
             output_attempts(&config),
-            vec![(Some(H264Profile::Main), Some(H264Level::L4_1))]
+            vec![
+                (Some(High), Some(L::L4_1)),
+                (Some(High), None),
+                (Some(Main), Some(L::L4_1)),
+                (Some(Main), None),
+                (Some(Baseline), Some(L::L4_1)),
+                (Some(Baseline), None),
+                (Some(ConstrainedBaseline), Some(L::L4_1)),
+                (Some(ConstrainedBaseline), None),
+                (None, Some(L::L4_1)),
+                (None, None),
+            ]
         );
         config.profile = None;
         assert_eq!(
             output_attempts(&config),
             vec![
-                (Some(H264Profile::High), Some(H264Level::L4_1)),
-                (None, Some(H264Level::L4_1)),
+                (Some(High), Some(L::L4_1)),
+                (None, Some(L::L4_1)),
+                (Some(High), None),
+                (None, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_fallback_profile_takes_its_own_lowest_level() {
+        use H264Level as L;
+        use H264Profile::{High, Main};
+        let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+        config.bitrate = crate::video::Bitrate::Bps(25_000_000);
+        config.profile = Some(High);
+        let attempts = output_attempts(&config);
+        assert_eq!(attempts[0], (Some(High), Some(L::L4_0)));
+        assert_eq!(attempts[2], (Some(Main), Some(L::L4_1)));
     }
 
     #[test]

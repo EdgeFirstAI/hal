@@ -470,6 +470,23 @@ typedef struct ef_video_encoder_info {
    * The device within the engine: a device node, or a transform's name.
    */
   const char *device;
+  /**
+   * The H.264 profile of the stream, an `ef_h264_profile`. Once the
+   * encoder has returned a sequence parameter set, the profile the latest
+   * one carries; before that, the profile the encoder was set to, which
+   * can differ from the profile asked for. `EF_H264_PROFILE_AUTO` when
+   * not known: for MJPEG, for a profile `ef_h264_profile` does not name,
+   * and before the first sequence parameter set when the encoder chooses
+   * the profile itself.
+   */
+  uint32_t profile;
+  /**
+   * The H.264 level of the stream, numbered as
+   * [`ef_video_encoder_config_set_h264_level`] numbers it (`41` for 4.1,
+   * `9` for 1b) and reported as `profile` is; 0 when not known. It can
+   * differ from the level the configuration asked for.
+   */
+  uint32_t level;
 } ef_video_encoder_info;
 
 /**
@@ -1007,7 +1024,11 @@ int ef_video_encoder_config_set_gop(struct ef_video_encoder_config *c, uint32_t 
 int ef_video_encoder_config_set_repeat_headers(struct ef_video_encoder_config *c, bool repeat);
 
 /**
- * Sets the H.264 profile, an `ef_h264_profile`.
+ * Sets the H.264 profile, an `ef_h264_profile`. A profile asked for is a
+ * request: a device that does not offer it writes the highest profile it
+ * offers below it, else the lowest it offers above it, else its default, in
+ * the order Constrained Baseline, Baseline, Main, High.
+ * [`ef_video_encoder_get_info`] reports the profile used.
  *
  * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
  *         value outside `ef_h264_profile`.
@@ -1020,7 +1041,8 @@ int ef_video_encoder_config_set_h264_profile(struct ef_video_encoder_config *c, 
 /**
  * Sets the H.264 level: the level number times ten (`41` for 4.1), `9`
  * for level 1b, or 0 for the lowest level that covers the size, frame
- * rate and bitrate.
+ * rate and bitrate. A device that does not write the level asked for
+ * writes another; [`ef_video_encoder_get_info`] reports it.
  *
  * @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
  *         level H.264 does not define.
@@ -1186,8 +1208,9 @@ int ef_video_encoder_flush(struct ef_video_encoder *e);
 const struct ef_video_packet *ef_video_encoder_next_packet(struct ef_video_encoder *e);
 
 /**
- * The engine and device that encode, and how sources reach them, valid
- * until the next call of this function or until the encoder is freed.
+ * The engine and device that encode, how sources reach them, and the
+ * stream's H.264 profile and level, valid until the next call of this
+ * function or until the encoder is freed.
  *
  * @return the information; `NULL` with `errno` `EINVAL` for a `NULL`
  *         encoder or `ENOMEM` when an allocation fails.

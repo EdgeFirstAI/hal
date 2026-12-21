@@ -151,6 +151,23 @@ pub(crate) fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+/// The NAL units of an Annex B access unit that come before its first slice,
+/// in order, each from its header byte to the next start code. The slices
+/// are not read.
+pub(crate) fn leading_nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut next = next_start_code(data, 0);
+    std::iter::from_fn(move || {
+        let first = next?;
+        if matches!(data.get(first)? & 0x1f, 1..=NAL_IDR) {
+            next = None;
+            return None;
+        }
+        next = next_start_code(data, first);
+        let end = next.map_or(data.len(), |n| start_code_begin(data, n));
+        Some(&data[first..end])
+    })
+}
+
 /// Converts an AVCC sample to Annex B, each NAL unit preceded by a
 /// `00 00 00 01` start code. `length_size` is the width in bytes of each
 /// length prefix: 1, 2 or 4.
@@ -334,6 +351,15 @@ mod tests {
         assert_eq!(nals, vec![&SPS[4..], &PPS[4..], &SEI[3..], &P_SLICE[4..]]);
         assert_eq!(nal_units(&[]).count(), 0);
         assert_eq!(nal_units(&[0, 0, 2, 0x65]).count(), 0);
+    }
+
+    #[test]
+    fn leading_nal_units_stop_at_the_first_slice() {
+        let au = cat(&[&[0xff], SPS, PPS, SEI, P_SLICE, SPS]);
+        let nals: Vec<&[u8]> = leading_nal_units(&au).collect();
+        assert_eq!(nals, vec![&SPS[4..], &PPS[4..], &SEI[3..]]);
+        assert_eq!(leading_nal_units(&cat(&[P_SLICE, SPS])).count(), 0);
+        assert_eq!(leading_nal_units(&[]).count(), 0);
     }
 
     #[test]

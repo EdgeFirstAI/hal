@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use edgefirst_tensor::alloc::{try_collect, try_to_vec, try_vec_filled};
@@ -17,7 +18,9 @@ use crate::video::h264_syntax::Pps;
 use crate::video::vt::color::to_corevideo;
 use crate::video::vt::ffi::*;
 use crate::video::vt::status;
-use crate::video::{EncodedFrame, EncoderConfig, H264Level, H264Profile};
+use crate::video::{
+    log_profile_fallback, Coding, EncodedFrame, EncoderConfig, H264Level, H264Profile,
+};
 use crate::{CodecError, Result};
 
 /// `profile_idc` of the Baseline profile.
@@ -187,7 +190,7 @@ impl State {
 pub(super) struct Shared {
     pub(super) repeat_headers: bool,
     /// The stream is Constrained Baseline.
-    pub(super) constrained: bool,
+    pub(super) constrained: AtomicBool,
     pub(super) state: Mutex<State>,
 }
 
@@ -222,8 +225,9 @@ unsafe extern "C" fn on_output(
     let shared = unsafe { &*ref_con.cast_const().cast::<Shared>() };
     let seq = source_frame_ref_con as u64;
     let produced = status_code == 0 && flags & kVTEncodeInfo_FrameDropped == 0 && !sample.is_null();
+    let constrained = shared.constrained.load(Ordering::Relaxed);
     // SAFETY: `sample` is a live sample buffer.
-    let sample = produced.then(|| unsafe { read_sample(sample, shared.constrained) });
+    let sample = produced.then(|| unsafe { read_sample(sample, constrained) });
     let mut state = shared.lock();
     if !state.in_flight.contains(seq) {
         log::debug!("{DEVICE}: output for frame {seq}, which is no longer in flight");
@@ -419,21 +423,35 @@ fn profile_level(profile: H264Profile, level: Option<H264Level>) -> Option<CFStr
     }
 }
 
-/// The profile and level constant for `config`: the target level's, or the
-/// automatic level when VideoToolbox has no constant for a level the caller
-/// did not set.
-fn config_profile_level(config: &EncoderConfig) -> Result<CFStringRef> {
-    let profile = config.target_profile();
-    match profile_level(profile, config.target_level()) {
-        Some(key) => Ok(key),
-        None if config.level.is_none() => {
-            Ok(profile_level(profile, None).expect("every profile has an automatic level"))
+/// The profile and level of each `kVTProfileLevel_H264_*` constant to try
+/// for `config`, in order. The profiles are the
+/// [candidates](H264Profile::candidates) of the profile the caller asked
+/// for, else High, with Baseline for Constrained Baseline and each profile
+/// once. Each profile is tried at its target level where VideoToolbox has a
+/// constant for it, then at its automatic level (`None`).
+fn session_attempts(config: &EncoderConfig) -> Vec<(H264Profile, Option<H264Level>)> {
+    let profiles = match config.profile {
+        Some(p) => p.candidates(),
+        None => [H264Profile::High; 4],
+    };
+    let mut attempts: Vec<(H264Profile, Option<H264Level>)> = Vec::new();
+    for profile in profiles {
+        let profile = match profile {
+            H264Profile::ConstrainedBaseline => H264Profile::Baseline,
+            p => p,
+        };
+        if attempts.iter().any(|&(p, _)| p == profile) {
+            continue;
         }
-        None => Err(CodecError::InvalidConfig(format!(
-            "{DEVICE} has no H.264 {profile:?} level {:?}",
-            config.level
-        ))),
+        let level = config
+            .level_in(profile)
+            .filter(|&l| profile_level(profile, Some(l)).is_some());
+        if level.is_some() {
+            attempts.push((profile, level));
+        }
+        attempts.push((profile, None));
     }
+    attempts
 }
 
 /// The error for the Core Foundation allocation `op` failing.
@@ -458,8 +476,12 @@ pub(super) struct Session {
     /// The session holds at most [`MAX_FRAME_DELAY`] frames before it
     /// emits one.
     pub(super) bounded_delay: bool,
+    /// The profile and level the session was set to: `None` for the
+    /// automatic level, and for both when the session keeps the encoder's
+    /// defaults.
+    pub(super) coding: Coding,
     invalidated: bool,
-    _shared: Arc<Shared>,
+    shared: Arc<Shared>,
 }
 
 #[cfg(test)]
@@ -520,7 +542,7 @@ impl Session {
         let mut session = std::ptr::null_mut();
         let (w, h) = (config.width as i32, config.height as i32);
         // SAFETY: the dictionaries are live, the callback's `ref_con` is
-        // kept live by `_shared` until the session is invalidated, and
+        // kept live by `shared` until the session is invalidated, and
         // `session` is a valid out-pointer.
         let s = unsafe {
             VTCompressionSessionCreate(
@@ -552,7 +574,8 @@ impl Session {
             encoder_id: None,
             bounded_delay: false,
             invalidated: false,
-            _shared: Arc::clone(shared),
+            coding: (None, None),
+            shared: Arc::clone(shared),
         };
         session.configure(config)?;
         let delay_set = session.set_frame_delay();
@@ -603,7 +626,7 @@ impl Session {
 
     /// Applies the rate, GOP, profile, frame rate and frame order properties
     /// of `config`.
-    fn configure(&self, config: &EncoderConfig) -> Result<()> {
+    fn configure(&mut self, config: &EncoderConfig) -> Result<()> {
         let rejected = |what: &str, s| {
             CodecError::InvalidConfig(format!("{DEVICE} rejects {what}: OSStatus {s}"))
         };
@@ -618,7 +641,7 @@ impl Session {
         // SAFETY: the values are live CF objects.
         let limits = unsafe { cf_array(&[peak.as_ptr(), second.as_ptr()]) }.ok_or_else(alloc)?;
         let rate = cf_number_f64(config.frame_rate).ok_or_else(alloc)?;
-        let profile = config_profile_level(config)?;
+        self.set_profile_level(config);
         // SAFETY: reads VideoToolbox's key constants.
         let (required, optional) = unsafe {
             (
@@ -627,11 +650,6 @@ impl Session {
                         kVTCompressionPropertyKey_AllowFrameReordering,
                         cf_bool(false),
                         "no B-frames",
-                    ),
-                    (
-                        kVTCompressionPropertyKey_ProfileLevel,
-                        profile,
-                        "the profile and level",
                     ),
                     (
                         kVTCompressionPropertyKey_AverageBitRate,
@@ -669,6 +687,50 @@ impl Session {
                 .map_err(|s| rejected("the GOP", s))?;
         }
         Ok(())
+    }
+
+    /// Sets the session's profile and level to the first of
+    /// [`session_attempts`] it takes and records it in
+    /// [`coding`](Self::coding), keeping the encoder's default profile and
+    /// automatic level when it takes none. Marks the stream Constrained
+    /// Baseline when that profile was asked for and the session writes
+    /// Baseline.
+    fn set_profile_level(&mut self, config: &EncoderConfig) {
+        // SAFETY: reads a VideoToolbox constant.
+        let key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
+        self.coding = (None, None);
+        for (profile, level) in session_attempts(config) {
+            let Some(constant) = profile_level(profile, level) else {
+                continue;
+            };
+            match self.set(key, constant) {
+                Ok(()) => {
+                    self.coding = (Some(profile), level);
+                    break;
+                }
+                Err(s) => {
+                    log::debug!(
+                        "{DEVICE}: H.264 {profile:?} level {level:?} not set: OSStatus {s}"
+                    );
+                }
+            }
+        }
+        let constrained = config.profile == Some(H264Profile::ConstrainedBaseline)
+            && self.coding.0 == Some(H264Profile::Baseline);
+        self.shared
+            .constrained
+            .store(constrained, Ordering::Relaxed);
+        let used = if constrained {
+            config.profile
+        } else {
+            self.coding.0
+        };
+        log_profile_fallback(DEVICE, config.target_profile(), used);
+        if let (Some(asked), (Some(profile), None)) = (config.level, self.coding) {
+            log::debug!(
+                "{DEVICE}: no H.264 {profile:?} level {asked:?}, using the automatic level"
+            );
+        }
     }
 
     /// Asks the session to hold at most [`MAX_FRAME_DELAY`] frames before
@@ -946,16 +1008,55 @@ mod tests {
     }
 
     #[test]
-    fn a_level_without_a_constant_is_automatic_unless_requested() {
+    fn a_level_without_a_constant_is_automatic() {
+        use H264Profile::High;
         let mut config = EncoderConfig::h264(320, 240, PixelFormat::Nv12, 15.0);
         assert_eq!(config.target_level(), Some(H264Level::L2_0));
-        // SAFETY: reads a VideoToolbox constant.
-        let auto = unsafe { kVTProfileLevel_H264_High_AutoLevel };
-        assert_eq!(config_profile_level(&config).unwrap(), auto);
+        assert_eq!(session_attempts(&config), [(High, None)]);
         config.level = Some(H264Level::L2_0);
-        assert!(matches!(
-            config_profile_level(&config),
-            Err(CodecError::InvalidConfig(_))
-        ));
+        assert_eq!(session_attempts(&config), [(High, None)]);
+        config.level = Some(H264Level::L4_1);
+        assert_eq!(
+            session_attempts(&config),
+            [(High, Some(H264Level::L4_1)), (High, None)]
+        );
+    }
+
+    #[test]
+    fn a_requested_profile_walks_its_candidates_each_once() {
+        use H264Level as L;
+        use H264Profile::{Baseline, ConstrainedBaseline, High, Main};
+        let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+        config.level = Some(L::L4_1);
+        config.profile = Some(Main);
+        assert_eq!(
+            session_attempts(&config),
+            [
+                (Main, Some(L::L4_1)),
+                (Main, None),
+                (Baseline, Some(L::L4_1)),
+                (Baseline, None),
+                (High, Some(L::L4_1)),
+                (High, None),
+            ]
+        );
+        config.profile = Some(ConstrainedBaseline);
+        assert_eq!(
+            session_attempts(&config),
+            [
+                (Baseline, Some(L::L4_1)),
+                (Baseline, None),
+                (Main, Some(L::L4_1)),
+                (Main, None),
+                (High, Some(L::L4_1)),
+                (High, None),
+            ]
+        );
+        config.level = Some(L::L2_1);
+        config.profile = Some(High);
+        assert_eq!(
+            session_attempts(&config),
+            [(High, None), (Main, None), (Baseline, None)]
+        );
     }
 }

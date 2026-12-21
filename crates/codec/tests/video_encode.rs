@@ -133,10 +133,54 @@ fn sps_profile_and_level(au: &[u8]) -> Option<(u8, u8)> {
         .map(|i| (au[i + 4], au[i + 6]))
 }
 
+/// The profile of the first SPS in `au`, from its `profile_idc` and
+/// `constraint_set1_flag`: `Some(None)` for a profile `H264Profile` does not
+/// name, `None` when `au` holds no SPS.
+fn sps_profile(au: &[u8]) -> Option<Option<H264Profile>> {
+    let i = (0..au.len().saturating_sub(5))
+        .find(|&i| au[i..i + 3] == [0, 0, 1] && au[i + 3] & 0x1f == 7)?;
+    Some(match (au[i + 4], au[i + 5] & 0x40 != 0) {
+        (66, true) => Some(H264Profile::ConstrainedBaseline),
+        (66, false) => Some(H264Profile::Baseline),
+        (77, _) => Some(H264Profile::Main),
+        (100, _) => Some(H264Profile::High),
+        _ => None,
+    })
+}
+
+/// The level of `level_idc` in a Baseline, Main or High SPS without
+/// `constraint_set3_flag`.
+fn level_of_idc(level_idc: u8) -> Option<H264Level> {
+    use H264Level as L;
+    Some(match level_idc {
+        9 => L::L1b,
+        10 => L::L1_0,
+        11 => L::L1_1,
+        12 => L::L1_2,
+        13 => L::L1_3,
+        20 => L::L2_0,
+        21 => L::L2_1,
+        22 => L::L2_2,
+        30 => L::L3_0,
+        31 => L::L3_1,
+        32 => L::L3_2,
+        40 => L::L4_0,
+        41 => L::L4_1,
+        42 => L::L4_2,
+        50 => L::L5_0,
+        51 => L::L5_1,
+        52 => L::L5_2,
+        60 => L::L6_0,
+        61 => L::L6_1,
+        62 => L::L6_2,
+        _ => return None,
+    })
+}
+
 #[test]
-fn the_stream_carries_the_requested_profile_and_level() {
+fn the_stream_carries_the_requested_profile_and_the_reported_level() {
     let _sessions = sessions::take(1);
-    const TEST: &str = "the_stream_carries_the_requested_profile_and_level";
+    const TEST: &str = "the_stream_carries_the_requested_profile_and_the_reported_level";
     if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
         return;
     }
@@ -157,6 +201,18 @@ fn the_stream_carries_the_requested_profile_and_level() {
             }
             Err(e) => panic!("encoder open failed: {e}"),
         };
+        let opened = enc.info();
+        if opened.profile != Some(profile) {
+            skip(
+                TEST,
+                &format!(
+                    "{profile:?}: {} was set to {:?}",
+                    enc.device(),
+                    opened.profile
+                ),
+            );
+            continue;
+        }
         let mut out = Vec::new();
         for i in 0..3 {
             paint(&src, i);
@@ -167,12 +223,74 @@ fn the_stream_carries_the_requested_profile_and_level() {
             out.extend(enc.encode(&src, &opts).unwrap());
         }
         out.extend(enc.flush().unwrap());
-        let sps = sps_profile_and_level(&out[0].data);
+        let device = enc.device();
+        let (sps_profile, sps_level) = sps_profile_and_level(&out[0].data)
+            .unwrap_or_else(|| panic!("no SPS in the first access unit from {device}"));
+        assert_eq!(sps_profile, profile_idc, "{profile:?} from {device}");
+        let info = enc.info();
+        assert_eq!(info.profile, Some(profile), "{profile:?} from {device}");
         assert_eq!(
-            sps,
-            Some((profile_idc, 40)),
-            "{profile:?} level 4.0 from {}",
-            enc.device()
+            info.level,
+            level_of_idc(sps_level),
+            "{profile:?} from {device}: the reported level is not the SPS level_idc {sps_level}"
+        );
+        assert!(
+            info.level >= Some(H264Level::L4_0),
+            "{profile:?} from {device}: level {:?} is below the 4.0 asked for",
+            info.level
+        );
+        if let Some(level) = opened.level {
+            assert_eq!(
+                Some(level),
+                info.level,
+                "{profile:?} from {device}: the level reported at open is not the stream's"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_requested_profile_opens_and_the_stream_profile_is_reported() {
+    let _sessions = sessions::take(1);
+    const TEST: &str = "every_requested_profile_opens_and_the_stream_profile_is_reported";
+    if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
+        return;
+    }
+    let src = nv12(640, 480);
+    for profile in [
+        H264Profile::High,
+        H264Profile::Main,
+        H264Profile::Baseline,
+        H264Profile::ConstrainedBaseline,
+    ] {
+        let mut config = EncoderConfig::h264(640, 480, PixelFormat::Nv12, 30.0);
+        config.profile = Some(profile);
+        let mut enc = match VideoEncoder::new(config) {
+            Ok(e) => e,
+            Err(CodecError::NoDevice(why)) => return skip(TEST, &why),
+            Err(e) => panic!("{profile:?}: encoder open failed: {e}"),
+        };
+        let opened = enc.info().profile;
+        let mut out = Vec::new();
+        for i in 0..3 {
+            paint(&src, i);
+            let opts = FrameOptions {
+                pts: i as u64,
+                ..FrameOptions::default()
+            };
+            out.extend(encode(&mut enc, &src, &opts).unwrap());
+        }
+        out.extend(enc.flush().unwrap());
+        let device = enc.device();
+        let streamed = sps_profile(&out[0].data)
+            .unwrap_or_else(|| panic!("no SPS in the first access unit from {device}"));
+        let reported = enc.info().profile;
+        eprintln!(
+            "{TEST}: {profile:?} asked for, {opened:?} set, {streamed:?} written by {device}"
+        );
+        assert_eq!(
+            reported, streamed,
+            "{profile:?} from {device}: the reported profile is not the stream's"
         );
     }
 }
@@ -357,9 +475,9 @@ fn a_source_from_create_source_is_read_in_place() {
 }
 
 #[test]
-fn an_explicit_level_is_encoded_or_refused() {
+fn an_explicit_level_is_reported_as_the_stream_carries_it() {
     let _sessions = sessions::take(1);
-    const TEST: &str = "an_explicit_level_is_encoded_or_refused";
+    const TEST: &str = "an_explicit_level_is_reported_as_the_stream_carries_it";
     if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
         return;
     }
@@ -369,12 +487,10 @@ fn an_explicit_level_is_encoded_or_refused() {
     let mut enc = match VideoEncoder::new(config) {
         Ok(e) => e,
         Err(CodecError::NoDevice(why)) => return skip(TEST, &why),
-        Err(CodecError::InvalidConfig(why)) => {
-            eprintln!("{TEST}: level 4.0 refused: {why}");
-            return;
-        }
+        Err(CodecError::InvalidConfig(why)) => return skip(TEST, &format!("Baseline: {why}")),
         Err(e) => panic!("encoder open failed: {e}"),
     };
+    let opened = enc.info().level;
     let src = nv12(1920, 1080);
     let mut out = Vec::new();
     for i in 0..3 {
@@ -386,12 +502,25 @@ fn an_explicit_level_is_encoded_or_refused() {
         out.extend(enc.encode(&src, &opts).unwrap());
     }
     out.extend(enc.flush().unwrap());
+    let device = enc.device();
+    let (_, sps_level) = sps_profile_and_level(&out[0].data)
+        .unwrap_or_else(|| panic!("no SPS in the first access unit from {device}"));
+    let streamed = enc.info().level;
     assert_eq!(
-        sps_profile_and_level(&out[0].data).map(|(_, level)| level),
-        Some(40),
-        "Baseline level 4.0 from {}",
-        enc.device()
+        streamed,
+        level_of_idc(sps_level),
+        "Baseline from {device}: the reported level is not the SPS level_idc {sps_level}"
     );
+    if let Some(level) = opened {
+        assert_eq!(
+            Some(level),
+            streamed,
+            "Baseline from {device}: level {level:?} reported at open, level_idc {sps_level} written"
+        );
+    }
+    if streamed != Some(H264Level::L4_0) {
+        eprintln!("{TEST}: level 4.0 asked for, {streamed:?} written by {device}");
+    }
 }
 
 /// A host-memory source is copied into a buffer the device reads.
