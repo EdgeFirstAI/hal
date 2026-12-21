@@ -586,35 +586,54 @@ fn error_chain(e: &libloading::Error) -> String {
     text
 }
 
-/// The kind of the error `text` from loading `name`. On Linux a missing file
-/// is `NotFound` only when it is `name` itself. On Windows a missing module
-/// is `NotFound` only when `exists` finds no file `name`.
+/// The kind of the error `text` from loading `name`. On Linux a missing or
+/// unreadable file is `NotFound` or `PermissionDenied` only when it is `name`
+/// itself. On Windows a missing module is `NotFound` only when `exists` finds
+/// no file `name`.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn load_error_kind(name: &str, text: &str, exists: impl Fn(&str) -> bool) -> ErrorKind {
     const MISSING: &str = ": cannot open shared object file: No such file or directory";
-    let linux_missing =
-        text == format!("{name}{MISSING}") || text.ends_with(&format!(": {name}{MISSING}"));
+    const DENIED: &str = ": cannot open shared object file: Permission denied";
+    let own = |tail: &str| {
+        let message = format!("{name}{tail}");
+        text == message
+            || text.ends_with(&format!(": {message}"))
+            || text.ends_with(&format!("/{message}"))
+    };
     let windows_missing = text.contains("(os error 126)") && !exists(name);
-    if text.contains("Permission denied") {
+    if own(DENIED) {
         ErrorKind::PermissionDenied
-    } else if linux_missing || windows_missing {
+    } else if own(MISSING) || windows_missing {
         ErrorKind::NotFound
     } else {
         ErrorKind::Other
     }
 }
 
-/// Whether a file `name` is at that path or, for a bare name, in a directory
-/// on `PATH`.
+/// Whether a file `name` is at that path or, for a bare name, in the
+/// executable's directory, the current directory, the Windows system
+/// directory or a directory on `PATH`.
 #[cfg(not(target_os = "macos"))]
 fn library_file_exists(name: &str) -> bool {
     let path = std::path::Path::new(name);
     if path.components().count() > 1 {
         return path.exists();
     }
-    std::env::var_os("PATH")
-        .map(|dirs| std::env::split_paths(&dirs).any(|dir| dir.join(name).exists()))
-        .unwrap_or(false)
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Into::into))
+    {
+        dirs.push(dir);
+    }
+    dirs.push(".".into());
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        dirs.push(std::path::Path::new(&root).join("System32"));
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&paths));
+    }
+    dirs.iter().any(|dir| dir.join(name).exists())
 }
 
 #[cfg(test)]
@@ -622,7 +641,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_library_is_absent_and_a_missing_dependency_is_failing() {
+    fn only_the_requested_library_missing_or_denied_is_absent_or_denied() {
         let missing = ": cannot open shared object file: No such file or directory";
         let never = |_: &str| false;
         let own = format!("dlopen failed: libnvjpeg.so.12{missing}");
@@ -644,6 +663,17 @@ mod tests {
         assert_eq!(
             load_error_kind("libnvjpeg.so.12", &suffix, never),
             ErrorKind::Other
+        );
+        let denied_dependency =
+            "dlopen failed: libGAL.so: cannot open shared object file: Permission denied";
+        assert_eq!(
+            load_error_kind("libg2d.so.2", denied_dependency, never),
+            ErrorKind::Other
+        );
+        let bare = "dlopen failed: libg2d.so.2: cannot open shared object file: Permission denied";
+        assert_eq!(
+            load_error_kind("libg2d.so.2", bare, never),
+            ErrorKind::PermissionDenied
         );
         let denied =
             "dlopen failed: /opt/libg2d.so.2: cannot open shared object file: Permission denied";
