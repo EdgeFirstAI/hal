@@ -937,6 +937,14 @@ pub struct GLProcessorST {
     /// import with a GL error.
     #[cfg(test)]
     pub(super) fail_dst_draw: bool,
+    /// Test hook: fails attaching an imported zero-copy destination to the
+    /// convert framebuffer (`setup_renderbuffer_dma`).
+    #[cfg(test)]
+    pub(super) fail_dst_attach: bool,
+    /// Test hook: fails the render into the intermediate texture
+    /// (`render_to_intermediate`) with a GL error.
+    #[cfg(test)]
+    pub(super) fail_intermediate: bool,
     /// Test hook: make the NV12 program build fail.
     #[cfg(test)]
     pub(super) fail_nv12_programs: bool,
@@ -957,7 +965,8 @@ pub struct GLProcessorST {
     /// into the mapped-texture readback: the first occurrence warns, repeats
     /// log at debug.
     dst_import_warned: std::collections::HashSet<u64>,
-    /// Set when the current convert binds a zero-copy destination import.
+    /// Set while the current convert renders into a zero-copy destination
+    /// import attached to the framebuffer.
     pub(super) dst_import_bound: bool,
     /// The latest [`DST_DRAW_REFUSED_CAP`] destination imports a convert
     /// failed to draw into; they are not imported again.
@@ -2346,6 +2355,23 @@ fn source_import_plane0_offset(img: &Tensor<u8>, img_fmt: PixelFormat) -> usize 
     }
 }
 
+/// Whether a zero-copy import of `dst` as a `dst_fmt` destination starting
+/// at byte `offset` has a plane that starts at an offset that is not
+/// [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned: the import itself, or the
+/// separately imported chroma tensor of an NV12 destination. A contiguous
+/// NV12 destination imports its luma and chroma rows as one surface at
+/// `offset`.
+fn unaligned_dst_import<T>(dst: &Tensor<T>, dst_fmt: PixelFormat, offset: usize) -> bool
+where
+    T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+{
+    let chroma = dst
+        .chroma()
+        .filter(|_| dst_fmt == PixelFormat::Nv12)
+        .map(|c| c.plane_offset().unwrap_or(0));
+    unaligned_import_offset(offset) || chroma.is_some_and(unaligned_import_offset)
+}
+
 /// The refusal of a destination import starting at the unaligned byte
 /// `offset`.
 fn unaligned_dst_import_error(offset: usize) -> Error {
@@ -2837,6 +2863,10 @@ impl GLProcessorST {
             fail_dst_import: false,
             #[cfg(test)]
             fail_dst_draw: false,
+            #[cfg(test)]
+            fail_dst_attach: false,
+            #[cfg(test)]
+            fail_intermediate: false,
             #[cfg(test)]
             fail_nv12_programs: false,
             #[cfg(test)]
@@ -4013,7 +4043,14 @@ impl GLProcessorST {
             );
         }
         let dst_key = BufferImportKey::from_tensor(dst, dst_fmt, true);
-        let places = places && !software_faults && !self.dst_draw_refused.contains(&dst_key);
+        let chroma_key = dst
+            .chroma()
+            .filter(|_| dst_fmt == PixelFormat::Nv12)
+            .map(|c| BufferImportKey::from_tensor(c, PixelFormat::Nv12, true));
+        let refused = std::iter::once(dst_key)
+            .chain(chroma_key)
+            .any(|key| self.dst_draw_refused.contains(&key));
+        let places = places && !software_faults && !refused;
         // The `image.convert.gl` span, captured before the engine span is
         // entered.
         let convert_span = tracing::Span::current();
@@ -4039,20 +4076,32 @@ impl GLProcessorST {
             )),
             other => other,
         };
-        // A GL error from a convert that drew into a zero-copy destination
-        // import runs the convert again through the mapped-texture readback,
-        // and the import is not drawn into again.
+        // A GL error from rendering into a zero-copy destination import drops
+        // the import, which is not drawn into again. The convert runs again
+        // through the mapped-texture readback; an NV12 destination, which
+        // renders only into a zero-copy import, returns `NotSupported`.
+        let nv12 = dst_fmt == PixelFormat::Nv12;
         match drawn {
-            Err(e @ crate::Error::OpenGl(_))
-                if self.dst_import_bound && !self.probe_dst_import_only =>
+            Err(e)
+                if self.dst_import_bound
+                    && !self.probe_dst_import_only
+                    && (matches!(e, crate::Error::OpenGl(_))
+                        || (nv12 && matches!(e, crate::Error::NotSupported(_)))) =>
             {
-                self.dst_egl_cache.forget_key(&dst_key);
-                self.invalidate_dst_textures();
-                self.note_dst_import_fallback(dst, dst_fmt, &e, TEXTURE_READBACK);
-                if self.dst_draw_refused.len() == DST_DRAW_REFUSED_CAP {
-                    self.dst_draw_refused.pop_front();
+                self.dst_import_bound = false;
+                for key in std::iter::once(dst_key).chain(chroma_key) {
+                    self.refuse_dst_import(key);
                 }
-                self.dst_draw_refused.push_back(dst_key);
+                self.invalidate_dst_textures();
+                if nv12 {
+                    self.note_dst_import_fallback(dst, dst_fmt, &e, "converting on the CPU");
+                    return Err(Error::NotSupported(format!(
+                        "NV12 destination ({}x{}) draw failed: {e}",
+                        dst.width().unwrap_or(0),
+                        dst.height().unwrap_or(0)
+                    )));
+                }
+                self.note_dst_import_fallback(dst, dst_fmt, &e, TEXTURE_READBACK);
                 self.convert_via_plan(
                     dst,
                     dst_fmt,
@@ -4788,6 +4837,19 @@ impl GLProcessorST {
         self.draw_render_texture.invalidate_egl_binding();
     }
 
+    /// Drop the destination import cached under `key` and keep the latest
+    /// [`DST_DRAW_REFUSED_CAP`] such keys from being imported again.
+    fn refuse_dst_import(&mut self, key: BufferImportKey) {
+        self.dst_egl_cache.forget_key(&key);
+        if self.dst_draw_refused.contains(&key) {
+            return;
+        }
+        if self.dst_draw_refused.len() == DST_DRAW_REFUSED_CAP {
+            self.dst_draw_refused.pop_front();
+        }
+        self.dst_draw_refused.push_back(key);
+    }
+
     /// Invalidate EGL binding state on all source textures.
     fn invalidate_src_textures(&mut self) {
         self.camera_eglimage_texture.invalidate_egl_binding();
@@ -4878,6 +4940,7 @@ impl GLProcessorST {
                     Ok(()) => (DstTarget::ZeroCopyImage, lowering),
                     Err(e) if self.probe_dst_import_only => return Err(e),
                     Err(e) => {
+                        self.dst_import_bound = false;
                         self.note_dst_import_fallback(dst, dst_fmt, &e, TEXTURE_READBACK);
                         self.setup_renderbuffer_non_dma(dst, dst_fmt)?;
                         (
@@ -4945,6 +5008,12 @@ impl GLProcessorST {
         let luma_id = dst_key.luma_id;
 
         let dest_egl = self.get_or_create_egl_image(CacheKind::Dst, dst, dst_fmt)?;
+        #[cfg(test)]
+        if self.fail_dst_attach {
+            return Err(crate::Error::OpenGl(
+                "EDGEFIRST test hook: zero-copy destination attach failed".to_string(),
+            ));
+        }
         match self.cached_dst_renderbuffer(dst, dst_fmt) {
             Some(rbo) => unsafe {
                 edgefirst_gl::gl::BindRenderbuffer(edgefirst_gl::gl::RENDERBUFFER, rbo);
@@ -4984,6 +5053,8 @@ impl GLProcessorST {
                 check_gl_error(function!(), line!())?;
             },
         }
+
+        self.dst_import_bound = true;
 
         // A banded destination renders into its band of the import via
         // `glViewport`; the band spans every plane of a planar destination.
@@ -5261,6 +5332,7 @@ impl GLProcessorST {
                 src_fmt,
                 dst,
                 dst_fmt,
+                band,
                 is_int8,
                 rotation,
                 flip,
@@ -6456,6 +6528,9 @@ impl GLProcessorST {
         Ok(())
     }
 
+    /// Render `src` into the bound planar destination. `band` is the
+    /// destination's origin inside the bound render target, `None` when the
+    /// destination fills it.
     #[allow(clippy::too_many_arguments)]
     fn convert_to_planar(
         &mut self,
@@ -6463,6 +6538,7 @@ impl GLProcessorST {
         src_fmt: PixelFormat,
         dst: &Tensor<u8>,
         dst_fmt: PixelFormat,
+        band: Option<edgefirst_tensor::ViewOrigin>,
         is_int8: bool,
         rotation: crate::Rotation,
         flip: Flip,
@@ -6532,6 +6608,7 @@ impl GLProcessorST {
         if has_crop {
             if let Some(dst_color) = crop.dst_color {
                 self.clear_rect_planar(
+                    band.map_or((0, 0), |vo| (vo.x, vo.y)),
                     dst_w,
                     dst_h,
                     [
@@ -6667,6 +6744,7 @@ impl GLProcessorST {
             check_gl_error(function!(), line!())?;
             edgefirst_gl::gl::Viewport(0, 0, render_w as i32, render_h as i32);
         }
+        self.dst_import_bound = true;
 
         // Bind intermediate RGBA texture as source for the packing shader
         let program = if is_int8 {
@@ -6909,6 +6987,7 @@ impl GLProcessorST {
         )?;
         drop(_pass1);
 
+        self.dst_import_bound = true;
         let drawn = self.draw_nv12_planes(planes, (dst_w, dst_h), band, fill, &coeffs);
         // SAFETY: on the GL thread.
         unsafe { edgefirst_gl::gl::Disable(edgefirst_gl::gl::SCISSOR_TEST) };
@@ -7434,6 +7513,13 @@ impl GLProcessorST {
         crop: ResolvedCrop,
         convert_span: &tracing::Span,
     ) -> crate::Result<()> {
+        self.dst_import_bound = false;
+        #[cfg(test)]
+        if self.fail_intermediate {
+            return Err(crate::Error::OpenGl(
+                "EDGEFIRST test hook: intermediate render failed".to_string(),
+            ));
+        }
         self.ensure_packed_rgb_intermediate(dst_w, dst_h)?;
         self.packed_rgb_fbo.bind();
         unsafe {
@@ -7594,29 +7680,37 @@ impl GLProcessorST {
         Ok(())
     }
 
-    /// Fill each plane of the `(width, split * height)` planar target with
-    /// its pad value. Plane `i` is the framebuffer band of rows
-    /// `[i * height, (i + 1) * height)` (the draws start from the bottom).
+    /// Fill each plane of the `(width, split * height)` planar destination
+    /// at `origin` in the bound target with its pad value, leaving the rest
+    /// of the target untouched. Plane `i` is the band of rows
+    /// `[i * height, (i + 1) * height)` below `origin`.
     fn clear_rect_planar(
         &self,
+        origin: (usize, usize),
         width: usize,
         height: usize,
         color: [f32; 4],
         alpha: bool,
     ) -> Result<(), Error> {
         let split = if alpha { 4 } else { 3 };
+        let rect = |first: usize, planes: usize| {
+            super::render::planar_planes_rect(origin, width, height, first, planes)
+        };
         // SAFETY: on the GL thread with the planar target bound.
         unsafe {
+            edgefirst_gl::gl::Enable(edgefirst_gl::gl::SCISSOR_TEST);
             if color[..split].iter().all(|&c| c == color[0]) {
+                let all = rect(0, split);
+                edgefirst_gl::gl::Scissor(all.x, all.y, all.w, all.h);
                 edgefirst_gl::gl::ClearColor(color[0], color[0], color[0], 1.0);
                 edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
-                return Ok(());
-            }
-            edgefirst_gl::gl::Enable(edgefirst_gl::gl::SCISSOR_TEST);
-            for (i, c) in color.iter().enumerate().take(split) {
-                edgefirst_gl::gl::Scissor(0, (i * height) as i32, width as i32, height as i32);
-                edgefirst_gl::gl::ClearColor(*c, *c, *c, 1.0);
-                edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
+            } else {
+                for (i, &c) in color.iter().enumerate().take(split) {
+                    let plane = rect(i, 1);
+                    edgefirst_gl::gl::Scissor(plane.x, plane.y, plane.w, plane.h);
+                    edgefirst_gl::gl::ClearColor(c, c, c, 1.0);
+                    edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
+                }
             }
             edgefirst_gl::gl::Disable(edgefirst_gl::gl::SCISSOR_TEST);
         }
@@ -9344,11 +9438,7 @@ impl GLProcessorST {
         };
         if let Some(cached) = egl_cache.lookup(&id) {
             log::trace!("ImportCache {:?} hit: id={luma_id:#x}", cache);
-            let handle = Platform::import_handle(cached);
-            if cache == CacheKind::Dst {
-                self.dst_import_bound = true;
-            }
-            return Ok(handle);
+            return Ok(Platform::import_handle(cached));
         }
         log::trace!("ImportCache {:?} miss: id={luma_id:#x}", cache);
 
@@ -9391,9 +9481,6 @@ impl GLProcessorST {
             CacheKind::Dst => &mut self.dst_egl_cache,
         };
         egl_cache.insert(id, egl_image_obj, rbo);
-        if cache == CacheKind::Dst {
-            self.dst_import_bound = true;
-        }
         Ok(handle)
     }
 
@@ -9545,7 +9632,6 @@ impl GLProcessorST {
                 .entries
                 .get(&id)
                 .and_then(|e| e.renderbuffer);
-            self.dst_import_bound = true;
             return Ok((handle, rbo));
         }
         log::trace!("ImportCache dst (RGB) miss: id={:#x}", id.luma_id);
@@ -9576,7 +9662,6 @@ impl GLProcessorST {
         };
 
         self.dst_egl_cache.insert(id, egl_image_obj, rbo);
-        self.dst_import_bound = true;
         Ok((handle, rbo))
     }
 
@@ -11142,6 +11227,18 @@ impl GLProcessorST {
         self.is_vivante
     }
 
+    /// Replace the NV12 destination policy.
+    #[cfg(test)]
+    pub(super) fn set_nv12_policy(&mut self, policy: Nv12DstPolicy) {
+        self.nv12_policy = policy;
+    }
+
+    /// The number of destination imports in the import cache.
+    #[cfg(test)]
+    pub(super) fn dst_imports_cached(&self) -> usize {
+        self.dst_egl_cache.entries.len()
+    }
+
     /// Whether this GPU renders a resized RGBA source into an NV12 destination.
     #[cfg(test)]
     pub(super) fn renders_nv12_dst(&self) -> bool {
@@ -11280,9 +11377,7 @@ impl GLProcessorST {
     }
 
     /// Whether this GPU misrenders a zero-copy import of `dst` as a `dst_fmt`
-    /// destination starting at byte `offset`: an import plane, the chroma
-    /// plane of an NV12 destination included, starts at an offset that is not
-    /// [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned.
+    /// destination starting at byte `offset`; see [`unaligned_dst_import`].
     fn rejects_unaligned_dst_import<T>(
         &self,
         dst: &Tensor<T>,
@@ -11292,19 +11387,7 @@ impl GLProcessorST {
     where
         T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
     {
-        if !self.misrenders_unaligned_dst() {
-            return false;
-        }
-        let chroma = (dst_fmt == PixelFormat::Nv12).then(|| match dst.chroma() {
-            Some(c) => c.plane_offset().unwrap_or(0),
-            None => nv12_plane1_offset(
-                offset,
-                dst.effective_row_stride()
-                    .unwrap_or_else(|| dst.width().unwrap_or(0)),
-                dst.height().unwrap_or(0),
-            ),
-        });
-        unaligned_import_offset(offset) || chroma.is_some_and(unaligned_import_offset)
+        self.misrenders_unaligned_dst() && unaligned_dst_import(dst, dst_fmt, offset)
     }
 
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
@@ -12422,6 +12505,53 @@ mod tests {
             plane(640, 0, shared - 1),
             Some(plane(640, 640 * 480, shared - 1))
         ));
+    }
+
+    // Checks which planes of a destination import `unaligned_dst_import` reads.
+    #[test]
+    fn an_nv12_destination_checks_only_the_chroma_offset_it_imports() {
+        use super::unaligned_dst_import as unaligned;
+        use edgefirst_tensor::{PixelFormat, Tensor, TensorMemory};
+
+        // A contiguous NV12 destination imports one surface: its chroma rows
+        // start at byte 360 of a 20-byte pitch, which is not an import offset.
+        let mut contiguous = Tensor::<u8>::image(
+            20,
+            18,
+            PixelFormat::Nv12,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .expect("contiguous NV12");
+        contiguous.set_row_stride_unchecked(20);
+        assert!(!unaligned(&contiguous, PixelFormat::Nv12, 0));
+        assert!(!unaligned(&contiguous, PixelFormat::Nv12, 2048));
+        assert!(unaligned(&contiguous, PixelFormat::Nv12, 32));
+
+        // A multiplane NV12 destination imports its chroma tensor at its own offset.
+        let multiplane = |chroma_offset: usize| {
+            let luma = Tensor::<u8>::new(&[18, 20], Some(TensorMemory::Mem), None).expect("luma");
+            let mut chroma =
+                Tensor::<u8>::new(&[9, 20], Some(TensorMemory::Mem), None).expect("chroma");
+            chroma.set_plane_offset(chroma_offset);
+            Tensor::from_planes(luma, chroma, PixelFormat::Nv12).expect("multiplane NV12")
+        };
+        assert!(!unaligned(&multiplane(0), PixelFormat::Nv12, 0));
+        assert!(!unaligned(&multiplane(4096), PixelFormat::Nv12, 0));
+        assert!(unaligned(&multiplane(360), PixelFormat::Nv12, 0));
+        assert!(unaligned(&multiplane(0), PixelFormat::Nv12, 32));
+
+        // A packed destination has one plane.
+        let rgba = Tensor::<u8>::image(
+            16,
+            16,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .expect("RGBA");
+        assert!(!unaligned(&rgba, PixelFormat::Rgba, 2048));
+        assert!(unaligned(&rgba, PixelFormat::Rgba, 2080));
     }
 
     // Checks `nv12_plane1_offset` and the unaligned-offset rule applied to it.

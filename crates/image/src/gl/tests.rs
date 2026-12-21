@@ -14861,6 +14861,7 @@ mod gl_tests {
             (PixelFormat::Rgba, 16usize, 16usize, 128usize, 2080usize),
             (PixelFormat::Grey, 16, 16, 64, 33),
             (PixelFormat::PlanarRgb, 32, 16, 64, 32),
+            (PixelFormat::PlanarRgb, 32, 16, 64, 1),
         ];
         for (fmt, w, h, stride, offset) in cases {
             let src = TensorDyn::image(
@@ -15149,6 +15150,373 @@ mod gl_tests {
             measure(&mut gl, "plane offset 32", &mut offset_dst, &mut failures);
         }
 
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A DMA-BUF destination `w`x`h` of `fmt` at byte `offset` of a buffer
+    /// filled with `blank`, at row `pitch`, with the buffer.
+    #[cfg(target_os = "linux")]
+    fn blank_dma_destination(
+        fmt: PixelFormat,
+        (w, h): (usize, usize),
+        pitch: usize,
+        offset: usize,
+        blank: u8,
+    ) -> Option<(Tensor<u8>, TensorDyn)> {
+        let rows = if fmt.layout() == edgefirst_tensor::PixelLayout::Planar {
+            fmt.channels() * h
+        } else {
+            h
+        };
+        let buf = crate::test_support::dma_allocated(
+            Tensor::<u8>::new(
+                &[offset + rows * pitch],
+                Some(TensorMemory::DmaBuf),
+                Some("blank destination"),
+            ),
+            "DMA buffer",
+        )?;
+        buf.map().expect("map buffer").as_mut_slice().fill(blank);
+        let plane = edgefirst_tensor::PlaneDescriptor::new(buf.dmabuf().expect("fd"))
+            .expect("descriptor")
+            .with_stride(pitch)
+            .with_offset(offset);
+        let dst = crate::ImageProcessor::new()
+            .expect("image processor")
+            .import_image(plane, None, w, h, fmt, DType::U8, None)
+            .expect("import the destination");
+        Some((buf, dst))
+    }
+
+    /// A letterboxed convert from a DMA-BUF source into a planar destination
+    /// that renders as a band of its import fills the destination's letterbox
+    /// with equal and with distinct pad channels, and leaves the bytes left
+    /// of the destination in every row untouched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_letterboxed_planar_band_from_a_dma_source_clears_only_the_destination() {
+        const BLANK: u8 = 0x55;
+        const TOLERANCE: u8 = 2;
+        const W: usize = 32;
+        const H: usize = 16;
+        const PITCH: usize = 64;
+        const OFFSET: usize = 32;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        let Some(src) = crate::test_support::dma_allocated(
+            TensorDyn::image(
+                2 * W,
+                H,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            ),
+            "DMA source",
+        ) else {
+            return;
+        };
+        {
+            let mut m = src
+                .map_bytes(edgefirst_tensor::CpuAccess::Write)
+                .expect("map source");
+            for px in m.as_mut_slice().as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[200, 60, 40, 255]);
+            }
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for fmt in [PixelFormat::PlanarRgb, PixelFormat::PlanarRgba] {
+            for pad in [[114, 114, 114, 255], [10, 90, 200, 255]] {
+                let case = format!("{fmt} padded with {pad:?}");
+                let options = crate::ConvertOptions::new().letterbox(pad);
+                let mut reference = TensorDyn::image(
+                    W,
+                    H,
+                    fmt,
+                    DType::U8,
+                    Some(TensorMemory::Mem),
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .expect("reference destination");
+                crate::CPUProcessor::new()
+                    .convert(&src, &mut reference, Some(options))
+                    .expect("CPU reference convert");
+                let want = reference
+                    .map_bytes(edgefirst_tensor::CpuAccess::Read)
+                    .expect("map reference")
+                    .as_slice()
+                    .to_vec();
+                let Some((buf, mut dst)) = blank_dma_destination(fmt, (W, H), PITCH, OFFSET, BLANK)
+                else {
+                    return;
+                };
+                if let Err(e) = gl.convert(&src, &mut dst, Some(options)) {
+                    failures.push(format!("{case}: convert failed: {e}"));
+                    continue;
+                }
+                if !gl.with_st(|g| g.dst_import_bound) {
+                    failures.push(format!("{case}: the destination did not render zero-copy"));
+                }
+                let all = buf.map().expect("map buffer").as_slice().to_vec();
+                for row in 0..fmt.channels() * H {
+                    let start = OFFSET + row * PITCH;
+                    if all[row * PITCH..start].iter().any(|&b| b != BLANK) {
+                        failures.push(format!("{case}: row {row} wrote left of the destination"));
+                        break;
+                    }
+                    let line = &all[start..start + W];
+                    let expect = &want[row * W..][..W];
+                    if let Some(x) = line
+                        .iter()
+                        .zip(expect)
+                        .position(|(a, b)| a.abs_diff(*b) > TOLERANCE)
+                    {
+                        failures.push(format!(
+                            "{case}: row {row} byte {x} got {} want {}",
+                            line[x], expect[x]
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A zero-copy destination whose attachment to the framebuffer fails
+    /// completes through the mapped-texture readback with one fallback, a
+    /// later failure on that route is not taken for a failed destination
+    /// draw, and the next convert renders into the import.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_destination_attachment_is_not_taken_for_a_failed_draw() {
+        const W: usize = 64;
+        const H: usize = 16;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        let src = load_raw_image(
+            W,
+            H,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            &[90u8; W * H * 4],
+        )
+        .expect("host source");
+        let Some((_buf, mut dst)) = blank_dma_destination(PixelFormat::Rgba, (W, H), W * 4, 0, 0)
+        else {
+            return;
+        };
+        let fallbacks = |gl: &GLProcessorThreaded| {
+            gl.convert_stats()
+                .expect("convert stats")
+                .dst_import_fallbacks
+        };
+        let mut failures: Vec<String> = Vec::new();
+
+        let before = fallbacks(&gl);
+        gl.with_st(|g| {
+            g.fail_dst_attach = true;
+            g.fail_dst_draw = true;
+        });
+        let outcome = gl.convert(&src, &mut dst, None);
+        let bound = gl.with_st(|g| {
+            g.fail_dst_attach = false;
+            g.fail_dst_draw = false;
+            g.dst_import_bound
+        });
+        let spent = fallbacks(&gl) - before;
+        if let Err(e) = outcome {
+            failures.push(format!("the attachment fallback must complete: {e}"));
+        }
+        if spent != 1 || bound {
+            failures.push(format!(
+                "after the attachment fallback: {spent} fallback(s), import bound: {bound}"
+            ));
+        }
+
+        let before = fallbacks(&gl);
+        let outcome = gl.convert(&src, &mut dst, None);
+        let bound = gl.with_st(|g| g.dst_import_bound);
+        let spent = fallbacks(&gl) - before;
+        if outcome.is_err() || spent != 0 || !bound {
+            failures.push(format!(
+                "the next convert must render into the import: {outcome:?}, {spent} \
+                 fallback(s), import bound: {bound}"
+            ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A GL error from the intermediate pass of a packed-RGB destination,
+    /// after its import was requested, is the convert's error: no fallback
+    /// is counted and the next convert renders into the import.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_intermediate_pass_error_is_not_taken_for_a_failed_destination_draw() {
+        const W: usize = 64;
+        const H: usize = 16;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        let src = load_raw_image(
+            W,
+            H,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            &[90u8; W * H * 4],
+        )
+        .expect("host source");
+        let Some((_buf, mut dst)) = blank_dma_destination(PixelFormat::Rgb, (W, H), W * 3, 0, 0)
+        else {
+            return;
+        };
+        let fallbacks = |gl: &GLProcessorThreaded| {
+            gl.convert_stats()
+                .expect("convert stats")
+                .dst_import_fallbacks
+        };
+        let mut failures: Vec<String> = Vec::new();
+
+        let before = fallbacks(&gl);
+        gl.with_st(|g| g.fail_intermediate = true);
+        let outcome = gl.convert(&src, &mut dst, None);
+        gl.with_st(|g| g.fail_intermediate = false);
+        let spent = fallbacks(&gl) - before;
+        if outcome.is_ok() || spent != 0 {
+            failures.push(format!(
+                "the intermediate error must end the convert with no fallback: {outcome:?}, \
+                 {spent} fallback(s)"
+            ));
+        }
+
+        let before = fallbacks(&gl);
+        let outcome = gl.convert(&src, &mut dst, None);
+        let bound = gl.with_st(|g| g.dst_import_bound);
+        let spent = fallbacks(&gl) - before;
+        if outcome.is_err() || spent != 0 || !bound {
+            failures.push(format!(
+                "the next convert must render into the import: {outcome:?}, {spent} \
+                 fallback(s), import bound: {bound}"
+            ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A GL error from drawing into a zero-copy NV12 destination returns
+    /// `NotSupported` with one fallback, drops the destination's imports,
+    /// and the next convert does not import it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_nv12_destination_draw_drops_its_imports() {
+        const W: usize = 64;
+        const H: usize = 32;
+        let Some(mut gl) = nv12_gl_or_skip(function!()) else {
+            return;
+        };
+        gl.with_st(|g| {
+            g.set_nv12_policy(crate::opengl_headless::processor::Nv12DstPolicy {
+                gpu_renders: true,
+                packed_yuv_src_broken: false,
+                same_size_min_pixels: 0,
+                exact_copy_on_cpu: false,
+                measured: true,
+            })
+        });
+        let src = load_raw_image(
+            W,
+            H,
+            PixelFormat::Rgba,
+            Some(TensorMemory::Mem),
+            &nv12_dst_test_rgba(W, H),
+        )
+        .expect("host source");
+        let Some(mut dst) = crate::test_support::dma_allocated(
+            TensorDyn::image(
+                W,
+                H,
+                PixelFormat::Nv12,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            ),
+            "NV12 DMA destination",
+        ) else {
+            return;
+        };
+        let others = gl.with_st(|g| g.dst_imports_cached());
+        if let Err(e) = gl.convert(&src, &mut dst, None) {
+            crate::test_support::report_skip(&format!(
+                "{} - GL does not render this NV12 destination: {e}",
+                function!()
+            ));
+            return;
+        }
+        let fallbacks = |gl: &GLProcessorThreaded| {
+            gl.convert_stats()
+                .expect("convert stats")
+                .dst_import_fallbacks
+        };
+        let mut failures: Vec<String> = Vec::new();
+
+        let before = fallbacks(&gl);
+        gl.with_st(|g| g.fail_dst_draw = true);
+        let outcome = gl.convert(&src, &mut dst, None);
+        let cached = gl.with_st(|g| {
+            g.fail_dst_draw = false;
+            g.dst_imports_cached()
+        });
+        let spent = fallbacks(&gl) - before;
+        if !matches!(outcome, Err(crate::Error::NotSupported(_))) || spent != 1 || cached != others
+        {
+            failures.push(format!(
+                "a failed NV12 draw must return NotSupported with one fallback and drop its \
+                 imports: {outcome:?}, {spent} fallback(s), {cached} import(s) cached, {others} \
+                 before the destination"
+            ));
+        }
+
+        let lookups = |gl: &GLProcessorThreaded| {
+            let e = gl.egl_cache_stats().expect("import cache stats");
+            e.dst.hits + e.dst.misses
+        };
+        let before = lookups(&gl);
+        let outcome = gl.convert(&src, &mut dst, None);
+        let imported = lookups(&gl) - before;
+        if !matches!(outcome, Err(crate::Error::NotSupported(_))) || imported != 0 {
+            failures.push(format!(
+                "the next NV12 convert must not import the destination again: {outcome:?}, \
+                 {imported} import lookup(s)"
+            ));
+        }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 

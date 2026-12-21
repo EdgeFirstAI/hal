@@ -100,38 +100,90 @@ pub(super) fn rebase_fits_pitch(
         .is_some_and(|row| row <= plane0_pitch)
 }
 
+/// The multiple of pixels a `PlanarRgb` or `PlanarRgba` import's width is.
+pub(super) const PLANAR_IMPORT_WIDTH_ALIGN: usize = 16;
+
+/// Where a destination import starts in its buffer, and its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DstBase {
+    /// The byte offset of the import's first row.
+    pub offset: usize,
+    /// The pixels the destination sits right of the import's left edge.
+    pub shift: usize,
+    /// The import's width in pixels.
+    pub width: usize,
+}
+
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
-/// The byte offset a destination import of this shape starts at, and the
-/// pixels the destination sits right of it.
+/// The import of a `width_px`-pixel destination of `rows` rows that starts
+/// at byte `offset` with row `pitch`, in a buffer `buffer_len` bytes long.
 ///
 /// * A format the rebase does not cover, or an offset that is 64-byte
-///   aligned: `offset` unchanged with no shift.
-/// * An unaligned offset the rebase can move: the aligned base below it and
-///   the difference in whole pixels.
-/// * An unaligned offset that is not a whole number of pixels, or a pitch
-///   with no room to widen `width_px` into: `offset` unchanged with no shift.
+///   aligned: `offset` unchanged with no shift, `width_px` wide.
+/// * An unaligned offset the rebase can move: the aligned base below it,
+///   the difference in whole pixels, and `width_px` widened by that
+///   difference. A `PlanarRgb` or `PlanarRgba` import is widened further to
+///   the next multiple of [`PLANAR_IMPORT_WIDTH_ALIGN`] pixels.
+/// * An unaligned offset that is not a whole number of pixels, a widened row
+///   longer than `pitch`, or a widened import whose last row ends past both
+///   the destination's last byte and `buffer_len`: `offset` unchanged with
+///   no shift, `width_px` wide.
 ///
 /// Covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose
 /// planes import as one R8 surface.
 pub(super) fn resolve_dst_base(
     dst_fmt: PixelFormat,
     width_px: usize,
+    rows: usize,
     pitch: usize,
     offset: usize,
-) -> (usize, u32) {
-    let bpp = match dst_fmt {
-        PixelFormat::Rgba | PixelFormat::Bgra => 4,
-        PixelFormat::Grey | PixelFormat::PlanarRgb | PixelFormat::PlanarRgba => 1,
-        _ => return (offset, 0),
+    buffer_len: usize,
+) -> DstBase {
+    let unmoved = DstBase {
+        offset,
+        shift: 0,
+        width: width_px,
+    };
+    let (bpp, width_align) = match dst_fmt {
+        PixelFormat::Rgba | PixelFormat::Bgra => (4, 1),
+        PixelFormat::Grey => (1, 1),
+        PixelFormat::PlanarRgb | PixelFormat::PlanarRgba => (1, PLANAR_IMPORT_WIDTH_ALIGN),
+        _ => return unmoved,
     };
     if offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN)
         || edgefirst_tensor::known_issue::workaround_off(306)
     {
-        return (offset, 0);
+        return unmoved;
     }
-    aligned_import_base(offset, bpp, DMA_IMPORT_OFFSET_ALIGN)
-        .filter(|&(_, shift)| rebase_fits_pitch(width_px, shift, bpp, pitch))
-        .unwrap_or((offset, 0))
+    let Some((base, shift)) = aligned_import_base(offset, bpp, DMA_IMPORT_OFFSET_ALIGN) else {
+        return unmoved;
+    };
+    let shift = shift as usize;
+    let Some(width) = width_px
+        .checked_add(shift)
+        .and_then(|w| w.checked_next_multiple_of(width_align))
+    else {
+        return unmoved;
+    };
+    let last_row_end = |start: usize, px: usize| {
+        rows.saturating_sub(1)
+            .checked_mul(pitch)
+            .and_then(|r| r.checked_add(start))
+            .and_then(|r| px.checked_mul(bpp).and_then(|b| r.checked_add(b)))
+    };
+    let in_bounds = match (last_row_end(base, width), last_row_end(offset, width_px)) {
+        (Some(end), Some(dst_end)) => end <= dst_end || end <= buffer_len,
+        _ => false,
+    };
+    if width.checked_mul(bpp).is_some_and(|row| row <= pitch) && in_bounds {
+        DstBase {
+            offset: base,
+            shift,
+            width,
+        }
+    } else {
+        unmoved
+    }
 }
 
 /// The bytes per pixel the aligned-base rebase uses for `src_fmt`, or `None`
@@ -272,9 +324,10 @@ impl DmaImportAttrs {
             // Plane 0 is full-resolution single-channel luma.
             (src_w, src_h, pixel_format_to_drm(src_fmt)?, 1usize)
         } else if src_fmt.layout() == PixelLayout::Planar {
-            if !src_w.is_multiple_of(16) {
+            if !src_w.is_multiple_of(PLANAR_IMPORT_WIDTH_ALIGN) {
                 return Err(Error::NotSupported(format!(
-                    "EGLImage requires width divisible by 16 for {src_fmt}, got {src_w}"
+                    "EGLImage requires width divisible by {PLANAR_IMPORT_WIDTH_ALIGN} for \
+                     {src_fmt}, got {src_w}"
                 )));
             }
             match src_fmt {
@@ -1676,6 +1729,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ─── resolve_dst_base tests ──────────────────────────────────────
+
+    fn unmoved(offset: usize, width: usize) -> DstBase {
+        DstBase {
+            offset,
+            shift: 0,
+            width,
+        }
+    }
+
+    /// A planar import widened by its shift rounds up to a multiple of 16
+    /// pixels when the pitch and the buffer hold the rounded rows.
+    #[test]
+    fn a_planar_destination_import_widens_to_a_multiple_of_16_pixels() {
+        let planar = |w, rows, pitch, offset, len| {
+            super::resolve_dst_base(PixelFormat::PlanarRgb, w, rows, pitch, offset, len)
+        };
+        let moved = |shift, width| DstBase {
+            offset: 0,
+            shift,
+            width,
+        };
+        // 32 + 1 pixels rounds to 48 inside a 64-byte pitch.
+        let rounded_end = 23 * 64 + 48;
+        assert_eq!(planar(32, 24, 64, 1, rounded_end), moved(1, 48));
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::PlanarRgba, 32, 32, 64, 1, 31 * 64 + 48),
+            moved(1, 48)
+        );
+        // 32 + 32 pixels is already a multiple of 16.
+        assert_eq!(planar(32, 24, 64, 32, 0), moved(32, 64));
+        // 48 + 4 pixels rounds to 64, past a 60-byte pitch.
+        assert_eq!(planar(48, 24, 60, 4, usize::MAX), unmoved(4, 48));
+        // The rounded last row ends past the destination's and the buffer's.
+        assert_eq!(planar(32, 24, 64, 1, rounded_end - 1), unmoved(1, 32));
+        // Every widened planar import is a multiple of 16 pixels inside the
+        // pitch; an offset whose rounded row does not fit is unmoved.
+        for offset in 1..64 {
+            let got = planar(32, 24, 64, offset, usize::MAX);
+            let rounded = (32 + offset).next_multiple_of(super::PLANAR_IMPORT_WIDTH_ALIGN);
+            if rounded <= 64 {
+                assert_eq!(got, moved(offset, rounded), "offset {offset}");
+            } else {
+                assert_eq!(got, unmoved(offset, 32), "offset {offset}");
+            }
+        }
+    }
+
+    /// A packed or Grey import widens by its shift alone and needs no buffer
+    /// room past the destination's last byte.
+    #[test]
+    fn a_packed_destination_import_widens_by_its_shift_alone() {
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::Rgba, 16, 16, 256, 2080, 0),
+            DstBase {
+                offset: 2048,
+                shift: 8,
+                width: 24,
+            }
+        );
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::Grey, 16, 16, 64, 2049, 0),
+            DstBase {
+                offset: 2048,
+                shift: 1,
+                width: 17,
+            }
+        );
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::Rgba, 16, 16, 64, 2080, usize::MAX),
+            unmoved(2080, 16)
+        );
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::Rgb, 16, 16, 256, 2080, usize::MAX),
+            unmoved(2080, 16)
+        );
+        assert_eq!(
+            super::resolve_dst_base(PixelFormat::Rgba, 16, 16, 256, 2048, usize::MAX),
+            unmoved(2048, 16)
+        );
     }
 
     // ─── source rebase onto an aligned base ──────────────────────────

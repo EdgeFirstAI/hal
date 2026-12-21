@@ -214,21 +214,27 @@ where
             }
         }
     };
-    let (offset, shift) = super::dma_import::resolve_dst_base(
+    let rows = if dst_fmt.layout() == PixelLayout::Planar {
+        band.parent_height.saturating_mul(dst_fmt.channels())
+    } else {
+        band.parent_height
+    };
+    let base = super::dma_import::resolve_dst_base(
         dst_fmt,
         band.parent_width,
+        rows,
         band.parent_row_stride,
         placed.offset,
+        edgefirst_tensor::TensorTrait::capacity_bytes(dst),
     );
-    if shift == 0 {
+    if base.shift == 0 {
         return placed;
     }
-    let shift = shift as usize;
     DstImport {
-        offset,
+        offset: base.offset,
         band: Some(ViewOrigin {
-            parent_width: band.parent_width + shift,
-            x: band.x + shift,
+            parent_width: base.width,
+            x: band.x + base.shift,
             ..band
         }),
     }
@@ -245,6 +251,24 @@ pub(super) fn region_to_viewport_top_down(region: Region) -> Viewport {
         w: region.width as i32,
         h: region.height as i32,
     }
+}
+
+/// The GL rectangle of planes `[first, first + planes)` of a planar
+/// destination at `origin` in a top-down target, each plane `width` pixels
+/// wide and `height` rows tall.
+pub(super) fn planar_planes_rect(
+    origin: (usize, usize),
+    width: usize,
+    height: usize,
+    first: usize,
+    planes: usize,
+) -> Viewport {
+    region_to_viewport_top_down(Region::new(
+        origin.0,
+        origin.1 + first * height,
+        width,
+        planes * height,
+    ))
 }
 
 /// Lower a top-left `region` of an image `parent_h` rows tall to a bottom-left
@@ -629,6 +653,26 @@ mod tests {
                 }),
             }
         );
+    }
+
+    #[test]
+    fn planar_plane_rects_start_at_the_destination_s_origin() {
+        let vp = |x, y, w, h| Viewport { x, y, w, h };
+        // A 32-pixel-wide destination 32 pixels into its import, 16 rows per plane.
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 1), vp(32, 0, 32, 16));
+        assert_eq!(
+            planar_planes_rect((32, 0), 32, 16, 1, 1),
+            vp(32, 16, 32, 16)
+        );
+        assert_eq!(
+            planar_planes_rect((32, 0), 32, 16, 2, 1),
+            vp(32, 32, 32, 16)
+        );
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 3), vp(32, 0, 32, 48));
+        assert_eq!(planar_planes_rect((32, 0), 32, 16, 0, 4), vp(32, 0, 32, 64));
+        // A destination that fills its target.
+        assert_eq!(planar_planes_rect((0, 0), 32, 16, 3, 1), vp(0, 48, 32, 16));
+        assert_eq!(planar_planes_rect((0, 0), 32, 16, 0, 3), vp(0, 0, 32, 48));
     }
 
     #[test]
