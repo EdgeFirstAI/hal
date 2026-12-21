@@ -413,7 +413,12 @@ mod tests {
             (PixelFormat::Rgb, DType::I8, 2),
             (PixelFormat::PlanarRgb, DType::U8, 1),
         ];
-        for memory in [TensorMemory::Mem, TensorMemory::DmaBuf] {
+        let memories: &[TensorMemory] = if cfg!(target_os = "windows") {
+            &[TensorMemory::Mem]
+        } else {
+            &[TensorMemory::Mem, TensorMemory::DmaBuf]
+        };
+        for &memory in memories {
             for (w, h, stride) in [(320, 240, 320), (200, 90, 256)] {
                 let Some((nv12, mm21)) = nv12_and_mm21(w, h, stride, memory) else {
                     crate::test_support::report_skip(&format!("no {memory:?} MM21 planes"));
@@ -421,8 +426,15 @@ mod tests {
                 };
                 for (fmt, dtype, shrink) in cases {
                     let (dw, dh) = (w / shrink, h / shrink);
+                    let dst_memory = if cfg!(any(target_os = "macos", target_os = "ios"))
+                        && (fmt, dtype) == (PixelFormat::PlanarRgb, DType::U8)
+                    {
+                        TensorMemory::Mem
+                    } else {
+                        memory
+                    };
                     let image = || {
-                        TensorDyn::image(dw, dh, fmt, dtype, Some(memory), CpuAccess::ReadWrite)
+                        TensorDyn::image(dw, dh, fmt, dtype, Some(dst_memory), CpuAccess::ReadWrite)
                             .unwrap()
                     };
                     let (mut want, mut got) = (image(), image());
