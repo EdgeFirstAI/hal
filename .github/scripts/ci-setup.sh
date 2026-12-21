@@ -82,7 +82,7 @@ load_vivid() {
         echo "::warning::vivid not loaded: installing ${pkg} or loading vivid failed"
         return 0
     fi
-    sudo udevadm settle
+    sudo udevadm settle || echo "::warning::udevadm settle failed; vivid nodes may be missing"
     for d in /sys/class/video4linux/video*; do
         [[ "$(cat "${d}/name" 2>/dev/null)" == vivid-* ]] && nodes+=("/dev/$(basename "${d}")")
     done
@@ -90,7 +90,10 @@ load_vivid() {
         echo "::warning::vivid loaded but made no nodes"
         return 0
     fi
-    sudo chmod a+rw "${nodes[@]}"
+    if ! sudo chmod a+rw "${nodes[@]}"; then
+        echo "::warning::could not open the vivid nodes ${nodes[*]} to the job user"
+        return 0
+    fi
     echo "ci-setup: vivid nodes ${nodes[*]}"
 }
 

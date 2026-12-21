@@ -102,7 +102,7 @@ def _open_read_write(path):
     os.close(os.open(path, os.O_RDWR | os.O_CLOEXEC))
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def host(feature):
     """``(state, detail)`` of the host check for ``feature``: ``"dma"`` or
     ``"gl"``."""

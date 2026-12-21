@@ -381,7 +381,7 @@ A test that skips reports `ok`, so a lane that lost its DMA heap, GPU or CUDA ru
 | Feature | Variable | The check |
 |---------|----------|-----------|
 | DMA | `HAL_TEST_REQUIRE_DMA` | allocates, maps and reads back one page from `/dev/dma_heap/linux,cma`, else `/dev/dma_heap/system`, without going through `edgefirst-tensor` |
-| GL | `HAL_TEST_REQUIRE_GL` | opens a `/dev/dri/renderD*` node read-write (Linux only; elsewhere only the variable says GL must run) |
+| GL | `HAL_TEST_REQUIRE_GL` | opens a `/dev/dri/renderD*` node read-write (Linux only; elsewhere, and on a Linux host with no render node and `EDGEFIRST_ALLOW_SOFTWARE_GL=1`, there is no check and the GL canary tests the backend) |
 | G2D | `HAL_TEST_REQUIRE_G2D` | loads `libg2d.so.2` |
 | CUDA | `HAL_TEST_REQUIRE_CUDA` | loads the CUDA runtime the tensor crate loads (`libcudart` on Linux; `cudart64_*.dll` on `PATH` or under `CUDA_PATH\bin` on Windows) |
 | nvJPEG | `HAL_TEST_REQUIRE_NVJPEG` | loads the library list the codec loader tries |

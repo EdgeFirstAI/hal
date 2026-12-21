@@ -152,7 +152,7 @@ def _run(
         **{
             k: v
             for k, v in os.environ.items()
-            if not k.startswith("HAL_TEST_REQUIRE_")
+            if not k.startswith(("HAL_TEST_REQUIRE_", "HAL_ONTARGET_"))
         },
         "PATH": f"{tools_dir}{os.pathsep}{os.environ['PATH']}",
         "FILTER": "",

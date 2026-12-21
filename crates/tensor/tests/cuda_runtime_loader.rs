@@ -10,6 +10,8 @@
 #[path = "support/cuda_require.rs"]
 mod cuda_require;
 
+edgefirst_test_env::launch_check!(Cuda);
+
 use cuda_require::cuda_available_or_skip as cuda_or_skip;
 
 #[test]

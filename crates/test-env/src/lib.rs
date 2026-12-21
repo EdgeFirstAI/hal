@@ -74,7 +74,8 @@ pub const CUDA_RUNTIMES: [&str; 3] = ["cudart64_13.dll", "cudart64_12.dll", "cud
 pub enum Feature {
     /// A DMA heap that allocates, maps and reads back ([`DMA_HEAPS`]).
     Dma,
-    /// A GPU render node (`/dev/dri/renderD*`) this user can open.
+    /// A GPU render node (`/dev/dri/renderD*`) this user can open. With no
+    /// render node and `EDGEFIRST_ALLOW_SOFTWARE_GL=1`, unchecked.
     Gl,
     /// The G2D library ([`G2D_LIBRARY`]).
     G2d,
@@ -249,7 +250,7 @@ pub fn launch(feature: Feature, promised: bool, no_dma: bool, host: &Host) -> La
         Host::Present(what) if no_dma_lane => Launch::Refuse(format!(
             "HAL_TEST_REQUIRE_NO_DMA=1 but the DMA heap {what} allocates"
         )),
-        Host::Failing(why) | Host::Denied(why) | Host::Absent(why) if promised => {
+        Host::Failing(why) | Host::Denied(why) | Host::Absent(why) if promised && !no_dma_lane => {
             Launch::Refuse(format!(
                 "{}=1 but this host does not offer {} ({why})",
                 feature.variable(),
@@ -469,6 +470,9 @@ fn render_node() -> Host {
         |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("renderD");
     match nodes("/dev/dri", render, "/dev/dri") {
         Some(found) => first_of(&found, open_read_write),
+        None if std::env::var("EDGEFIRST_ALLOW_SOFTWARE_GL").as_deref() == Ok("1") => {
+            Host::Unchecked("no /dev/dri/renderD* node; software GL is allowed".to_string())
+        }
         None => Host::Absent("no /dev/dri/renderD* node".to_string()),
     }
 }
@@ -551,16 +555,17 @@ fn cuda_runtime() -> Host {
     Host::Absent("CUDA does not run on macOS".to_string())
 }
 
-/// Loads and unloads the library `name`. A library the loader cannot find is
-/// `NotFound`; one it may not read is `PermissionDenied`; one it finds but
-/// cannot load, such as one whose dependency is missing, is any other kind.
+/// Loads the library `name` and keeps it loaded for the rest of the process.
+/// A library the loader cannot find is `NotFound`; one it may not read is
+/// `PermissionDenied`; one it finds but cannot load, such as one whose
+/// dependency is missing, is any other kind.
 #[cfg(not(target_os = "macos"))]
 fn load_library(name: &str) -> std::io::Result<()> {
     // SAFETY: loads one of the libraries the HAL itself loads, whose
     // initializers it runs too; no symbol is resolved.
     match unsafe { libloading::Library::new(name) } {
         Ok(library) => {
-            drop(library);
+            std::mem::forget(library);
             Ok(())
         }
         Err(e) => {
@@ -773,6 +778,7 @@ mod tests {
         assert!(reason.contains("HAL_TEST_REQUIRE_NO_DMA=1"), "{reason}");
         for host in [failing(), denied(), absent()] {
             assert_eq!(launch(Feature::Dma, false, true, &host), Launch::Run);
+            assert_eq!(launch(Feature::Dma, true, true, &host), Launch::Run);
         }
     }
 

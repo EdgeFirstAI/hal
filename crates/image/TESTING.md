@@ -93,7 +93,7 @@ Each test binary checks its host itself, through the `edgefirst-test-env` crate,
 | Feature | The host offers it when | Lane promise |
 |---------|-------------------------|--------------|
 | DMA heap | a DMA heap allocates, maps and reads back | `HAL_TEST_REQUIRE_DMA=1` |
-| GL | Linux: a `/dev/dri/renderD*` node this user can open; macOS and Windows: no host check | `HAL_TEST_REQUIRE_GL=1` |
+| GL | Linux: a `/dev/dri/renderD*` node this user can open, or no check where there is none and `EDGEFIRST_ALLOW_SOFTWARE_GL=1`; macOS and Windows: no host check | `HAL_TEST_REQUIRE_GL=1` |
 | G2D | `libg2d.so.2` loads | `HAL_TEST_REQUIRE_G2D=1` |
 | CUDA | a CUDA runtime library loads | `HAL_TEST_REQUIRE_CUDA=1` |
 | nvJPEG | an nvJPEG library loads | `HAL_TEST_REQUIRE_NVJPEG=1` |

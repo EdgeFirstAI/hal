@@ -8,10 +8,6 @@
 //! tests must run here (`edgefirst_test_env::Feature::requirement`): a CUDA
 //! runtime library on this host loads or fails to, or the lane sets
 //! `HAL_TEST_REQUIRE_CUDA=1`.
-//!
-//! A binary that includes this file checks for a CUDA runtime when it starts.
-
-edgefirst_test_env::launch_check!(Cuda);
 
 /// Why this host's CUDA tests must run rather than skip, or `None` when they
 /// may skip.
