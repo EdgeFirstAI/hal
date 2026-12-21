@@ -95,7 +95,9 @@ def _check_heap(path):
     finally:
         os.close(heap)
     if not intact:
-        raise OSError(errno.EIO, "the mapped buffer did not read back what was written to it")
+        raise OSError(
+            errno.EIO, "the mapped buffer did not read back what was written to it"
+        )
 
 
 def _open_read_write(path):
