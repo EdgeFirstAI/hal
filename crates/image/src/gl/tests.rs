@@ -15258,6 +15258,7 @@ mod gl_tests {
                     .to_vec();
                 let Some((buf, mut dst)) = blank_dma_destination(fmt, (W, H), PITCH, OFFSET, BLANK)
                 else {
+                    assert!(failures.is_empty(), "{}", failures.join("\n"));
                     return;
                 };
                 if let Err(e) = gl.convert(&src, &mut dst, Some(options)) {
