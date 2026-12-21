@@ -1136,6 +1136,7 @@ impl GLProcessorST {
         // Waits for the render into the destination buffer to complete unless
         // a deferred convert leaves it to the batch's sync.
         self.wait_unless_deferred(drawn.is_err(), finish_via_fence);
+        let drawn = drawn.and_then(|()| check_gl_error(function!(), line!()));
         // A GL error from the draw into the import drops the import, which is
         // not drawn into again, and returns `NotSupported`. An error from
         // preparing the draw returns unchanged.

@@ -15972,30 +15972,47 @@ mod gl_tests {
             &[90u8; W * W * 4],
         )
         .expect("host source");
-        let mut dsts = Vec::new();
-        for _ in 0..COUNT {
-            let Some(pair) = blank_dma_destination(PixelFormat::Rgba, (W, W), W * 4, 0, 0) else {
-                return;
-            };
-            dsts.push(pair);
-        }
-        let others = gl.with_st(|g| g.dst_imports_cached());
         let fallbacks = |gl: &GLProcessorThreaded| {
             gl.convert_stats()
                 .expect("convert stats")
                 .dst_import_fallbacks
         };
+        let Some((_probe_buf, mut probe)) =
+            blank_dma_destination(PixelFormat::Rgba, (W, W), W * 4, 0, 0)
+        else {
+            return;
+        };
+        let imports_before = gl.with_st(|g| g.dst_imports_cached());
+        let fallbacks_before = fallbacks(&gl);
+        gl.convert(&src, &mut probe, None)
+            .expect("convert into the probe destination");
+        if gl.with_st(|g| g.dst_imports_cached()) != imports_before + 1
+            || fallbacks(&gl) != fallbacks_before
+        {
+            crate::test_support::report_skip(&format!(
+                "{} - an RGBA DMA destination does not render zero-copy on this host",
+                function!()
+            ));
+            return;
+        }
+        let mut dsts = Vec::new();
+        for _ in 0..COUNT {
+            let pair = blank_dma_destination(PixelFormat::Rgba, (W, W), W * 4, 0, 0)
+                .expect("a DMA destination like the probe's");
+            dsts.push(pair);
+        }
+        let others = gl.with_st(|g| g.dst_imports_cached());
         gl.with_st(|g| g.fail_dst_draw = true);
-        for (_, dst) in &mut dsts {
+        for (i, (_, dst)) in dsts.iter_mut().enumerate() {
             let before = fallbacks(&gl);
             let outcome = gl.convert(&src, dst, None);
-            if outcome.is_err() || fallbacks(&gl) != before + 1 {
+            let spent = fallbacks(&gl) - before;
+            if outcome.is_err() || spent != 1 {
                 gl.with_st(|g| g.fail_dst_draw = false);
-                crate::test_support::report_skip(&format!(
-                    "{} - a destination did not render zero-copy: {outcome:?}",
-                    function!()
-                ));
-                return;
+                panic!(
+                    "destination {i}: a failed zero-copy draw must complete through the \
+                     readback with one fallback, got {outcome:?} and {spent} fallback(s)"
+                );
             }
         }
         gl.with_st(|g| g.fail_dst_draw = false);
