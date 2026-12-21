@@ -377,8 +377,8 @@ mod tests {
     }
 
     /// Where two images of the same format differ most: the byte index, the
-    /// image length in bytes and the two bytes there, or `None` when they
-    /// are identical.
+    /// image length in bytes, and the byte of `a` and of `b` there, or `None`
+    /// when they are identical.
     fn largest_diff(a: &TensorDyn, b: &TensorDyn) -> Option<(usize, usize, u8, u8)> {
         let read = |t: &TensorDyn| -> Vec<u8> {
             match t.dtype() {
@@ -440,10 +440,11 @@ mod tests {
                         gl.convert(&mm21, &mut got, None).unwrap();
                         assert_eq!(gl.last_nv_convert_path, NvConvertPath::ShaderR8);
                     });
-                    if let Some((at, len, a, b)) = largest_diff(&want, &got) {
+                    if let Some((at, len, nv12_byte, mm21_byte)) = largest_diff(&want, &got) {
                         panic!(
                             "{memory:?} {w}x{h} stride {stride} to {fmt:?} {dtype:?} {dw}x{dh}: \
-                             byte {at} of {len} is {b}, the NV12 draw wrote {a}"
+                             byte {at} of {len}: the MM21 draw wrote {mm21_byte}, the NV12 draw \
+                             wrote {nv12_byte}"
                         );
                     }
                 }
