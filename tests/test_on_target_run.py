@@ -88,6 +88,22 @@ echo "ENVIRONMENT: edgefirst_fake cannot run its tests on this host: HAL_TEST_RE
 exit 1
 """
 
+# Stands in for a test binary whose test prints a line that looks like a
+# refusal and then passes.
+ENVIRONMENT_TEXT_BINARY = """\
+echo "running 1 test"
+echo "ENVIRONMENT: printed by a test"
+echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+"""
+
+# Stands in for a test binary with a failing test.
+FAILING_BINARY = """\
+echo "running 1 test"
+echo "test fake::fails ... FAILED"
+echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+exit 101
+"""
+
 
 def _stub(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,10 +118,12 @@ def _run(
     with_wheels=True,
     binary=LIBTEST_BINARY,
     tools=None,
+    more_binaries=None,
 ):
     """Run the runner over a stand-in bundle, with `binary` as its test binary
-    and `tools` ({name: body}) as extra programs on PATH; return (process,
-    results dir)."""
+    `more_binaries` ({name: body}) as further test binaries, and `tools`
+    ({name: body}) as extra programs on PATH; return (process, results
+    dir)."""
     bundle = tmp_path / "bundle"
     (bundle / "scripts").mkdir(parents=True)
     shutil.copy(RUNNER, bundle / "scripts" / "on-target-run.sh")
@@ -114,6 +132,8 @@ def _run(
         "echo '  PASS  the libraries share one tensor implementation'\n",
     )
     _stub(bundle / "bin" / "edgefirst_fake-0123456789abcdef", binary)
+    for name, body in (more_binaries or {}).items():
+        _stub(bundle / "bin" / name, body)
     _stub(bundle / "target" / "debug" / "test_two_library_user", "exit 0\n")
     _stub(bundle / "target" / "debug" / "test_codec_api", CODEC_C_PROGRAM)
     if with_wheels:
@@ -329,8 +349,48 @@ def test_a_binary_that_refuses_the_board_makes_the_result_environment(tmp_path):
     assert proc.returncode == 1, proc.stdout + proc.stderr
     result, detail = _summary_txt(results)
     assert result == "ENVIRONMENT"
-    assert detail.startswith("edgefirst_fake cannot run its tests on this host: ")
+    assert detail.startswith(
+        "1 refused the board: edgefirst_fake cannot run its tests on this host: "
+    )
     assert "HAL_TEST_REQUIRE_DMA=1" in detail
     summary = json.loads((results / "summary.json").read_text())
     assert summary["result"] == "ENVIRONMENT"
     assert "dma" not in summary
+
+
+def test_a_refusal_alongside_a_failure_makes_the_result_fail_and_names_both(
+    tmp_path,
+):
+    proc, results = _run(
+        tmp_path,
+        NO_PYTHON,
+        binary=REFUSING_BINARY,
+        more_binaries={"edgefirst_other-0123456789abcdef": FAILING_BINARY},
+    )
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    result, detail = _summary_txt(results)
+    assert result == "FAIL"
+    assert "1 failed: edgefirst_other-0123456789abcdef" in detail
+    assert "1 refused the board: edgefirst_fake cannot run its tests" in detail
+
+
+def test_a_test_that_prints_an_environment_line_does_not_make_the_run_environment(
+    tmp_path,
+):
+    proc, results = _run(tmp_path, NO_PYTHON, binary=ENVIRONMENT_TEXT_BINARY)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary_txt(results)[0] == "PASS"
+
+
+def test_a_binary_that_fails_after_printing_an_environment_line_is_a_failure(
+    tmp_path,
+):
+    body = 'echo "ENVIRONMENT: printed by a test"\n' + FAILING_BINARY
+    proc, results = _run(tmp_path, NO_PYTHON, binary=body)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    result, detail = _summary_txt(results)
+    assert result == "FAIL"
+    assert "refused" not in detail

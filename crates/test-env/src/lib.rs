@@ -552,7 +552,8 @@ fn cuda_runtime() -> Host {
 }
 
 /// Loads and unloads the library `name`. A library the loader cannot find is
-/// `NotFound`; one it may not read is `PermissionDenied`.
+/// `NotFound`; one it may not read is `PermissionDenied`; one it finds but
+/// cannot load, such as one whose dependency is missing, is any other kind.
 #[cfg(not(target_os = "macos"))]
 fn load_library(name: &str) -> std::io::Result<()> {
     // SAFETY: loads one of the libraries the HAL itself loads, whose
@@ -562,13 +563,19 @@ fn load_library(name: &str) -> std::io::Result<()> {
             drop(library);
             Ok(())
         }
-        Err(e) => Err(library_error(&e)),
+        Err(e) => {
+            let text = error_chain(&e);
+            Err(std::io::Error::new(
+                load_error_kind(name, &text, library_file_exists),
+                text,
+            ))
+        }
     }
 }
 
-/// `e` and its causes as an I/O error of the kind its cause is.
+/// `e` and its causes, joined by `": "`.
 #[cfg(not(target_os = "macos"))]
-fn library_error(e: &libloading::Error) -> std::io::Error {
+fn error_chain(e: &libloading::Error) -> String {
     let mut text = e.to_string();
     let mut cause = std::error::Error::source(e);
     while let Some(c) = cause {
@@ -576,19 +583,89 @@ fn library_error(e: &libloading::Error) -> std::io::Error {
         text.push_str(&c.to_string());
         cause = c.source();
     }
-    let kind = if text.contains("No such file or directory") || text.contains("(os error 126)") {
-        ErrorKind::NotFound
-    } else if text.contains("Permission denied") {
+    text
+}
+
+/// The kind of the error `text` from loading `name`. On Linux a missing file
+/// is `NotFound` only when it is `name` itself. On Windows a missing module
+/// is `NotFound` only when `exists` finds no file `name`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn load_error_kind(name: &str, text: &str, exists: impl Fn(&str) -> bool) -> ErrorKind {
+    const MISSING: &str = ": cannot open shared object file: No such file or directory";
+    let linux_missing =
+        text == format!("{name}{MISSING}") || text.ends_with(&format!(": {name}{MISSING}"));
+    let windows_missing = text.contains("(os error 126)") && !exists(name);
+    if text.contains("Permission denied") {
         ErrorKind::PermissionDenied
+    } else if linux_missing || windows_missing {
+        ErrorKind::NotFound
     } else {
         ErrorKind::Other
-    };
-    std::io::Error::new(kind, text)
+    }
+}
+
+/// Whether a file `name` is at that path or, for a bare name, in a directory
+/// on `PATH`.
+#[cfg(not(target_os = "macos"))]
+fn library_file_exists(name: &str) -> bool {
+    let path = std::path::Path::new(name);
+    if path.components().count() > 1 {
+        return path.exists();
+    }
+    std::env::var_os("PATH")
+        .map(|dirs| std::env::split_paths(&dirs).any(|dir| dir.join(name).exists()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_library_is_absent_and_a_missing_dependency_is_failing() {
+        let missing = ": cannot open shared object file: No such file or directory";
+        let never = |_: &str| false;
+        let own = format!("dlopen failed: libnvjpeg.so.12{missing}");
+        assert_eq!(
+            load_error_kind("libnvjpeg.so.12", &own, never),
+            ErrorKind::NotFound
+        );
+        let path = format!("/usr/local/cuda/lib64/libcudart.so{missing}");
+        assert_eq!(
+            load_error_kind("/usr/local/cuda/lib64/libcudart.so", &path, never),
+            ErrorKind::NotFound
+        );
+        let dependency = format!("dlopen failed: libcublasLt.so.12{missing}");
+        assert_eq!(
+            load_error_kind("libnvjpeg.so.12", &dependency, never),
+            ErrorKind::Other
+        );
+        let suffix = format!("dlopen failed: xlibnvjpeg.so.12{missing}");
+        assert_eq!(
+            load_error_kind("libnvjpeg.so.12", &suffix, never),
+            ErrorKind::Other
+        );
+        let denied =
+            "dlopen failed: /opt/libg2d.so.2: cannot open shared object file: Permission denied";
+        assert_eq!(
+            load_error_kind("libg2d.so.2", denied, never),
+            ErrorKind::PermissionDenied
+        );
+        let windows =
+            "LoadLibraryExW failed: The specified module could not be found. (os error 126)";
+        assert_eq!(
+            load_error_kind("cudart64_12.dll", windows, never),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            load_error_kind("cudart64_12.dll", windows, |_| true),
+            ErrorKind::Other
+        );
+        assert_eq!(
+            load_error_kind("libg2d.so.2", "dlopen failed: bad ELF", never),
+            ErrorKind::Other
+        );
+    }
 
     fn present() -> Host {
         Host::Present("/dev/dma_heap/system".into())

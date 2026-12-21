@@ -35,7 +35,9 @@
 # Sets no test gates: each test binary checks the board when it starts, runs
 # the tests of what the board offers and skips the rest. A binary that refuses
 # to run because the board lacks a feature the lane promises prints an
-# `ENVIRONMENT:` line, and the run's result is ENVIRONMENT.
+# `ENVIRONMENT:` line and exits 1 before its first test. The run's result is
+# then ENVIRONMENT, or FAIL, naming the refusal too, when another binary
+# fails.
 #
 # Writes one log per binary, check-single-home.log,
 # test_two_library_user.log, test_codec_api.log, python-codec.log,
@@ -222,7 +224,7 @@ if [[ ${#bins[@]} -eq 0 ]]; then
   exit 1
 fi
 
-pass=0; fail=0; failed_bins=(); ran_nothing=0
+pass=0; fail=0; failed_bins=(); ran_nothing=0; refusals=()
 for bin in "${bins[@]}"; do
   name="$(basename "${bin}")"
   echo "  -- ${name}"
@@ -262,6 +264,11 @@ for bin in "${bins[@]}"; do
       ran_nothing=$((ran_nothing + 1))
       echo "     ok, but ran 0 tests${FILTER:+ (FILTER=\"${FILTER}\" matched no test name)}"
     fi
+  elif [[ ${rc} -eq 1 && "${hung}" == no ]] && ! grep -q "^running " "${log}" \
+    && grep -q "^ENVIRONMENT: " "${log}"; then
+    # A binary that refused the board before its first test.
+    refusals+=("$(grep -m 1 "^ENVIRONMENT: " "${log}" | sed 's/^ENVIRONMENT: //')")
+    echo "     ${refusals[-1]}"
   else
     fail=$((fail + 1))
     if [[ "${hung}" == yes ]]; then failed_bins+=("${name} (hung)"); else failed_bins+=("${name}"); fi
@@ -369,13 +376,16 @@ if [[ -s "${RESULTS}/warnings.txt" ]]; then
   echo "  -- test warnings"
   sed 's/^/     /' "${RESULTS}/warnings.txt"
 fi
-refused="$(grep -h "^ENVIRONMENT: " "${RESULTS}"/*.log 2>/dev/null | head -n 1)"
-if [[ -n "${refused}" ]]; then
-  echo "     ${refused}"
-  write_summary ENVIRONMENT "${refused#ENVIRONMENT: }"
+refused=""
+if [[ ${#refusals[@]} -gt 0 ]]; then
+  refused="${#refusals[@]} refused the board: ${refusals[0]}"
+  [[ ${#refusals[@]} -gt 1 ]] && refused="${refused} (and $(( ${#refusals[@]} - 1 )) more)"
+fi
+if [[ ${fail} -gt 0 ]]; then
+  write_summary FAIL "${pass} ok, ${fail} failed: ${failed_bins[*]}${refused:+; ${refused}}"
   exit 1
-elif [[ ${fail} -gt 0 ]]; then
-  write_summary FAIL "${pass} ok, ${fail} failed: ${failed_bins[*]}"
+elif [[ -n "${refused}" ]]; then
+  write_summary ENVIRONMENT "${refused}"
   exit 1
 elif [[ ${ran_nothing} -eq ${#bins[@]} ]]; then
   write_summary NO-TESTS "all ${ran_nothing} binaries ran 0 tests${FILTER:+ -- FILTER=\"${FILTER}\" matched no test name}"

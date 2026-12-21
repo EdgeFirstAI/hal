@@ -750,7 +750,7 @@ A few details worth knowing:
   in your environment to every host, as a promise that each host has the
   feature, so export `HAL_TEST_REQUIRE_GL=1` or `HAL_TEST_REQUIRE_DMA=1` to
   fail a host that lacks it. A binary that refuses to run makes that host's
-  result `ENVIRONMENT`, with the refusal as its detail. A host whose DMA heap
+  result `ENVIRONMENT`, with the refusal as its detail, or `FAIL`, naming the refusal too, when another binary fails. A host whose DMA heap
   refuses permission prints a warning and skips the DMA tests.
 - **The DMA-BUF and G2D suites always build.** They check for the hardware at
   run time and skip without it. Where the host has the heap or `libg2d.so.2`,
