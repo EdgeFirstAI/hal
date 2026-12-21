@@ -80,7 +80,7 @@ jobs:
       has_boards: ${{ steps.boards.outputs.has_boards }}
     steps:
       - id: boards
-        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
+        uses: EdgeFirstAI/.github/.github/actions/resolve-boards@5bdc1387aacd35adbcfcc00833ab224048fd1157
         with:
           boards: ${{ inputs.boards }}
           token: ${{ secrets.FLEET_RUNNERS_TOKEN }}
@@ -133,7 +133,7 @@ jobs:
           python-version: '3.11'
 
       - name: Build wheels
-        uses: EdgeFirstAI/.github/.github/actions/maturin-build@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
+        uses: EdgeFirstAI/.github/.github/actions/maturin-build@5bdc1387aacd35adbcfcc00833ab224048fd1157
         with:
           features: abi3-py311
           args: --auditwheel skip --zig --compatibility manylinux2014
@@ -176,7 +176,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev pkg-config nasm
 
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579  # v2.91.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-zigbuild@0.23.2
 
@@ -325,7 +325,7 @@ jobs:
 
       - name: Report skipped tests
         if: always()
-        uses: EdgeFirstAI/.github/.github/actions/test-report@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
+        uses: EdgeFirstAI/.github/.github/actions/test-report@5bdc1387aacd35adbcfcc00833ab224048fd1157
         with:
           title: Hardware tests
           paths: results

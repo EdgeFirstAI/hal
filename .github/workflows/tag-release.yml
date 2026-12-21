@@ -13,7 +13,7 @@ on:
 jobs:
   tag:
     if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
-    uses: EdgeFirstAI/.github/.github/workflows/tag-release.yml@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
+    uses: EdgeFirstAI/.github/.github/workflows/tag-release.yml@5bdc1387aacd35adbcfcc00833ab224048fd1157
     with:
       # No tag unless release.yml is green for the commit being merged.
       require-build: release.yml
