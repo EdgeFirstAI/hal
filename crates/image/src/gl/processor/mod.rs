@@ -4593,7 +4593,9 @@ impl GLProcessorST {
                         edgefirst_gl::gl::Enable(edgefirst_gl::gl::SCISSOR_TEST);
                     }
                     edgefirst_gl::gl::Clear(edgefirst_gl::gl::COLOR_BUFFER_BIT);
-                    edgefirst_gl::gl::Disable(edgefirst_gl::gl::SCISSOR_TEST);
+                    if dst_band.is_some() {
+                        edgefirst_gl::gl::Disable(edgefirst_gl::gl::SCISSOR_TEST);
+                    }
                     // known-issue: https://github.com/EdgeFirstAI/hal/issues/372
                     if self.reads_back_after_clear() {
                         check_gl_error(function!(), line!())?;
