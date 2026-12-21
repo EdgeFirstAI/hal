@@ -7981,7 +7981,8 @@ impl GLProcessorST {
                     vertices_index.as_ptr() as *const c_void,
                 );
             }
-            if !(int8 && alpha) {
+            if began.is_err() || !(int8 && alpha) {
+                edgefirst_gl::gl::UseProgram(program_id);
                 self.set_plane_quant(program_id, None);
             }
             // Reset the texture swizzle to identity.
@@ -8122,7 +8123,8 @@ impl GLProcessorST {
                     vertices_index.as_ptr() as *const c_void,
                 );
             }
-            if !(int8 && alpha) {
+            if began.is_err() || !(int8 && alpha) {
+                edgefirst_gl::gl::UseProgram(program.id);
                 self.set_plane_quant(program.id, None);
             }
             began?;
