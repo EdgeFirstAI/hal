@@ -445,35 +445,50 @@ fn check_heap(path: &str) -> std::io::Result<()> {
     }
 }
 
-/// The device nodes under `dir` whose names `matches` accepts, sorted, as
-/// `/dev/<name>` paths, or `None` when there are none.
+/// The `dev` path of each entry of `dir` that `matches`, sorted. An error
+/// reading `dir` is returned.
 #[cfg(target_os = "linux")]
 fn nodes(
     dir: &str,
     matches: impl Fn(&std::fs::DirEntry) -> bool,
     dev: &str,
-) -> Option<Vec<String>> {
-    let mut found: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| matches(entry))
-        .map(|entry| format!("{dev}/{}", entry.file_name().to_string_lossy()))
-        .collect();
+) -> std::io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if matches(&entry) {
+            found.push(format!("{dev}/{}", entry.file_name().to_string_lossy()));
+        }
+    }
     found.sort();
-    (!found.is_empty()).then_some(found)
+    Ok(found)
+}
+
+/// The host state an error reading the directory `dir` amounts to.
+#[cfg(target_os = "linux")]
+fn listing_error(dir: &str, e: &std::io::Error) -> Host {
+    match e.kind() {
+        ErrorKind::NotFound => Host::Absent(format!("no {dir}")),
+        ErrorKind::PermissionDenied => Host::Denied(format!("{dir}: {e}")),
+        _ => Host::Failing(format!("{dir}: {e}")),
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn render_node() -> Host {
     let render =
         |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("renderD");
+    let software = std::env::var("EDGEFIRST_ALLOW_SOFTWARE_GL").as_deref() == Ok("1");
     match nodes("/dev/dri", render, "/dev/dri") {
-        Some(found) => first_of(&found, open_read_write),
-        None if std::env::var("EDGEFIRST_ALLOW_SOFTWARE_GL").as_deref() == Ok("1") => {
+        Ok(found) if !found.is_empty() => first_of(&found, open_read_write),
+        Ok(_) if software => {
             Host::Unchecked("no /dev/dri/renderD* node; software GL is allowed".to_string())
         }
-        None => Host::Absent("no /dev/dri/renderD* node".to_string()),
+        Err(e) if e.kind() == ErrorKind::NotFound && software => {
+            Host::Unchecked("no /dev/dri; software GL is allowed".to_string())
+        }
+        Ok(_) => Host::Absent("no /dev/dri/renderD* node".to_string()),
+        Err(e) => listing_error("/dev/dri", &e),
     }
 }
 
@@ -489,8 +504,9 @@ fn vivid_node() -> Host {
             .is_ok_and(|name| name.starts_with("vivid-"))
     };
     match nodes("/sys/class/video4linux", vivid, "/dev") {
-        Some(found) => first_of(&found, open_read_write),
-        None => Host::Absent("no vivid node in /sys/class/video4linux".to_string()),
+        Ok(found) if !found.is_empty() => first_of(&found, open_read_write),
+        Ok(_) => Host::Absent("no vivid node in /sys/class/video4linux".to_string()),
+        Err(e) => listing_error("/sys/class/video4linux", &e),
     }
 }
 
@@ -768,6 +784,24 @@ mod tests {
                 assert!(reason.contains("/dev/dma_heap/system: "), "{reason}");
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_cannot_be_read_is_denied_or_failing() {
+        let error = |kind| std::io::Error::from(kind);
+        assert!(matches!(
+            listing_error("/dev/dri", &error(ErrorKind::NotFound)),
+            Host::Absent(_)
+        ));
+        assert!(matches!(
+            listing_error("/dev/dri", &error(ErrorKind::PermissionDenied)),
+            Host::Denied(_)
+        ));
+        assert!(matches!(
+            listing_error("/dev/dri", &std::io::Error::from_raw_os_error(5)),
+            Host::Failing(_)
+        ));
     }
 
     #[test]

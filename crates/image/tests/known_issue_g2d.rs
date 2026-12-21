@@ -21,7 +21,7 @@ use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
 };
 
-edgefirst_test_env::launch_check!(Dma, G2d);
+edgefirst_test_env::launch_check!(Dma);
 
 use edgefirst_test_env::Feature;
 

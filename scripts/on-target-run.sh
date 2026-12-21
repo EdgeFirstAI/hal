@@ -267,8 +267,9 @@ for bin in "${bins[@]}"; do
   elif [[ ${rc} -eq 1 && "${hung}" == no ]] && ! grep -q "^running " "${log}" \
     && grep -q "^ENVIRONMENT: " "${log}"; then
     # A binary that refused the board before its first test.
-    refusals+=("$(grep -m 1 "^ENVIRONMENT: " "${log}" | sed 's/^ENVIRONMENT: //')")
-    echo "     ${refusals[-1]}"
+    refusal="$(grep -m 1 "^ENVIRONMENT: " "${log}" | sed 's/^ENVIRONMENT: //')"
+    refusals+=("${refusal}")
+    echo "     ${refusal}"
   else
     fail=$((fail + 1))
     if [[ "${hung}" == yes ]]; then failed_bins+=("${name} (hung)"); else failed_bins+=("${name}"); fi
