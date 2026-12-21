@@ -1,29 +1,32 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
-//! Checks, made when a HAL test binary starts, that the host offers what the
-//! test lane requires.
+//! Host checks a HAL test binary makes, so that it runs, skips or fails its
+//! tests from what the host offers, with no setup script.
 //!
-//! A test binary that expands [`launch_check!`] checks the DMA heap before its
-//! first test runs, and acts on what it finds:
+//! Each [`Feature`] has a host check, made once per process, that finds it
+//! [`Host::Present`], [`Host::Failing`], [`Host::Denied`], [`Host::Absent`] or,
+//! where there is no check for it, [`Host::Unchecked`]. A lane can also promise
+//! a feature with `HAL_TEST_REQUIRE_<FEATURE>=1` ([`Feature::variable`]).
 //!
-//! | Lane | The heap | At launch |
+//! A feature's tests must run, and fail where they cannot, when the lane
+//! promises it or the host check finds it present or failing; they skip
+//! otherwise ([`Feature::requirement`]). `HAL_TEST_REQUIRE_NO_DMA=1` lifts the
+//! DMA requirement for tests of behaviour without a heap.
+//!
+//! A test binary that expands [`launch_check!`] with the features it uses
+//! checks them before its first test:
+//!
+//! | Lane | The host | At launch |
 //! |------|----------|-----------|
-//! | `HAL_TEST_REQUIRE_DMA=1` | anything but [`DmaHeap::Usable`] | refuses to run |
-//! | `HAL_TEST_REQUIRE_NO_DMA=1` | [`DmaHeap::Usable`] | refuses to run |
-//! | neither | [`DmaHeap::Denied`] | warns that its DMA tests skip |
+//! | promises the feature | anything but present or unchecked | refuses to run |
+//! | `HAL_TEST_REQUIRE_NO_DMA=1` | a present DMA heap | refuses to run |
+//! | promises nothing | denied | warns that the feature's tests skip |
 //!
 //! A refusal writes one line, `ENVIRONMENT: <binary> cannot run its tests on
 //! this host: <reason>`, to stderr and exits with status 1; a warning writes
 //! `WARNING: <binary>: <reason>` and runs. Listing the tests (`--list`) makes
-//! no check. The checks run on Linux only.
-//!
-//! [`dma_requirement`] says whether the DMA tests must run, and why. Outside a
-//! `HAL_TEST_REQUIRE_NO_DMA=1` lane they must when `HAL_TEST_REQUIRE_DMA=1` is
-//! set or the heap is [`DmaHeap::Usable`] or [`DmaHeap::Failing`]; they may
-//! skip when it is [`DmaHeap::Denied`] or [`DmaHeap::Absent`].
-//!
-//! `hal-preflight dma-heap` makes the heap check from a shell.
+//! no check.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 #![deny(missing_docs)]
@@ -31,38 +34,130 @@
 #[doc(hidden)]
 pub use ctor;
 
+use std::io::ErrorKind;
+
 /// The DMA heaps a DMA-BUF allocation tries, in order.
 pub const DMA_HEAPS: [&str; 2] = ["/dev/dma_heap/linux,cma", "/dev/dma_heap/system"];
 
 /// Bytes the DMA heap check allocates, maps and reads back.
 pub const DMA_CHECK_BYTES: usize = 4096;
 
-/// What the DMA heap check found. Each variant other than `Usable` holds every
-/// heap tried with its error, joined by `; `.
+/// The G2D library the image crate loads.
+pub const G2D_LIBRARY: &str = "libg2d.so.2";
+
+/// The nvJPEG libraries the codec crate tries, in order.
+pub const NVJPEG_LIBRARIES: [&str; 6] = [
+    "/usr/local/cuda/targets/aarch64-linux/lib/libnvjpeg.so.12",
+    "/usr/local/cuda/targets/aarch64-linux/lib/libnvjpeg.so",
+    "/usr/local/cuda/targets/x86_64-linux/lib/libnvjpeg.so.12",
+    "/usr/local/cuda/lib64/libnvjpeg.so.12",
+    "/usr/local/cuda/lib64/libnvjpeg.so",
+    "libnvjpeg.so.12",
+];
+
+/// The CUDA runtime libraries the tensor crate tries, in order.
+#[cfg(not(target_os = "windows"))]
+pub const CUDA_RUNTIMES: [&str; 4] = [
+    "libcudart.so",
+    "libcudart.so.13",
+    "libcudart.so.12",
+    "libcudart.so.11.0",
+];
+
+/// The CUDA runtime libraries the tensor crate tries, in order, each also
+/// under `%CUDA_PATH%\bin`.
+#[cfg(target_os = "windows")]
+pub const CUDA_RUNTIMES: [&str; 3] = ["cudart64_13.dll", "cudart64_12.dll", "cudart64_110.dll"];
+
+/// Something a HAL test needs from its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    /// A DMA heap that allocates, maps and reads back ([`DMA_HEAPS`]).
+    Dma,
+    /// A GPU render node (`/dev/dri/renderD*`) this user can open.
+    Gl,
+    /// The G2D library ([`G2D_LIBRARY`]).
+    G2d,
+    /// A CUDA runtime library ([`CUDA_RUNTIMES`]).
+    Cuda,
+    /// An nvJPEG library ([`NVJPEG_LIBRARIES`]).
+    Nvjpeg,
+    /// A node of the kernel's virtual V4L2 driver, vivid.
+    Vivid,
+}
+
+impl Feature {
+    /// Every feature.
+    pub const ALL: [Feature; 6] = [
+        Feature::Dma,
+        Feature::Gl,
+        Feature::G2d,
+        Feature::Cuda,
+        Feature::Nvjpeg,
+        Feature::Vivid,
+    ];
+
+    /// The variable with which a lane promises this feature.
+    pub fn variable(self) -> &'static str {
+        match self {
+            Feature::Dma => "HAL_TEST_REQUIRE_DMA",
+            Feature::Gl => "HAL_TEST_REQUIRE_GL",
+            Feature::G2d => "HAL_TEST_REQUIRE_G2D",
+            Feature::Cuda => "HAL_TEST_REQUIRE_CUDA",
+            Feature::Nvjpeg => "HAL_TEST_REQUIRE_NVJPEG",
+            Feature::Vivid => "HAL_TEST_REQUIRE_VIVID",
+        }
+    }
+
+    /// The feature's name in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Feature::Dma => "a DMA heap",
+            Feature::Gl => "a GPU render node",
+            Feature::G2d => "G2D",
+            Feature::Cuda => "a CUDA runtime",
+            Feature::Nvjpeg => "nvJPEG",
+            Feature::Vivid => "a vivid V4L2 node",
+        }
+    }
+
+    /// `true` when this lane promises the feature: its [`variable`] is `1`.
+    ///
+    /// [`variable`]: Feature::variable
+    pub fn promised(self) -> bool {
+        flag(self.variable())
+    }
+
+    /// The host check for the feature, made once per process.
+    pub fn host(self) -> &'static Host {
+        static HOSTS: [std::sync::OnceLock<Host>; 6] = [const { std::sync::OnceLock::new() }; 6];
+        HOSTS[self as usize].get_or_init(|| check(self))
+    }
+
+    /// Why this process's tests of the feature must run rather than skip, or
+    /// `None` when they may skip: [`requirement`] for this lane and host.
+    pub fn requirement(self) -> Option<String> {
+        requirement(self, self.promised(), no_dma_required(), self.host())
+    }
+}
+
+/// What a host check found. Each variant holds what was checked, with each
+/// error, joined by `; `.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DmaHeap {
-    /// The path of the first of [`DMA_HEAPS`] that allocated
-    /// [`DMA_CHECK_BYTES`] bytes which mapped, wrote and read back intact.
-    Usable(String),
-    /// No heap passed, and none failed except by refusing this user
-    /// permission; at least one refused it.
-    Denied(String),
-    /// No heap node exists, or the target has no DMA heaps.
-    Absent(String),
-    /// No heap passed, and at least one failed other than by being absent or
-    /// refusing permission.
+pub enum Host {
+    /// The feature is on this host: the path or library that passed.
+    Present(String),
+    /// Nothing passed, and something failed other than by being absent or
+    /// refusing this user permission.
     Failing(String),
-}
-
-/// The DMA heap check, made once per process.
-pub fn dma_heap() -> &'static DmaHeap {
-    static HEAP: std::sync::OnceLock<DmaHeap> = std::sync::OnceLock::new();
-    HEAP.get_or_init(|| first_heap(&DMA_HEAPS))
-}
-
-/// `true` when `HAL_TEST_REQUIRE_DMA=1` is set.
-pub fn dma_required() -> bool {
-    flag("HAL_TEST_REQUIRE_DMA")
+    /// Nothing passed, and nothing failed except by refusing this user
+    /// permission; something refused it.
+    Denied(String),
+    /// Nothing was found.
+    Absent(String),
+    /// There is no check for the feature on this target; only a lane's
+    /// promise says whether it is here.
+    Unchecked(String),
 }
 
 /// `true` when `HAL_TEST_REQUIRE_NO_DMA=1` is set.
@@ -74,28 +169,64 @@ fn flag(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
 }
 
-/// Why this process's DMA tests must run rather than skip, or `None` when they
-/// may skip: [`requirement`] for this lane and [`dma_heap`].
-pub fn dma_requirement() -> Option<String> {
-    requirement(dma_required(), no_dma_required(), dma_heap())
-}
-
-/// Why DMA tests must run rather than skip in a lane that sets
-/// `HAL_TEST_REQUIRE_DMA=1` (`require_dma`) or `HAL_TEST_REQUIRE_NO_DMA=1`
-/// (`require_no_dma`) on a host whose heap check found `heap`, or `None` when
-/// they may skip.
-pub fn requirement(require_dma: bool, require_no_dma: bool, heap: &DmaHeap) -> Option<String> {
-    if require_no_dma {
+/// Why tests of `feature` must run rather than skip in a lane that promises
+/// it (`promised`) or sets `HAL_TEST_REQUIRE_NO_DMA=1` (`no_dma`), on a host
+/// whose check found `host`; `None` when they may skip.
+pub fn requirement(feature: Feature, promised: bool, no_dma: bool, host: &Host) -> Option<String> {
+    if feature == Feature::Dma && no_dma {
         return None;
     }
-    if require_dma {
-        return Some("HAL_TEST_REQUIRE_DMA=1 is set".to_string());
+    if promised {
+        return Some(format!("{}=1 is set", feature.variable()));
     }
-    match heap {
-        DmaHeap::Usable(path) => Some(format!("the DMA heap {path} allocates on this host")),
-        DmaHeap::Failing(why) => Some(format!("a DMA heap on this host fails ({why})")),
-        DmaHeap::Denied(_) | DmaHeap::Absent(_) => None,
+    match host {
+        Host::Present(what) => Some(format!("{} is on this host ({what})", feature.name())),
+        Host::Failing(why) => Some(format!("{} on this host fails ({why})", feature.name())),
+        Host::Denied(_) | Host::Absent(_) | Host::Unchecked(_) => None,
     }
+}
+
+/// The pure decision for a test of a feature: `true` when `satisfied`;
+/// otherwise a failure when `require` gives the reason the feature's tests
+/// must run, or `false` for a skip, which the caller reports.
+///
+/// # Panics
+///
+/// When `require` is `Some` and `satisfied` is `false`. The message names
+/// `what`, `why` and the requirement.
+pub fn decide(satisfied: bool, require: Option<&str>, what: &str, why: &str) -> bool {
+    if satisfied {
+        return true;
+    }
+    if let Some(cause) = require {
+        panic!(
+            "{what} would have skipped while reporting success: {why}; it must run here \
+             because {cause}"
+        );
+    }
+    false
+}
+
+/// `true` when a test of `feature` should go on; `false` when it should
+/// return early, after `WARNING: SKIPPED: {what} - {why}` on stderr.
+///
+/// # Panics
+///
+/// When `available` is `false` and the feature's tests must run here
+/// ([`Feature::requirement`]).
+pub fn run_or_skip(feature: Feature, available: bool, what: &str, why: &str) -> bool {
+    let run = decide(available, feature.requirement().as_deref(), what, why);
+    if !run {
+        skipped(what, why);
+    }
+    run
+}
+
+/// Writes `WARNING: SKIPPED: {what} - {why}` straight to stderr, which test
+/// output capture does not hide.
+pub fn skipped(what: &str, why: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "WARNING: SKIPPED: {what} - {why}");
 }
 
 /// What a test binary does when it starts.
@@ -109,46 +240,59 @@ pub enum Launch {
     Refuse(String),
 }
 
-/// What a test binary does when it starts, in a lane that sets
-/// `HAL_TEST_REQUIRE_DMA=1` (`require_dma`) or `HAL_TEST_REQUIRE_NO_DMA=1`
-/// (`require_no_dma`) on a host whose heap check found `heap`.
-pub fn launch(require_dma: bool, require_no_dma: bool, heap: &DmaHeap) -> Launch {
-    match heap {
-        DmaHeap::Usable(path) if require_no_dma => Launch::Refuse(format!(
-            "HAL_TEST_REQUIRE_NO_DMA=1 but the DMA heap {path} allocates"
+/// What a test binary that uses `feature` does when it starts, in a lane that
+/// promises it (`promised`) or sets `HAL_TEST_REQUIRE_NO_DMA=1` (`no_dma`), on
+/// a host whose check found `host`.
+pub fn launch(feature: Feature, promised: bool, no_dma: bool, host: &Host) -> Launch {
+    let no_dma_lane = feature == Feature::Dma && no_dma;
+    match host {
+        Host::Present(what) if no_dma_lane => Launch::Refuse(format!(
+            "HAL_TEST_REQUIRE_NO_DMA=1 but the DMA heap {what} allocates"
         )),
-        DmaHeap::Denied(why) | DmaHeap::Absent(why) | DmaHeap::Failing(why) if require_dma => {
+        Host::Failing(why) | Host::Denied(why) | Host::Absent(why) if promised => {
             Launch::Refuse(format!(
-                "HAL_TEST_REQUIRE_DMA=1 but no DMA heap allocates ({why})"
+                "{}=1 but this host does not offer {} ({why})",
+                feature.variable(),
+                feature.name()
             ))
         }
-        DmaHeap::Denied(why) if !require_no_dma => Launch::Warn(format!(
-            "no permission to use a DMA heap, so its DMA tests skip ({why})"
+        Host::Denied(why) if !no_dma_lane => Launch::Warn(format!(
+            "no permission to use {}, so its tests skip ({why})",
+            feature.name()
         )),
         _ => Launch::Run,
     }
 }
 
-/// Checks the host against what the lane requires. Exits the process with
-/// status 1, after one `ENVIRONMENT:` line on stderr, when it falls short;
-/// writes one `WARNING:` line when the DMA tests will skip for want of
-/// permission.
-///
-/// Does nothing outside Linux.
-pub fn launch_check() {
-    #[cfg(target_os = "linux")]
-    {
-        let args = command_line();
-        if args.iter().skip(1).any(|arg| arg == "--list") {
-            return;
+/// Checks `features` against this host and lane, once per feature per
+/// process. Exits the process with status 1, after one `ENVIRONMENT:` line on
+/// stderr, when the host falls short; writes one `WARNING:` line for a
+/// feature whose tests skip for want of permission.
+pub fn launch_check(features: &[Feature]) {
+    static CHECKED: std::sync::Mutex<[bool; 6]> = std::sync::Mutex::new([false; 6]);
+    let args = command_line();
+    if args.iter().skip(1).any(|arg| arg == "--list") {
+        return;
+    }
+    let program = || {
+        args.first()
+            .and_then(|arg0| std::path::Path::new(arg0).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "this test binary".to_string())
+    };
+    for &feature in features {
+        {
+            let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::replace(&mut checked[feature as usize], true) {
+                continue;
+            }
         }
-        let program = || {
-            args.first()
-                .and_then(|arg0| std::path::Path::new(arg0).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "this test binary".to_string())
-        };
-        match launch(dma_required(), no_dma_required(), dma_heap()) {
+        match launch(
+            feature,
+            feature.promised(),
+            no_dma_required(),
+            feature.host(),
+        ) {
             Launch::Run => {}
             Launch::Warn(reason) => eprintln!("WARNING: {}: {reason}", program()),
             Launch::Refuse(reason) => {
@@ -162,75 +306,113 @@ pub fn launch_check() {
     }
 }
 
-/// This process's arguments, read from `/proc/self/cmdline`.
-#[cfg(target_os = "linux")]
+/// This process's arguments.
 fn command_line() -> Vec<String> {
-    std::fs::read("/proc/self/cmdline")
-        .map(|raw| {
-            raw.split(|&b| b == 0)
-                .filter(|arg| !arg.is_empty())
-                .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read("/proc/self/cmdline")
+            .map(|raw| {
+                raw.split(|&b| b == 0)
+                    .filter(|arg| !arg.is_empty())
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::args().collect()
+    }
 }
 
-/// Makes the test binary that expands it run [`launch_check`] when it starts,
-/// before its first test.
+/// Makes the test binary that expands it run [`launch_check`] for the
+/// [`Feature`]s named, when it starts and before its first test.
+///
+/// ```ignore
+/// edgefirst_test_env::launch_check!(Dma, Gl);
+/// ```
 #[macro_export]
 macro_rules! launch_check {
-    () => {
+    ($($feature:ident),+ $(,)?) => {
         #[cfg(not(miri))]
         $crate::ctor::declarative::ctor! {
             #[ctor(unsafe)]
             fn edgefirst_test_env_launch_check() {
-                $crate::launch_check();
+                $crate::launch_check(&[$($crate::Feature::$feature),+]);
             }
         }
     };
 }
 
-/// The first of `paths` whose heap passes [`check_heap`], or, when none does,
-/// what their errors amount to.
-fn first_heap(paths: &[&'static str]) -> DmaHeap {
+/// The host check for `feature`.
+fn check(feature: Feature) -> Host {
+    if cfg!(miri) {
+        return Host::Unchecked("no host checks under Miri".to_string());
+    }
+    match feature {
+        Feature::Dma => dma_heap(),
+        Feature::Gl => render_node(),
+        Feature::G2d => g2d(),
+        Feature::Cuda => cuda_runtime(),
+        Feature::Nvjpeg => nvjpeg(),
+        Feature::Vivid => vivid_node(),
+    }
+}
+
+/// The first of `items` that passes `check`, or, when none does, what their
+/// errors amount to: a `NotFound` item is absent and a `PermissionDenied` one
+/// denied; any other error is failing.
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
+fn first_of<S: AsRef<str>>(items: &[S], check: impl Fn(&str) -> std::io::Result<()>) -> Host {
     let (mut denied, mut failing) = (false, false);
     let mut failures = String::new();
-    for &path in paths {
-        let e = match check_heap(path) {
-            Ok(()) => return DmaHeap::Usable(path.to_string()),
+    for item in items {
+        let item = item.as_ref();
+        let e = match check(item) {
+            Ok(()) => return Host::Present(item.to_string()),
             Err(e) => e,
         };
         match e.kind() {
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported => {}
-            std::io::ErrorKind::PermissionDenied => denied = true,
+            ErrorKind::NotFound => {}
+            ErrorKind::PermissionDenied => denied = true,
             _ => failing = true,
         }
         if !failures.is_empty() {
             failures.push_str("; ");
         }
-        failures.push_str(path);
+        failures.push_str(item);
         failures.push_str(": ");
         failures.push_str(&e.to_string());
     }
     if failing {
-        DmaHeap::Failing(failures)
+        Host::Failing(failures)
     } else if denied {
-        DmaHeap::Denied(failures)
+        Host::Denied(failures)
     } else {
-        DmaHeap::Absent(failures)
+        Host::Absent(failures)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn dma_heap() -> Host {
+    first_of(&DMA_HEAPS, check_heap)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dma_heap() -> Host {
+    Host::Unchecked("no DMA heap check on this target".to_string())
 }
 
 /// Allocates [`DMA_CHECK_BYTES`] bytes from the heap at `path`, maps them,
 /// writes a pattern and reads it back.
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(target_os = "linux")]
 fn check_heap(path: &str) -> std::io::Result<()> {
     use nix::sys::mman::{mmap, munmap, MapFlags, ProtFlags};
     use std::num::NonZeroUsize;
 
     let heap = dma_heap::Heap::new(dma_heap::HeapKind::Custom(path.into()))?;
     let buffer = heap.allocate(DMA_CHECK_BYTES)?;
-    let len = NonZeroUsize::new(DMA_CHECK_BYTES).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let len = NonZeroUsize::new(DMA_CHECK_BYTES).ok_or(ErrorKind::InvalidInput)?;
     // SAFETY: maps a new buffer of `len` bytes from its own file descriptor,
     // which stays open until after the mapping is removed.
     let map = unsafe {
@@ -262,107 +444,306 @@ fn check_heap(path: &str) -> std::io::Result<()> {
     }
 }
 
-#[cfg(any(not(target_os = "linux"), miri))]
-fn check_heap(_path: &str) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no DMA heap check on this target",
-    ))
+/// The device nodes under `dir` whose names `matches` accepts, sorted, as
+/// `/dev/<name>` paths, or `None` when there are none.
+#[cfg(target_os = "linux")]
+fn nodes(
+    dir: &str,
+    matches: impl Fn(&std::fs::DirEntry) -> bool,
+    dev: &str,
+) -> Option<Vec<String>> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| matches(entry))
+        .map(|entry| format!("{dev}/{}", entry.file_name().to_string_lossy()))
+        .collect();
+    found.sort();
+    (!found.is_empty()).then_some(found)
+}
+
+#[cfg(target_os = "linux")]
+fn render_node() -> Host {
+    let render =
+        |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("renderD");
+    match nodes("/dev/dri", render, "/dev/dri") {
+        Some(found) => first_of(&found, open_read_write),
+        None => Host::Absent("no /dev/dri/renderD* node".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn render_node() -> Host {
+    Host::Unchecked("no render node check on this target".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn vivid_node() -> Host {
+    let vivid = |entry: &std::fs::DirEntry| {
+        std::fs::read_to_string(entry.path().join("name"))
+            .is_ok_and(|name| name.starts_with("vivid-"))
+    };
+    match nodes("/sys/class/video4linux", vivid, "/dev") {
+        Some(found) => first_of(&found, open_read_write),
+        None => Host::Absent("no vivid node in /sys/class/video4linux".to_string()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn vivid_node() -> Host {
+    Host::Absent("vivid is a Linux driver".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn open_read_write(path: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn g2d() -> Host {
+    first_of(&[G2D_LIBRARY], load_library)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn g2d() -> Host {
+    Host::Absent("G2D is used on Linux only".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn nvjpeg() -> Host {
+    first_of(&NVJPEG_LIBRARIES, load_library)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nvjpeg() -> Host {
+    Host::Absent("nvJPEG is used on Linux only".to_string())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn cuda_runtime() -> Host {
+    first_of(&CUDA_RUNTIMES, load_library)
+}
+
+#[cfg(target_os = "windows")]
+fn cuda_runtime() -> Host {
+    let mut candidates: Vec<String> = CUDA_RUNTIMES.iter().map(|n| n.to_string()).collect();
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        for name in CUDA_RUNTIMES {
+            candidates.push(
+                std::path::Path::new(&cuda_path)
+                    .join("bin")
+                    .join(name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    first_of(&candidates, load_library)
+}
+
+#[cfg(target_os = "macos")]
+fn cuda_runtime() -> Host {
+    Host::Absent("CUDA does not run on macOS".to_string())
+}
+
+/// Loads and unloads the library `name`. A library the loader cannot find is
+/// `NotFound`; one it may not read is `PermissionDenied`.
+#[cfg(not(target_os = "macos"))]
+fn load_library(name: &str) -> std::io::Result<()> {
+    // SAFETY: loads one of the libraries the HAL itself loads, whose
+    // initializers it runs too; no symbol is resolved.
+    match unsafe { libloading::Library::new(name) } {
+        Ok(library) => {
+            drop(library);
+            Ok(())
+        }
+        Err(e) => Err(library_error(&e)),
+    }
+}
+
+/// `e` and its causes as an I/O error of the kind its cause is.
+#[cfg(not(target_os = "macos"))]
+fn library_error(e: &libloading::Error) -> std::io::Error {
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        text.push_str(": ");
+        text.push_str(&c.to_string());
+        cause = c.source();
+    }
+    let kind = if text.contains("No such file or directory") || text.contains("(os error 126)") {
+        ErrorKind::NotFound
+    } else if text.contains("Permission denied") {
+        ErrorKind::PermissionDenied
+    } else {
+        ErrorKind::Other
+    };
+    std::io::Error::new(kind, text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const USABLE: fn() -> DmaHeap = || DmaHeap::Usable("/dev/dma_heap/system".into());
-    const DENIED: fn() -> DmaHeap = || DmaHeap::Denied("/dev/dma_heap/system: denied".into());
-    const ABSENT: fn() -> DmaHeap = || DmaHeap::Absent("/dev/dma_heap/system: missing".into());
-    const FAILING: fn() -> DmaHeap = || DmaHeap::Failing("/dev/dma_heap/system: ENOTTY".into());
-
-    #[test]
-    fn dma_tests_must_run_on_a_heap_that_allocates_or_fails() {
-        assert!(requirement(false, false, &USABLE())
-            .unwrap()
-            .contains("/dev/dma_heap/system"));
-        assert!(requirement(false, false, &FAILING())
-            .unwrap()
-            .contains("ENOTTY"));
+    fn present() -> Host {
+        Host::Present("/dev/dma_heap/system".into())
+    }
+    fn failing() -> Host {
+        Host::Failing("/dev/dma_heap/system: ENOTTY".into())
+    }
+    fn denied() -> Host {
+        Host::Denied("/dev/dma_heap/system: denied".into())
+    }
+    fn absent() -> Host {
+        Host::Absent("/dev/dma_heap/system: missing".into())
+    }
+    fn unchecked() -> Host {
+        Host::Unchecked("no check".into())
     }
 
     #[test]
-    fn dma_tests_may_skip_where_permission_is_refused_or_there_is_no_heap() {
-        assert_eq!(requirement(false, false, &DENIED()), None);
-        assert_eq!(requirement(false, false, &ABSENT()), None);
-    }
-
-    #[test]
-    fn the_lane_s_requirement_outranks_the_heap() {
-        for heap in [USABLE(), DENIED(), ABSENT(), FAILING()] {
-            let why = requirement(true, false, &heap).unwrap();
-            assert!(why.contains("HAL_TEST_REQUIRE_DMA=1"), "{why}");
-            assert_eq!(requirement(false, true, &heap), None);
+    fn tests_must_run_where_the_host_has_the_feature_or_it_fails() {
+        for feature in Feature::ALL {
+            let why = requirement(feature, false, false, &present()).unwrap();
+            assert!(why.contains("/dev/dma_heap/system"), "{why}");
+            let why = requirement(feature, false, false, &failing()).unwrap();
+            assert!(why.contains("ENOTTY"), "{why}");
         }
     }
 
     #[test]
-    fn a_lane_that_requires_dma_refuses_any_heap_that_does_not_allocate() {
-        assert_eq!(launch(true, false, &USABLE()), Launch::Run);
-        for heap in [DENIED(), ABSENT(), FAILING()] {
-            let Launch::Refuse(reason) = launch(true, false, &heap) else {
-                panic!("{heap:?} did not refuse");
-            };
-            assert!(reason.contains("HAL_TEST_REQUIRE_DMA=1"), "{reason}");
-            assert!(reason.contains("/dev/dma_heap/system: "), "{reason}");
+    fn tests_may_skip_where_the_feature_is_denied_absent_or_unchecked() {
+        for feature in Feature::ALL {
+            for host in [denied(), absent(), unchecked()] {
+                assert_eq!(requirement(feature, false, false, &host), None);
+            }
         }
     }
 
     #[test]
-    fn a_lane_that_requires_no_dma_refuses_a_heap_that_allocates() {
-        let Launch::Refuse(reason) = launch(false, true, &USABLE()) else {
-            panic!("a usable heap did not refuse");
+    fn a_lane_s_promise_outranks_the_host() {
+        for feature in Feature::ALL {
+            for host in [present(), failing(), denied(), absent(), unchecked()] {
+                let why = requirement(feature, true, false, &host).unwrap();
+                assert!(why.contains(feature.variable()), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_no_dma_lane_lifts_only_the_dma_requirement() {
+        for host in [present(), failing()] {
+            assert_eq!(requirement(Feature::Dma, true, true, &host), None);
+            assert!(requirement(Feature::Gl, false, true, &host).is_some());
+        }
+    }
+
+    #[test]
+    fn a_lane_that_promises_a_feature_refuses_a_host_without_it() {
+        for feature in Feature::ALL {
+            assert_eq!(launch(feature, true, false, &present()), Launch::Run);
+            assert_eq!(launch(feature, true, false, &unchecked()), Launch::Run);
+            for host in [failing(), denied(), absent()] {
+                let Launch::Refuse(reason) = launch(feature, true, false, &host) else {
+                    panic!("{feature:?} on {host:?} did not refuse");
+                };
+                assert!(reason.contains(feature.variable()), "{reason}");
+                assert!(reason.contains("/dev/dma_heap/system: "), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_no_dma_lane_refuses_a_heap_that_allocates() {
+        let Launch::Refuse(reason) = launch(Feature::Dma, false, true, &present()) else {
+            panic!("a present heap did not refuse");
         };
         assert!(reason.contains("HAL_TEST_REQUIRE_NO_DMA=1"), "{reason}");
-        for heap in [DENIED(), ABSENT(), FAILING()] {
-            assert_eq!(launch(false, true, &heap), Launch::Run);
+        for host in [failing(), denied(), absent()] {
+            assert_eq!(launch(Feature::Dma, false, true, &host), Launch::Run);
         }
     }
 
     #[test]
-    fn a_lane_that_requires_nothing_warns_only_when_permission_is_refused() {
-        let Launch::Warn(reason) = launch(false, false, &DENIED()) else {
-            panic!("a refused heap did not warn");
-        };
-        assert!(reason.contains("denied"), "{reason}");
-        for heap in [USABLE(), ABSENT(), FAILING()] {
-            assert_eq!(launch(false, false, &heap), Launch::Run);
+    fn a_lane_that_promises_nothing_warns_only_where_permission_is_refused() {
+        for feature in Feature::ALL {
+            let Launch::Warn(reason) = launch(feature, false, false, &denied()) else {
+                panic!("{feature:?} denied did not warn");
+            };
+            assert!(reason.contains("denied"), "{reason}");
+            for host in [present(), failing(), absent(), unchecked()] {
+                assert_eq!(launch(feature, false, false, &host), Launch::Run);
+            }
         }
     }
 
     #[test]
-    fn heaps_that_are_missing_are_absent() {
-        let heap = first_heap(&[
-            "/dev/dma_heap/no-such-heap-a",
-            "/dev/dma_heap/no-such-heap-b",
-        ]);
-        let DmaHeap::Absent(why) = heap else {
-            panic!("{heap:?}");
+    fn a_skip_becomes_a_failure_only_where_tests_must_run() {
+        assert!(decide(true, Some("why"), "t", "r"));
+        assert!(decide(true, None, "t", "r"));
+        assert!(!decide(false, None, "t", "r"));
+        let failed =
+            std::panic::catch_unwind(|| decide(false, Some("the heap allocates"), "t", "r"));
+        let message = *failed.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("t would have skipped"), "{message}");
+        assert!(message.contains("the heap allocates"), "{message}");
+    }
+
+    #[test]
+    fn items_that_are_missing_are_absent() {
+        let host = first_of(&["/no/such/node-a", "/no/such/node-b"], |path| {
+            std::fs::metadata(path).map(drop)
+        });
+        let Host::Absent(why) = host else {
+            panic!("{host:?}");
         };
-        assert!(why.starts_with("/dev/dma_heap/no-such-heap-a: "), "{why}");
-        assert!(why.contains("; /dev/dma_heap/no-such-heap-b: "), "{why}");
+        assert!(why.starts_with("/no/such/node-a: "), "{why}");
+        assert!(why.contains("; /no/such/node-b: "), "{why}");
+    }
+
+    #[test]
+    fn any_error_but_absence_or_permission_is_failing() {
+        let unsupported = |_: &str| Err(std::io::Error::from(ErrorKind::Unsupported));
+        assert!(matches!(first_of(&["x"], unsupported), Host::Failing(_)));
+        let denied = |_: &str| Err(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(matches!(first_of(&["x"], denied), Host::Denied(_)));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_library_the_loader_cannot_find_is_absent() {
+        let host = first_of(&["libedgefirst-no-such-library.so.9"], load_library);
+        assert!(matches!(host, Host::Absent(_)), "{host:?}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_node_that_is_not_a_heap_is_failing() {
-        let heap = first_heap(&["/dev/dma_heap/no-such-heap", "/dev/null"]);
-        assert!(matches!(heap, DmaHeap::Failing(_)), "{heap:?}");
+        let host = first_of(&["/dev/dma_heap/no-such-heap", "/dev/null"], check_heap);
+        assert!(matches!(host, Host::Failing(_)), "{host:?}");
     }
 
     #[test]
     fn the_cached_check_agrees_with_a_fresh_one() {
-        assert_eq!(
-            std::mem::discriminant(dma_heap()),
-            std::mem::discriminant(&first_heap(&DMA_HEAPS))
-        );
+        for feature in Feature::ALL {
+            assert_eq!(
+                std::mem::discriminant(feature.host()),
+                std::mem::discriminant(&check(feature)),
+                "{feature:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_feature_has_its_own_variable() {
+        let mut names: Vec<_> = Feature::ALL.iter().map(|f| f.variable()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Feature::ALL.len());
     }
 }

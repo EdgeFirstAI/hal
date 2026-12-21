@@ -33,6 +33,9 @@ use edgefirst_tensor::{
 #[allow(dead_code)]
 mod outcome;
 
+#[cfg(feature = "opengl")]
+edgefirst_test_env::launch_check!(Gl);
+
 /// Byte the parent buffer is pre-filled with.
 const POISON: u8 = 0xAB;
 
@@ -550,9 +553,7 @@ fn gl_padded_dst_rows_land_at_the_declared_stride() {
             );
         }
 
-        if dst_fmt == PixelFormat::Rgba
-            && std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
-        {
+        if dst_fmt == PixelFormat::Rgba && edgefirst_test_env::Feature::Gl.requirement().is_some() {
             assert_eq!(
                 gl.convert_fallback_count(),
                 0,
@@ -595,15 +596,17 @@ use outcome::report_skip as skip;
 ))]
 #[test]
 fn gl_padded_pbo_dst_rows_land_at_the_declared_stride() {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     let src = make_src(SRC_W, SRC_H, PixelFormat::Rgba);
     let mut gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => {
-            assert!(
-                !require_gl,
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = &require_gl {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!(
                 "gl_padded_pbo_dst_rows_land_at_the_declared_stride: no GL backend: {e}"
             ));
@@ -689,14 +692,16 @@ fn gl_padded_pbo_dst_rows_land_at_the_declared_stride() {
 ))]
 #[test]
 fn gl_pbo_view_dst_is_refused_rather_than_written_at_offset_zero() {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     let mut gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => {
-            assert!(
-                !require_gl,
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = &require_gl {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!(
                 "gl_pbo_view_dst_is_refused_rather_than_written_at_offset_zero: no GL backend: {e}"
             ));

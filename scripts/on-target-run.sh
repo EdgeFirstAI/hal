@@ -16,11 +16,9 @@
 #                               tests, reported as NO-TESTS.
 #   HAL_BOARD_ENTRY             the board entry this run is for, recorded in
 #                               summary.json for the fleet roll-up
-#   HAL_ONTARGET_REQUIRE_GPU    1 to fail, as NO-GPU, on a board without a
-#                               DRM render node
-#   HAL_ONTARGET_REQUIRE_DMA    1 to fail, as NO-DMA, on a board where no DMA
-#                               heap allocates, and to set
-#                               HAL_TEST_REQUIRE_DMA=1 for every test
+#   HAL_TEST_REQUIRE_<FEATURE>  1 where the lane promises the board has the
+#                               feature (DMA, GL, G2D, CUDA, NVJPEG, VIVID);
+#                               passed to every test unchanged
 #   HAL_ONTARGET_TEST_THREADS   test threads per binary; unset uses libtest's
 #                               default, one per CPU
 #   HAL_ONTARGET_GDB            1 to run each test binary under `gdb -batch`,
@@ -34,12 +32,10 @@
 #                               backtraces, and SIGKILL 120 s later if gdb is
 #                               still running
 #
-# Sets the test gates from what the board has: HAL_TEST_REQUIRE_GL with a
-# render node, HAL_TEST_REQUIRE_G2D with libg2d.so.2,
-# and HAL_TEST_REQUIRE_DMA when HAL_ONTARGET_REQUIRE_DMA=1 or the bundle's
-# `tools/hal-preflight dma-heap` finds a heap that allocates or one that is
-# present but fails. A heap that refuses permission is a warning, and no heap
-# a skip.
+# Sets no test gates: each test binary checks the board when it starts, runs
+# the tests of what the board offers and skips the rest. A binary that refuses
+# to run because the board lacks a feature the lane promises prints an
+# `ENVIRONMENT:` line, and the run's result is ENVIRONMENT.
 #
 # Writes one log per binary, check-single-home.log,
 # test_two_library_user.log, test_codec_api.log, python-codec.log,
@@ -49,8 +45,8 @@
 # <binary>.crash.txt, with the signal and whatever backtrace coredumpctl or a
 # core file and gdb can give. A binary that hangs under gdb gets
 # <binary>.crash.txt with each thread's name, wait channel and kernel stack and
-# the last kernel messages. Exits 0 on PASS, 1 on FAIL, NO-TESTS, NO-GPU or
-# NO-DMA.
+# the last kernel messages. Exits 0 on PASS, 1 on FAIL, NO-TESTS or
+# ENVIRONMENT.
 #
 # Needs bash and the POSIX tools (awk, grep, sed, sort). python3 is used for
 # the Python codec tests only, and only its standard library.
@@ -60,8 +56,6 @@ set -uo pipefail
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RESULTS="${1:?usage: $0 <results-dir>}"
 FILTER="${FILTER:-}"
-REQUIRE_GPU="${HAL_ONTARGET_REQUIRE_GPU:-0}"
-REQUIRE_DMA="${HAL_ONTARGET_REQUIRE_DMA:-0}"
 THREADS_ARG=()
 [[ -n "${HAL_ONTARGET_TEST_THREADS:-}" ]] && THREADS_ARG=(--test-threads="${HAL_ONTARGET_TEST_THREADS}")
 
@@ -163,36 +157,6 @@ on_hang() {
   done
 }
 
-extra_env=()
-[[ "${render}" -gt 0 ]] && extra_env+=(HAL_TEST_REQUIRE_GL=1)
-if compgen -G "/usr/lib/libg2d.so.2*" >/dev/null || compgen -G "/usr/lib/*/libg2d.so.2*" >/dev/null; then
-  extra_env+=(HAL_TEST_REQUIRE_G2D=1)
-fi
-
-# Checks each DMA heap: allocates, maps and reads back one page.
-dma_state=unavailable
-dma_allocated=no
-if [[ -x tools/hal-preflight ]]; then
-  tools/hal-preflight dma-heap > "${RESULTS}/dma-heap.log" 2>&1
-  case $? in
-    0) dma_state=required; dma_allocated=yes ;;
-    3) dma_state=denied ;;
-    4) dma_state=unavailable ;;
-    *) dma_state=failing ;;
-  esac
-else
-  echo "the bundle has no tools/hal-preflight" > "${RESULTS}/dma-heap.log"
-fi
-dma_reason="$(tail -n 1 "${RESULTS}/dma-heap.log")"
-dma_reason="${dma_reason:-hal-preflight printed no reason}"
-if [[ "${REQUIRE_DMA}" == "1" || "${dma_state}" == required || "${dma_state}" == failing ]]; then
-  extra_env+=(HAL_TEST_REQUIRE_DMA=1)
-fi
-if [[ "${dma_state}" == denied ]]; then
-  echo "    WARNING: no permission to use a DMA heap; DMA tests skip (${dma_reason})"
-fi
-echo "    gates: ${extra_env[*]:-none} (dma ${dma_state}: ${dma_reason})"
-
 # Writes summary.txt and summary.json.
 write_summary() {
   local result="$1" detail="$2"
@@ -201,7 +165,7 @@ write_summary() {
   [[ -e "${logs[0]}" ]] || logs=()
   # Passes the values to awk through the environment.
   SUMMARY_RESULT="${result}" SUMMARY_DETAIL="${detail}" SUMMARY_ARCH="${arch}" \
-    SUMMARY_CAPS="${caps}" SUMMARY_DMA="${dma_state}" \
+    SUMMARY_CAPS="${caps}" \
     SUMMARY_HOST="$(uname -n)" SUMMARY_MANIFEST="${BUNDLE}/MANIFEST" \
     awk '
       function json(s,    out, i, c) {
@@ -235,7 +199,6 @@ write_summary() {
         printf "  \"detail\": %s,\n", json(ENVIRON["SUMMARY_DETAIL"])
         printf "  \"arch\": %s,\n", json(ENVIRON["SUMMARY_ARCH"])
         printf "  \"capabilities\": %s,\n", json(ENVIRON["SUMMARY_CAPS"])
-        printf "  \"dma\": %s,\n", json(ENVIRON["SUMMARY_DMA"])
         printf "  \"host\": %s,\n", json(ENVIRON["SUMMARY_HOST"])
         printf "  \"entry\": %s,\n", json(ENVIRON["HAL_BOARD_ENTRY"])
         printf "  \"runner\": %s,\n", json(ENVIRON["RUNNER_NAME"])
@@ -249,17 +212,6 @@ write_summary() {
     ' /dev/null ${logs[@]+"${logs[@]}"} > "${RESULTS}/summary.json"
   return 0
 }
-
-if [[ "${REQUIRE_GPU}" == "1" && "${render}" -eq 0 ]]; then
-  echo "     NO-GPU: no DRM render node, so every GPU test would skip"
-  write_summary NO-GPU "no DRM render node (/dev/dri/renderD*); GPU tests cannot run"
-  exit 1
-fi
-if [[ "${REQUIRE_DMA}" == "1" && "${dma_allocated}" != yes ]]; then
-  echo "     NO-DMA: no DMA heap allocates (${dma_reason}); see dma-heap.log"
-  write_summary NO-DMA "no DMA heap allocates (${dma_reason}); DMA tests cannot run"
-  exit 1
-fi
 
 bins=()
 for bin in bin/*; do
@@ -276,7 +228,7 @@ for bin in "${bins[@]}"; do
   echo "  -- ${name}"
   log="${RESULTS}/${name}.log"
   # shellcheck disable=SC2086
-  env EDGEFIRST_TESTDATA_DIR="${BUNDLE}/testdata" ${extra_env[@]+"${extra_env[@]}"} \
+  env EDGEFIRST_TESTDATA_DIR="${BUNDLE}/testdata" \
     ${DEBUGGER[@]+"${DEBUGGER[@]}"} "./${bin}" ${THREADS_ARG[@]+"${THREADS_ARG[@]}"} ${FILTER} \
     > "${log}" 2>&1 &
   pid=$!
@@ -345,7 +297,7 @@ fi
 # Runs the two-library C program.
 echo "  -- test_two_library_user"
 two_lib_log="${RESULTS}/test_two_library_user.log"
-if env ${extra_env[@]+"${extra_env[@]}"} ./target/debug/test_two_library_user \
+if ./target/debug/test_two_library_user \
     > "${two_lib_log}" 2>&1; then
   pass=$((pass + 1))
 else
@@ -358,7 +310,7 @@ fi
 # `WARNING: SKIPPED:` lines.
 echo "  -- test_codec_api"
 codeclog="${RESULTS}/test_codec_api.log"
-env ${extra_env[@]+"${extra_env[@]}"} ./target/debug/test_codec_api 2>&1 \
+./target/debug/test_codec_api 2>&1 \
   | sed 's/^SKIP: /WARNING: SKIPPED: test_codec_api - /' > "${codeclog}"
 if [[ "${PIPESTATUS[0]}" -eq 0 ]]; then
   pass=$((pass + 1))
@@ -391,7 +343,7 @@ if [[ -n "${py_skip}" ]]; then
   echo "WARNING: SKIPPED: Python codec tests - ${py_skip}" > "${pylog}"
   echo "     skipped: ${py_skip}"
 else
-  env PYTHONPATH="${BUNDLE}/python:${BUNDLE}/python-${py_tag}" ${extra_env[@]+"${extra_env[@]}"} \
+  env PYTHONPATH="${BUNDLE}/python:${BUNDLE}/python-${py_tag}" \
     python3 -S -m pytest tests/codec -q -rs -p no:cacheprovider 2>&1 \
     | awk '
         match($0, /^SKIPPED \[[0-9]+\] /) {
@@ -417,7 +369,12 @@ if [[ -s "${RESULTS}/warnings.txt" ]]; then
   echo "  -- test warnings"
   sed 's/^/     /' "${RESULTS}/warnings.txt"
 fi
-if [[ ${fail} -gt 0 ]]; then
+refused="$(grep -h "^ENVIRONMENT: " "${RESULTS}"/*.log 2>/dev/null | head -n 1)"
+if [[ -n "${refused}" ]]; then
+  echo "     ${refused}"
+  write_summary ENVIRONMENT "${refused#ENVIRONMENT: }"
+  exit 1
+elif [[ ${fail} -gt 0 ]]; then
   write_summary FAIL "${pass} ok, ${fail} failed: ${failed_bins[*]}"
   exit 1
 elif [[ ${ran_nothing} -eq ${#bins[@]} ]]; then

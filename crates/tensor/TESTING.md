@@ -32,10 +32,9 @@ Per-backend unit tests live in the source files alongside the implementation. `t
 | `scenarios.rs` | Raw-handle aliasing scenarios for `TensorDyn`, run under Miri by `scripts/miri.sh` |
 | `vocabulary.rs` | `ef_vocabulary!` and the `DType`/`PixelFormat`/`TensorMemory` codes it pins |
 | `no_global_state.rs` | The crate carries no process-wide state that affects behaviour |
-| `dma_require_policy.rs`, `cuda_require_policy.rs` | The `HAL_TEST_REQUIRE_DMA` / `HAL_TEST_REQUIRE_CUDA` decision functions in `support/` |
-| `cuda_runtime_loader.rs` | libcudart loading; under `HAL_TEST_REQUIRE_CUDA=1` a loaded runtime must also create and synchronize a stream |
+| `cuda_runtime_loader.rs` | libcudart loading; where the CUDA host check finds a runtime or `HAL_TEST_REQUIRE_CUDA=1` is set, a loaded runtime must also create and synchronize a stream |
 | `d3d11_tensor.rs` | Windows D3D11 texture tensors (Windows only) |
-| `vivid_capture_import.rs` | A padded V4L2 capture buffer from the kernel's vivid driver, exported with `EXPBUF` and imported through `from_fd`, maps at its row stride (Linux; needs vivid loaded, skips without it, fails instead under `HAL_TEST_REQUIRE_VIVID=1`) |
+| `vivid_capture_import.rs` | A padded V4L2 capture buffer from the kernel's vivid driver, exported with `EXPBUF` and imported through `from_fd`, maps at its row stride (Linux; needs vivid loaded, skips without it, fails instead where the vivid host check finds a node or `HAL_TEST_REQUIRE_VIVID=1` is set) |
 | `dynamic_primitives.rs` | The dynamic backend (`make test-tensor-dynamic`; `--config .cargo/tensor-dynamic.toml`) |
 
 ## Running Tests
@@ -68,7 +67,7 @@ cargo test -p edgefirst-tensor --features ndarray
   sudo ./target/debug/deps/edgefirst_tensor-<hash>
   ```
 
-  Or set `HAL_TEST_REQUIRE_DMA=1`, which turns every such skip into a failure; see [DMA require gate](#dma-require-gate) below.
+  Or set `HAL_TEST_REQUIRE_DMA=1`, which turns every such skip into a failure; a host whose heap allocates already does that. See [DMA require gate](#dma-require-gate) below.
 - **Import classification tests** (`test_from_fd_dma_imports_as_dma`,
   `test_from_fd_shm_imports_as_shm`,
   `test_from_fd_rejects_unknown_filesystem`) pin the `from_fd` contract:
@@ -118,15 +117,15 @@ cargo test -p edgefirst-tensor --features ndarray
 
 `crates/tensor/tests/support/dma_require.rs` is the guard, mirroring `tests/support/cuda_require.rs`: a DMA test that would skip for want of a usable heap fails instead, naming the test, the reason and why the DMA tests must run: `HAL_TEST_REQUIRE_DMA=1` is set, or a DMA heap on this host allocates or is present but fails. A heap that refuses this user permission, or no heap, leaves the skip a skip. Otherwise it skips and writes `WARNING: SKIPPED: <test> - <reason>` straight to stderr, so test capture cannot hide it.
 
-A binary that includes `dma_require.rs` or `support/no_dma_require.rs` also checks the host when it starts, through `edgefirst-test-env` (`crates/test-env`), which allocates, maps and reads back one page from the `linux,cma` or `system` heap without going through this crate. Under `HAL_TEST_REQUIRE_DMA=1` with no heap that passes, or `HAL_TEST_REQUIRE_NO_DMA=1` with one, the binary runs no tests: it prints one `ENVIRONMENT:` line with the reason and exits with status 1. Outside either lane, a heap that refuses this user permission gets one `WARNING:` line and the DMA tests skip.
+A binary that includes `dma_require.rs` or `support/no_dma_require.rs` also checks the host when it starts, through `edgefirst_test_env::launch_check!(Dma)` (`crates/test-env`), which allocates, maps and reads back one page from the `linux,cma` or `system` heap without going through this crate. Under `HAL_TEST_REQUIRE_DMA=1` with no heap that passes, or `HAL_TEST_REQUIRE_NO_DMA=1` with one, the binary runs no tests: it prints one `ENVIRONMENT:` line with the reason and exits with status 1. Outside either lane, a heap that refuses this user permission gets one `WARNING:` line and the DMA tests skip. The rule for every feature is in root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips).
 
 - Unit tests in `src/` call `crate::test_support::dma_or_skip("<test name>")`, which `#[path]`-includes the same support module and feeds it `is_dma_available()`.
 - Integration tests in `tests/` include `support/dma_require.rs` with `#[path]` and call `dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), "<test name>")`.
-- Its pure decision core, `decide`, is covered on every platform by `tests/dma_require_policy.rs`, which includes the same file rather than copying it.
+- Its decision core, `decide`, is `edgefirst_test_env::decide`, which has its own unit tests in `crates/test-env`.
 
 A test that needs a DMA heap should return early through one of these, never through a hand-rolled `if !is_dma_available() { return; }`.
 
-CI also exports `HAL_TEST_REQUIRE_DMA=1` with `.github/scripts/dma-heap-setup.sh` where `hal-preflight dma-heap`, the same check run from a shell, finds a heap that allocates or fails (the Linux mutation legs, the Linux extras and software-GL lanes, and the hosted Linux lanes and board pre-command through `ci-setup.sh`); see root [TESTING.md § CI guard against silent DMA skips](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#ci-guard-against-silent-dma-skips). macOS and Windows have no DMA heap and leave it unset. The opposite gate, `HAL_TEST_REQUIRE_NO_DMA=1`, covers `tests/no_dma.rs`; and `tests/dma_heap_layouts.rs` runs under each `/dev/dma_heap` layout; see root [TESTING.md § DMA heap layouts](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#dma-heap-layouts).
+Lanes that must have a heap set `HAL_TEST_REQUIRE_DMA=1`; macOS and Windows have no DMA heap and leave it unset. The opposite gate, `HAL_TEST_REQUIRE_NO_DMA=1`, covers `tests/no_dma.rs`; and `tests/dma_heap_layouts.rs` runs under each `/dev/dma_heap` layout; see root [TESTING.md § DMA heap layouts](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#dma-heap-layouts).
 
 To confirm the gate fails loudly on a workstation that does have a heap, hide the node in a private mount namespace:
 
@@ -143,7 +142,7 @@ The nightly mutation lane runs this crate on all four legs (Linux x86_64 and arm
 cargo mutants -p edgefirst-tensor --file crates/tensor/src/<file>.rs --in-place
 ```
 
-A survivor in a DMA path only counts as a test gap if the tests actually ran against a heap, so run it with `HAL_TEST_REQUIRE_DMA=1` on a host that has one. `ahardwarebuffer.rs` is excluded from the corpus in `.cargo/mutants.toml` (no Android runner); its pure logic is in `ahardwarebuffer_layout.rs`, which is mutated everywhere.
+A survivor in a DMA path only counts as a test gap if the tests actually ran against a heap, so run it on a host that has one; the DMA tests then run and fail where they cannot, and `HAL_TEST_REQUIRE_DMA=1` says so for a host whose heap the check cannot see. `ahardwarebuffer.rs` is excluded from the corpus in `.cargo/mutants.toml` (no Android runner); its pure logic is in `ahardwarebuffer_layout.rs`, which is mutated everywhere.
 
 ## Benchmarks
 
@@ -220,7 +219,7 @@ design), and then when `edgefirst_tensor::is_cuda_available()` is false. The
 order matters: the WARP skip is a property of the adapter that no runtime can
 satisfy, so checking it first keeps it a skip even under the gate below.
 
-`crates/tensor/tests/support/cuda_require.rs` is the guard, mirroring `crates/image/src/gl/cuda_policy.rs`: under `HAL_TEST_REQUIRE_CUDA=1` (set by `scripts/test-windows.ps1 -RequireCuda`, which also arms it from NVIDIA host detection unless WARP is the selected adapter) a "no CUDA runtime" skip fails instead of passing, naming the test and the reason. Its pure decision core, `decide`, is covered on every platform by `crates/tensor/tests/cuda_require_policy.rs`, which is not Windows-gated and which `#[path]`-includes this same support module rather than copying it, so the tests pin the function `d3d11_tensor.rs` calls.
+`crates/tensor/tests/support/cuda_require.rs` is the guard, mirroring `crates/image/src/gl/cuda_policy.rs`: where the CUDA host check finds a runtime, or the lane sets `HAL_TEST_REQUIRE_CUDA=1` (`scripts/test-windows.ps1 -RequireCuda` sets it), a "no CUDA runtime" skip fails instead of passing, naming the test and the reason. Its decision core is `edgefirst_test_env::decide`, which has its own unit tests in `crates/test-env`.
 
 ### On-target validation
 

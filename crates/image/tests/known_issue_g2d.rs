@@ -5,8 +5,9 @@
 //!
 //! Each probe drives a `G2DProcessor` directly and compares its output with
 //! the CPU backend's. A host without a DMA heap or without G2D reports a
-//! skip; `HAL_TEST_REQUIRE_DMA=1` and `HAL_TEST_REQUIRE_G2D=1` turn that skip
-//! into a failure.
+//! skip. The skip is a failure when that feature's tests must run here
+//! (`edgefirst_test_env::Feature::requirement`): the host offers it or the
+//! lane sets `HAL_TEST_REQUIRE_DMA=1` or `HAL_TEST_REQUIRE_G2D=1`.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
@@ -20,23 +21,22 @@ use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
 };
 
-fn required(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v == "1")
-}
+edgefirst_test_env::launch_check!(Dma, G2d);
+
+use edgefirst_test_env::Feature;
 
 /// Whether the host has a usable DMA heap; reports a skip when it has not.
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_DMA=1` and no DMA heap is usable.
+/// When no DMA heap is usable and DMA tests must run here.
 fn dma_or_skip() -> bool {
     if edgefirst_tensor::is_dma_available() {
         return true;
     }
-    assert!(
-        !required("HAL_TEST_REQUIRE_DMA"),
-        "HAL_TEST_REQUIRE_DMA=1 but no DMA heap is usable"
-    );
+    if let Some(why) = Feature::Dma.requirement() {
+        panic!("no DMA heap is usable, and DMA tests must run here because {why}");
+    }
     probe::skip("no usable DMA heap");
     false
 }
@@ -46,7 +46,7 @@ fn dma_or_skip() -> bool {
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_G2D=1` and G2D does not initialize.
+/// When G2D does not initialize and G2D tests must run here.
 fn g2d_or_skip() -> Option<G2DProcessor> {
     match G2DProcessor::new() {
         Ok(g2d) => {
@@ -58,10 +58,9 @@ fn g2d_or_skip() -> Option<G2DProcessor> {
             Some(g2d)
         }
         Err(e) => {
-            assert!(
-                !required("HAL_TEST_REQUIRE_G2D"),
-                "HAL_TEST_REQUIRE_G2D=1 but G2D failed to initialize: {e}"
-            );
+            if let Some(why) = Feature::G2d.requirement() {
+                panic!("G2D failed to initialize: {e}, and G2D tests must run here because {why}");
+            }
             probe::skip(&format!("G2D is not available: {e}"));
             None
         }

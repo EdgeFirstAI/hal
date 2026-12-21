@@ -14,6 +14,8 @@
 use edgefirst_image::{GLProcessorThreaded, ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory};
 
+edgefirst_test_env::launch_check!(Gl);
+
 const W: usize = 64;
 const H: usize = 16;
 const BLANK: u8 = 0x55;
@@ -32,9 +34,9 @@ use outcome::report_skip as skip;
 
 #[test]
 fn reconstructed_planar_f16_destination_receives_its_convert_at_its_offset() {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     #[cfg(target_os = "macos")]
-    if require_gl && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
+    if require_gl.is_some() && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
         skip("ANGLE dlopen gate closed");
         return;
     }
@@ -45,10 +47,12 @@ fn reconstructed_planar_f16_destination_receives_its_convert_at_its_offset() {
         proc.supported_render_dtypes()
     };
     if !support.f16 {
-        assert!(
-            !require_gl,
-            "HAL_TEST_REQUIRE_GL=1 but f16 render is not supported: {support:?}"
-        );
+        if let Some(why) = &require_gl {
+            panic!(
+                "f16 render is not supported: {support:?}, and GL tests must run here \
+                 because {why}"
+            );
+        }
         skip(&format!("f16 render not supported: {support:?}"));
         return;
     }
@@ -112,10 +116,12 @@ fn reconstructed_planar_f16_destination_receives_its_convert_at_its_offset() {
         let mut gl = match GLProcessorThreaded::new(None) {
             Ok(gl) => gl,
             Err(e) => {
-                assert!(
-                    !require_gl,
-                    "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-                );
+                if let Some(why) = &require_gl {
+                    panic!(
+                        "the GL backend failed to come up: {e}, and GL tests must run here \
+                         because {why}"
+                    );
+                }
                 skip(&format!("no GL backend: {e}"));
                 return;
             }

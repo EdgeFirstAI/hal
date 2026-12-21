@@ -57,7 +57,7 @@ jobs:
           path: testdata/
       - run: sudo apt-get update && sudo apt-get install -y clang libclang-dev pkg-config nasm
       - name: Open the DMA heap
-        run: bash .github/scripts/dma-heap-setup.sh
+        run: sudo chmod a+rw /dev/dma_heap/system
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
@@ -192,7 +192,7 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
       - name: Open the DMA heap
-        run: bash .github/scripts/dma-heap-setup.sh
+        run: sudo chmod a+rw /dev/dma_heap/system
       - name: Tests without a DMA heap
         run: |
           set -o pipefail
@@ -236,7 +236,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 mesa-utils-extra clang libclang-dev
       - name: Open the DMA heap
-        run: bash .github/scripts/dma-heap-setup.sh
+        run: sudo chmod a+rw /dev/dma_heap/system
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
         with:
           toolchain: ${{ env.RUST_STABLE_VERSION }}

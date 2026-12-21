@@ -75,38 +75,17 @@ exit 97
 """
 
 
-# Stands in for hal-preflight on a board whose DMA heap refuses permission.
-DMA_CHECK_DENIED = """\
-[[ "$1" == dma-heap ]] || exit 2
-echo "/dev/dma_heap/system: Permission denied (os error 13)"
-exit 3
-"""
-
-# Stands in for hal-preflight on a board with no DMA heap.
-DMA_CHECK_ABSENT = """\
-[[ "$1" == dma-heap ]] || exit 2
-echo "/dev/dma_heap/system: No such file or directory (os error 2)"
-exit 4
-"""
-
-# Stands in for hal-preflight on a board whose DMA heap is present but fails.
-DMA_CHECK_FAILING = """\
-[[ "$1" == dma-heap ]] || exit 2
-echo "/dev/dma_heap/system: Inappropriate ioctl for device (os error 25)"
-exit 1
-"""
-
-# Stands in for hal-preflight on a board whose DMA heap allocates.
-DMA_CHECK_ALLOCATES = """\
-[[ "$1" == dma-heap ]] || exit 2
-echo "/dev/dma_heap/system"
-"""
-
-# Stands in for a test binary that reports the DMA gate it was given.
-DMA_GATE_BINARY = """\
+# Stands in for a test binary that reports the gates it was given.
+GATE_BINARY = """\
 echo "running 1 test"
-echo "gate HAL_TEST_REQUIRE_DMA=${HAL_TEST_REQUIRE_DMA:-unset}"
+echo "gate HAL_TEST_REQUIRE_DMA=${HAL_TEST_REQUIRE_DMA:-unset} HAL_TEST_REQUIRE_GL=${HAL_TEST_REQUIRE_GL:-unset} HAL_TEST_REQUIRE_G2D=${HAL_TEST_REQUIRE_G2D:-unset}"
 echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+"""
+
+# Stands in for a test binary that refuses to run on a board without a DMA heap.
+REFUSING_BINARY = """\
+echo "ENVIRONMENT: edgefirst_fake cannot run its tests on this host: HAL_TEST_REQUIRE_DMA=1 but this host does not offer a DMA heap (/dev/dma_heap/system: No such file or directory (os error 2))" >&2
+exit 1
 """
 
 
@@ -123,16 +102,13 @@ def _run(
     with_wheels=True,
     binary=LIBTEST_BINARY,
     tools=None,
-    dma_check=DMA_CHECK_DENIED,
 ):
-    """Run the runner over a stand-in bundle, with `binary` as its test binary,
-    `tools` ({name: body}) as extra programs on PATH and `dma_check` as the
-    bundle's hal-preflight (None for a bundle without one); return (process, results dir)."""
+    """Run the runner over a stand-in bundle, with `binary` as its test binary
+    and `tools` ({name: body}) as extra programs on PATH; return (process,
+    results dir)."""
     bundle = tmp_path / "bundle"
     (bundle / "scripts").mkdir(parents=True)
     shutil.copy(RUNNER, bundle / "scripts" / "on-target-run.sh")
-    if dma_check is not None:
-        _stub(bundle / "tools" / "hal-preflight", dma_check)
     _stub(
         bundle / "scripts" / "check-single-home.sh",
         "echo '  PASS  the libraries share one tensor implementation'\n",
@@ -156,11 +132,10 @@ def _run(
         **{
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("HAL_TEST_REQUIRE_", "HAL_ONTARGET_"))
+            if not k.startswith("HAL_TEST_REQUIRE_")
         },
         "PATH": f"{tools_dir}{os.pathsep}{os.environ['PATH']}",
         "FILTER": "",
-        "HAL_ONTARGET_REQUIRE_GPU": "0",
         "HAL_BOARD_ENTRY": "imx95-evk",
         "RUNNER_NAME": "imx95evk-02",
         **(env or {}),
@@ -319,84 +294,43 @@ def test_a_core_stays_on_a_board_without_gdb(tmp_path):
     assert f"{cores[0]} left on the board; no gdb to read it" in report, report
 
 
-def _dma_gate(results):
+def _gates(results):
     log = (results / "edgefirst_fake-0123456789abcdef.log").read_text()
     return next(line for line in log.splitlines() if line.startswith("gate "))
 
 
-def test_a_required_dma_heap_that_cannot_allocate_fails_the_run(tmp_path):
+def test_the_runner_sets_no_gate_of_its_own(tmp_path):
+    proc, results = _run(tmp_path, NO_PYTHON, binary=GATE_BINARY)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _gates(results) == (
+        "gate HAL_TEST_REQUIRE_DMA=unset HAL_TEST_REQUIRE_GL=unset "
+        "HAL_TEST_REQUIRE_G2D=unset"
+    )
+
+
+def test_a_lane_s_promises_reach_every_test_unchanged(tmp_path):
     proc, results = _run(
         tmp_path,
         NO_PYTHON,
-        env={"HAL_ONTARGET_REQUIRE_DMA": "1"},
-        binary=DMA_GATE_BINARY,
+        env={"HAL_TEST_REQUIRE_DMA": "1", "HAL_TEST_REQUIRE_GL": "1"},
+        binary=GATE_BINARY,
     )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _gates(results) == (
+        "gate HAL_TEST_REQUIRE_DMA=1 HAL_TEST_REQUIRE_GL=1 HAL_TEST_REQUIRE_G2D=unset"
+    )
+
+
+def test_a_binary_that_refuses_the_board_makes_the_result_environment(tmp_path):
+    proc, results = _run(tmp_path, NO_PYTHON, binary=REFUSING_BINARY)
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
     result, detail = _summary_txt(results)
-    assert result == "NO-DMA"
-    assert "no DMA heap allocates" in detail
-    assert "/dev/dma_heap/system: Permission denied" in detail
+    assert result == "ENVIRONMENT"
+    assert detail.startswith("edgefirst_fake cannot run its tests on this host: ")
+    assert "HAL_TEST_REQUIRE_DMA=1" in detail
     summary = json.loads((results / "summary.json").read_text())
-    assert summary["result"] == "NO-DMA"
-    assert not (results / "edgefirst_fake-0123456789abcdef.log").exists()
-
-
-def test_a_bundle_without_the_dma_check_fails_a_run_that_requires_dma(tmp_path):
-    proc, results = _run(
-        tmp_path,
-        NO_PYTHON,
-        env={"HAL_ONTARGET_REQUIRE_DMA": "1"},
-        binary=DMA_GATE_BINARY,
-        dma_check=None,
-    )
-
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    result, detail = _summary_txt(results)
-    assert result == "NO-DMA"
-    assert "the bundle has no tools/hal-preflight" in detail
-
-
-def test_an_unrequired_dma_heap_that_refuses_permission_warns_and_lets_dma_tests_skip(
-    tmp_path,
-):
-    proc, results = _run(tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY)
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _summary_txt(results)[0] == "PASS"
-    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=unset"
-    assert "WARNING: no permission to use a DMA heap" in proc.stdout, proc.stdout
-
-
-def test_a_board_without_a_dma_heap_lets_dma_tests_skip_without_a_warning(tmp_path):
-    proc, results = _run(
-        tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY, dma_check=DMA_CHECK_ABSENT
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=unset"
-    assert "WARNING: no permission" not in proc.stdout, proc.stdout
-
-
-def test_a_dma_heap_that_is_present_but_fails_requires_the_dma_tests(tmp_path):
-    proc, results = _run(
-        tmp_path, NO_PYTHON, binary=DMA_GATE_BINARY, dma_check=DMA_CHECK_FAILING
-    )
-
-    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=1"
-    assert "dma failing" in proc.stdout, proc.stdout
-
-
-@pytest.mark.parametrize("required", ["0", "1"])
-def test_a_dma_heap_that_allocates_requires_the_dma_tests(tmp_path, required):
-    proc, results = _run(
-        tmp_path,
-        NO_PYTHON,
-        env={"HAL_ONTARGET_REQUIRE_DMA": required},
-        binary=DMA_GATE_BINARY,
-        dma_check=DMA_CHECK_ALLOCATES,
-    )
-
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert _summary_txt(results)[0] == "PASS"
-    assert _dma_gate(results) == "gate HAL_TEST_REQUIRE_DMA=1"
+    assert summary["result"] == "ENVIRONMENT"
+    assert "dma" not in summary

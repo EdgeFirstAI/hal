@@ -4,22 +4,23 @@
 //! DMA-BUF test policy.
 //!
 //! Tests that need a DMA heap return early when `is_dma_available()` is false.
-//! The skip becomes a failure naming the test and the reason when
-//! `edgefirst_test_env::dma_requirement` says the DMA tests must run: when
-//! `HAL_TEST_REQUIRE_DMA=1` is set, or a DMA heap on this host allocates or
-//! fails. A heap that refuses this user permission, or no heap, leaves the
-//! skip a skip.
+//! The skip becomes a failure naming the test and the reason when the DMA
+//! tests must run here (`edgefirst_test_env::Feature::requirement`): a DMA
+//! heap on this host allocates or fails, or the lane sets
+//! `HAL_TEST_REQUIRE_DMA=1`.
 //!
-//! A binary that includes this file runs `edgefirst_test_env::launch_check`
-//! when it starts. Each compilation unit that includes it passes its own
-//! `is_dma_available()` result in.
+//! A binary that includes this file checks the DMA heap when it starts. Each
+//! compilation unit that includes it passes its own `is_dma_available()`
+//! result in.
 
-edgefirst_test_env::launch_check!();
+edgefirst_test_env::launch_check!(Dma);
+
+use edgefirst_test_env::Feature;
 
 /// Why this host's DMA tests must run rather than skip, or `None` when they
 /// may skip.
 pub fn required() -> Option<String> {
-    edgefirst_test_env::dma_requirement()
+    Feature::Dma.requirement()
 }
 
 /// The pure decision: `true` when `satisfied`; otherwise a failure when
@@ -31,16 +32,7 @@ pub fn required() -> Option<String> {
 /// When `require` is `Some` and `satisfied` is `false`. The message names
 /// `what`, `why` and the requirement.
 pub fn decide(satisfied: bool, require: Option<&str>, what: &str, why: &str) -> bool {
-    if satisfied {
-        return true;
-    }
-    if let Some(cause) = require {
-        panic!(
-            "{what} would have skipped while reporting success: {why}; DMA tests \
-             must run here because {cause}"
-        );
-    }
-    false
+    edgefirst_test_env::decide(satisfied, require, what, why)
 }
 
 /// `true` when the caller should run; `false` when it should return early,
@@ -50,12 +42,11 @@ pub fn decide(satisfied: bool, require: Option<&str>, what: &str, why: &str) -> 
 ///
 /// When [`required`] gives a reason and `available` is `false`.
 pub fn available_or_skip(available: bool, what: &str) -> bool {
-    use std::io::Write;
     let why = "no usable DMA heap (no /dev/dma_heap node, or the node is not \
                openable by this user)";
     let run = decide(available, required().as_deref(), what, why);
     if !run {
-        let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {what} - {why}");
+        edgefirst_test_env::skipped(what, why);
     }
     run
 }

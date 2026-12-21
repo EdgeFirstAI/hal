@@ -5,8 +5,9 @@
 
 A ``TensorMemory.DMABUF`` allocation that fails skips the test when
 ``is_gpu_buffer_available()`` is false, or on Windows when the allocation is not
-an image, and fails it otherwise. ``skip_unless_no_dma()`` skips a test of
-behaviour without a heap on a host that has one.
+an image, and fails it otherwise. The skip is a failure where the DMA tests
+must run (``tests.host_env.requirement("dma")``). ``skip_unless_no_dma()``
+skips a test of behaviour without a heap on a host that has one.
 """
 
 from __future__ import annotations
@@ -22,12 +23,15 @@ from edgefirst.tensor import (
     is_gpu_buffer_available,
 )
 
+from tests.host_env import requirement
+
 
 def skip_dma(reason: str) -> None:
-    """Skip a DMA-BUF test, or fail it under ``HAL_TEST_REQUIRE_DMA=1``."""
-    if os.environ.get("HAL_TEST_REQUIRE_DMA") == "1":
+    """Skip a DMA-BUF test, or fail it where the DMA tests must run."""
+    cause = requirement("dma")
+    if cause is not None:
         pytest.fail(
-            f"HAL_TEST_REQUIRE_DMA=1 but a DMA test would have skipped: {reason}"
+            f"a DMA test would have skipped: {reason}; it must run here because {cause}"
         )
     pytest.skip(reason)
 

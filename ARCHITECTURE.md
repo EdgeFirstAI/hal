@@ -961,7 +961,7 @@ hal/
 │   ├── gl/                 # edgefirst-gl (trimmed gls fork)
 │   ├── bench/              # edgefirst-bench (workspace dev-dep)
 │   ├── alloc-fault/        # edgefirst-alloc-fault (test-only global allocator that refuses large requests while armed)
-│   ├── test-env/           # edgefirst-test-env (test-only host checks a test binary makes when it starts, and hal-preflight)
+│   ├── test-env/           # edgefirst-test-env (test-only host checks a test binary makes when it starts)
 │   └── gpu-probe/          # internal CLI for GPU capability probing
 ├── tests/                  # Project-level Python tests (C tests live under crates/*-capi/tests/)
 ├── testdata/               # Git LFS-tracked fixtures (images, model outputs)

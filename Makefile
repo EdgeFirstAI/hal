@@ -764,7 +764,6 @@ test-cuda:
 	fi; \
 	if [ -n "$$CUDART_LIB" ]; then \
 		echo "  using libcudart at $$CUDART_LIB"; \
-		export HAL_TEST_REQUIRE_CUDA=1; \
 	fi; \
 	LD_LIBRARY_PATH="$$CUDART_LIB:$$LD_LIBRARY_PATH" \
 		cargo test --features opengl -p edgefirst-image --lib cuda -- --nocapture

@@ -12,10 +12,11 @@
 #
 # Board entries are runner labels, `+` joining labels one runner must all
 # carry (`imx95-frdm+ara240`). The default is one EVK per SoC. Every entry is
-# listed in BOARD_DMA below with whether its DMA heap must allocate: 1 fails
-# the entry as NO-DMA when the heap probe cannot allocate, and fails every DMA
-# test that would skip; 0 arms the DMA tests only when the probe allocates. An
-# entry missing from BOARD_DMA fails the plan job.
+# listed in BOARD_DMA below with whether its DMA heap must allocate: 1 sets
+# HAL_TEST_REQUIRE_DMA=1, so a test binary on a board whose heap does not
+# allocate refuses to run and the entry's result is ENVIRONMENT; 0 leaves each
+# test binary to run its DMA tests where the heap allocates and skip them
+# where it does not. An entry missing from BOARD_DMA fails the plan job.
 #
 # The runner check reads FLEET_RUNNERS_TOKEN, an organisation secret with
 # "Self-hosted runners: read". Without it every entry is scheduled.
@@ -46,7 +47,7 @@ on:
         type: string
         default: ""
       require-gpu:
-        description: Fail a board without a DRM render node instead of skipping its GPU tests
+        description: Fail a board without a DRM render node this user can open instead of skipping its GPU tests
         type: boolean
         default: true
       gdb:
@@ -264,13 +265,13 @@ jobs:
       - name: Run the suite
         env:
           FILTER: ${{ inputs.filter }}
-          HAL_ONTARGET_REQUIRE_GPU: ${{ inputs.require-gpu && '1' || '0' }}
+          HAL_TEST_REQUIRE_GL: ${{ inputs.require-gpu && '1' || '0' }}
           HAL_ONTARGET_GDB: ${{ inputs.gdb && '1' || '0' }}
           HAL_BOARD_ENTRY: ${{ matrix.runner }}
         run: |
           require_dma="$(awk -F= -v entry="${HAL_BOARD_ENTRY}" \
             '{ gsub(/[[:space:]]/, "") } $1 == entry { print $2 }' <<< "${BOARD_DMA}")"
-          HAL_ONTARGET_REQUIRE_DMA="${require_dma}" \
+          HAL_TEST_REQUIRE_DMA="${require_dma}" \
             hal-bundle/scripts/on-target-run.sh "$GITHUB_WORKSPACE/hal-results"
 
       - name: Upload results

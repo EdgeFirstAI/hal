@@ -6,11 +6,11 @@
 //! Such tests return early when `is_dma_available()` is true.
 //! `HAL_TEST_REQUIRE_NO_DMA=1` turns that skip into a failure naming the test.
 //!
-//! A binary that includes this file runs `edgefirst_test_env::launch_check`
-//! when it starts. Each compilation unit that includes it passes its own
-//! `is_dma_available()` result in.
+//! A binary that includes this file checks the DMA heap when it starts. Each
+//! compilation unit that includes it passes its own `is_dma_available()`
+//! result in.
 
-edgefirst_test_env::launch_check!();
+edgefirst_test_env::launch_check!(Dma);
 
 /// `true` when `HAL_TEST_REQUIRE_NO_DMA=1` is set.
 pub fn required() -> bool {
@@ -24,7 +24,6 @@ pub fn required() -> bool {
 ///
 /// When `HAL_TEST_REQUIRE_NO_DMA=1` and `dma_available` is `true`.
 pub fn unavailable_or_skip(dma_available: bool, what: &str) -> bool {
-    use std::io::Write;
     if !dma_available {
         return true;
     }
@@ -34,6 +33,6 @@ pub fn unavailable_or_skip(dma_available: bool, what: &str) -> bool {
         "HAL_TEST_REQUIRE_NO_DMA=1 but {what} would have skipped while \
          reporting success: {why}"
     );
-    let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {what} - {why}");
+    edgefirst_test_env::skipped(what, why);
     false
 }

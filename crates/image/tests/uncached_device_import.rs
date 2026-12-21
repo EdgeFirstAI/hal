@@ -10,8 +10,10 @@
 //!
 //! The tests run where a probe allocation's exporter name shows the
 //! allocation is served uncached; elsewhere they skip. Missing backends skip
-//! as well, except under `HAL_TEST_REQUIRE_DMA=1`, `HAL_TEST_REQUIRE_GL=1`
-//! and `HAL_TEST_REQUIRE_G2D=1`, which turn the matching skip into a failure.
+//! as well, except where the backend's tests must run here
+//! (`edgefirst_test_env::Feature::requirement`): the host offers the DMA heap,
+//! GL or G2D, or the lane sets `HAL_TEST_REQUIRE_DMA=1`,
+//! `HAL_TEST_REQUIRE_GL=1` or `HAL_TEST_REQUIRE_G2D=1`.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
@@ -35,9 +37,9 @@ use outcome::report_skip as skip;
 const W: usize = 320;
 const H: usize = 240;
 
-fn required(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| v == "1")
-}
+edgefirst_test_env::launch_check!(Gl, G2d);
+
+use edgefirst_test_env::Feature;
 
 /// The heap a DMA-BUF image came from, as `/proc/self/fdinfo` names it.
 fn exporter(t: &TensorDyn) -> Option<String> {
@@ -65,8 +67,8 @@ fn dma_image(access: CpuAccess) -> TensorDyn {
     .expect("DMA-BUF image on a host with a usable DMA heap")
 }
 
-/// Whether the test named `what` runs: a usable DMA heap (under
-/// `HAL_TEST_REQUIRE_DMA`) whose uncached CMA heap serves a write-only image.
+/// Whether the test named `what` runs: a usable DMA heap (see
+/// `dma_require`) whose uncached CMA heap serves a write-only image.
 fn uncached_or_skip(what: &str) -> bool {
     if !dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), what) {
         return false;
@@ -113,10 +115,11 @@ fn gl_renders_into_and_samples_uncached_images() {
         return;
     }
     if let Err(e) = GLProcessorThreaded::new(None) {
-        assert!(
-            !required("HAL_TEST_REQUIRE_GL"),
-            "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-        );
+        if let Some(why) = Feature::Gl.requirement() {
+            panic!(
+                "the GL backend failed to come up: {e}, and GL tests must run here because {why}"
+            );
+        }
         return skip(&format!("{NAME} - no GL backend: {e}"));
     }
     let mut gl = ImageProcessor::with_config(ImageProcessorConfig {
@@ -175,10 +178,9 @@ fn g2d_blits_between_uncached_images() {
     let mut g2d = match G2DProcessor::new() {
         Ok(g2d) => g2d,
         Err(e) => {
-            assert!(
-                !required("HAL_TEST_REQUIRE_G2D"),
-                "HAL_TEST_REQUIRE_G2D=1 but G2D failed to initialize: {e}"
-            );
+            if let Some(why) = Feature::G2d.requirement() {
+                panic!("G2D failed to initialize: {e}, and G2D tests must run here because {why}");
+            }
             return skip(&format!("{NAME} - no G2D: {e}"));
         }
     };

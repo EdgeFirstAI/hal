@@ -15,6 +15,8 @@
 use edgefirst_image::{GLProcessorThreaded, ImageProcessorTrait};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Region, TensorDyn, TensorMapTrait};
 
+edgefirst_test_env::launch_check!(Gl);
+
 const W: usize = 50;
 const H: usize = 64;
 const X0: usize = 8;
@@ -35,19 +37,21 @@ use outcome::report_skip as skip;
 
 #[test]
 fn overlay_into_a_reconstructed_destination_view_is_refused_not_drawn_at_the_origin() {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     #[cfg(target_os = "macos")]
-    if require_gl && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
+    if require_gl.is_some() && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
         skip("ANGLE dlopen gate closed");
         return;
     }
     let mut gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => {
-            assert!(
-                !require_gl,
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = &require_gl {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!("no GL backend: {e}"));
             return;
         }

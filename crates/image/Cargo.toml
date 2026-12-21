@@ -91,7 +91,7 @@ serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `tests/alloc_failure.rs` installs its failing global allocator.
 edgefirst-alloc-fault = { path = "../alloc-fault" }
-# The DMA test gates in `crates/tensor/tests/support/` check the host when a test binary starts.
+# Test binaries check the host for the DMA, GL, G2D, CUDA and nvJPEG tests' features.
 edgefirst-test-env = { path = "../test-env" }
 
 [[test]]

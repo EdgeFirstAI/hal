@@ -5917,18 +5917,18 @@ mod image_tests {
         *GL_AVAILABLE.get_or_init(|| GLProcessorThreaded::new(None).is_ok())
     }
 
-    /// Fails when `HAL_TEST_REQUIRE_GL=1` and the GL backend cannot initialise.
+    /// Fails when GL tests must run here ([`edgefirst_test_env::Feature::requirement`])
+    /// and the GL backend cannot initialise.
     #[test]
     #[cfg(feature = "opengl")]
     fn gl_backend_available_canary() {
-        let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
-        if !require_gl {
+        let Some(require_gl) = edgefirst_test_env::Feature::Gl.requirement() else {
             crate::test_support::report_skip(&format!(
-                "{} — HAL_TEST_REQUIRE_GL is not set to 1",
+                "{} — GL tests may skip on this host",
                 function!()
             ));
             return;
-        }
+        };
         #[cfg(target_os = "macos")]
         if std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
             crate::test_support::report_skip(&format!(
@@ -5937,11 +5937,13 @@ mod image_tests {
             ));
             return;
         }
-        GLProcessorThreaded::new(None).expect(
-            "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to initialize — \
-             check the ANGLE install/re-sign step and binary entitlements \
-             (macOS) or the EGL stack (Linux)",
-        );
+        if let Err(e) = GLProcessorThreaded::new(None) {
+            panic!(
+                "the GL backend failed to initialize: {e:?} — check the ANGLE \
+                 install/re-sign step and binary entitlements (macOS) or the EGL \
+                 stack (Linux); GL tests must run here because {require_gl}"
+            );
+        }
     }
 
     #[test]
@@ -7870,7 +7872,7 @@ mod image_tests {
             )
             .unwrap();
         if dst.memory() != TensorMemory::DmaBuf
-            && !std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+            && edgefirst_test_env::Feature::Gl.requirement().is_none()
         {
             crate::test_support::report_skip(&format!(
                 "{} - create_image gave {:?}, not a texture (no GL backend)",
@@ -7937,16 +7939,17 @@ mod image_tests {
         compare_images(&dst, &expected, 0.0, "fenced convert");
     }
 
-    /// Whether `t` is a texture. Otherwise reports a skip, or panics when
-    /// `HAL_TEST_REQUIRE_GL=1`.
+    /// Whether `t` is a texture. Otherwise reports a skip, or panics when GL
+    /// tests must run here.
     #[cfg(all(target_os = "windows", feature = "opengl"))]
     fn texture_or_skip(t: &TensorDyn, test: &str) -> bool {
         if t.memory() == TensorMemory::DmaBuf {
             return true;
         }
-        if std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1") {
+        if let Some(why) = edgefirst_test_env::Feature::Gl.requirement() {
             panic!(
-                "{test}: create_image(None) must prefer a texture on Windows, got {:?}",
+                "{test}: create_image(None) must prefer a texture on Windows, got {:?}, \
+                 and GL tests must run here because {why}",
                 t.memory()
             );
         }
@@ -8036,14 +8039,19 @@ mod image_tests {
         }
         let mut p = match with_force_backend(Some("opengl")) {
             Ok(p) => p,
-            Err(e) if !std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1") => {
-                crate::test_support::report_skip(&format!(
-                    "{} - no OpenGL backend: {e}",
-                    function!()
-                ));
-                return;
-            }
-            Err(e) => panic!("forced OpenGL backend unavailable: {e}"),
+            Err(e) => match edgefirst_test_env::Feature::Gl.requirement() {
+                None => {
+                    crate::test_support::report_skip(&format!(
+                        "{} - no OpenGL backend: {e}",
+                        function!()
+                    ));
+                    return;
+                }
+                Some(why) => panic!(
+                    "forced OpenGL backend unavailable: {e}, and GL tests must run here \
+                     because {why}"
+                ),
+            },
         };
         let mut dst = p
             .create_image(64, 64, PixelFormat::Rgba, DType::U8, None, CpuAccess::Read)
@@ -8250,7 +8258,7 @@ mod image_tests {
             )
             .unwrap();
         if parent.memory() != TensorMemory::DmaBuf
-            && !std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+            && edgefirst_test_env::Feature::Gl.requirement().is_none()
         {
             crate::test_support::report_skip(&format!(
                 "{} - create_image gave {:?}, not a texture (no GL backend)",
@@ -14564,7 +14572,7 @@ mod image_tests {
     fn convert_f16_gl_cpu_parity_identity() {
         // Skips when GL is required and the ANGLE dlopen gate is closed.
         #[cfg(target_os = "macos")]
-        if std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+        if edgefirst_test_env::Feature::Gl.requirement().is_some()
             && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none()
         {
             crate::test_support::report_skip(
@@ -14649,18 +14657,19 @@ mod image_tests {
                 ));
                 return;
             }
-            let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+            let require_gl = edgefirst_test_env::Feature::Gl.requirement();
             let fallbacks_before = gl_proc.convert_fallback_count();
             match gl_proc.convert(&src, &mut dst, None) {
                 Ok(()) => {
                     if gl_proc.convert_fallback_count() != fallbacks_before {
-                        assert!(
-                            !require_gl,
-                            "HAL_TEST_REQUIRE_GL=1 but \
-                             convert_f16_gl_cpu_parity_identity would have skipped \
-                             while reporting success: the GL F16 path declined and \
-                             the CPU served the convert"
-                        );
+                        if let Some(why) = require_gl {
+                            panic!(
+                                "convert_f16_gl_cpu_parity_identity would have skipped \
+                                 while reporting success: the GL F16 path declined and \
+                                 the CPU served the convert; GL tests must run here \
+                                 because {why}"
+                            );
+                        }
                         crate::test_support::report_skip(
                             "convert_f16_gl_cpu_parity_identity - the GL F16 path \
                              declined and the CPU served the convert; comparing that \

@@ -241,28 +241,9 @@ sets `EDGEFIRST_ANGLE_ADAPTER=warp` + `EDGEFIRST_ALLOW_SOFTWARE_GL=1`, and
 `-RequireGl` sets `HAL_TEST_REQUIRE_GL=1`; everything after the switches is
 passed to `cargo nextest run`.
 
-`-RequireCuda` sets `HAL_TEST_REQUIRE_CUDA=1`, turning a silent
-`WARNING: SKIPPED: <test> - no CUDA runtime …` in
-`crates/tensor/tests/d3d11_tensor.rs`'s three D3D11 CUDA interop tests into
-a failure naming the test and the reason. The
-WARP-adapter skip is unaffected — it is correct by design, and those tests
-check the adapter *before* the gate so an armed gate cannot convert it into a
-failure.
+`-RequireCuda` promises a CUDA runtime by setting `HAL_TEST_REQUIRE_CUDA=1`, so the three D3D11 CUDA interop tests in `crates/tensor/tests/d3d11_tensor.rs` fail, naming the test and the reason, where no runtime loads, rather than reporting `WARNING: SKIPPED: <test> - no CUDA runtime …`. Without it those tests run where a CUDA runtime loads (`cudart64_*.dll` on `PATH` or under `CUDA_PATH\bin`) and skip elsewhere. The WARP-adapter skip is correct by design: those tests check the adapter before the requirement, so a promise cannot turn it into a failure.
 
-The script arms the gate without the switch when the host looks like an NVIDIA
-box (`nvidia-smi` on PATH and exiting zero, or `CUDA_PATH` set), printing
-"NVIDIA driver or toolkit present: requiring CUDA coverage". That is
-evidence about the *host*, not about the adapter the D3D11 device is
-created on. That adapter comes from `EDGEFIRST_D3D11_ADAPTER` (or the
-`EDGEFIRST_ANGLE_ADAPTER` alias), and unset means DXGI adapter 0, which on a
-hybrid laptop can be the integrated GPU. Auto-detection is therefore suppressed
-when WARP is the selected adapter — via `-Warp` or either variable inherited
-from the shell — which prints "WARP adapter selected: not auto-requiring CUDA
-coverage". On a hybrid box whose adapter 0 is not the NVIDIA one, either name
-the NVIDIA adapter (`EDGEFIRST_D3D11_ADAPTER=discrete`, or a description
-substring such as `RTX 3070`) or pass `-NoRequireCuda`. `-RequireCuda` passed
-explicitly, and an inherited `HAL_TEST_REQUIRE_CUDA=1`, arm the gate whatever
-the adapter; `-NoRequireCuda` disarms it whatever the environment.
+The adapter the D3D11 device is created on comes from `EDGEFIRST_D3D11_ADAPTER` (or the `EDGEFIRST_ANGLE_ADAPTER` alias), and unset means DXGI adapter 0, which on a hybrid laptop can be the integrated GPU. On a hybrid box whose adapter 0 is not the NVIDIA one, name the NVIDIA adapter (`EDGEFIRST_D3D11_ADAPTER=discrete`, or a description substring such as `RTX 3070`).
 
 One variable picks the adapter for both the device and ANGLE's display, since ANGLE builds its display on the HAL's device: `EDGEFIRST_D3D11_ADAPTER` is the name and `EDGEFIRST_ANGLE_ADAPTER` its alias, which is the one the script sets. Setting both to different values is not a way to drive them apart — the D3D11 name wins and the HAL logs the disagreement once — so clear a leftover `EDGEFIRST_ANGLE_ADAPTER` from the shell before reading too much into an adapter line.
 
@@ -395,24 +376,36 @@ short-circuits on missing devices) is documented in
 
 ### CI guard against silent DMA skips
 
-A DMA test that finds no usable heap skips and reports `ok`, so a lane that lost its heap looks exactly like one that tested it. `HAL_TEST_REQUIRE_DMA=1` turns that skip into a failure naming the test and the reason, the way `HAL_TEST_REQUIRE_GL=1` does for GL and `HAL_TEST_REQUIRE_CUDA=1` for CUDA. The mechanism is described in [`crates/tensor/TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#special-requirements).
+A test that skips reports `ok`, so a lane that lost its DMA heap, GPU or CUDA runtime looks exactly like one that tested it. The tests decide from the host instead. `edgefirst-test-env` (`crates/test-env`) holds a host check for each of six features, which every Rust test binary that uses the feature makes once:
 
-Every Rust test binary that includes the DMA gate checks the host when it starts, before its first test, through `edgefirst-test-env` (`crates/test-env`). The check allocates, maps and reads back one page from `/dev/dma_heap/linux,cma` or else `/dev/dma_heap/system`, the heaps a DMA-BUF allocation tries, without going through `edgefirst-tensor`, and finds one of four states:
+| Feature | Variable | The check |
+|---------|----------|-----------|
+| DMA | `HAL_TEST_REQUIRE_DMA` | allocates, maps and reads back one page from `/dev/dma_heap/linux,cma`, else `/dev/dma_heap/system`, without going through `edgefirst-tensor` |
+| GL | `HAL_TEST_REQUIRE_GL` | opens a `/dev/dri/renderD*` node read-write (Linux only; elsewhere only the variable says GL must run) |
+| G2D | `HAL_TEST_REQUIRE_G2D` | loads `libg2d.so.2` |
+| CUDA | `HAL_TEST_REQUIRE_CUDA` | loads the CUDA runtime the tensor crate loads (`libcudart` on Linux; `cudart64_*.dll` on `PATH` or under `CUDA_PATH\bin` on Windows) |
+| nvJPEG | `HAL_TEST_REQUIRE_NVJPEG` | loads the library list the codec loader tries |
+| vivid | `HAL_TEST_REQUIRE_VIVID` | finds a `/sys/class/video4linux/*/name` starting `vivid-` and opens its node read-write |
 
-| State | Meaning | DMA tests | At launch |
-|-------|---------|-----------|-----------|
-| usable | a heap allocates | run; one that would skip fails | runs |
-| failing | a heap is present but fails to allocate, map or read back | run, and fail | runs |
-| denied | a heap refuses this user permission | skip | prints `WARNING: <binary>: no permission to use a DMA heap, so its DMA tests skip (<reason>)` |
-| absent | there is no heap | skip | runs |
+A check finds the feature present, failing (present but broken), denied (the host refuses this user permission), absent, or unchecked (there is no check for that feature on that target: DMA and GL off Linux). The rule is the same for every feature:
 
-`HAL_TEST_REQUIRE_DMA=1` makes the DMA tests run whatever the state, and a binary whose heap is not usable runs no tests: it prints `ENVIRONMENT: <binary> cannot run its tests on this host: <reason>`, naming each heap and why it failed, and exits with status 1. `HAL_TEST_REQUIRE_NO_DMA=1` refuses a usable heap the same way, and lets every other state skip. Listing the tests (`--list`) makes no check. None of this needs Python.
+| Check finds | The feature's tests | At launch |
+|-------------|---------------------|-----------|
+| present or failing | run, and fail where they cannot | runs |
+| denied | skip | prints `WARNING: <binary>: no permission to use <feature>, so its tests skip (<reason>)` |
+| absent or unchecked | skip | runs |
 
-CI also exports the variable, for the Python tests and the step summary, through `.github/scripts/dma-heap-setup.sh`. It opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw` where it can), runs the same check from the shell as `hal-preflight dma-heap` (the binary `$HAL_PREFLIGHT` names, or one built from the checkout with cargo), and exports `HAL_TEST_REQUIRE_DMA=1` when the heap is usable or failing. The step summary gives the state: `DMA: required (<heap>, host-coherent)`, `DMA: failing — DMA tests run and fail (<reason>)`, `DMA: denied — DMA tests skipped (<reason>)` with a warning annotation, `DMA: unavailable — DMA tests skipped (<reason>)`, or, on a host with neither `hal-preflight` nor cargo, `DMA: not checked here`. `hal-preflight dma-heap` exits 0, 1, 3 or 4 for usable, failing, denied and absent. It runs on the Linux mutation legs, the Linux extras and software-GL lanes in `hal-full.yml` and, through `.github/scripts/ci-setup.sh`, on the hosted Linux Quick/Full lanes and the board pre-command.
+A lane can also promise a feature by setting its variable to `1`. The variables are a lane's static promise that the host has the feature, and nothing computes them. Under a promise the feature's tests run and fail where they cannot, whatever the check found, and a binary on a host that lacks the feature refuses to run: it prints `ENVIRONMENT: <binary> cannot run its tests on this host: <reason>` on stderr and exits with status 1. A binary asks for its checks with `edgefirst_test_env::launch_check!(Dma, Gl, ...)`, naming the features it uses. Listing the tests (`--list`) makes no check.
 
-A host whose heap disappears or stops opening for the job user, for example after a BSP update, skips its DMA tests with a warning and stays green. On boards that must have a working heap, `scripts/on-target-run.sh` takes `HAL_ONTARGET_REQUIRE_DMA=1` (`REQUIRE_DMA=1` through `scripts/on-target-test.sh`). It then sets `HAL_TEST_REQUIRE_DMA=1` for every test whatever the check found, and fails the run up front as `NO-DMA` when the bundle's `tools/hal-preflight dma-heap` finds no usable heap, with its reason in the summary and in `dma-heap.log`. `hardware-test.yml` sets it per board entry from its `BOARD_DMA` table. The hosted lanes, the mutation legs and the CI board lane keep the behaviour the table describes.
+`HAL_TEST_REQUIRE_NO_DMA=1` lifts the DMA requirement for tests of behaviour without a heap. A binary refuses to run under it when the host has a usable heap, and every other state skips. The mechanism for a test is described in [`crates/tensor/TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#special-requirements).
 
-The V4L2 capture-import tests (`crates/tensor/tests/vivid_capture_import.rs`) need the kernel's virtual capture driver, vivid. `.github/scripts/vivid-setup.sh`, also run from `ci-setup.sh`, installs `linux-modules-extra` for the hosted runner's kernel, loads vivid, opens its nodes and exports `HAL_TEST_REQUIRE_VIVID=1` only when they appear. When the archive has no modules package for the runner's kernel the tests skip and the step summary says why. It does nothing on boards and other self-hosted machines. Locally: `sudo modprobe vivid n_devs=2 node_types=0x1,0x1 multiplanar=1,2`.
+The Python tests apply the same rule to DMA and GL through `tests/host_env.py`, which `tests/dma_skip.py` and `tests/gpu_policy.py` use; it needs only the standard library.
+
+A host whose heap disappears or stops opening for the job user, for example after a BSP update, skips its DMA tests with a warning and stays green unless the lane promises it. Lanes that must have a working heap set `HAL_TEST_REQUIRE_DMA=1`, as `hardware-test.yml` does per board from its `BOARD_DMA` table.
+
+CI only provisions hosts. `.github/scripts/ci-setup.sh` installs packages, merges the test data and fetches ANGLE. On a GitHub-hosted Linux runner it also opens `/dev/dma_heap/system` to the job user (`sudo chmod a+rw`) and, unless `SKIP_PACKAGES=1`, installs `linux-modules-extra` for the runner's kernel, loads vivid and opens its nodes. The Linux extras and software-GL lanes in `hal-full.yml` open the heap with the same `chmod`, and the mutation legs record the heap as `open`, `denied` or `absent` in their report. When the archive has no modules package for the runner's kernel, the vivid tests skip.
+
+The V4L2 capture-import tests (`crates/tensor/tests/vivid_capture_import.rs`) need the kernel's virtual capture driver, vivid. Locally: `sudo modprobe vivid n_devs=2 node_types=0x1,0x1 multiplanar=1,2`.
 
 A hosted-runner pass is **not** hardware validation. That heap is cached, cache-coherent system memory with no `/dev/dri` behind it, so it proves the DMA code paths run but says nothing about coherency (a missing end-of-access sync), CMA contiguity or GPU import. Only the board lanes cover those.
 
@@ -599,16 +592,18 @@ also covered offline by the captured fixtures, which CI does run.
 
 ### Disabling hardware backends
 
-Use environment variables to isolate tests to specific backends:
+Use environment variables to isolate tests to specific backends. Each `HAL_TEST_REQUIRE_<FEATURE>` is a lane's promise that the host has the feature; a feature's tests also run, and fail where they cannot, wherever the host check finds it (see [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips)):
 
 | Variable | Effect |
 |----------|--------|
-| `HAL_TEST_REQUIRE_DMA=1` | Fail, rather than skip, any DMA test that finds no usable heap. Set by the DMA heap probe when it allocates, and on a board by `HAL_ONTARGET_REQUIRE_DMA=1`. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
-| `HAL_TEST_REQUIRE_NO_DMA=1` | Fail, rather than skip, any test of behaviour without a DMA heap that finds a usable one. Set by `scripts/with-dma-heap-layout.sh` for a layout without a heap. See [DMA heap layouts](#dma-heap-layouts) |
+| `HAL_TEST_REQUIRE_DMA=1` | A lane's promise that the host has a DMA heap: DMA tests fail, rather than skip, where none is usable, and a binary refuses to run. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
+| `HAL_TEST_REQUIRE_GL=1` | The promise for a GPU render node (Linux) or a working GL backend (macOS, Windows, Mesa llvmpipe lanes) |
+| `HAL_TEST_REQUIRE_G2D=1` | The promise for `libg2d.so.2` |
+| `HAL_TEST_REQUIRE_CUDA=1` | The promise for a CUDA runtime |
+| `HAL_TEST_REQUIRE_NVJPEG=1` | The promise for libnvjpeg (`crates/image/tests/nvjpeg_decode.rs`) |
+| `HAL_TEST_REQUIRE_VIVID=1` | The promise for a vivid node (`crates/tensor/tests/vivid_capture_import.rs`) |
+| `HAL_TEST_REQUIRE_NO_DMA=1` | Fail, rather than skip, any test of behaviour without a DMA heap that finds a usable one, and lift the DMA requirement. Set by `scripts/with-dma-heap-layout.sh` for a layout without a heap. See [DMA heap layouts](#dma-heap-layouts) |
 | `HAL_TEST_DMA_HEAP_LAYOUT=<layout>` | The `/dev/dma_heap` layout `scripts/with-dma-heap-layout.sh` built; `dma_heap_layouts.rs` skips without it. See [DMA heap layouts](#dma-heap-layouts) |
-| `HAL_ONTARGET_REQUIRE_DMA=1` | On a board, `scripts/on-target-run.sh` sets `HAL_TEST_REQUIRE_DMA=1` whatever the heap probe found, and fails the run as `NO-DMA` when the probe cannot allocate. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
-| `HAL_TEST_REQUIRE_VIVID=1` | Fail, rather than skip, the vivid capture-import tests when no vivid node is found. See [CI guard against silent DMA skips](#ci-guard-against-silent-dma-skips) |
-| `HAL_TEST_REQUIRE_NVJPEG=1` | Fail, rather than skip, the nvJPEG decode test (`crates/image/tests/nvjpeg_decode.rs`) when libnvjpeg, the CUDA runtime or a CUDA-backed destination is missing. The board lane sets it on a board with `libnvjpeg.so.12` in a CUDA toolkit |
 | `EDGEFIRST_FORCE_BACKEND=cpu` | Force CPU-only image processing |
 | `EDGEFIRST_FORCE_BACKEND=opengl` | Force OpenGL backend |
 | `EDGEFIRST_FORCE_BACKEND=g2d` | Force G2D backend |
@@ -650,7 +645,7 @@ A mutant is a property of the code as compiled, so the sweep runs on four legs:
 | macos-arm64 | `macos-latest` | tensor | `iosurface*.rs` and the Apple arms |
 | windows-x86_64 | `windows-latest` | tensor | `d3d11/**` (on the WARP adapter) and the Windows arms |
 
-The decoder, tracker and kernels have no `target_os` code, so they run on the Linux legs only. That makes two corpora, each cut into shards: `edgefirst-tensor` (16 shards, 2 a night, on all four legs) and decoder + tracker + kernels (48 shards, 6 a night, on the Linux legs). Every leg runs the same shard indices of a corpus on the same night, so the roll-up can compare legs mutant by mutant. Both sweep their corpus in 8 nights. The Linux legs run `.github/scripts/dma-heap-setup.sh` first, so DMA tests run and are required wherever the runner's heap allocates.
+The decoder, tracker and kernels have no `target_os` code, so they run on the Linux legs only. That makes two corpora, each cut into shards: `edgefirst-tensor` (16 shards, 2 a night, on all four legs) and decoder + tracker + kernels (48 shards, 6 a night, on the Linux legs). Every leg runs the same shard indices of a corpus on the same night, so the roll-up can compare legs mutant by mutant. Both sweep their corpus in 8 nights. The Linux legs open the runner's DMA heap first, so DMA tests run, and fail where they cannot, wherever the runner's heap allocates.
 
 ### How the roll-up decides
 
@@ -748,22 +743,18 @@ A few details worth knowing:
   against a newer glibc links symbols an older loader cannot resolve, and
   that failure shows up only at run time on the oldest device you own.
   Override for a one-off with `GLIBC=<version>`.
-- **Per-host behaviour is probed, not named.** The run arms the gates the CI
-  board lane arms from what the host has: `HAL_TEST_REQUIRE_GL=1` on a host
-  with a DRM render node, and `HAL_TEST_REQUIRE_DMA=1` when the bundle's
-  `tools/hal-preflight dma-heap` finds a DMA heap that allocates or one
-  that is present but fails, so a GL stack or heap that should work and
-  does not fails the run instead of skipping. A heap that refuses
-  permission prints a warning and lets the DMA tests skip. `REQUIRE_GPU=1` also fails a host with no render node at all, as
-  `NO-GPU`, where every GPU test would otherwise skip. `REQUIRE_DMA=1` does the
-  same for the DMA heap: it arms `HAL_TEST_REQUIRE_DMA=1` whatever the probe
-  found and fails a host whose probe cannot allocate as `NO-DMA`. Without it,
-  a host whose heap does not allocate skips its DMA tests with a warning.
-- **The DMA-BUF and G2D suites always build.** They probe for the hardware at
-  run time and report `SKIPPED` without it; on a board the require gates turn
-  that skip into a failure: `HAL_TEST_REQUIRE_DMA=1` when the DMA heap
-  allocates or `REQUIRE_DMA=1` is set, `HAL_TEST_REQUIRE_G2D=1` when `libg2d.so.2` is installed. Both are
-  armed automatically by `scripts/on-target-run.sh` and the CI board lane.
+- **Per-host behaviour is checked, not named.** Each test binary checks the
+  host when it starts (see [CI guard against silent DMA
+  skips](#ci-guard-against-silent-dma-skips)) and runs the tests of what the
+  host offers. The run sets no gates. It passes any `HAL_TEST_REQUIRE_<FEATURE>`
+  in your environment to every host, as a promise that each host has the
+  feature, so export `HAL_TEST_REQUIRE_GL=1` or `HAL_TEST_REQUIRE_DMA=1` to
+  fail a host that lacks it. A binary that refuses to run makes that host's
+  result `ENVIRONMENT`, with the refusal as its detail. A host whose DMA heap
+  refuses permission prints a warning and skips the DMA tests.
+- **The DMA-BUF and G2D suites always build.** They check for the hardware at
+  run time and skip without it. Where the host has the heap or `libg2d.so.2`,
+  or the run promises it, the skip is a failure instead.
   `FEATURES` still reaches any other feature-gated test; spell a feature that
   is not shared by every selected package as `<pkg>/<feature>`. It applies to
   the test build only, not to the C-API leaves.
@@ -774,7 +765,7 @@ A few details worth knowing:
 Two `workflow_dispatch` workflows run on the self-hosted board fleet, one
 job per board entry:
 
-- [`hardware-test.yml`](https://github.com/EdgeFirstAI/hal/blob/main/.github/workflows/hardware-test.yml) — the whole on-target suite plus the C-API gates, with the G2D require gate armed from what each board has, `require-gpu` failing a board that has no render node, and the DMA gate set per board entry by the workflow's `BOARD_DMA` table: an entry marked `1` must have a heap that allocates or fails as `NO-DMA`, an entry marked `0` (orin-nano, which has no DMA heap) arms the gate only when its probe allocates. An entry missing from the table fails the plan job, so a new board entry needs a line there.
+- [`hardware-test.yml`](https://github.com/EdgeFirstAI/hal/blob/main/.github/workflows/hardware-test.yml) — the whole on-target suite plus the C-API gates. It promises what each board has: `HAL_TEST_REQUIRE_GL` from its `require-gpu` input, and `HAL_TEST_REQUIRE_DMA` per board entry from the workflow's `BOARD_DMA` table, where an entry marked `1` must have a heap that allocates and an entry marked `0` (orin-nano, which has no DMA heap) promises nothing. A binary on a board that lacks a promised feature refuses to run, and the board's result is `ENVIRONMENT`. An entry missing from the table fails the plan job, so a new board entry needs a line there.
 - [`hardware-bench.yml`](https://github.com/EdgeFirstAI/hal/blob/main/.github/workflows/hardware-bench.yml) — every benchmark case of [`scripts/on-target-bench.sh`](https://github.com/EdgeFirstAI/hal/blob/main/scripts/on-target-bench.sh); see [BENCHMARKS.md § Running Benchmarks](https://github.com/EdgeFirstAI/hal/blob/main/BENCHMARKS.md#running-benchmarks).
 
 A board entry is a runner label, or labels joined by `+` that one runner must
@@ -838,7 +829,7 @@ concluding anything — hardware absence is common and not always obvious:
 - On a **Synaptics SL1680 under Torizon OS** every heap is root-only, and
   the CMA heap is named `reserved`. The README's Synaptics SL1680 on
   Torizon OS section has the udev rule; with it, the DMA heap check
-  allocates and the run sets `HAL_TEST_REQUIRE_DMA=1`. The board has
+  allocates and the DMA tests run. The board has
   no `nm`, `readelf` or `c++filt`, so `check-single-home.sh` reports a skip.
 
 In both cases the DMA tests skip and the suite still reports green.
@@ -1242,12 +1233,9 @@ cargo test -p edgefirst-tensor
 ### Device-pointer correctness tests (CUDA host — incl. dev PC)
 
 These exercise the real zero-copy output path end to end:
+These exercise the real zero-copy output path end to end:
 `convert()` → `cuda_map()` → `cudaMemcpy(D2H)` → bit-compare to a CPU reference.
-They run on any CUDA-capable host and are *not* part of `make test`. Without
-the opt-in below they **skip cleanly** when `libcudart`, GL, or a PBO
-allocation is unavailable; under `HAL_TEST_REQUIRE_CUDA=1` — which
-`make test-cuda` sets whenever it locates a runtime — every one of those
-skips is a failure instead of a pass. See
+They run on any CUDA-capable host and are *not* part of `make test`. They skip cleanly when `libcudart`, GL, or a PBO allocation is unavailable. Where the host check finds a CUDA runtime, or the lane sets `HAL_TEST_REQUIRE_CUDA=1`, every one of those skips is a failure instead; `make test-cuda` points `LD_LIBRARY_PATH` at the `libcudart` it finds so the check sees it. See
 [`crates/image/TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/TESTING.md)
 for the policy that enforces this.
 

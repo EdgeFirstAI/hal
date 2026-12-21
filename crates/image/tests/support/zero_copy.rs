@@ -13,17 +13,17 @@ use super::{dma_require, outcome};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 
 /// Whether a missing zero-copy buffer fails the test even without a probe:
-/// under `HAL_TEST_REQUIRE_GL=1` everywhere but Linux, where the buffer needs
-/// no device node. On Linux the heap probe and `HAL_TEST_REQUIRE_DMA` decide.
+/// when GL tests must run here, everywhere but Linux, where the buffer needs
+/// no device node. On Linux the DMA heap check decides.
 fn required_with_gl() -> bool {
-    !cfg!(target_os = "linux") && std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+    !cfg!(target_os = "linux") && edgefirst_test_env::Feature::Gl.requirement().is_some()
 }
 
 /// Whether a zero-copy allocation may fail on this host.
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_DMA=1` and the host serves no zero-copy buffer.
+/// When DMA tests must run here and the host serves no zero-copy buffer.
 pub fn expect() -> outcome::Expect {
     let served = dma_require::decide(
         edgefirst_tensor::is_gpu_buffer_available(),
