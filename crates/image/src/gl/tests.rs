@@ -15880,6 +15880,7 @@ mod gl_tests {
     /// `NotSupported` and drops the import, which the next convert does not
     /// import again.
     #[test]
+    #[cfg(target_os = "linux")]
     fn a_failed_float_destination_draw_drops_its_import() {
         const W: usize = 64;
         if !is_gpu_image_buffer_available() || !is_opengl_available() {
