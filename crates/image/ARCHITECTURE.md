@@ -361,9 +361,9 @@ Adreno on the Linux KGSL driver misreads the same unaligned offsets (measured
 on IQ-9075: 2080, 6176 and 16416 wrong, 2048 and 16384 correct) and shares the
 gate through `misplaces_unaligned_offsets`. It differs from Mali in two more
 ways, each handled where the import is decided. An unaligned **destination**
-base is accepted and rendered to the wrong place (Vivante refuses it, Mali and
-V3D render it correctly), so `convert_via_engine` predicts it and lowers the
-destination to the mapped-texture readback. And a two-buffer semi-planar source
+base is accepted and rendered to the wrong place, so a destination the rebase
+below cannot move is predicted and lowered to the mapped-texture readback
+(`misrenders_unaligned_dst`, which Mali-G57 shares). And a two-buffer semi-planar source
 (chroma in its own DMA-BUF) imports only the first buffer, so it is declined and
 uploaded; a single-buffer NV12 stays zero-copy.
 
@@ -391,7 +391,12 @@ Because the Linux import can be wider than the logical image, the two `GL_TEXTUR
 
 A `Grey` source is an R8 import, which an external sampler returns as (l, 0, 0, 1). The two camera programs therefore swizzle it on the texture: `draw_camera_texture_eglimage` points G and B at R for the draw and restores identity afterwards, and `draw_camera_texture_to_rgb_planar` draws every colour plane from R. GLES leaves `GL_TEXTURE_SWIZZLE_*` undefined on external textures, but every Linux driver the HAL runs on (Mali-G310, Vivante GC7000UL, V3D, Adreno 663) honours it, which the planar draw depends on for every source format; `test_opengl_grey_zero_copy_source_to_rgb` pins it on every GL platform. The import gate checks the pitch a `Grey` import uses rather than its width, so a pool tensor's 64-byte pitch keeps an odd-width image (638 wide at pitch 640) on the zero-copy path; a tight `Grey` pitch still needs a width divisible by 4.
 
-Mali **destinations** keep the zero-copy import: rendering into an unaligned base at the same offsets is correct on i.MX 95, so the defect is in sampling and not in the render target. The driver that does fail on the destination side is Vivante, and it fails with an error — `eglCreateImage` returns `EGL_BAD_ACCESS` for a destination at offset 2080 while offset 2048 renders. **A reported failure needs no prediction.** The destination arms fall back the way the source arms do: `bind_dst` lowers to the mapped-texture path — render to a texture, read back through `map()` at the destination's offset and pitch — when the zero-copy setup fails, whatever the driver and whatever its reason, warning once per buffer and counting the decline in `ConvertStats::dst_import_fallbacks`. The guard covers the whole setup, not just `eglCreateImage`: attaching the image to the texture and the FBO can fail after the import succeeded, and nothing has been written to the destination yet either way. So there is no per-driver destination predicate, and a future driver quirk of the same kind needs no new trait.
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/306 -->
+**Destinations** at an unaligned base differ by driver. Mali-G310 on i.MX 95 and V3D render them correctly, and Vivante refuses them with an error (`eglCreateImage` returns `EGL_BAD_ACCESS` at offset 2080 while 2048 renders). Adreno renders them to the wrong place. Mali-G57 on the Genio 700 accepts the import, then faults the GPU job on the first draw into it at any offset that is not a multiple of 64 (every offset from 4 to 60 past a boundary, for `Rgba` and `Grey` alike): `glGetError` reports `GL_OUT_OF_MEMORY` (0x505), the kernel logs a job fault and sometimes resets the GPU, and the GL context returns 0x505 for every later call, whatever it draws into.
+
+So a destination import starts at a 64-byte boundary wherever it can, on every driver. `render::dst_import` resolves where an import starts and the band the destination fills in it: a `view()`/`batch()` imports its root parent, from the parent's own byte offset, with the view as its band; a whole tensor imports from its plane offset. On Linux an unaligned start then moves down to the aligned base below it (`dma_import::resolve_dst_base`), the import widens by the difference, and the destination becomes a band starting that many pixels in, the same placement a view gets. The band reaches every consumer through the one resolution: the import attributes, the import cache key, the band `glViewport` and the scissor that limits letterbox clears to the band, so nothing outside the destination's bytes is drawn. It covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose planes import as one R8 surface and share the shift. It needs room in the pitch for the widened row and byte elements; a tight pitch, a packed `Rgb`, NV12 or float destination keeps its own offset. On Mali-G57 (`UNALIGNED_DST_MISRENDERS`, the list another Mali joins once it is measured to fault) and Adreno such a destination is not imported (`rejects_unaligned_dst_import`): `convert_via_engine` lowers it to the mapped-texture readback, an NV12 destination returns `NotSupported`, and the import functions refuse it as well, so the zero-copy float route declines it to the CPU. Elsewhere it imports as before.
+
+**A reported failure needs no prediction.** The destination arms fall back the way the source arms do: `bind_dst` lowers to the mapped-texture path — render to a texture, read back through `map()` at the destination's offset and pitch — when the zero-copy setup fails, whatever the driver and whatever its reason, warning once per buffer and counting the decline in `ConvertStats::dst_import_fallbacks`. The guard covers the whole setup, not just `eglCreateImage`: attaching the image to the texture and the FBO can fail after the import succeeded, and nothing has been written to the destination yet either way. A GL error from the draw itself, after the import and its attachment succeeded, gets the same treatment one level up: `convert_via_engine` runs the convert again through the mapped-texture readback, counts the fallback and remembers the import (the latest 64 of them) so it is never drawn into again. That recovers a driver that reports the error and keeps its context. It cannot recover a GPU fault that loses the context, which is why the Mali-G57 destinations above are predicted rather than tried. The rebase costs nothing, so it runs on every driver; the decline costs a copy, so it runs only on the GPUs measured to need it.
 
 The one destination question that must still be asked **before** the import
 is `Platform::dst_import_places`, because the import it guards *succeeds* and
@@ -401,10 +406,10 @@ a destination rebuilt from a descriptor — carrying a plane offset but no
 `view_origin` to lower to a viewport — would be rendered at the buffer's
 origin. That question is about the offset **its own** import bases at, and
 the two destination routes differ. `bind_dst` imports through
-`Platform::import_buffer(.., for_dst = true)`, which collapses a fresh
-`view()`/`batch()` onto its parent at offset 0 and places the tile by
-viewport, so that site asks `view_collapsed_dst_base` and a tile view is
-never gated however unaligned its own bytes are.
+`Platform::import_buffer(.., for_dst = true)`, which imports what
+`render::dst_import` resolves and places the destination by viewport, so that
+site asks `render::dst_import` and a tile view is never gated however unaligned
+its own bytes are.
 `convert_via_engine`'s packed-RGB plan and the zero-copy float paths import
 through `import_buffer_packed`, which passes `plane_offset()` straight to EGL
 with no collapse, so those sites ask the raw offset.

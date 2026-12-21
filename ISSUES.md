@@ -22,7 +22,7 @@ Something a platform clearly doesn't support, such as a DMA heap it lacks, an ex
 
 | Issue | Affects | Code |
 |---|---|---|
-| [#306 Mali: DMA-BUF import samples zeros at a plane offset that is not 64-byte aligned](https://github.com/EdgeFirstAI/hal/issues/306) | Mali-G310, i.MX 95 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/dma_import.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
+| [#306 Mali: DMA-BUF import samples zeros at a plane offset that is not 64-byte aligned](https://github.com/EdgeFirstAI/hal/issues/306) | Mali-G310, i.MX 95; Mali-G57, Genio 700 | `crates/image/ARCHITECTURE.md`, `crates/image/src/gl/dma_import.rs`, `crates/image/src/gl/processor/mod.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 | [#307 Mali: texture-FBO attachment of a non-dma_heap DMA-BUF fails with GL_OUT_OF_MEMORY](https://github.com/EdgeFirstAI/hal/issues/307) | Mali-G310, i.MX 95 | `README.md`, `crates/image/ARCHITECTURE.md`, `crates/image/README.md`, `crates/image/src/gl/processor/mod.rs`, `crates/image/src/gl/tests.rs`, `crates/image/tests/known_issue_gl_import.rs` |
 
 ## Adreno

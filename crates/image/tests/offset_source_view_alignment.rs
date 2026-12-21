@@ -70,6 +70,12 @@ fn rgba_dst(w: usize, h: usize) -> TensorDyn {
         .expect("dst format")
 }
 
+/// How many times `gl` has looked up a zero-copy destination import.
+fn dst_import_lookups(gl: &GLProcessorThreaded) -> u64 {
+    let stats = gl.egl_cache_stats().expect("import cache stats");
+    stats.dst.hits + stats.dst.misses
+}
+
 fn bytes(t: &TensorDyn) -> Vec<u8> {
     t.map_bytes(CpuAccess::Read)
         .expect("map")
@@ -374,6 +380,8 @@ fn rgba_offset_destinations_place_their_tile_at_aligned_and_unaligned_offsets() 
 
     let mut failures = Vec::new();
     let mut routes: Vec<(usize, usize, usize, u64)> = Vec::new();
+    // Whether each convert rendered into a zero-copy destination import.
+    let mut imported: Vec<bool> = Vec::new();
     // (0, 8) is 8 * pitch; (8, 8) adds 8 * BPP = 32, which is not 64-aligned.
     for (x0, y0) in [(0usize, 8usize), (8, 8)] {
         let offset = y0 * pitch + x0 * BPP;
@@ -418,10 +426,12 @@ fn rgba_offset_destinations_place_their_tile_at_aligned_and_unaligned_offsets() 
             .convert_stats()
             .expect("convert stats")
             .dst_import_fallbacks;
+        let imports_before = dst_import_lookups(&gl);
         if let Err(e) = gl.convert(&src, &mut dst, None) {
             failures.push(format!("({x0},{y0}) offset {offset}: convert failed: {e}"));
             continue;
         }
+        imported.push(dst_import_lookups(&gl) > imports_before);
         // Destination-import fallbacks this convert took: 0 when the driver
         // imported the destination, 1 when the mapped-texture readback served it.
         let took = gl
@@ -491,8 +501,14 @@ fn rgba_offset_destinations_place_their_tile_at_aligned_and_unaligned_offsets() 
     eprintln!(
         "destination routes (x0, y0, offset, import fallbacks): {routes:?} \
          -- 1 means the driver refused the import and the mapped-texture \
-         readback served the convert"
+         readback served the convert; zero-copy imports: {imported:?}"
     );
+    if imported.first() == Some(&true) && imported.contains(&false) {
+        failures.push(format!(
+            "the aligned destination rendered zero-copy but an unaligned one did not: \
+             {imported:?}"
+        ));
+    }
     assert!(
         failures.is_empty(),
         "pitch {pitch}:\n{}",

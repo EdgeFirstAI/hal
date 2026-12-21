@@ -947,6 +947,80 @@ fn known_issue_mali_unaligned_offset_import() {
     }
 }
 
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_mali_unaligned_offset_destination() {
+    let Some(mut gl) = gl_or_skip() else { return };
+    if !imports_dma_or_skip(&mut gl) {
+        return;
+    }
+    const W: usize = 16;
+    const H: usize = 16;
+    const PITCH: usize = 256;
+    const BLANK: u8 = 0x55;
+    let src = mem_image(W, H, PixelFormat::Rgba);
+    fill_rgb(&src);
+    let want = cpu_rgba(&src, W, H);
+    let mut faults = Vec::new();
+    let mut other = Vec::new();
+    for offset in [2048 + 4, 2048 + 32] {
+        let Some(buffer) = dma_buffer(offset + H * PITCH) else {
+            return;
+        };
+        {
+            let mut m = buffer.map_bytes(CpuAccess::Write).expect("map buffer");
+            m.as_mut_slice().fill(BLANK);
+        }
+        let plane = PlaneDescriptor::new(buffer.dmabuf().expect("DMA-BUF fd"))
+            .expect("plane descriptor")
+            .with_stride(PITCH)
+            .with_offset(offset);
+        let mut dst = importer()
+            .import_image(plane, None, W, H, PixelFormat::Rgba, DType::U8, None)
+            .expect("destination import");
+        let lookups = |gl: &GLProcessorThreaded| {
+            let e = gl.egl_cache_stats().expect("import cache stats");
+            e.dst.hits + e.dst.misses
+        };
+        let before = (Feeds::now(&gl), lookups(&gl));
+        let result = gl.convert(&src, &mut dst, None);
+        let took = Feeds::since(&gl, before.0);
+        let imported = lookups(&gl) - before.1;
+        let case = format!("{W}x{H} RGBA destination at plane offset {offset}");
+        probe::note(&format!(
+            "{case}: {}; destination imports {imported}, fallbacks {}",
+            match &result {
+                Ok(()) => "converted".to_owned(),
+                Err(e) => e.to_string(),
+            },
+            took.dst_fallbacks
+        ));
+        if probe::mode() == Mode::Off && result.is_ok() {
+            assert!(
+                imported > 0 && took.dst_fallbacks == 0,
+                "the destination was not imported with the workaround off"
+            );
+        }
+        if let Err(e) = result {
+            faults.push(format!("{case}: {e}"));
+            continue;
+        }
+        let got = rgba_of(&dst);
+        let d = Diff::rgba(&got, &want);
+        if d.max > 1 {
+            other.push(format!("{case}: {}", d.describe()));
+        }
+    }
+    if !faults.is_empty() {
+        faults.extend(other);
+        wrong("destination-fault", &faults.join("; "));
+    }
+    if !other.is_empty() {
+        wrong("wrong-pixels", &other.join("; "));
+    }
+}
+
 /// A destination that renders `w`x`h` pixels of `fmt` at byte `offset` of
 /// `buffer`.
 fn destination_at(

@@ -67,7 +67,7 @@ pub(super) struct DmaPlane1Attrs {
 ///
 /// Returns `None` when `offset` is not a whole number of pixels, or when
 /// `bpp` or `align` is zero.
-pub(super) fn aligned_source_base(offset: usize, bpp: usize, align: usize) -> Option<(usize, u32)> {
+pub(super) fn aligned_import_base(offset: usize, bpp: usize, align: usize) -> Option<(usize, u32)> {
     if bpp == 0 || align == 0 || !offset.is_multiple_of(bpp) {
         return None;
     }
@@ -98,6 +98,40 @@ pub(super) fn rebase_fits_pitch(
         .checked_add(x_shift_px as usize)
         .and_then(|w| w.checked_mul(bpp))
         .is_some_and(|row| row <= plane0_pitch)
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+/// The byte offset a destination import of this shape starts at, and the
+/// pixels the destination sits right of it.
+///
+/// * A format the rebase does not cover, or an offset that is 64-byte
+///   aligned: `offset` unchanged with no shift.
+/// * An unaligned offset the rebase can move: the aligned base below it and
+///   the difference in whole pixels.
+/// * An unaligned offset that is not a whole number of pixels, or a pitch
+///   with no room to widen `width_px` into: `offset` unchanged with no shift.
+///
+/// Covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose
+/// planes import as one R8 surface.
+pub(super) fn resolve_dst_base(
+    dst_fmt: PixelFormat,
+    width_px: usize,
+    pitch: usize,
+    offset: usize,
+) -> (usize, u32) {
+    let bpp = match dst_fmt {
+        PixelFormat::Rgba | PixelFormat::Bgra => 4,
+        PixelFormat::Grey | PixelFormat::PlanarRgb | PixelFormat::PlanarRgba => 1,
+        _ => return (offset, 0),
+    };
+    if offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN)
+        || edgefirst_tensor::known_issue::workaround_off(306)
+    {
+        return (offset, 0);
+    }
+    aligned_import_base(offset, bpp, DMA_IMPORT_OFFSET_ALIGN)
+        .filter(|&(_, shift)| rebase_fits_pitch(width_px, shift, bpp, pitch))
+        .unwrap_or((offset, 0))
 }
 
 /// The bytes per pixel the aligned-base rebase uses for `src_fmt`, or `None`
@@ -156,7 +190,7 @@ pub(super) fn resolve_source_plane0(
     {
         return (plane_offset, 0);
     }
-    aligned_source_base(plane_offset, bpp, DMA_IMPORT_OFFSET_ALIGN)
+    aligned_import_base(plane_offset, bpp, DMA_IMPORT_OFFSET_ALIGN)
         .filter(|&(_, shift)| rebase_fits_pitch(width_px, shift, bpp, plane0_pitch))
         .unwrap_or((plane_offset, 0))
 }
@@ -210,8 +244,10 @@ impl DmaImportAttrs {
         src_fmt: PixelFormat,
         for_dst: bool,
     ) -> Result<Self, Error> {
-        // A destination view imports its parent's geometry; a source imports its own.
-        let view_origin = if for_dst { src.view_origin() } else { None };
+        // A destination imports the geometry `dst_import` resolves; a source
+        // imports its own.
+        let dst_import = for_dst.then(|| super::render::dst_import(src, src_fmt));
+        let view_origin = dst_import.and_then(|d| d.band);
         let (src_w, src_h) = match view_origin {
             Some(vo) => (vo.parent_width, vo.parent_height),
             None => (
@@ -289,8 +325,8 @@ impl DmaImportAttrs {
             None
         };
 
-        // A view uses its parent's row stride. A whole tensor uses its stored
-        // stride, or the tightly-packed pitch when none is set.
+        // A banded destination uses its import's row stride. A whole tensor
+        // uses its stored stride, or the tightly-packed pitch when none is set.
         let plane0_pitch = match view_origin {
             Some(vo) => vo.parent_row_stride,
             None => src
@@ -298,11 +334,9 @@ impl DmaImportAttrs {
                 .unwrap_or_else(|| tight_plane0_pitch(src_fmt, width, channels)),
         };
 
-        // A view imports its parent at offset 0; a whole tensor uses its own offset.
-        let plane0_offset = if view_origin.is_some() {
-            0
-        } else {
-            src.plane_offset().unwrap_or(0)
+        let plane0_offset = match dst_import {
+            Some(d) => d.offset,
+            None => src.plane_offset().unwrap_or(0),
         };
 
         // A source imports from a 64-byte-aligned base and carries the remainder
@@ -1579,12 +1613,12 @@ mod tests {
         );
     }
 
-    // ─── aligned_source_base tests ───────────────────────────────────
+    // ─── aligned_import_base tests ───────────────────────────────────
 
     /// RGBA offsets 0, 64, 256 and 2048 are unchanged; 32 and 2080 rebase to the 64-byte floor.
     #[test]
-    fn aligned_source_base_rgba_floors_to_64_and_shifts_whole_pixels() {
-        let f = |o| super::aligned_source_base(o, 4, 64);
+    fn aligned_import_base_rgba_floors_to_64_and_shifts_whole_pixels() {
+        let f = |o| super::aligned_import_base(o, 4, 64);
         assert_eq!(f(0), Some((0, 0)));
         assert_eq!(f(64), Some((64, 0)));
         assert_eq!(f(256), Some((256, 0)));
@@ -1595,8 +1629,8 @@ mod tests {
 
     /// Grey shifts by one texel per byte of the 64-byte residue.
     #[test]
-    fn aligned_source_base_grey_shifts_every_residue_byte() {
-        let f = |o| super::aligned_source_base(o, 1, 64);
+    fn aligned_import_base_grey_shifts_every_residue_byte() {
+        let f = |o| super::aligned_import_base(o, 1, 64);
         assert_eq!(f(0), Some((0, 0)));
         assert_eq!(f(32), Some((0, 32)));
         assert_eq!(f(2080), Some((2048, 32)));
@@ -1605,8 +1639,8 @@ mod tests {
 
     /// RGB bases step by `lcm(64, 3) = 192`.
     #[test]
-    fn aligned_source_base_rgb_steps_by_lcm_192() {
-        let f = |o| super::aligned_source_base(o, 3, 64);
+    fn aligned_import_base_rgb_steps_by_lcm_192() {
+        let f = |o| super::aligned_import_base(o, 3, 64);
         assert_eq!(f(0), Some((0, 0)));
         assert_eq!(f(192), Some((192, 0)));
         assert_eq!(f(96), Some((0, 32)));
@@ -1616,21 +1650,21 @@ mod tests {
 
     /// An offset that is not a whole number of pixels, or a zero `bpp` or `align`, returns `None`.
     #[test]
-    fn aligned_source_base_refuses_a_fractional_pixel_offset() {
-        assert_eq!(super::aligned_source_base(2080, 3, 64), None);
-        assert_eq!(super::aligned_source_base(2081, 4, 64), None);
-        assert_eq!(super::aligned_source_base(1, 2, 64), None);
-        assert_eq!(super::aligned_source_base(64, 0, 64), None);
-        assert_eq!(super::aligned_source_base(64, 4, 0), None);
+    fn aligned_import_base_refuses_a_fractional_pixel_offset() {
+        assert_eq!(super::aligned_import_base(2080, 3, 64), None);
+        assert_eq!(super::aligned_import_base(2081, 4, 64), None);
+        assert_eq!(super::aligned_import_base(1, 2, 64), None);
+        assert_eq!(super::aligned_import_base(64, 0, 64), None);
+        assert_eq!(super::aligned_import_base(64, 4, 0), None);
     }
 
     /// Over a sweep, the base is import-aligned and the shift is the whole-pixel distance to the offset.
     #[test]
-    fn aligned_source_base_invariants_hold_across_a_sweep() {
+    fn aligned_import_base_invariants_hold_across_a_sweep() {
         for bpp in [1usize, 3, 4] {
             for px in 0usize..4096 {
                 let offset = px * bpp;
-                let Some((base, shift)) = super::aligned_source_base(offset, bpp, 64) else {
+                let Some((base, shift)) = super::aligned_import_base(offset, bpp, 64) else {
                     panic!("a whole-pixel offset {offset} at {bpp} bpp must have a base");
                 };
                 assert_eq!(base % 64, 0, "base {base} must be 64-byte aligned");

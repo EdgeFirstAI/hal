@@ -53,13 +53,13 @@ pub struct ConvertStats {
 /// `luma_id` / `chroma_id` are the buffer identities, and `chroma_offset`
 /// the chroma plane's byte offset in its buffer.
 ///
-/// A destination `view()`/`batch()` sub-region is keyed on its parent
-/// geometry (`view_origin`) with `plane_offset = 0`: every sibling view of
-/// one buffer shares a single key. A source, and a non-view tensor carrying
-/// a byte offset, is keyed by its own `plane_offset`.
+/// A destination is keyed on the geometry and offset of the import
+/// `dst_import` resolves: every sibling `view()`/`batch()` sub-region of one
+/// buffer shares a single key. A source is keyed by its own geometry and
+/// `plane_offset`.
 ///
 /// `width` / `height` / `row_stride` / `format` are the geometry the import
-/// was made with (the parent's for a destination view).
+/// was made with (the import's, for a destination with a band).
 ///
 /// `packed_surface` is the surface a packed destination import reinterprets
 /// the buffer as, and `None` for an import in the tensor's own format.
@@ -90,13 +90,21 @@ impl BufferImportKey {
     where
         T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
     {
-        // A destination view keys on its parent's geometry and row stride at
-        // offset 0. A source view or a whole tensor keys on its own geometry
-        // and plane offset.
-        let view_origin = if for_dst { img.view_origin() } else { None };
-        let (width, height, row_stride, plane_offset) = match view_origin {
-            Some(vo) => (vo.parent_width, vo.parent_height, vo.parent_row_stride, 0),
-            None => (
+        // A destination keys on the geometry and offset of the import
+        // `dst_import` resolves. A source keys on its own geometry and plane
+        // offset.
+        let dst_import = for_dst.then(|| super::render::dst_import(img, format));
+        let (width, height, row_stride, plane_offset) = match dst_import {
+            Some(super::render::DstImport {
+                offset,
+                band: Some(vo),
+            }) => (
+                vo.parent_width,
+                vo.parent_height,
+                vo.parent_row_stride,
+                offset,
+            ),
+            _ => (
                 img.width().unwrap_or(0),
                 img.height().unwrap_or(0),
                 img.effective_row_stride().unwrap_or(0),
@@ -283,6 +291,15 @@ impl<I> ImportCache<I> {
             }
             keep
         });
+    }
+
+    /// Drop the entry for `key`, deleting its renderbuffer.
+    pub(super) fn forget_key(&mut self, key: &BufferImportKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            if let Some(rbo) = entry.renderbuffer {
+                unsafe { edgefirst_gl::gl::DeleteRenderbuffers(1, &rbo) };
+            }
+        }
     }
 
     /// Evict the least recently used entry. Returns `true` if an entry was evicted.

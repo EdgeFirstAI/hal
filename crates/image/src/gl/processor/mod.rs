@@ -933,6 +933,10 @@ pub struct GLProcessorST {
     /// `get_or_create_egl_image_rgb`).
     #[cfg(test)]
     pub(super) fail_dst_import: bool,
+    /// Test hook: fails a convert that drew into a zero-copy destination
+    /// import with a GL error.
+    #[cfg(test)]
+    pub(super) fail_dst_draw: bool,
     /// Test hook: make the NV12 program build fail.
     #[cfg(test)]
     pub(super) fail_nv12_programs: bool,
@@ -953,6 +957,11 @@ pub struct GLProcessorST {
     /// into the mapped-texture readback: the first occurrence warns, repeats
     /// log at debug.
     dst_import_warned: std::collections::HashSet<u64>,
+    /// Set when the current convert binds a zero-copy destination import.
+    pub(super) dst_import_bound: bool,
+    /// The latest [`DST_DRAW_REFUSED_CAP`] destination imports a convert
+    /// failed to draw into; they are not imported again.
+    dst_draw_refused: std::collections::VecDeque<BufferImportKey>,
     /// Whether the GPU is a Verisilicon/Vivante core (detected via GL_RENDERER).
     pub(super) is_vivante: bool,
     /// Whether the GPU is an Arm Mali core (GL_RENDERER).
@@ -2298,6 +2307,14 @@ pub(super) fn nv12_dst_decline(
 /// drivers that misplace unaligned offsets.
 pub(super) const DMA_IMPORT_OFFSET_ALIGN: usize = 64;
 
+/// How many refused destination imports a processor remembers.
+const DST_DRAW_REFUSED_CAP: usize = 64;
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+/// `GL_RENDERER` substrings of the Mali GPUs that fault rendering into a
+/// DMA-BUF imported at a plane offset that is not 64-byte aligned.
+const UNALIGNED_DST_MISRENDERS: &[&str] = &["Mali-G57"];
+
 /// Whether `plane_offset` is not [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned.
 fn unaligned_import_offset(plane_offset: usize) -> bool {
     !plane_offset.is_multiple_of(DMA_IMPORT_OFFSET_ALIGN)
@@ -2329,19 +2346,13 @@ fn source_import_plane0_offset(img: &Tensor<u8>, img_fmt: PixelFormat) -> usize 
     }
 }
 
-/// The byte offset a destination import bases at on the route that
-/// collapses a view to its parent (`bind_dst`'s
-/// `get_or_create_egl_image(Dst)`): 0 for a view, the plane offset
-/// otherwise.
-fn view_collapsed_dst_base(
-    view_origin: Option<edgefirst_tensor::ViewOrigin>,
-    plane_offset: Option<usize>,
-) -> usize {
-    if view_origin.is_some() {
-        0
-    } else {
-        plane_offset.unwrap_or(0)
-    }
+/// The refusal of a destination import starting at the unaligned byte
+/// `offset`.
+fn unaligned_dst_import_error(offset: usize) -> Error {
+    Error::NotSupported(format!(
+        "this GPU misrenders into a DMA-BUF imported at a plane offset that is not \
+         {DMA_IMPORT_OFFSET_ALIGN}-byte aligned ({offset}); the destination is not imported"
+    ))
 }
 
 /// Whether a semi-planar source's chroma plane lives in a different DMA-BUF
@@ -2825,6 +2836,8 @@ impl GLProcessorST {
             #[cfg(test)]
             fail_dst_import: false,
             #[cfg(test)]
+            fail_dst_draw: false,
+            #[cfg(test)]
             fail_nv12_programs: false,
             #[cfg(test)]
             terminal_waits: 0,
@@ -2834,6 +2847,8 @@ impl GLProcessorST {
             last_plan: None,
             probe_dst_import_only: false,
             dst_import_warned: std::collections::HashSet::new(),
+            dst_import_bound: false,
+            dst_draw_refused: std::collections::VecDeque::new(),
             is_vivante,
             is_mali,
             is_virtual_gpu,
@@ -3887,7 +3902,7 @@ impl GLProcessorST {
         if !cfg!(target_os = "linux") || dst.memory() != TensorMemory::DmaBuf {
             return false;
         }
-        let (width, height, pitch) = match dst.view_origin() {
+        let (width, height, pitch) = match super::render::dst_import(dst, dst_fmt).band {
             Some(vo) => (
                 Some(vo.parent_width),
                 Some(vo.parent_height),
@@ -3972,13 +3987,12 @@ impl GLProcessorST {
                 "GL renders NV12 destinations as U8 only".into(),
             ));
         }
-        let dst_offset = view_collapsed_dst_base(dst.view_origin(), dst.plane_offset());
-        // A destination import at an unaligned base is not placed on Adreno.
+        let dst_import = super::render::dst_import(dst, dst_fmt);
+        let dst_offset = dst_import.offset;
+        // A destination import at an unaligned base is declined on GPUs that
+        // misplace one.
         let places = Platform::dst_import_places(dst)
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
-            && !(self.is_adreno
-                && !edgefirst_tensor::known_issue::workaround_off(311)
-                && unaligned_import_offset(dst_offset));
+            && !self.rejects_unaligned_dst_import(dst, dst_fmt, dst_offset);
         if !places {
             log::debug!(
                 "convert_via_engine: zero-copy destination importing at base offset \
@@ -3998,12 +4012,86 @@ impl GLProcessorST {
                  reading back through map()"
             );
         }
-        let places = places && !software_faults;
+        let dst_key = BufferImportKey::from_tensor(dst, dst_fmt, true);
+        let places = places && !software_faults && !self.dst_draw_refused.contains(&dst_key);
         // The `image.convert.gl` span, captured before the engine span is
         // entered.
         let convert_span = tracing::Span::current();
+        let zero_copy = self.gl_context.transfer_backend.is_zero_copy() && places;
+        self.dst_import_bound = false;
+        let drawn = self.convert_via_plan(
+            dst,
+            dst_fmt,
+            src,
+            src_fmt,
+            is_int8,
+            rotation,
+            flip,
+            crop,
+            zero_copy,
+            dst_import.band,
+            &convert_span,
+        );
+        #[cfg(test)]
+        let drawn = match drawn {
+            Ok(()) if self.fail_dst_draw && self.dst_import_bound => Err(crate::Error::OpenGl(
+                "EDGEFIRST test hook: zero-copy destination draw failed".to_string(),
+            )),
+            other => other,
+        };
+        // A GL error from a convert that drew into a zero-copy destination
+        // import runs the convert again through the mapped-texture readback,
+        // and the import is not drawn into again.
+        match drawn {
+            Err(e @ crate::Error::OpenGl(_))
+                if self.dst_import_bound && !self.probe_dst_import_only =>
+            {
+                self.dst_egl_cache.forget_key(&dst_key);
+                self.invalidate_dst_textures();
+                self.note_dst_import_fallback(dst, dst_fmt, &e, TEXTURE_READBACK);
+                if self.dst_draw_refused.len() == DST_DRAW_REFUSED_CAP {
+                    self.dst_draw_refused.pop_front();
+                }
+                self.dst_draw_refused.push_back(dst_key);
+                self.convert_via_plan(
+                    dst,
+                    dst_fmt,
+                    src,
+                    src_fmt,
+                    is_int8,
+                    rotation,
+                    flip,
+                    crop,
+                    false,
+                    None,
+                    &convert_span,
+                )
+            }
+            other => other,
+        }
+    }
+
+    /// Picks the render plan for `zero_copy` and the destination's memory,
+    /// then binds the destination, renders and reads back: the body of
+    /// [`Self::convert_via_engine`]. `band` is the zero-copy import's band.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_via_plan(
+        &mut self,
+        dst: &mut Tensor<u8>,
+        dst_fmt: PixelFormat,
+        src: &Tensor<u8>,
+        src_fmt: PixelFormat,
+        is_int8: bool,
+        rotation: crate::Rotation,
+        flip: Flip,
+        crop: ResolvedCrop,
+        zero_copy: bool,
+        band: Option<edgefirst_tensor::ViewOrigin>,
+        convert_span: &tracing::Span,
+    ) -> crate::Result<()> {
+        let convert_span = convert_span.clone();
         let mut lowering = super::render::lower_dst(
-            self.gl_context.transfer_backend.is_zero_copy() && places,
+            zero_copy,
             self.usable_memory(dst.memory(), dst.pbo_vtable_ptr()),
         );
         // A PBO counts as a host source.
@@ -4122,10 +4210,10 @@ impl GLProcessorST {
             );
         }
         Self::record_dst_feed(&convert_span, target);
-        // Only the zero-copy target carries the view's band; the texture
+        // Only the zero-copy target carries the import's band; the texture
         // lowerings render the tile at origin (0, 0).
         let band = match target {
-            DstTarget::ZeroCopyImage => dst.view_origin(),
+            DstTarget::ZeroCopyImage => band,
             DstTarget::Texture { .. } => None,
         };
 
@@ -4897,11 +4985,15 @@ impl GLProcessorST {
             },
         }
 
-        // A view()/batch() destination renders into its band of the parent
-        // import via `glViewport`; a whole tensor fills its full surface.
-        let vp = match dst.view_origin() {
+        // A banded destination renders into its band of the import via
+        // `glViewport`; the band spans every plane of a planar destination.
+        // A destination with no band fills the import.
+        let vp = match super::render::dst_import(dst, dst_fmt).band {
             Some(vo) => super::render::region_to_viewport_top_down(crate::Region::new(
-                vo.x, vo.y, dst_w, dst_h,
+                vo.x,
+                vo.y,
+                dst_w,
+                height as usize,
             )),
             None => super::render::Viewport {
                 x: 0,
@@ -9235,8 +9327,14 @@ impl GLProcessorST {
                 ));
             }
         }
-        // The key covers identity, offset and geometry; only a destination view
-        // collapses onto its parent key.
+        if cache == CacheKind::Dst {
+            let offset = super::render::dst_import(img, img_fmt).offset;
+            if self.rejects_unaligned_dst_import(img, img_fmt, offset) {
+                return Err(unaligned_dst_import_error(offset));
+            }
+        }
+        // The key covers identity, offset and geometry; a destination keys on
+        // the import `dst_import` resolves.
         let id = BufferImportKey::from_tensor(img, img_fmt, cache == CacheKind::Dst);
         let luma_id = id.luma_id;
 
@@ -9246,7 +9344,11 @@ impl GLProcessorST {
         };
         if let Some(cached) = egl_cache.lookup(&id) {
             log::trace!("ImportCache {:?} hit: id={luma_id:#x}", cache);
-            return Ok(Platform::import_handle(cached));
+            let handle = Platform::import_handle(cached);
+            if cache == CacheKind::Dst {
+                self.dst_import_bound = true;
+            }
+            return Ok(handle);
         }
         log::trace!("ImportCache {:?} miss: id={luma_id:#x}", cache);
 
@@ -9289,6 +9391,9 @@ impl GLProcessorST {
             CacheKind::Dst => &mut self.dst_egl_cache,
         };
         egl_cache.insert(id, egl_image_obj, rbo);
+        if cache == CacheKind::Dst {
+            self.dst_import_bound = true;
+        }
         Ok(handle)
     }
 
@@ -9425,6 +9530,10 @@ impl GLProcessorST {
             ));
         }
         Platform::validate_import_identity(img, "packed destination")?;
+        let offset = img.plane_offset().unwrap_or(0);
+        if self.rejects_unaligned_dst_import(img, img_fmt, offset) {
+            return Err(unaligned_dst_import_error(offset));
+        }
         let id = BufferImportKey::from_tensor(img, img_fmt, true)
             .with_packed_surface(packed, width, height);
 
@@ -9436,6 +9545,7 @@ impl GLProcessorST {
                 .entries
                 .get(&id)
                 .and_then(|e| e.renderbuffer);
+            self.dst_import_bound = true;
             return Ok((handle, rbo));
         }
         log::trace!("ImportCache dst (RGB) miss: id={:#x}", id.luma_id);
@@ -9466,6 +9576,7 @@ impl GLProcessorST {
         };
 
         self.dst_egl_cache.insert(id, egl_image_obj, rbo);
+        self.dst_import_bound = true;
         Ok((handle, rbo))
     }
 
@@ -11155,6 +11266,47 @@ impl GLProcessorST {
             || (self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(311))
     }
 
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
+    /// Whether this driver faults or misplaces a render into a DMA-BUF
+    /// imported at a plane offset that is not [`DMA_IMPORT_OFFSET_ALIGN`]-byte
+    /// aligned: a `GL_RENDERER` in [`UNALIGNED_DST_MISRENDERS`], or Adreno.
+    fn misrenders_unaligned_dst(&self) -> bool {
+        (UNALIGNED_DST_MISRENDERS
+            .iter()
+            .any(|name| self.renderer_name.contains(name))
+            && !edgefirst_tensor::known_issue::workaround_off(306))
+            || (self.is_adreno && !edgefirst_tensor::known_issue::workaround_off(311))
+    }
+
+    /// Whether this GPU misrenders a zero-copy import of `dst` as a `dst_fmt`
+    /// destination starting at byte `offset`: an import plane, the chroma
+    /// plane of an NV12 destination included, starts at an offset that is not
+    /// [`DMA_IMPORT_OFFSET_ALIGN`]-byte aligned.
+    fn rejects_unaligned_dst_import<T>(
+        &self,
+        dst: &Tensor<T>,
+        dst_fmt: PixelFormat,
+        offset: usize,
+    ) -> bool
+    where
+        T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+    {
+        if !self.misrenders_unaligned_dst() {
+            return false;
+        }
+        let chroma = (dst_fmt == PixelFormat::Nv12).then(|| match dst.chroma() {
+            Some(c) => c.plane_offset().unwrap_or(0),
+            None => nv12_plane1_offset(
+                offset,
+                dst.effective_row_stride()
+                    .unwrap_or_else(|| dst.width().unwrap_or(0)),
+                dst.height().unwrap_or(0),
+            ),
+        });
+        unaligned_import_offset(offset) || chroma.is_some_and(unaligned_import_offset)
+    }
+
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/313
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/379
     /// Whether an uploaded NV source goes into freshly created luma and
@@ -12270,35 +12422,6 @@ mod tests {
             plane(640, 0, shared - 1),
             Some(plane(640, 640 * 480, shared - 1))
         ));
-    }
-
-    // Checks the base `view_collapsed_dst_base` gives with and without a view origin.
-    #[test]
-    fn a_view_destination_imports_at_base_zero() {
-        use super::view_collapsed_dst_base as base;
-        use edgefirst_tensor::ViewOrigin;
-
-        // A view: the import bases at 0.
-        let vo = Some(ViewOrigin {
-            parent_width: 64,
-            parent_height: 64,
-            parent_row_stride: 256,
-            x: 8,
-            y: 8,
-        });
-        assert_eq!(base(vo, Some(2080)), 0);
-        assert_eq!(base(vo, Some(2048)), 0);
-        assert_eq!(base(vo, None), 0);
-
-        // No view origin: the import bases at the plane offset.
-        assert_eq!(base(None, Some(2080)), 2080);
-        assert_eq!(base(None, Some(2048)), 2048);
-        assert_eq!(base(None, None), 0);
-
-        // The packed import route passes the raw plane offset.
-        let raw = |plane_offset: Option<usize>| plane_offset.unwrap_or(0);
-        assert_eq!(raw(Some(2080)), 2080);
-        assert_ne!(base(vo, Some(2080)), raw(Some(2080)));
     }
 
     // Checks `nv12_plane1_offset` and the unaligned-offset rule applied to it.

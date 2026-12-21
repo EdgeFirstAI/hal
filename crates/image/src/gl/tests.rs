@@ -14751,7 +14751,227 @@ mod gl_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// A refused `PlanarRgb` destination import re-plans the convert onto the mapped-texture route.
+    /// A `view()` of a DMA-BUF destination that starts at a plane offset
+    /// renders into the view's own window of the buffer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_view_of_an_offset_destination_renders_into_its_own_window() {
+        const BLANK: u8 = 0x55;
+        const PARENT_OFFSET: usize = 4096;
+        const PITCH: usize = 256;
+        const W: usize = 64;
+        const H: usize = 16;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let Some(buf) = crate::test_support::dma_allocated(
+            Tensor::<u8>::new(
+                &[PARENT_OFFSET + H * PITCH],
+                Some(TensorMemory::DmaBuf),
+                Some("offset parent"),
+            ),
+            "DMA buffer",
+        ) else {
+            return;
+        };
+        buf.map().expect("map buffer").as_mut_slice().fill(BLANK);
+        let plane = edgefirst_tensor::PlaneDescriptor::new(buf.dmabuf().expect("fd"))
+            .expect("descriptor")
+            .with_stride(PITCH)
+            .with_offset(PARENT_OFFSET);
+        let parent = crate::ImageProcessor::new()
+            .expect("image processor")
+            .import_image(plane, None, W, H, PixelFormat::Rgba, DType::U8, None)
+            .expect("import the parent");
+        let (x0, y0, side) = (8usize, 4usize, 8usize);
+        let mut view = parent
+            .view(crate::Region::new(x0, y0, side, side))
+            .expect("view");
+
+        let src = TensorDyn::image(
+            side,
+            side,
+            PixelFormat::Rgba,
+            DType::U8,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .expect("host source");
+        {
+            let mut m = src
+                .map_bytes(edgefirst_tensor::CpuAccess::Write)
+                .expect("map source");
+            m.as_mut_slice().fill(200);
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        gl.convert(&src, &mut view, None)
+            .expect("convert into the view");
+
+        let all = buf.map().expect("map buffer").as_slice().to_vec();
+        let mut failures = Vec::new();
+        if all[..PARENT_OFFSET].iter().any(|&b| b != BLANK) {
+            failures.push("bytes before the parent's offset were written".to_string());
+        }
+        for y in 0..H {
+            for x in 0..W {
+                let at = PARENT_OFFSET + y * PITCH + x * 4;
+                let inside = (x0..x0 + side).contains(&x) && (y0..y0 + side).contains(&y);
+                let want = if inside { 200 } else { BLANK };
+                if all[at] != want {
+                    failures.push(format!("({x},{y}) is {} not {want}", all[at]));
+                }
+            }
+        }
+        failures.truncate(4);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A DMA-BUF destination whose plane offset is not 64-byte aligned renders
+    /// zero-copy from the aligned offset below it: the pixels match the CPU
+    /// reference and the bytes between that offset and the destination's
+    /// keep their contents.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unaligned_destination_renders_zero_copy_from_the_aligned_base_below_it() {
+        const BLANK: u8 = 0x55;
+        const TOLERANCE: u8 = 4;
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let mut gl = GLProcessorThreaded::new(None).expect("GL processor");
+        if !gl.transfer_backend().is_zero_copy() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy destination import",
+                function!()
+            ));
+            return;
+        }
+        let mut failures: Vec<String> = Vec::new();
+        // (format, width, height, row stride, plane offset)
+        let cases = [
+            (PixelFormat::Rgba, 16usize, 16usize, 128usize, 2080usize),
+            (PixelFormat::Grey, 16, 16, 64, 33),
+            (PixelFormat::PlanarRgb, 32, 16, 64, 32),
+        ];
+        for (fmt, w, h, stride, offset) in cases {
+            let src = TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .expect("host source");
+            {
+                let mut m = src
+                    .map_bytes(edgefirst_tensor::CpuAccess::Write)
+                    .expect("map source");
+                for (i, px) in m
+                    .as_mut_slice()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    px.copy_from_slice(&[(i * 7) as u8, (i * 3) as u8, (i * 5) as u8, 255]);
+                }
+            }
+            let mut reference = TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .expect("reference destination");
+            crate::CPUProcessor::new()
+                .convert(&src, &mut reference, None)
+                .expect("CPU reference convert");
+            let want = reference
+                .map_bytes(edgefirst_tensor::CpuAccess::Read)
+                .expect("map reference")
+                .as_slice()
+                .to_vec();
+
+            let rows = if fmt == PixelFormat::PlanarRgb {
+                3 * h
+            } else {
+                h
+            };
+            let row_bytes = w * if fmt == PixelFormat::Rgba { 4 } else { 1 };
+            let Some(buf) = crate::test_support::dma_allocated(
+                Tensor::<u8>::new(
+                    &[offset + rows * stride],
+                    Some(TensorMemory::DmaBuf),
+                    Some("unaligned destination"),
+                ),
+                "DMA buffer",
+            ) else {
+                return;
+            };
+            buf.map().expect("map buffer").as_mut_slice().fill(BLANK);
+            let plane = edgefirst_tensor::PlaneDescriptor::new(buf.dmabuf().expect("fd"))
+                .expect("descriptor")
+                .with_stride(stride)
+                .with_offset(offset);
+            let mut dst = crate::ImageProcessor::new()
+                .expect("image processor")
+                .import_image(plane, None, w, h, fmt, DType::U8, None)
+                .expect("import the destination");
+
+            if let Err(e) = gl.convert(&src, &mut dst, None) {
+                failures.push(format!("{fmt} at offset {offset}: convert failed: {e}"));
+                continue;
+            }
+            let zero_copy = gl.with_st(|g| g.dst_import_bound);
+            if !zero_copy {
+                failures.push(format!(
+                    "{fmt} at offset {offset}: the destination did not render zero-copy"
+                ));
+            }
+            let all = buf.map().expect("map buffer").as_slice().to_vec();
+            let base = offset - offset % 64;
+            for row in 0..rows {
+                let start = offset + row * stride;
+                let line = &all[start..start + row_bytes];
+                let expect = &want[row * row_bytes..][..row_bytes];
+                if let Some(x) = line
+                    .iter()
+                    .zip(expect)
+                    .position(|(a, b)| a.abs_diff(*b) > TOLERANCE)
+                {
+                    failures.push(format!(
+                        "{fmt} at offset {offset}: row {row} byte {x} got {} want {}",
+                        line[x], expect[x]
+                    ));
+                    break;
+                }
+                let gap = &all[base + row * stride..start];
+                if gap.iter().any(|&b| b != BLANK) {
+                    failures.push(format!(
+                        "{fmt} at offset {offset}: row {row} wrote left of the destination"
+                    ));
+                    break;
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A refused `PlanarRgb` destination import, or a failed draw into one,
+    /// completes the convert through the mapped-texture route, and a
+    /// destination at an unaligned plane offset converts to the reference.
     #[test]
     fn a_refused_planar_destination_import_replans_onto_the_mapped_route() {
         const W: usize = 320;
@@ -14861,13 +15081,7 @@ mod gl_tests {
                 .dst_import_fallbacks
                 - before;
             match outcome {
-                Ok(()) if spent > 0 => {
-                    if spent != 1 {
-                        failures.push(format!(
-                            "{label}: expected exactly one destination-import fallback, \
-                             saw {spent}"
-                        ));
-                    }
+                Ok(()) => {
                     let got = dst
                         .map_bytes(edgefirst_tensor::CpuAccess::Read)
                         .expect("map destination")
@@ -14877,16 +15091,15 @@ mod gl_tests {
                     if got.len() != want.len() || got.iter().zip(want.iter()).any(off) {
                         let first = got.iter().zip(want.iter()).position(off).unwrap_or(0);
                         failures.push(format!(
-                            "{label}: the re-planned convert does not match the CPU \
-                             reference; first differing byte {first} got={} want={}",
+                            "{label}: the convert does not match the CPU reference; first \
+                             differing byte {first} got={} want={}",
                             got[first], want[first]
                         ));
                     }
                 }
-                Ok(()) => {}
                 Err(e) => failures.push(format!(
-                    "{label}: a refused planar destination import must complete through the \
-                     mapped-texture route, not end the convert ({spent} fallback(s) spent): {e}"
+                    "{label}: the convert must complete through the mapped-texture route, \
+                     not end ({spent} fallback(s) spent): {e}"
                 )),
             }
             spent
@@ -14903,23 +15116,37 @@ mod gl_tests {
             ));
             return;
         }
+        if hooked != 1 {
+            failures.push(format!(
+                "hooked refusal: expected one destination-import fallback, saw {hooked}"
+            ));
+        }
 
-        // Refusal by the driver: a plane offset that is not 64-byte aligned.
-        if let Some(mut offset_dst) = planar_dma() {
-            offset_dst.set_plane_offset(32);
-            let real = measure(
-                &mut gl,
-                "driver refusal at offset 32",
-                &mut offset_dst,
-                &mut failures,
-            );
-            if real == 0 {
-                crate::test_support::report_skip(&format!(
-                    "{} - this driver accepts an unaligned PlanarRgb destination, so the \
-                     real-refusal arm had nothing to measure (the hooked arm still ran)",
-                    function!()
+        // A failed draw into the import, through the test hook: one fallback,
+        // and the import is not drawn into again.
+        if let Some(mut drawn) = planar_dma() {
+            gl.with_st(|g| g.fail_dst_draw = true);
+            let spent = measure(&mut gl, "hooked draw failure", &mut drawn, &mut failures);
+            gl.with_st(|g| g.fail_dst_draw = false);
+            if spent != 1 {
+                failures.push(format!(
+                    "hooked draw failure: expected one destination-import fallback, saw {spent}"
                 ));
             }
+            let again = measure(&mut gl, "after a draw failure", &mut drawn, &mut failures);
+            let imported = gl.with_st(|g| g.dst_import_bound);
+            if again != 0 || imported {
+                failures.push(format!(
+                    "after a draw failure: the destination was imported again \
+                     ({again} fallback(s), import bound: {imported})"
+                ));
+            }
+        }
+
+        // A plane offset that is not 64-byte aligned.
+        if let Some(mut offset_dst) = planar_dma() {
+            offset_dst.set_plane_offset(32);
+            measure(&mut gl, "plane offset 32", &mut offset_dst, &mut failures);
         }
 
         assert!(failures.is_empty(), "{}", failures.join("\n"));
