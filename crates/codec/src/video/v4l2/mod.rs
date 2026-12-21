@@ -91,6 +91,25 @@ pub(crate) struct Quirks {
     /// Hands out `V4L2_MEMORY_MMAP` CAPTURE buffers with dirty CPU cache
     /// lines.
     pub dirty_capture_buffers: bool,
+    /// Encodes a profile and level of its own, whatever
+    /// `V4L2_CID_MPEG_VIDEO_H264_PROFILE` and `V4L2_CID_MPEG_VIDEO_H264_LEVEL`
+    /// select, when the OUTPUT frame interval is set before streaming
+    /// starts, and writes a VUI `num_units_in_tick` of zero when it is not.
+    pub early_frame_interval_overrides_coding: bool,
+    /// Writes at least the H.264 level `encoder::level_floor` gives for the
+    /// picture size, whatever lower level `V4L2_CID_MPEG_VIDEO_H264_LEVEL`
+    /// selects.
+    pub level_floor: bool,
+    /// Reads OUTPUT rows at the frame width, whatever `bytesperline` it
+    /// takes and reports.
+    pub ignores_output_bytesperline: bool,
+    /// Returns every picture of the old format before a resolution
+    /// `V4L2_EVENT_SOURCE_CHANGE`, and no CAPTURE buffer flagged
+    /// `V4L2_BUF_FLAG_LAST`.
+    pub no_last_at_source_change: bool,
+    /// Returns the empty CAPTURE buffer flagged `V4L2_BUF_FLAG_LAST` that
+    /// ends a drain with a `bytesused` of its whole length.
+    pub full_empty_last_buffer: bool,
 }
 
 impl Quirks {
@@ -108,6 +127,27 @@ impl Quirks {
                 baseline_only: !edgefirst_tensor::known_issue::workaround_off(377),
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/387
                 dirty_capture_buffers: !edgefirst_tensor::known_issue::workaround_off(387),
+                ..Self::default()
+            },
+            "mtk-jpeg-enc" => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9995
+                full_empty_last_buffer: !edgefirst_tensor::known_issue::workaround_off(9995),
+                ..Self::default()
+            },
+            "mtk-vcodec-dec" => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9991
+                no_last_at_source_change: !edgefirst_tensor::known_issue::workaround_off(9991),
+                ..Self::default()
+            },
+            "mtk-vcodec-enc" => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+                early_frame_interval_overrides_coding:
+                    !edgefirst_tensor::known_issue::workaround_off(9993),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+                level_floor: !edgefirst_tensor::known_issue::workaround_off(9994),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+                ignores_output_bytesperline: !edgefirst_tensor::known_issue::workaround_off(9992),
+                ..Self::default()
             },
             "syna-v4g-vdec" => Self {
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
@@ -258,6 +298,27 @@ mod tests {
             Quirks::of("syna-v4g-vdec"),
             Quirks {
                 needs_registration: true,
+                ..Quirks::default()
+            }
+        );
+        let encoder = Quirks::of("mtk-vcodec-enc");
+        assert!(
+            encoder.early_frame_interval_overrides_coding
+                && encoder.level_floor
+                && encoder.ignores_output_bytesperline
+        );
+        assert!(!encoder.needs_registration && !encoder.baseline_only);
+        assert_eq!(
+            Quirks::of("mtk-jpeg-enc"),
+            Quirks {
+                full_empty_last_buffer: true,
+                ..Quirks::default()
+            }
+        );
+        assert_eq!(
+            Quirks::of("mtk-vcodec-dec"),
+            Quirks {
+                no_last_at_source_change: true,
                 ..Quirks::default()
             }
         );

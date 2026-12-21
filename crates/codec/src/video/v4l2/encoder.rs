@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use edgefirst_tensor::alloc::{try_extend_from_slice, try_push, try_to_vec, try_vec_with_capacity};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, Tensor, TensorDyn, TensorMemory};
 use edgefirst_v4l2::controls::{self, ControlInfo, ControlType, ControlValue};
-use edgefirst_v4l2::device::Fraction;
+use edgefirst_v4l2::device::{Fraction, Rect};
 use edgefirst_v4l2::m2m::M2m;
 use edgefirst_v4l2::queue::{Mapping, Memory, Plane};
 use edgefirst_v4l2::uapi;
@@ -32,8 +32,8 @@ use crate::video::copy;
 use crate::video::h264::{self, AccessUnit};
 use crate::video::h264_syntax;
 use crate::video::{
-    chroma_subsampling, Bitrate, EncodedFrame, EncoderBackend, EncoderConfig, EncoderInfo,
-    FrameOptions, H264Level, H264Profile,
+    chroma_subsampling, log_profile_fallback, Bitrate, Coding, EncodedFrame, EncoderBackend,
+    EncoderConfig, EncoderInfo, FrameOptions, H264Level, H264Profile,
 };
 use crate::{Codec, CodecError, Engine, Result, Transfer};
 
@@ -53,10 +53,64 @@ const OUTPUT_BUFFERS: u32 = 2;
 const CID_JPEG_COMPRESSION_QUALITY: u32 = 0x009d_0903;
 /// Alignment of the chroma plane in a two-plane staging buffer.
 const PLANE_ALIGN: usize = 4096;
+/// The start-of-image marker that begins every JPEG.
+const JPEG_SOI: [u8; 2] = [0xff, 0xd8];
+
+/// The smallest coded buffer the encoder asks for, in bytes.
+const MIN_CODED_BUFFER: u32 = 64 * 1024;
 /// The most source shapes whose copy is logged at info.
 const LOGGED_SHAPES: usize = 256;
 
 /// The CAPTURE formats that carry `codec`, in the order they are tried.
+/// The VUI `num_units_in_tick` and `time_scale` of `frame_rate` frames a
+/// second, two ticks a frame.
+fn vui_timing(frame_rate: f64) -> (u32, u32) {
+    const NUM_UNITS_IN_TICK: u32 = 1000;
+    let time_scale = (frame_rate * f64::from(2 * NUM_UNITS_IN_TICK))
+        .round()
+        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    (NUM_UNITS_IN_TICK, time_scale)
+}
+
+/// The CAPTURE `sizeimage` the encoder asks for at `width` x `height`: one
+/// 4:2:0 picture, rounded up to a whole page, and at least
+/// [`MIN_CODED_BUFFER`]. The device may adjust it.
+fn coded_buffer_size(width: u32, height: u32) -> u32 {
+    let picture = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(3)
+        / 2;
+    let rounded = picture.next_multiple_of(PLANE_ALIGN as u64);
+    u32::try_from(rounded)
+        .unwrap_or(u32::MAX)
+        .max(MIN_CODED_BUFFER)
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+/// The lowest H.264 level a device with [`Quirks::level_floor`] writes for a
+/// `width` x `height` picture, by its macroblock count.
+///
+/// [`Quirks::level_floor`]: super::Quirks::level_floor
+fn level_floor(width: u32, height: u32) -> H264Level {
+    use H264Level as L;
+    const FLOORS: [(u64, H264Level); 9] = [
+        (396, L::L1_3),
+        (660, L::L2_1),
+        (1_350, L::L3_0),
+        (3_600, L::L3_1),
+        (5_120, L::L3_2),
+        (8_160, L::L4_1),
+        (8_704, L::L4_2),
+        (19_200, L::L5_0),
+        (32_640, L::L5_1),
+    ];
+    let mbs = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    FLOORS
+        .iter()
+        .find(|&&(max, _)| mbs <= max)
+        .map_or(L::L5_2, |&(_, level)| level)
+}
+
 pub(crate) fn coded_fourccs(codec: Codec) -> &'static [u32] {
     match codec {
         Codec::H264 => &[uapi::V4L2_PIX_FMT_H264],
@@ -365,6 +419,11 @@ pub(crate) struct V4l2Encoder {
     copied: HashSet<CopyShape>,
     /// A stream has started on the open device node.
     streamed: bool,
+    /// The H.264 profile and level the device was set to.
+    coding: Coding,
+    /// The H.264 profile the profile control was set to; `None` when the
+    /// device keeps its default.
+    profile: Option<H264Profile>,
 }
 
 /// A source's format, size, row stride and memory, and whether it is
@@ -446,6 +505,8 @@ impl V4l2Encoder {
                 },
                 copied: HashSet::new(),
                 streamed: false,
+                coding: (None, None),
+                profile: None,
             };
             match enc.configure() {
                 Ok(()) => {
@@ -482,7 +543,7 @@ impl V4l2Encoder {
         // controls and their menus, and aborts when that allocation fails.
         self.controls = controls::query_all(dev).map_err(device_error)?;
         if self.is_h264() {
-            self.apply_controls()?;
+            self.profile = self.apply_controls()?;
         } else {
             let quality = i32::from(self.config.jpeg_quality());
             if !self.set_control(CID_JPEG_COMPRESSION_QUALITY, quality)? {
@@ -499,23 +560,29 @@ impl V4l2Encoder {
                 p.width = w;
                 p.height = h;
                 p.num_planes = 1;
-                p.plane_fmt[0].sizeimage = 0;
+                p.plane_fmt[0].sizeimage = coded_buffer_size(w, h);
             } else {
                 let p = cap.pix();
                 p.pixelformat = self.coded_fourcc;
                 p.width = w;
                 p.height = h;
-                p.sizeimage = 0;
+                p.sizeimage = coded_buffer_size(w, h);
             }
         }
         dev.set_format(&mut cap).map_err(device_error)?;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
         if self.is_h264() && !edgefirst_tensor::known_issue::workaround_off(330) {
-            self.confirm_coding_controls()?;
+            self.confirm_coding_controls();
         }
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
+        self.coding = if self.is_h264() && !self.device.quirks.baseline_only {
+            self.read_coding()
+        } else {
+            (None, None)
+        };
 
         let mut out = dev.format(self.device.output).map_err(device_error)?;
-        self.fill_output_format(&mut out, None);
+        self.fill_output_format(&mut out, self.config.width, None);
         dev.try_format(&mut out).map_err(device_error)?;
         let (aw, ah) = self.format_size(&mut out);
         // An H.264 format may round the picture up to whole macroblocks.
@@ -531,14 +598,9 @@ impl V4l2Encoder {
             )));
         }
 
-        let interval = Fraction::new(
-            1000,
-            (self.config.frame_rate * 1000.0)
-                .round()
-                .clamp(1.0, f64::from(u32::MAX)) as u32,
-        );
-        if let Err(e) = dev.set_frame_interval(self.device.output, interval) {
-            log::debug!("{}: frame interval not set: {e}", self.path);
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+        if !self.device.quirks.early_frame_interval_overrides_coding {
+            self.set_frame_interval();
         }
 
         let mut cmd = uapi::v4l2_encoder_cmd {
@@ -551,6 +613,24 @@ impl V4l2Encoder {
         }
         .is_ok();
         Ok(())
+    }
+
+    /// Sets the OUTPUT frame interval to the configured frame rate, where the
+    /// device takes one.
+    fn set_frame_interval(&self) {
+        let interval = Fraction::new(
+            1000,
+            (self.config.frame_rate * 1000.0)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32,
+        );
+        if let Err(e) = self
+            .device
+            .dev
+            .set_frame_interval(self.device.output, interval)
+        {
+            log::debug!("{}: frame interval not set: {e}", self.path);
+        }
     }
 
     /// Opens the device node again and configures it.
@@ -568,11 +648,11 @@ impl V4l2Encoder {
         self.coded_fourcc == uapi::V4L2_PIX_FMT_H264
     }
 
-    /// Writes the OUTPUT format for the configured size, with `stride` as
-    /// every plane's `bytesperline` when given (the driver's choice when
-    /// not).
-    fn fill_output_format(&self, fmt: &mut uapi::v4l2_format, stride: Option<usize>) {
-        let (w, h) = (self.config.width, self.config.height);
+    /// Writes the OUTPUT format for the configured height and `width`, with
+    /// `stride` as every plane's `bytesperline` when given (the driver's
+    /// choice when not).
+    fn fill_output_format(&self, fmt: &mut uapi::v4l2_format, width: u32, stride: Option<usize>) {
+        let (w, h) = (width, self.config.height);
         let bpl = stride.map_or(0, |s| s as u32);
         // SAFETY: the buffer type selects the union member.
         unsafe {
@@ -645,11 +725,39 @@ impl V4l2Encoder {
         }
     }
 
+    /// The profile and level the device's controls hold. `None` for one it
+    /// has no control for, or whose value names no [`H264Profile`] or
+    /// [`H264Level`].
+    fn read_coding(&self) -> Coding {
+        let read = |id: u32| {
+            let info = self.control(id)?;
+            match controls::get(&self.device.dev, info) {
+                Ok(ControlValue::Integer(v)) => Some(v),
+                Ok(other) => {
+                    log::debug!("{}: {} reads {other:?}", self.path, info.name);
+                    None
+                }
+                Err(e) => {
+                    log::debug!("{}: cannot read the {}: {e}", self.path, info.name);
+                    None
+                }
+            }
+        };
+        let profile = read(uapi::V4L2_CID_MPEG_VIDEO_H264_PROFILE)
+            .and_then(|v| PROFILES.into_iter().find(|&p| profile_value(p) == v));
+        let level = read(uapi::V4L2_CID_MPEG_VIDEO_H264_LEVEL)
+            .and_then(|v| H264Level::ALL.into_iter().find(|&l| level_value(l) == v));
+        (profile, level)
+    }
+
     // known-issue: https://github.com/EdgeFirstAI/hal/issues/330
     /// Sets the profile and level again where setting the CAPTURE format
     /// changed the value the device reports.
-    fn confirm_coding_controls(&self) -> Result<()> {
-        for c in coding_controls(&self.config) {
+    fn confirm_coding_controls(&self) {
+        let profile = self.profile.unwrap_or(self.config.target_profile());
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+        let level = coding_level(&self.config, profile, self.device.quirks.level_floor);
+        for c in coding_controls(self.profile, level) {
             let Some(info) = self.control(c.id) else {
                 continue;
             };
@@ -661,20 +769,16 @@ impl V4l2Encoder {
                         self.path,
                         c.what
                     );
-                    self.set_coding_control(&c)?;
+                    self.set_coding_control(&c);
                 }
                 Err(e) => log::debug!("{}: cannot read back the {}: {e}", self.path, c.what),
             }
         }
-        Ok(())
     }
 
-    /// Sets a profile or level: one the configuration asked for must take,
-    /// one chosen for it falls back to the device default.
-    fn set_coding_control(&self, c: &CodingControl) -> Result<()> {
-        if c.required {
-            return self.require_control(c.id, c.value, &c.what);
-        }
+    /// Sets a profile or level, keeping the device default where the device
+    /// has no such control or rejects the value.
+    fn set_coding_control(&self, c: &CodingControl) {
         match self.set_control(c.id, c.value) {
             Ok(true) => {}
             Ok(false) => log::debug!("{}: no {} control, keeping its default", self.path, c.what),
@@ -684,11 +788,47 @@ impl V4l2Encoder {
                 c.what
             ),
         }
-        Ok(())
     }
 
-    /// Applies the H.264 controls.
-    fn apply_controls(&self) -> Result<()> {
+    /// Sets the profile control to the first of `candidates` the control
+    /// holds once set. Returns that profile, or `None`, with the control
+    /// back at its default, when the device has no profile control or holds
+    /// none of them.
+    fn set_profile(
+        &self,
+        candidates: impl IntoIterator<Item = H264Profile>,
+    ) -> Option<H264Profile> {
+        let info = self.control(uapi::V4L2_CID_MPEG_VIDEO_H264_PROFILE)?;
+        let mut touched = false;
+        let chosen = choose_profile(candidates, |value| {
+            if !menu_offers(info, value) {
+                return None;
+            }
+            touched = true;
+            match controls::set(&self.device.dev, info, &ControlValue::Integer(value)) {
+                Ok(ControlValue::Integer(applied)) => Some(applied),
+                Ok(other) => {
+                    log::debug!("{}: {} is {other:?}", self.path, info.name);
+                    None
+                }
+                Err(e) => {
+                    log::debug!("{}: {} {value} not set: {e}", self.path, info.name);
+                    None
+                }
+            }
+        });
+        if chosen.is_none() && touched {
+            let default = ControlValue::Integer(info.default_value as i32);
+            if let Err(e) = controls::set(&self.device.dev, info, &default) {
+                log::debug!("{}: {} not reset: {e}", self.path, info.name);
+            }
+        }
+        chosen
+    }
+
+    /// Applies the H.264 controls and returns the profile the profile
+    /// control was set to.
+    fn apply_controls(&self) -> Result<Option<H264Profile>> {
         let cfg = &self.config;
         for (id, value) in RATE_CONTROLS {
             if let Err(e) = self.set_control(id, value) {
@@ -714,24 +854,37 @@ impl V4l2Encoder {
             self.require_control(uapi::V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop, "GOP size")?;
             self.set_control(uapi::V4L2_CID_MPEG_VIDEO_H264_I_PERIOD, gop)?;
         }
+        let requested = cfg.target_profile();
+        let profile = match cfg.profile {
+            Some(p) => self.set_profile(p.candidates()),
+            None => self.set_profile([requested]),
+        };
+        log_profile_fallback(&self.path, requested, profile);
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
         if self.device.quirks.baseline_only
             && matches!(cfg.profile, Some(H264Profile::Main | H264Profile::High))
         {
-            return Err(CodecError::InvalidConfig(format!(
-                "{} encodes only the Baseline profile",
+            log::debug!(
+                "{}: H.264 profile {requested:?} not available, writing Baseline",
                 self.path
-            )));
+            );
         }
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/377
-        if self.device.quirks.baseline_only && cfg.level.is_some() {
-            return Err(CodecError::InvalidConfig(format!(
-                "{} chooses its own H.264 level",
-                self.path
-            )));
+        let written = profile.unwrap_or(requested);
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+        let level = coding_level(cfg, written, self.device.quirks.level_floor);
+        if let (Some(from), Some(to)) = (cfg.level_in(written), level) {
+            if from != to {
+                log::debug!(
+                    "{}: H.264 level {from:?} raised to {to:?}, the lowest this device writes \
+                     for a {}x{} picture",
+                    self.path,
+                    cfg.width,
+                    cfg.height
+                );
+            }
         }
-        for c in coding_controls(&self.config) {
-            self.set_coding_control(&c)?;
+        for c in coding_controls(None, level) {
+            self.set_coding_control(&c);
         }
         // Ask for the headers joined to the first frame, where the device allows it.
         let _ = self.set_control(
@@ -747,18 +900,89 @@ impl V4l2Encoder {
                 self.path
             );
         }
-        Ok(())
+        Ok(profile)
     }
 
     /// Sets the OUTPUT format, asking for `stride` as the row stride (the
     /// device's choice when `None`), and returns the format the device set.
     fn set_output_format(&self, stride: Option<usize>) -> Result<OutputFormat> {
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+        if self.device.quirks.ignores_output_bytesperline {
+            if let Some(stride) = stride {
+                if let Some(format) = self.set_padded_output_format(stride)? {
+                    return Ok(format);
+                }
+            }
+            return self
+                .apply_output_format(self.config.width, None)
+                .map(|(f, _)| f);
+        }
+        self.apply_output_format(self.config.width, stride)
+            .map(|(f, _)| f)
+    }
+
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+    /// Sets an OUTPUT format whose width spans `stride` bytes and crops it to
+    /// the configured size, so the device reads rows `stride` bytes apart.
+    /// `None` when the device cannot take a format of that width or that
+    /// crop, or when `stride` is the configured width's tight row.
+    fn set_padded_output_format(&self, stride: usize) -> Result<Option<OutputFormat>> {
+        let (w, h) = (self.config.width, self.config.height);
+        let row = copy::plane_shapes(self.config.input_format, w as usize, h as usize)
+            .and_then(|s| s.first().map(|&(len, _)| len))
+            .unwrap_or(w as usize);
+        let bytes_per_pixel = row / (w as usize).max(1);
+        if stride == row || bytes_per_pixel == 0 || !stride.is_multiple_of(bytes_per_pixel) {
+            return Ok(None);
+        }
+        let Ok(width) = u32::try_from(stride / bytes_per_pixel) else {
+            return Ok(None);
+        };
+        let (format, set_width) = self.apply_output_format(width, Some(stride))?;
+        if set_width != width || format.strides[0] != stride {
+            log::debug!(
+                "{}: no {width}-pixel OUTPUT format for {stride}-byte rows",
+                self.path
+            );
+            return Ok(None);
+        }
+        let visible = Rect {
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+        };
+        match self
+            .device
+            .dev
+            .set_selection(self.device.output, uapi::V4L2_SEL_TGT_CROP, visible, 0)
+        {
+            Ok(r) if r == visible => Ok(Some(format)),
+            Ok(r) => {
+                log::debug!("{}: OUTPUT crop is {r:?}, not {visible:?}", self.path);
+                Ok(None)
+            }
+            Err(e) => {
+                log::debug!("{}: no OUTPUT crop: {e}", self.path);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Sets the OUTPUT format at `width`, asking for `stride` as the row
+    /// stride (the device's choice when `None`), and returns the format and
+    /// the width the device set.
+    fn apply_output_format(
+        &self,
+        width: u32,
+        stride: Option<usize>,
+    ) -> Result<(OutputFormat, u32)> {
         let dev = &self.device.dev;
         let mut out = dev.format(self.device.output).map_err(device_error)?;
-        self.fill_output_format(&mut out, stride);
+        self.fill_output_format(&mut out, width, stride);
         dev.set_format(&mut out).map_err(device_error)?;
         let (strides, sizes) = self.plane_formats(&mut out);
-        let (_, rows) = self.format_size(&mut out);
+        let (set_width, rows) = self.format_size(&mut out);
         let (w, h) = (self.config.width as usize, self.config.height as usize);
         let luma = strides.first().copied().unwrap_or(0);
         let chroma = strides.get(1).copied().filter(|&s| s != 0).unwrap_or(luma);
@@ -771,11 +995,14 @@ impl V4l2Encoder {
                 self.path, self.config.input_format
             )));
         }
-        Ok(OutputFormat {
-            strides: [luma, chroma],
-            rows: rows as usize,
-            sizes,
-        })
+        Ok((
+            OutputFormat {
+                strides: [luma, chroma],
+                rows: rows as usize,
+                sizes,
+            },
+            set_width,
+        ))
     }
 
     /// Sets the OUTPUT format for sources with rows `stride` bytes apart,
@@ -846,6 +1073,10 @@ impl V4l2Encoder {
                 }
             }
             m2m.stream_on().map_err(device_error)?;
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+            if self.device.quirks.early_frame_interval_overrides_coding {
+                self.set_frame_interval();
+            }
             Ok(output_count)
         })();
         let output_count = match started {
@@ -1464,7 +1695,11 @@ impl V4l2Encoder {
                 .capture()
                 .enqueue(done.index, &[Plane::mmap()], None)
                 .map_err(device_error)?;
-            let bytes = bytes?;
+            let mut bytes = bytes?;
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9995
+            if last && self.device.quirks.full_empty_last_buffer && !bytes.starts_with(&JPEG_SOI) {
+                bytes.clear();
+            }
             if !bytes.is_empty() {
                 self.accept(bytes, done.flags.is_keyframe(), done.timestamp)?;
             }
@@ -1513,6 +1748,15 @@ impl V4l2Encoder {
             AccessUnit::parse(&data)
         };
         if au.parameter_sets {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+            if self.device.quirks.early_frame_interval_overrides_coding {
+                let (num_units_in_tick, time_scale) = vui_timing(self.config.frame_rate);
+                if let Some(repaired) =
+                    h264_syntax::repair_vui_timing(&data, num_units_in_tick, time_scale)?
+                {
+                    data = repaired;
+                }
+            }
             self.parameter_sets = h264::parameter_sets(&data)?;
             if self.is_h264() {
                 self.check_picture_size()?;
@@ -1681,6 +1925,8 @@ impl EncoderBackend for V4l2Encoder {
             device: self.path.clone(),
             hardware: true,
             transfer: self.transfer,
+            profile: self.coding.0,
+            level: self.coding.1,
         }
     }
 
@@ -1765,37 +2011,74 @@ const RATE_CONTROLS: [(u32, i32); 3] = [
     (uapi::V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1),
 ];
 
+/// Every H.264 profile the encoder sets.
+const PROFILES: [H264Profile; 4] = [
+    H264Profile::Baseline,
+    H264Profile::ConstrainedBaseline,
+    H264Profile::Main,
+    H264Profile::High,
+];
+
 /// A profile or level control to set.
 #[derive(Debug, PartialEq)]
 struct CodingControl {
     id: u32,
     value: i32,
     what: String,
-    /// Asked for by the configuration rather than chosen for it.
-    required: bool,
 }
 
-/// The profile and level to set for `cfg`: the ones it asks for, or the ones
-/// [`EncoderConfig::target_profile`] and [`EncoderConfig::target_level`]
-/// choose.
-#[allow(clippy::disallowed_macros, reason = "at most two controls")]
-fn coding_controls(cfg: &EncoderConfig) -> Vec<CodingControl> {
-    let profile = cfg.target_profile();
-    let mut list = vec![CodingControl {
+/// The first of `candidates` that `set` leaves the profile control holding.
+/// `set` sets the control to a menu value and returns the value the control
+/// then holds, or `None` when it does not take the value.
+fn choose_profile(
+    candidates: impl IntoIterator<Item = H264Profile>,
+    mut set: impl FnMut(i32) -> Option<i32>,
+) -> Option<H264Profile> {
+    candidates.into_iter().find(|&p| {
+        let value = profile_value(p);
+        set(value) == Some(value)
+    })
+}
+
+/// Whether menu control `info` lists `value`. True for a control that is
+/// not a menu or lists no items.
+fn menu_offers(info: &ControlInfo, value: i32) -> bool {
+    info.control_type != ControlType::Menu
+        || info.menu.is_empty()
+        || info
+            .menu
+            .iter()
+            .any(|m| i64::from(m.index) == i64::from(value))
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+/// The level to set for `cfg` written in `profile`: its level in `profile`
+/// (see [`EncoderConfig::level`]), raised to [`level_floor`] for its picture
+/// size when `level_floor` is set and that level is below it.
+fn coding_level(cfg: &EncoderConfig, profile: H264Profile, level_floor: bool) -> Option<H264Level> {
+    let floor = self::level_floor(cfg.width, cfg.height);
+    match cfg.level_in(profile) {
+        Some(level) if level_floor && level < floor => Some(floor),
+        level => level,
+    }
+}
+
+/// The controls that set `profile` and `level`, for each one given.
+fn coding_controls(
+    profile: Option<H264Profile>,
+    level: Option<H264Level>,
+) -> impl Iterator<Item = CodingControl> {
+    let profile = profile.map(|profile| CodingControl {
         id: uapi::V4L2_CID_MPEG_VIDEO_H264_PROFILE,
         value: profile_value(profile),
         what: format!("H.264 profile {profile:?}"),
-        required: cfg.profile.is_some(),
-    }];
-    if let Some(level) = cfg.target_level() {
-        list.push(CodingControl {
-            id: uapi::V4L2_CID_MPEG_VIDEO_H264_LEVEL,
-            value: level_value(level),
-            what: format!("H.264 level {level:?}"),
-            required: cfg.level.is_some(),
-        });
-    }
-    list
+    });
+    let level = level.map(|level| CodingControl {
+        id: uapi::V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+        value: level_value(level),
+        what: format!("H.264 level {level:?}"),
+    });
+    profile.into_iter().chain(level)
 }
 
 /// The `V4L2_CID_MPEG_VIDEO_H264_PROFILE` menu value of `profile`.
@@ -1838,6 +2121,67 @@ fn level_value(level: H264Level) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_level_below_the_floor_is_raised_to_it() {
+        use H264Level as L;
+        let mut cfg = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+        for (asked, floored, want) in [
+            (Some(L::L4_0), true, Some(L::L4_1)),
+            (None, true, Some(L::L4_1)),
+            (Some(L::L4_2), true, Some(L::L4_2)),
+            (Some(L::L4_0), false, Some(L::L4_0)),
+            (None, false, Some(L::L4_0)),
+        ] {
+            cfg.level = asked;
+            assert_eq!(
+                coding_level(&cfg, H264Profile::High, floored),
+                want,
+                "{asked:?}, floor {floored}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_level_floor_follows_the_macroblock_count() {
+        use H264Level as L;
+        for (w, h, level) in [
+            (176, 144, L::L1_3),
+            (352, 288, L::L1_3),
+            (352, 480, L::L2_1),
+            (352, 496, L::L3_0),
+            (720, 480, L::L3_0),
+            (720, 576, L::L3_1),
+            (1280, 720, L::L3_1),
+            (1280, 1024, L::L3_2),
+            (1600, 900, L::L4_1),
+            (1920, 1080, L::L4_1),
+            (1920, 1104, L::L4_2),
+            (2048, 1088, L::L4_2),
+            (2560, 1440, L::L5_0),
+            (2560, 2048, L::L5_1),
+            (3840, 2160, L::L5_1),
+            (3840, 2192, L::L5_2),
+            (4096, 2160, L::L5_2),
+        ] {
+            assert_eq!(level_floor(w, h), level, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn the_vui_timing_counts_two_ticks_a_frame() {
+        assert_eq!(vui_timing(30.0), (1000, 60_000));
+        assert_eq!(vui_timing(29.97), (1000, 59_940));
+        assert_eq!(vui_timing(0.0), (1000, 1));
+    }
+
+    #[test]
+    fn the_coded_buffer_holds_a_whole_picture() {
+        assert_eq!(coded_buffer_size(1920, 1080), 3_112_960);
+        assert_eq!(coded_buffer_size(640, 480), 462_848);
+        assert_eq!(coded_buffer_size(16, 16), MIN_CODED_BUFFER);
+        assert_eq!(coded_buffer_size(u32::MAX, u32::MAX), u32::MAX);
+    }
 
     #[test]
     fn nv12_prefers_the_two_plane_layout() {
@@ -1936,21 +2280,108 @@ mod tests {
     }
 
     #[test]
-    fn coding_controls_carry_the_requested_profile_and_level() {
-        let summary = |cfg: &EncoderConfig| -> Vec<(u32, i32, bool)> {
-            coding_controls(cfg)
-                .into_iter()
-                .map(|c| (c.id, c.value, c.required))
+    fn coding_controls_set_only_the_values_given() {
+        let summary = |profile, level| -> Vec<(u32, i32)> {
+            coding_controls(profile, level)
+                .map(|c| (c.id, c.value))
                 .collect()
         };
         let profile = uapi::V4L2_CID_MPEG_VIDEO_H264_PROFILE;
         let level = uapi::V4L2_CID_MPEG_VIDEO_H264_LEVEL;
-        let mut cfg = EncoderConfig::h264(640, 480, PixelFormat::Nv12, 30.0);
-        // Unset: High at level 3.0, both best effort.
-        assert_eq!(summary(&cfg), vec![(profile, 4, false), (level, 8, false)]);
-        cfg.profile = Some(H264Profile::Main);
-        cfg.level = Some(H264Level::L4_0);
-        assert_eq!(summary(&cfg), vec![(profile, 2, true), (level, 11, true)]);
+        assert_eq!(
+            summary(Some(H264Profile::Main), Some(H264Level::L4_0)),
+            [(profile, 2), (level, 11)]
+        );
+        assert_eq!(summary(None, Some(H264Level::L3_0)), [(level, 8)]);
+        assert_eq!(summary(Some(H264Profile::High), None), [(profile, 4)]);
+        assert!(summary(None, None).is_empty());
+    }
+
+    /// The profile [`choose_profile`] picks from `candidates` with a profile
+    /// control that takes the values in `menu` and holds `clamp(value)` once
+    /// set, and the values it set, in order.
+    fn walk(
+        candidates: impl IntoIterator<Item = H264Profile>,
+        menu: &[i32],
+        clamp: impl Fn(i32) -> i32,
+    ) -> (Option<H264Profile>, Vec<i32>) {
+        let mut tried = Vec::new();
+        let chosen = choose_profile(candidates, |value| {
+            tried.push(value);
+            menu.contains(&value).then(|| clamp(value))
+        });
+        (chosen, tried)
+    }
+
+    #[test]
+    fn the_first_profile_the_control_holds_is_chosen() {
+        use H264Profile::{Baseline, ConstrainedBaseline, High, Main};
+        let (cb, b, m, h) = (1, 0, 2, 4);
+        let same = |v| v;
+        assert_eq!(
+            walk(High.candidates(), &[b, cb, m, h], same),
+            (Some(High), vec![h])
+        );
+        assert_eq!(
+            walk(High.candidates(), &[b, cb, m], same),
+            (Some(Main), vec![h, m])
+        );
+        assert_eq!(
+            walk(Main.candidates(), &[b, cb], same),
+            (Some(Baseline), vec![m, b])
+        );
+        assert_eq!(
+            walk(ConstrainedBaseline.candidates(), &[h], same),
+            (Some(High), vec![cb, b, m, h])
+        );
+        assert_eq!(
+            walk(High.candidates(), &[b, cb, m, h], |v| v.min(m)),
+            (Some(Main), vec![h, m])
+        );
+        assert_eq!(
+            walk(High.candidates(), &[b, cb, m, h], |_| 9),
+            (None, vec![h, m, b, cb])
+        );
+        assert_eq!(walk([High], &[b, m], same), (None, vec![h]));
+    }
+
+    #[test]
+    fn a_menu_offers_only_the_items_it_lists() {
+        use edgefirst_v4l2::controls::{ControlFlags, MenuItem};
+        let item = |index| MenuItem {
+            index,
+            name: Some(String::new()),
+            value: None,
+        };
+        let mut info = ControlInfo {
+            id: uapi::V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+            name: "H264 Profile".into(),
+            control_type: ControlType::Menu,
+            minimum: 0,
+            maximum: 4,
+            step: 1,
+            default_value: 0,
+            flags: ControlFlags::default(),
+            elem_size: 4,
+            elems: 1,
+            dims: Vec::new(),
+            menu: [0, 2, 4].map(item).into(),
+        };
+        assert!(menu_offers(&info, 0) && menu_offers(&info, 2) && menu_offers(&info, 4));
+        assert!(!menu_offers(&info, 1) && !menu_offers(&info, 3));
+        info.menu.clear();
+        assert!(menu_offers(&info, 1));
+        info.control_type = ControlType::Integer;
+        info.menu = [0].map(item).into();
+        assert!(menu_offers(&info, 3));
+    }
+
+    #[test]
+    fn every_profile_and_level_has_its_own_control_value() {
+        let profiles: HashSet<i32> = PROFILES.into_iter().map(profile_value).collect();
+        assert_eq!(profiles.len(), PROFILES.len());
+        let levels: HashSet<i32> = H264Level::ALL.into_iter().map(level_value).collect();
+        assert_eq!(levels.len(), H264Level::ALL.len());
     }
 
     /// The one-plane layout of a device that pads 1080 rows to 1088.

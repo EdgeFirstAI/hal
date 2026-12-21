@@ -223,6 +223,8 @@ Under `Auto` a hardware JPEG decoder passes an image it cannot take (a fused out
 
 Transfer is reported twice: `Capability::transfer` is the best case for an engine and device, known without a stream; `EncoderInfo::transfer` and `StreamInfo::transfer` are what the open stream does, which can depend on the source or pool (a host-memory pool, an encoder that holds frames).
 
+An encoder's H.264 profile and level are requests, and `EncoderInfo::profile` and `EncoderInfo::level` report what the stream carries. At `new()` they are what the backend set: V4L2 reads its profile and level controls back, Media Foundation reports the pair its output type took, and VideoToolbox the profile and level of the session's profile-level constant. `VideoEncoder` replaces them with the latest SPS it returns in a key frame, read from the NAL units before the first slice. Neither is a reason to refuse a configuration. A profile asked for is tried first, then each lower profile from the highest down, then each higher profile from the lowest up (`H264Profile::candidates`, in the order Constrained Baseline, Baseline, Main, High), and the device default when none is taken; a profile left unset is High, else the device default. The V4L2 backend takes the first candidate its profile control's menu lists and holds once set, the Media Foundation backend the first output type the transform accepts (each candidate at its target level, then at the transform's default level), and the VideoToolbox backend the first profile-level constant the session accepts. The profile used is logged at debug level when it is not the one asked for. A level the device does not write is reported as the stream's level.
+
 ### Hardware Decode Tried Before CPU (Linux)
 
 On Linux, `decode_jpeg_into` dispatches through a three-tier priority —
@@ -594,6 +596,13 @@ to the CPU decoder. There is no cheap MMAP alternative: `S_FMT` returns
   stage + `QBUF` the JPEG (OUTPUT keeps streaming) → `SOURCE_CHANGE` wait →
   `G_FMT` (with a stale-geometry guard) → renegotiate → `REQBUFS(1, DMABUF)`
   → `STREAMON`. ~1 ms of ioctls; any failure recovers with a full rebuild.
+  It needs a device that reports the new geometry before a CAPTURE buffer is
+  queued. MediaTek's `mtk-jpeg` parses a JPEG on a streaming session only
+  once a CAPTURE buffer is queued, so its geometry changes rebuild; a device
+  that sends no `SOURCE_CHANGE` within the wait is treated the same way from
+  then on. A JPEG the device returns flagged as an error instead of
+  reporting its geometry (`mtk-jpeg` refuses sampling factors other than
+  2x2/1x1/1x1 and 2x1/1x1/1x1) is passed on at once.
 - **rebuild** — first frame, OUTPUT overflow, or recovery: full teardown and
   setup of both queues.
 
@@ -623,21 +632,28 @@ MediaTek's `mtk-jpeg` lists no greyscale CAPTURE format, and after it parses a g
 ### Capture targets
 
 `format.rs::classify()` maps the driver's CAPTURE FourCC to a `CapKind`
-(`NV12`/`NV12M` → `Nv12`, `GREY` → `Grey`, `YUV24` → 4:4:4-packed). The
-CAPTURE queue is always configured single-plane — the driver's *default*
-`NV12M` 2-plane layout does **not** compose into one buffer, so contiguous
-`NV12` is renegotiated via `S_FMT`. Two decode targets, tried in order:
+(`NV12`/`NV12M` → `Nv12`, `GREY` → `Grey`, `YUV24` → 4:4:4-packed,
+`YUV420`/`YUV420M` → planar 4:2:0, `YUV422P`/`YUV422M` → planar 4:2:2). A
+multi-plane CAPTURE is renegotiated to contiguous `NV12` via `S_FMT` — the
+driver's *default* `NV12M` 2-plane layout does **not** compose into one
+buffer. A driver that keeps a three-plane planar format (`mtk-jpeg` offers
+only `YUV420M` and `YUV422M`) decodes into one scratch buffer per plane. Two
+decode targets, tried in order:
 
 - **Zero-copy (`CaptureTarget::DstDma`):** when the destination is a DMA
   tensor with MCU(16)-aligned dimensions and the driver accepts a single-plane
   contiguous CAPTURE (`V4L2_PIX_FMT_NV12`/`GREY`) at the tensor pitch, the
   tensor's dmabuf fd is imported as the CAPTURE buffer and the hardware
   decodes straight in — no copy.
-- **Scratch (`CaptureTarget::Scratch`):** the hardware decodes into a
-  persistent codec-owned DMA scratch buffer (grown geometrically to the
-  high-water mark, kept across stream resets), then the planes are copied out
-  cropped: `Nv12`/`Grey` row copies, or the NEON-accelerated YUV24→NV24
-  deinterleave for 4:4:4 JPEGs (`vld3q`/`vst2q`, 16 px/iteration).
+- **Scratch (`CaptureTarget::Scratch`):** the hardware decodes into
+  persistent codec-owned DMA scratch buffers, one per CAPTURE plane (each
+  grown geometrically to its high-water mark, kept across stream resets),
+  then the planes are copied out cropped: `Nv12`/`Grey` row copies, the
+  NEON-accelerated YUV24→NV24 deinterleave for 4:4:4 JPEGs
+  (`vld3q`/`vst2q`, 16 px/iteration), or Cb and Cr of a planar format
+  interleaved into `Nv12` (4:2:0) or `Nv16` (4:2:2). A planar capture whose
+  format is not the one asked for (`mtk-jpeg` decodes a 4:4:4 JPEG to
+  `YUV422M`) is passed on before the decode.
 
 A 4:4:4 JPEG requested as `Nv12` (and only then) attempts an `S_FMT(NV12)`
 negotiation so the hardware downconverts; an `Nv24` request keeps the
@@ -669,6 +685,9 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/376 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/377 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/387 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9992 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9993 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9994 -->
 - **Discovery is by capability.** Any streaming M2M node whose CAPTURE queue
   lists H.264 and whose OUTPUT queue lists the input format qualifies. Names are
   never used to find a device: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs
@@ -682,9 +701,23 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
   included; it faults in the kernel when a second stream on one open file
   stops; it encodes the Baseline profile whatever
   `V4L2_CID_MPEG_VIDEO_H264_PROFILE` selects, at a level of its own, so a Main
-  or High request, or an explicit level, is `InvalidConfig` at `new()`; and its `MMAP` CAPTURE buffers come with dirty
+  or High request writes Baseline, and `EncoderInfo` reports no
+  profile or level until the stream's first SPS; and its `MMAP` CAPTURE buffers come with dirty
   CPU cache lines, which the encoder drops with a read-write
   `DMA_BUF_IOCTL_SYNC` on each buffer's export before first queueing it.
+  MediaTek's `mtk-vcodec-enc` on the Genio 700 (MT8390) has three: with an
+  OUTPUT frame interval set before `STREAMON` it encodes a profile and level
+  of its own, so the encoder sets the interval after `STREAMON`, where the
+  device writes a VUI `num_units_in_tick` of zero, and the encoder writes the
+  configured frame rate into each SPS it returns; it writes at least the level
+  its picture size in macroblocks calls for, so the encoder raises a level
+  below that floor, asked for or chosen, to the floor and sets it, so the
+  level `EncoderInfo` reports from `new()` is the one the stream carries; and it reads OUTPUT rows at the format width
+  whatever `bytesperline` it accepts, so a source with padded rows sets an
+  OUTPUT format as wide as the row and an `S_SELECTION` crop to the
+  configured size, and is copied where the device refuses either.
+- **The CAPTURE `sizeimage` is one 4:2:0 picture,** rounded up to a page and
+  at least 64 KiB, which the device may adjust.
 - **Configuration happens at `new()`** (coded format, size check by `TRY_FMT`,
   frame interval, controls); **buffers wait for the first frame**, whose row
   stride is asked for as the OUTPUT `bytesperline`. The format the device sets
@@ -763,16 +796,18 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 
 - **CAPTURE formats.** The backend takes the first the device writes of `NV12` (one buffer), `NV12M` (luma and chroma in two buffers) and `MM21`, MediaTek's tiled NV12 in two buffers; `capabilities()` lists what each decoder can write. `NV12M` frames are `Nv12` tensors and `MM21` frames `Mm21` tensors, both built with `from_planes`. A device that writes two buffers needs two-plane tensors in an `OutputPool::Provided`. An `MM21` frame whose visible rectangle does not start at the origin is refused, since a tile has no row-major offset.
 
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9991 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/334 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/374 -->
-- **Resolution changes.** The driver reports `V4L2_EVENT_SOURCE_CHANGE` and flags the last CAPTURE buffer of the old format with `V4L2_BUF_FLAG_LAST`. Drivers deliver the two in either order, or in the same wake-up (`msm_vidc` on the IQ-9075), so the backend reads pending events before it dequeues pictures and again when it dequeues the last buffer. A change that arrives after the last buffer is applied at once. Only then is the CAPTURE queue freed and set up for the new format.
+- **Resolution changes.** The driver reports `V4L2_EVENT_SOURCE_CHANGE` and flags the last CAPTURE buffer of the old format with `V4L2_BUF_FLAG_LAST`. Drivers deliver the two in either order, or in the same wake-up (`msm_vidc` on the IQ-9075), so the backend reads pending events before it dequeues pictures and again when it dequeues the last buffer. A change that arrives after the last buffer is applied at once. MediaTek's `mtk-vcodec-dec` flags no buffer last: it returns every picture of the old format before the event, so the backend dequeues what is ready and applies the change on the event. Only then is the CAPTURE queue freed and set up for the new format.
 - **Held frames.** A frame of the old format keeps its buffer. A provided buffer that a held frame still shows is left out of the new queue until that frame drops.
 - **Pools on a device that takes only registered DMA-BUFs.** On `syna-v4g-vdec` an allocated pool is exported from MMAP CAPTURE buffers (`VIDIOC_EXPBUF`) without trying an import first. Every DMA-BUF of a provided pool is registered with `/dev/berlin-bm` at `new()`, before anything is queued; when the node cannot be opened or a buffer does not register (one not from a cust heap), the pool is `Unsupported(DmaBufImport)`.
 - **Coded size.** `StreamInfo::coded_width`/`coded_height` come from the SPS whose cropped size is the visible size, since some drivers (`syna-v4g-vdec`) set the CAPTURE format to the visible size; the CAPTURE format is used when no SPS matches.
 
 ## MJPEG
 
-MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the stateful encoder takes a JPEG CAPTURE format (`V4L2_PIX_FMT_JPEG`, else `MJPEG`): the H.264 controls and access-unit parsing are skipped, `V4L2_CID_JPEG_COMPRESSION_QUALITY` is set, and every CAPTURE buffer is one key-frame picture. Decoding goes through `video::v4l2::mjpeg`, a thin `DecoderBackend` over the image path's V4L2 JPEG decoder (`ImageDecoder` on `Engine::V4l2`) that decodes each picture into a pool tensor and returns it at once; a size or format change rebuilds an allocated pool. On Media Foundation the decoder takes `MFVideoFormat_MJPG`, hardware transforms first (NVIDIA's MJPEG decoder is D3D11-aware, so its pictures take the same GPU copy as DXVA H.264). MJPEG decoders need a frame size on the input type, so the decoder opens with a placeholder size and, when a picture of another size arrives, drains and sets the picture's size (`Transform::change_input_type`). Windows has no MJPEG encoder transform, so MJPEG encoding is `Unsupported` there.
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9995 -->
+MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the stateful encoder takes a JPEG CAPTURE format (`V4L2_PIX_FMT_JPEG`, else `MJPEG`): the H.264 controls and access-unit parsing are skipped, `V4L2_CID_JPEG_COMPRESSION_QUALITY` is set, and every CAPTURE buffer is one key-frame picture. MediaTek's `mtk-jpeg-enc` ends a drain with an empty buffer flagged last whose `bytesused` is its whole length, so on that device a last buffer that does not begin with a JPEG start-of-image marker carries no picture. Decoding goes through `video::v4l2::mjpeg`, a thin `DecoderBackend` over the image path's V4L2 JPEG decoder (`ImageDecoder` on `Engine::V4l2`) that decodes each picture into a pool tensor and returns it at once; a size or format change rebuilds an allocated pool. On Media Foundation the decoder takes `MFVideoFormat_MJPG`, hardware transforms first (NVIDIA's MJPEG decoder is D3D11-aware, so its pictures take the same GPU copy as DXVA H.264). MJPEG decoders need a frame size on the input type, so the decoder opens with a placeholder size and, when a picture of another size arrives, drains and sets the picture's size (`Transform::change_input_type`). Windows has no MJPEG encoder transform, so MJPEG encoding is `Unsupported` there.
 
 ## Media Foundation backend (Windows)
 
@@ -797,8 +832,11 @@ MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the sta
   software encoder; the first that takes the output and input types wins.
   Rate control (CBR, mean bitrate), GOP, no B-frames and low-latency mode go
   through `ICodecAPI` before the output type, as Microsoft's encoder requires.
-  A refused level, then a refused profile, falls back to the transform's
-  default unless the caller set it. On a D3D11 encoder every frame is a
+  A refused level falls back to the transform's default, asked for or not.
+  A refused profile falls back to the next candidate the caller's profile
+  gives, then to the transform's default; a refused High the caller left
+  unset falls back to the transform's default. Only a transform that takes
+  no output type at all refuses the configuration. On a D3D11 encoder every frame is a
   texture sample (`MFCreateDXGISurfaceBuffer`). A native NV12 source of the
   configured size is read in place when the encoder returns each frame's
   access unit at once (NVENC): `encode` waits for it, so the encoder has read
@@ -842,7 +880,7 @@ MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the sta
 - **Threads and callbacks.** In steady state `encode()` never waits for VideoToolbox. A frame goes to a submission thread (`vt-encode`), the only caller of `VTCompressionSessionEncodeFrame`, which submits frames in order with the frame's sequence number as its ref-con. The output callback runs on a VideoToolbox thread: it turns the sample into an Annex B access unit with the PTS recorded for that sequence number, releases the frame's held source, and queues the unit. `encode()` returns the oldest queued unit, and `flush()` drains the submission queue, then calls `VTCompressionSessionCompleteFrames`. A few waits stay inside `encode()`. After a session error it discards the submission queue, which waits for an `EncodeFrame` call in progress, and invalidates the session. It creates a session (`VTCompressionSessionCreate` and `PrepareToEncodeFrames`) on the frame after a reset, and on a stream's first frame when its colour needs another pool format, or differs from the colour of a session that has already encoded frames. `open()` builds a `420v` session, so the first frame of every full-range stream creates one. On the copy route `CVPixelBufferPoolCreatePixelBuffer` allocates a surface when the pool has none free. And it takes the state lock, which the output callback holds briefly while it parses an access unit. The decoder submits from the caller's thread. Its output callback only queues the decoded pixel buffer under the access unit's sequence number, and `flush()` and a format change wait for the session's asynchronous frames.
 - **Input routes.** A source whose IOSurface is a whole `420v`, `420f`, `yuvs` or `yuvf` surface of the configured size, with the luma and chroma planes where the pixel format puts them and the tensor's row strides equal to the surface's (`IOSurfaceGetBytesPerRowOfPlane`, or `IOSurfaceGetBytesPerRow` for a packed surface), is wrapped in a pixel buffer (`CVPixelBufferCreateWithIOSurface`) and submitted without a copy. Anything else, including every crop, is copied into a pixel buffer from the session's pool (`copy.rs`). The route is taken only when the session bounds its frame delay. The encoder asks for `MaxFrameDelayCount` 4 and treats the session as bounded if the set succeeds or the property reads back a value from 0 to 4. On Apple silicon Macs the hardware encoder does. Apple's software encoder (virtual machines, the iOS simulator) accepts no bound and holds many frames before its first output, so its sessions copy every source.
 - **Source lifetime and the bound.** A source read in place is held from submission until its frame leaves the session: the pixel buffer wrapper is retained and the surface's use count is raised (`IOSurfaceIncrementUseCount`), so `IOSurfaceIsInUse` is true and CoreVideo pools do not hand the surface out again. The output callback drops the hold when it emits or drops the frame; a reset, a flush and a drop of the encoder release what remains. At most `MAX_IN_FLIGHT` (8) sources are held; past that `encode()` returns `CodecError::Timeout` and takes nothing. The copy route returns `Timeout` once `MAX_QUEUED_COPIES` (8) copied frames wait for the submission thread. `EncoderInfo::transfer` is the route of the last frame, `CpuCopy` before the first.
-- **Session.** One session per colorimetry. Its properties are the average bitrate and data rate limits, the expected frame rate, the key frame interval, the profile and level, no frame reordering, the colour primaries, transfer function and matrix, and a frame delay of 4. A frame after a flush or an error is an IDR. A session error is recorded by the callback or the submission thread, and the next `encode()` or `flush()` returns it and starts a new session.
+- **Session.** One session per colorimetry. Its properties are the average bitrate and data rate limits, the expected frame rate, the key frame interval, the profile and level (the first profile-level constant the session takes, trying the candidates of the profile asked for, else High, each at its target level and then at its automatic level, which is also used where VideoToolbox has no constant for the target level; the encoder's defaults when the session takes none), no frame reordering, the colour primaries, transfer function and matrix, and a frame delay of 4. A frame after a flush or an error is an IDR. A session error is recorded by the callback or the submission thread, and the next `encode()` or `flush()` returns it and starts a new session.
 - **Colorimetry.** The source's tag, then, for a CoreVideo surface, its range (`420v` and `yuvs` limited, `420f` and `yuvf` full) and, for the axes still unset, the colour attachments of a pixel buffer over the surface, on either route, then the height rule (`Colorimetry::with_height_defaults`). A tag that contradicts the surface's range is `InvalidInput`, and so is a tagged axis with no CoreVideo value on the running platform (`ColorTransfer::Linear` on iOS). The result must match for every frame of a stream. The session is recreated when the first frame needs another pool format (full range), and its colour properties make VideoToolbox write the colour description into the stream.
 - **Decoder input.** Each access unit's SPS and PPS update a `ParameterSets`; the pair the picture's slice refers to builds the format description, rebuilt only when their bytes change. The sample is the access unit in AVCC form (`annex_b_to_avcc`). `Reconfigured` follows a size or colorimetry change.
 - **Reorder queue.** VideoToolbox returns pictures in decode order. They wait in a queue keyed by output epoch and picture order count (`PocCounter`), and leave it in display order once more than the SPS's reorder depth (`Sps::reorder_depth`) are waiting. Pictures of an earlier epoch (before an IDR) leave first, and a flush releases them all.

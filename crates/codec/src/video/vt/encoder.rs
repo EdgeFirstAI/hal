@@ -17,6 +17,7 @@
 mod session;
 mod submit;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use edgefirst_tensor::{ColorRange, Colorimetry, PixelFormat, TensorDyn};
@@ -31,8 +32,7 @@ use super::{
 };
 use crate::video::copy::{copy_source, Plane};
 use crate::video::{
-    check_source, EncodedFrame, EncoderBackend, EncoderConfig, EncoderInfo, FrameOptions,
-    H264Profile,
+    check_source, Coding, EncodedFrame, EncoderBackend, EncoderConfig, EncoderInfo, FrameOptions,
 };
 use crate::{CodecError, Engine, Result, Transfer};
 
@@ -285,6 +285,8 @@ pub(crate) struct VtEncoder {
     /// The last session created bounds its frame delay: CoreVideo sources
     /// may be read in place.
     in_place: bool,
+    /// The profile and level the last session created was set to.
+    coding: Coding,
     #[cfg(test)]
     pool_buffers_taken: usize,
 }
@@ -295,7 +297,7 @@ impl VtEncoder {
         let fourcc = pool_format(config.input_format, None)?;
         let shared = Arc::new(Shared {
             repeat_headers: config.repeat_headers,
-            constrained: config.target_profile() == H264Profile::ConstrainedBaseline,
+            constrained: AtomicBool::new(false),
             state: Mutex::new(State {
                 first: true,
                 ..State::default()
@@ -330,6 +332,7 @@ impl VtEncoder {
         Ok(Self {
             hardware: session.hardware,
             in_place: session.bounded_delay,
+            coding: session.coding,
             duration: (f64::from(TIMESCALE) / config.frame_rate).round().max(1.0) as i64,
             config,
             submitter: Submitter::start(Arc::clone(&shared))?,
@@ -406,6 +409,7 @@ impl VtEncoder {
         let session = Session::new(&self.config, fourcc, colour, &self.shared)?;
         self.hardware = session.hardware;
         self.in_place = session.bounded_delay;
+        self.coding = session.coding;
         self.device = device_name(&session, &self.encoders);
         self.session = Some(session);
         Ok(())
@@ -625,6 +629,8 @@ impl EncoderBackend for VtEncoder {
             device: self.device.clone(),
             hardware: self.hardware,
             transfer: self.transfer,
+            profile: self.coding.0,
+            level: self.coding.1,
         }
     }
 

@@ -10,10 +10,11 @@
 
 use std::collections::HashMap;
 
-use edgefirst_tensor::alloc::try_to_vec;
+use edgefirst_tensor::alloc::{try_extend_from_slice, try_push, try_to_vec, try_vec_with_capacity};
 use edgefirst_tensor::Region;
 
-use super::h264::{nal_units, NAL_IDR, NAL_PPS, NAL_SPS};
+use super::h264::{leading_nal_units, nal_units, NAL_IDR, NAL_PPS, NAL_SPS};
+use super::{H264Level, H264Profile};
 use crate::CodecError;
 
 /// `nal_unit_type` of a coded slice of a non-IDR picture.
@@ -48,6 +49,8 @@ struct BitReader<'a> {
     used: u32,
     /// Zero bytes read in a row.
     zeros: u32,
+    /// RBSP bytes read.
+    consumed: u64,
 }
 
 impl<'a> BitReader<'a> {
@@ -58,7 +61,13 @@ impl<'a> BitReader<'a> {
             byte: 0,
             used: 8,
             zeros: 0,
+            consumed: 0,
         }
+    }
+
+    /// RBSP bits read.
+    fn position(&self) -> u64 {
+        self.consumed * 8 - u64::from(8 - self.used)
     }
 
     /// The next RBSP byte.
@@ -71,6 +80,7 @@ impl<'a> BitReader<'a> {
             self.next += 1;
         }
         self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+        self.consumed += 1;
         Ok(b)
     }
 
@@ -152,6 +162,7 @@ fn payload<'a>(nal: &'a [u8], expected: &[u8], name: &str) -> Result<(&'a [u8], 
 pub(crate) struct Sps {
     pub(crate) id: u32,
     pub(crate) profile_idc: u8,
+    pub(crate) constraint_set1: bool,
     pub(crate) constraint_set3: bool,
     pub(crate) level_idc: u8,
     pub(crate) chroma_format_idc: u32,
@@ -182,6 +193,17 @@ pub(crate) struct Vui {
     pub(crate) colour: Option<ColourDescription>,
     pub(crate) max_num_reorder_frames: Option<u32>,
     pub(crate) max_dec_frame_buffering: Option<u32>,
+    pub(crate) timing: Option<Timing>,
+}
+
+/// `timing_info()` of a VUI (Annex E.1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Timing {
+    pub(crate) num_units_in_tick: u32,
+    pub(crate) time_scale: u32,
+    /// Where `num_units_in_tick` starts, in bits of the SPS RBSP after the
+    /// NAL header byte.
+    pub(crate) rbsp_bit: u64,
 }
 
 /// `colour_primaries`, `transfer_characteristics` and `matrix_coefficients`.
@@ -216,12 +238,20 @@ pub(crate) fn other_visible_size(stream: &[u8], want: (usize, usize)) -> Option<
         .find(|&size| size != want)
 }
 
+/// The first SPS that parses among the NAL units before the first slice of
+/// Annex B `access_unit`.
+pub(crate) fn leading_sps(access_unit: &[u8]) -> Option<Sps> {
+    leading_nal_units(access_unit).find_map(|nal| Sps::parse(nal).ok())
+}
+
 impl Sps {
     pub(crate) fn parse(nal: &[u8]) -> Result<Sps, String> {
         let (payload, _, _) = payload(nal, &[NAL_SPS], "an SPS")?;
         let mut r = BitReader::new(payload);
         let profile_idc = r.bits(8)? as u8;
-        let constraint_set3 = r.bits(8)? & 0x10 != 0;
+        let constraints = r.bits(8)?;
+        let constraint_set1 = constraints & 0x40 != 0;
+        let constraint_set3 = constraints & 0x10 != 0;
         let level_idc = r.bits(8)? as u8;
         let id = r.ue_max(31, "seq_parameter_set_id")?;
         let (mut chroma_format_idc, mut separate_colour_plane) = (1, false);
@@ -247,6 +277,7 @@ impl Sps {
         let mut sps = Sps {
             id,
             profile_idc,
+            constraint_set1,
             constraint_set3,
             level_idc,
             chroma_format_idc,
@@ -343,6 +374,49 @@ impl Sps {
             .saturating_mul(2 - u32::from(self.frame_mbs_only))
     }
 
+    /// The profile of `profile_idc` and the constraint flags (§A.2), or
+    /// `None` for a profile [`H264Profile`] does not name.
+    pub(crate) fn profile(&self) -> Option<H264Profile> {
+        match self.profile_idc {
+            66 if self.constraint_set1 => Some(H264Profile::ConstrainedBaseline),
+            66 => Some(H264Profile::Baseline),
+            77 => Some(H264Profile::Main),
+            100 => Some(H264Profile::High),
+            _ => None,
+        }
+    }
+
+    /// The level of `level_idc` (§A.3.1, §A.3.2), or `None` for a value
+    /// Table A-1 does not define. Level 1b is `level_idc` 9, or 11 with
+    /// `constraint_set3_flag` in profile 66, 77 or 88.
+    pub(crate) fn level(&self) -> Option<H264Level> {
+        use H264Level as L;
+        Some(match self.level_idc {
+            9 => L::L1b,
+            11 if self.constraint_set3 && matches!(self.profile_idc, 66 | 77 | 88) => L::L1b,
+            10 => L::L1_0,
+            11 => L::L1_1,
+            12 => L::L1_2,
+            13 => L::L1_3,
+            20 => L::L2_0,
+            21 => L::L2_1,
+            22 => L::L2_2,
+            30 => L::L3_0,
+            31 => L::L3_1,
+            32 => L::L3_2,
+            40 => L::L4_0,
+            41 => L::L4_1,
+            42 => L::L4_2,
+            50 => L::L5_0,
+            51 => L::L5_1,
+            52 => L::L5_2,
+            60 => L::L6_0,
+            61 => L::L6_1,
+            62 => L::L6_2,
+            _ => return None,
+        })
+    }
+
     /// The most pictures that can precede a picture in decode order and
     /// follow it in output order: the VUI's `max_num_reorder_frames`, at most
     /// 16, when present; otherwise 0 when `pic_order_cnt_type` is 2; otherwise
@@ -407,7 +481,13 @@ fn parse_vui(r: &mut BitReader) -> Result<Vui, String> {
         r.ue()?;
     }
     if r.flag()? {
-        r.skip(65)?;
+        let rbsp_bit = r.position();
+        vui.timing = Some(Timing {
+            num_units_in_tick: r.bits(32)?,
+            time_scale: r.bits(32)?,
+            rbsp_bit,
+        });
+        r.flag()?;
     }
     let nal_hrd = r.flag()?;
     if nal_hrd {
@@ -430,6 +510,99 @@ fn parse_vui(r: &mut BitReader) -> Result<Vui, String> {
         vui.max_dec_frame_buffering = Some(r.ue()?);
     }
     Ok(vui)
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
+/// `stream`, an Annex B buffer, with every SPS whose VUI timing has a zero
+/// `num_units_in_tick` given `num_units_in_tick` and `time_scale`; `None`
+/// when no SPS needs it.
+///
+/// # Errors
+///
+/// [`CodecError::AllocationFailed`] when the new buffer cannot be
+/// allocated.
+pub(crate) fn repair_vui_timing(
+    stream: &[u8],
+    num_units_in_tick: u32,
+    time_scale: u32,
+) -> crate::Result<Option<Vec<u8>>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied = 0;
+    for nal in nal_units(stream) {
+        let Some(timing) = Sps::parse(nal)
+            .ok()
+            .and_then(|sps| sps.vui)
+            .and_then(|vui| vui.timing)
+            .filter(|t| t.num_units_in_tick == 0)
+        else {
+            continue;
+        };
+        let start = nal.as_ptr() as usize - stream.as_ptr() as usize;
+        let buffer = match &mut out {
+            Some(buffer) => buffer,
+            None => out.insert(try_vec_with_capacity(stream.len().saturating_add(16))?),
+        };
+        try_extend_from_slice(buffer, &stream[copied..start])?;
+        let mut rbsp = unescape(&nal[1..])?;
+        write_bits(&mut rbsp, timing.rbsp_bit, num_units_in_tick);
+        write_bits(&mut rbsp, timing.rbsp_bit + 32, time_scale);
+        try_push(buffer, nal[0])?;
+        escape(&rbsp, buffer)?;
+        copied = start + nal.len();
+    }
+    if let Some(buffer) = &mut out {
+        try_extend_from_slice(buffer, &stream[copied..])?;
+    }
+    Ok(out)
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
+/// `payload` with every emulation prevention byte removed (§7.4.1).
+fn unescape(payload: &[u8]) -> crate::Result<Vec<u8>> {
+    let mut out = try_vec_with_capacity(payload.len())?;
+    let mut zeros = 0;
+    for &b in payload {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        try_push(&mut out, b)?;
+    }
+    Ok(out)
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
+/// Appends `rbsp` to `out` with an emulation prevention byte before every
+/// byte of 3 or less that follows two zero bytes (§7.4.1).
+fn escape(rbsp: &[u8], out: &mut Vec<u8>) -> crate::Result<()> {
+    let mut zeros = 0;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            try_push(out, 3)?;
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        try_push(out, b)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(all(target_os = "linux", feature = "v4l2")), allow(dead_code))]
+/// Writes `value` as the 32 bits of `rbsp` from bit `at`.
+fn write_bits(rbsp: &mut [u8], at: u64, value: u32) {
+    for i in 0..32u64 {
+        let bit = at + i;
+        let Some(byte) = rbsp.get_mut((bit / 8) as usize) else {
+            return;
+        };
+        let mask = 0x80u8 >> (bit % 8);
+        if value >> (31 - i) & 1 == 1 {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+    }
 }
 
 /// Skips `hrd_parameters()` (§E.1.2).
@@ -1412,6 +1585,75 @@ mod tests {
         out
     }
 
+    /// A 1920x1080 High profile SPS whose VUI carries `timing_info()` with
+    /// `num_units_in_tick` and `time_scale`.
+    fn timed_sps(num_units_in_tick: u32, time_scale: u32) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.bits(8, 0x67).bits(8, 100).bits(8, 0).bits(8, 41).ue(0);
+        w.ue(1).ue(0).ue(0).flag(false).flag(false);
+        w.ue(0).ue(0).ue(4).ue(1).flag(false).ue(119).ue(67);
+        w.flag(true).flag(true).flag(true);
+        w.ue(0).ue(0).ue(0).ue(4);
+        w.flag(true);
+        w.flag(false).flag(false).flag(false).flag(false);
+        w.flag(true)
+            .bits(32, u64::from(num_units_in_tick))
+            .bits(32, u64::from(time_scale))
+            .flag(false);
+        w.flag(false).flag(false).flag(false);
+        w.flag(true)
+            .flag(true)
+            .ue(0)
+            .ue(0)
+            .ue(16)
+            .ue(16)
+            .ue(0)
+            .ue(1);
+        w.nal()
+    }
+
+    #[test]
+    fn a_zero_vui_tick_is_repaired_in_place() {
+        let broken = timed_sps(0, 90_000);
+        let before = Sps::parse(&broken).unwrap();
+        assert_eq!(
+            before
+                .vui
+                .as_ref()
+                .and_then(|v| v.timing)
+                .map(|t| (t.num_units_in_tick, t.time_scale)),
+            Some((0, 90_000))
+        );
+        let picture = pps(0, 0);
+        let stream = annex_b(&[&broken, &picture, &[0x65, 0x88, 0x80]]);
+        let repaired = repair_vui_timing(&stream, 1000, 60_000).unwrap().unwrap();
+        let nals: Vec<&[u8]> = nal_units(&repaired).collect();
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[1], &picture[..]);
+        assert_eq!(nals[2], &[0x65, 0x88, 0x80]);
+        let after = Sps::parse(nals[0]).unwrap();
+        let timing = after.vui.as_ref().and_then(|v| v.timing).unwrap();
+        assert_eq!(
+            (timing.num_units_in_tick, timing.time_scale),
+            (1000, 60_000)
+        );
+        let strip = |sps: Sps| Sps {
+            vui: sps.vui.map(|v| Vui { timing: None, ..v }),
+            ..sps
+        };
+        assert_eq!(strip(after), strip(before));
+        assert_eq!(nals[0], &timed_sps(1000, 60_000)[..]);
+    }
+
+    #[test]
+    fn a_valid_vui_tick_or_no_sps_is_left_alone() {
+        let timed = annex_b(&[&timed_sps(1000, 60_000), &pps(0, 0)]);
+        assert_eq!(repair_vui_timing(&timed, 1, 2).unwrap(), None);
+        let untimed = annex_b(&[&high_profile_sps(), &pps(0, 0)]);
+        assert_eq!(repair_vui_timing(&untimed, 1, 2).unwrap(), None);
+        assert_eq!(repair_vui_timing(&[], 1, 2).unwrap(), None);
+    }
+
     #[test]
     fn the_bit_reader_reads_what_unescaping_leaves() {
         let patterns: [&[u8]; 9] = [
@@ -1528,10 +1770,29 @@ mod tests {
     /// A 640x480 (40x30 macroblock) SPS, with a VUI holding only
     /// `max_num_reorder_frames` when `reorder` is given.
     fn reorder_sps(profile: u8, set3: bool, level: u8, poc_type: u32, reorder: Option<u32>) -> Sps {
+        Sps::parse(&sps_nal(
+            profile,
+            if set3 { 0x10 } else { 0 },
+            level,
+            poc_type,
+            reorder,
+        ))
+        .unwrap()
+    }
+
+    /// The NAL unit of a 640x480 SPS with the constraint flags byte
+    /// `constraints`, as [`reorder_sps`] builds it.
+    fn sps_nal(
+        profile: u8,
+        constraints: u8,
+        level: u8,
+        poc_type: u32,
+        reorder: Option<u32>,
+    ) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.bits(8, 0x67)
             .bits(8, profile.into())
-            .bits(8, if set3 { 0x10 } else { 0 });
+            .bits(8, constraints.into());
         w.bits(8, level.into()).ue(0);
         if HIGH_PROFILES.contains(&profile) {
             w.ue(1).ue(0).ue(0).flag(false).flag(false);
@@ -1561,7 +1822,47 @@ mod tests {
                 .ue(n)
                 .ue(4);
         }
-        Sps::parse(&w.nal()).unwrap()
+        w.nal()
+    }
+
+    #[test]
+    fn the_profile_and_level_follow_the_constraint_flags() {
+        let sps = |profile, constraints, level| {
+            Sps::parse(&sps_nal(profile, constraints, level, 2, None)).unwrap()
+        };
+        use H264Level as L;
+        use H264Profile as P;
+        for (profile, constraints, level, want) in [
+            (66, 0x00, 30, (Some(P::Baseline), Some(L::L3_0))),
+            (66, 0x40, 31, (Some(P::ConstrainedBaseline), Some(L::L3_1))),
+            (66, 0x10, 11, (Some(P::Baseline), Some(L::L1b))),
+            (77, 0x40, 40, (Some(P::Main), Some(L::L4_0))),
+            (77, 0x10, 11, (Some(P::Main), Some(L::L1b))),
+            (100, 0x00, 41, (Some(P::High), Some(L::L4_1))),
+            (100, 0x10, 11, (Some(P::High), Some(L::L1_1))),
+            (100, 0x00, 9, (Some(P::High), Some(L::L1b))),
+            (100, 0x00, 62, (Some(P::High), Some(L::L6_2))),
+            (110, 0x00, 14, (None, None)),
+        ] {
+            let sps = sps(profile, constraints, level);
+            assert_eq!(
+                (sps.profile(), sps.level()),
+                want,
+                "{profile} {constraints:#x} {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_leading_sps_is_the_first_before_the_slices() {
+        let first = sps_nal(77, 0, 31, 2, None);
+        let second = sps_nal(100, 0, 41, 2, None);
+        let au = annex_b(&[&first, &pps(0, 0), &second, &[0x65, 0x88], &second]);
+        assert_eq!(leading_sps(&au).map(|s| s.level_idc), Some(31));
+        let au = annex_b(&[&[0x09, 0x10], &second, &[0x65, 0x88]]);
+        assert_eq!(leading_sps(&au).map(|s| s.level_idc), Some(41));
+        let au = annex_b(&[&[0x65, 0x88], &first]);
+        assert!(leading_sps(&au).is_none());
     }
 
     #[test]

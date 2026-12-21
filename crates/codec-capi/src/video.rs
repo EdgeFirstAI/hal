@@ -239,6 +239,29 @@ impl<T> Queue<T> {
     }
 }
 
+/// Every level code, in the order of [`level_from`].
+const LEVEL_CODES: [u32; 20] = [
+    9, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
+];
+
+/// The code of `level`, as [`level_from`] reads it; 0 for `None`.
+fn level_code(level: Option<H264Level>) -> u32 {
+    level
+        .and_then(|l| LEVEL_CODES.into_iter().find(|&c| level_from(c) == Some(l)))
+        .unwrap_or(0)
+}
+
+/// The `ef_h264_profile` of `profile`; `EF_H264_PROFILE_AUTO` for `None`.
+fn profile_code(profile: Option<H264Profile>) -> u32 {
+    (match profile {
+        Some(H264Profile::Baseline) => EfH264Profile::Baseline,
+        Some(H264Profile::ConstrainedBaseline) => EfH264Profile::ConstrainedBaseline,
+        Some(H264Profile::Main) => EfH264Profile::Main,
+        Some(H264Profile::High) => EfH264Profile::High,
+        _ => EfH264Profile::Auto,
+    }) as u32
+}
+
 /// The level `code` names: the level number times ten, 9 for level 1b.
 fn level_from(code: u32) -> Option<H264Level> {
     use H264Level::*;
@@ -413,7 +436,11 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_repeat_headers(
     }
 }
 
-/// Sets the H.264 profile, an `ef_h264_profile`.
+/// Sets the H.264 profile, an `ef_h264_profile`. A profile asked for is a
+/// request: a device that does not offer it writes the highest profile it
+/// offers below it, else the lowest it offers above it, else its default, in
+/// the order Constrained Baseline, Baseline, Main, High.
+/// [`ef_video_encoder_get_info`] reports the profile used.
 ///
 /// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
 ///         value outside `ef_h264_profile`.
@@ -442,7 +469,8 @@ pub unsafe extern "C" fn ef_video_encoder_config_set_h264_profile(
 
 /// Sets the H.264 level: the level number times ten (`41` for 4.1), `9`
 /// for level 1b, or 0 for the lowest level that covers the size, frame
-/// rate and bitrate.
+/// rate and bitrate. A device that does not write the level asked for
+/// writes another; [`ef_video_encoder_get_info`] reports it.
 ///
 /// @return 0, or -1 with `errno` `EINVAL` for a `NULL` configuration or a
 ///         level H.264 does not define.
@@ -529,6 +557,19 @@ pub struct EfVideoEncoderInfo {
     pub hardware: bool,
     /// The device within the engine: a device node, or a transform's name.
     pub device: *const c_char,
+    /// The H.264 profile of the stream, an `ef_h264_profile`. Once the
+    /// encoder has returned a sequence parameter set, the profile the latest
+    /// one carries; before that, the profile the encoder was set to, which
+    /// can differ from the profile asked for. `EF_H264_PROFILE_AUTO` when
+    /// not known: for MJPEG, for a profile `ef_h264_profile` does not name,
+    /// and before the first sequence parameter set when the encoder chooses
+    /// the profile itself.
+    pub profile: u32,
+    /// The H.264 level of the stream, numbered as
+    /// [`ef_video_encoder_config_set_h264_level`] numbers it (`41` for 4.1,
+    /// `9` for 1b) and reported as `profile` is; 0 when not known. It can
+    /// differ from the level the configuration asked for.
+    pub level: u32,
 }
 
 /// An opaque video encoder.
@@ -589,6 +630,8 @@ pub unsafe extern "C" fn ef_video_encoder_new(
                 transfer: 0,
                 hardware: false,
                 device: std::ptr::null(),
+                profile: 0,
+                level: 0,
             },
         })
     })
@@ -782,8 +825,9 @@ pub unsafe extern "C" fn ef_video_encoder_next_packet(
     })
 }
 
-/// The engine and device that encode, and how sources reach them, valid
-/// until the next call of this function or until the encoder is freed.
+/// The engine and device that encode, how sources reach them, and the
+/// stream's H.264 profile and level, valid until the next call of this
+/// function or until the encoder is freed.
 ///
 /// @return the information; `NULL` with `errno` `EINVAL` for a `NULL`
 ///         encoder or `ENOMEM` when an allocation fails.
@@ -803,6 +847,8 @@ pub unsafe extern "C" fn ef_video_encoder_get_info(
             transfer: transfer_code(info.transfer),
             hardware: info.hardware,
             device: e.device.as_ptr(),
+            profile: profile_code(info.profile),
+            level: level_code(info.level),
         };
         Ok(&e.info as *const EfVideoEncoderInfo)
     })
@@ -1254,14 +1300,37 @@ mod tests {
 
     #[test]
     fn every_h264_level_has_a_code() {
-        let codes = [
-            9, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
-        ];
-        let mut levels: Vec<H264Level> = codes.iter().map(|&c| level_from(c).unwrap()).collect();
+        let mut levels: Vec<H264Level> = LEVEL_CODES
+            .iter()
+            .map(|&c| level_from(c).unwrap())
+            .collect();
         levels.dedup();
-        assert_eq!(levels.len(), codes.len());
+        assert_eq!(levels.len(), LEVEL_CODES.len());
         assert!(level_from(14).is_none());
         assert!(level_from(1).is_none());
+        for code in LEVEL_CODES {
+            assert_eq!(level_code(level_from(code)), code);
+        }
+        assert_eq!(level_code(None), 0);
+    }
+
+    #[test]
+    fn every_h264_profile_has_its_setter_code() {
+        for code in 0..=4 {
+            unsafe {
+                let c = ef_video_encoder_config_new(
+                    EfCodec::H264 as u32,
+                    64,
+                    64,
+                    c"NV12".as_ptr(),
+                    30.0,
+                );
+                assert!(!c.is_null());
+                assert_eq!(ef_video_encoder_config_set_h264_profile(c, code), 0);
+                assert_eq!(profile_code((*c).inner.profile), code);
+                ef_video_encoder_config_free(c);
+            }
+        }
     }
 
     #[test]

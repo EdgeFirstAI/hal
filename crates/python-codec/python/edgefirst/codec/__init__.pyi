@@ -556,6 +556,14 @@ class EncoderInfo:
     ``Transfer.ZeroCopy`` before the first frame and when the device read
     it in place, as it reads a source from
     :meth:`VideoEncoder.create_source`."""
+    profile: H264Profile | None
+    """The H.264 profile of the stream: the one its latest sequence parameter
+    set carries, or before the first one the profile the encoder was set
+    to, which can differ from the profile asked for; ``None`` when not
+    known."""
+    level: H264Level | None
+    """The H.264 level of the stream, reported as ``profile`` is. It can
+    differ from the level asked for."""
 
 class VideoEncoder:
     """Encodes image tensors into an H.264 or MJPEG stream on hardware.
@@ -601,9 +609,14 @@ class VideoEncoder:
             gop: Frames from one key frame to the next; the device's default
                 when omitted.
             repeat_headers: Repeat SPS and PPS before every key frame.
-            profile: H.264 profile; High when omitted.
+            profile: H.264 profile; High when omitted. A request: a device
+                that does not offer it writes the highest profile it offers
+                below it, else the lowest it offers above it, else its
+                default, in the order ConstrainedBaseline, Baseline, Main,
+                High. ``info().profile`` reports the profile used.
             level: H.264 level; the lowest that covers the stream when
-                omitted.
+                omitted. A device that does not write it writes another;
+                ``info().level`` reports it.
             quality: MJPEG quality, 1 to 100; 85 when omitted.
 
         Raises:
