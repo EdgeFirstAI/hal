@@ -153,11 +153,14 @@ impl Quirks {
             "mtk-vcodec-enc" if mtk_vcodec_enc => Self {
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
                 early_frame_interval_overrides_coding:
-                    !edgefirst_tensor::known_issue::workaround_off(406),
+                    !edgefirst_tensor::known_issue::workaround_part_off(406, "frame-interval"),
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/405
                 zero_vui_timing: !edgefirst_tensor::known_issue::workaround_off(405),
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
-                level_floor: !edgefirst_tensor::known_issue::workaround_off(406),
+                level_floor: !edgefirst_tensor::known_issue::workaround_part_off(
+                    406,
+                    "level-floor",
+                ),
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/404
                 ignores_output_bytesperline: !edgefirst_tensor::known_issue::workaround_off(404),
                 ..Self::default()

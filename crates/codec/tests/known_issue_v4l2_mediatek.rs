@@ -379,7 +379,7 @@ fn known_issue_mtk_venc_zero_frame_rate() {
         .map(|(tick, scale)| f64::from(scale) / (2.0 * f64::from(tick)));
     if rate.is_none_or(|r| (r - 30.0).abs() > 0.01) {
         let failure = format!("30 fps was asked for and the VUI timing is {timing:?}");
-        if probe::mode() == Mode::Off {
+        if probe::mode() == Mode::Off && timing.is_some_and(|(tick, _)| tick == 0) {
             probe::bug("zero-frame-rate", &failure);
         }
         panic!("{failure}");
@@ -561,26 +561,34 @@ fn known_issue_mtk_jpeg_enc_full_last_buffer() {
     let mut enc = VideoEncoder::new(config).expect("encoder open");
     let src = nv12(640, 480);
     let mut failure = None;
+    let mut extra = None;
     for count in [3, JPEG_DRAIN_PICTURES] {
         let out = encode_frames(&mut enc, &src, count, None);
         let sizes: Vec<usize> = out.iter().map(|f| f.data.len()).collect();
         let pts: Vec<u64> = out.iter().map(|f| f.pts).collect();
-        probe::note(&format!(
+        let found = format!(
             "{count} pictures encoded to {} frames of {sizes:?} bytes, pts {pts:?}",
             out.len()
-        ));
-        let whole = out.iter().all(|f| f.data.starts_with(&[0xff, 0xd8]));
-        if failure.is_none() && (!whole || !pts.iter().copied().eq(0..count as u64)) {
-            failure = Some(format!(
-                "{count} pictures encoded to frames of {sizes:?} bytes, pts {pts:?}"
-            ));
+        );
+        probe::note(&found);
+        let pictures = &out[..out.len().min(count)];
+        let complete = pictures.len() == count
+            && pictures.iter().all(|f| f.data.starts_with(&[0xff, 0xd8]))
+            && pictures.iter().map(|f| f.pts).eq(0..count as u64);
+        if !complete || out.len() > count + 1 {
+            failure.get_or_insert(found);
+        } else if out.len() == count + 1 {
+            extra.get_or_insert(found);
         }
     }
     if let Some(failure) = failure {
-        if probe::mode() == Mode::Off {
-            probe::bug("empty-last-picture", &failure);
-        }
         panic!("{failure}");
+    }
+    if let Some(extra) = extra {
+        if probe::mode() == Mode::Off {
+            probe::bug("empty-last-picture", &extra);
+        }
+        panic!("{extra}");
     }
 }
 
@@ -598,6 +606,7 @@ fn known_issue_mtk_jpeg_enc_stopped_after_drain() {
     let first = encode_frames(&mut enc, &src, 3, None).len();
     let mut second = 0;
     let mut failure = None;
+    let mut stopped = false;
     for i in 0..3 {
         paint(&src, i);
         let opts = FrameOptions {
@@ -607,6 +616,7 @@ fn known_issue_mtk_jpeg_enc_stopped_after_drain() {
         match enc.encode(&src, &opts) {
             Ok(frame) => second += usize::from(frame.is_some()),
             Err(e) => {
+                stopped = i == 0 && matches!(e, CodecError::Timeout(_));
                 failure = Some(format!("picture {i} after a drain: {e}"));
                 break;
             }
@@ -627,7 +637,7 @@ fn known_issue_mtk_jpeg_enc_stopped_after_drain() {
         ));
     }
     if let Some(failure) = failure {
-        if probe::mode() == Mode::Off {
+        if stopped && probe::mode() == Mode::Off {
             probe::bug("stopped-after-drain", &failure);
         }
         panic!("{failure}");

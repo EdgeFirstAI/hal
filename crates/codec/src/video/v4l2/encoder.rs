@@ -1700,9 +1700,11 @@ impl V4l2Encoder {
                 .map_err(device_error)?;
             let mut bytes = bytes?;
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/407
-            if last && self.device.quirks.full_empty_last_buffer {
+            if self.device.quirks.full_empty_last_buffer {
                 let seq = done.timestamp.as_micros();
-                if !self.in_flight.iter().any(|&(s, _)| u128::from(s) == seq) {
+                if done.flags.is_error() {
+                    self.in_flight.retain(|&(s, _)| u128::from(s) != seq);
+                } else if last && !self.in_flight.iter().any(|&(s, _)| u128::from(s) == seq) {
                     bytes.clear();
                 }
             }
