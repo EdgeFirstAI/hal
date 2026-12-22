@@ -295,17 +295,29 @@ fn known_issue_synaptics_h1_baseline_only() {
     }
     let mut config = EncoderConfig::h264(640, 480, PixelFormat::Nv12, 30.0);
     config.profile = Some(H264Profile::High);
-    let mut enc = match VideoEncoder::new(config) {
-        Ok(enc) => enc,
-        Err(CodecError::InvalidConfig(why)) if probe::mode() == Mode::On => {
-            return probe::note(&format!("a High profile encoder is refused: {why}"));
-        }
-        Err(e) => panic!("encoder open: {e}"),
-    };
+    let mut enc = VideoEncoder::new(config).expect("encoder open");
+    let opened = enc.info().profile;
     let src = nv12(640, 480);
     let out = encode_frames(&mut enc, &src, 3, None).expect("encode");
     let profile = out.first().and_then(|f| sps_profile(&f.data));
-    probe::note(&format!("profile_idc {profile:?} for High (100)"));
+    let reported = enc.info().profile;
+    probe::note(&format!(
+        "profile_idc {profile:?} for High (100); {opened:?} reported at open, {reported:?} after"
+    ));
+    let streamed = match profile {
+        Some(66) => [H264Profile::Baseline, H264Profile::ConstrainedBaseline].as_slice(),
+        Some(77) => &[H264Profile::Main],
+        Some(100) => &[H264Profile::High],
+        _ => &[],
+    };
+    assert!(
+        reported.is_some_and(|p| streamed.contains(&p)),
+        "{reported:?} reported for a stream with profile_idc {profile:?}"
+    );
+    if probe::mode() == Mode::On {
+        assert_eq!(opened, None, "a profile reported before the first SPS");
+        return;
+    }
     if profile != Some(100) {
         let failure = format!("High was asked for and the SPS has profile_idc {profile:?}");
         if probe::mode() == Mode::Off {

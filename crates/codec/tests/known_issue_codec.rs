@@ -934,12 +934,12 @@ fn known_issue_vsi_capture_format_resets_profile() {
         let mut enc = match open_encoder(config) {
             Ok(Some(enc)) => enc,
             Ok(None) => return,
-            Err(CodecError::InvalidConfig(why)) => {
-                probe::note(&format!("{profile:?} refused: {why}"));
-                continue;
-            }
             Err(e) => panic!("encoder open failed: {e}"),
         };
+        if let Some(line) = log.find(&format!("H.264 profile {profile:?} not available")) {
+            probe::note(&line);
+            continue;
+        }
         if probe::mode() == Mode::On {
             probe::note(&format!(
                 "the device changed a coding control at the CAPTURE format: {}",

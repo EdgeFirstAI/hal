@@ -210,6 +210,12 @@ static int decoder_buffer_stats(void) {
     return 0;
 }
 
+/* Whether `format` is NV12 or MediaTek's tiled MM21, the formats a decoder
+   writes H.264 pictures in. */
+static int decoded_format(const char *format) {
+    return format && (strcmp(format, "NV12") == 0 || strcmp(format, "MM21") == 0);
+}
+
 static int h264_round_trip(void) {
     ef_codec_capabilities *list = ef_codec_capabilities_new();
     int able = has(list, EF_CODEC_H264, EF_CODEC_DIRECTION_ENCODE) &&
@@ -276,6 +282,10 @@ static int h264_round_trip(void) {
             sizes[packets++] = p->len;
         }
     }
+    info = ef_video_encoder_get_info(enc);
+    if (!info || info->profile == EF_H264_PROFILE_AUTO || info->level == 0)
+        FAIL("no profile or level reported after the stream");
+    printf("  encoder: profile %u, level %u\n", info->profile, info->level);
     ef_tensor_free(src);
     ef_video_encoder_free(enc);
     if (packets != FRAMES) FAIL("%zu access units for %d frames", packets, FRAMES);
@@ -299,15 +309,15 @@ static int h264_round_trip(void) {
             if (kind == EF_VIDEO_EVENT_NONE) break;
             if (kind == EF_VIDEO_EVENT_RECONFIGURED) {
                 const ef_video_stream_info *s = ef_video_decoder_stream_info(dec);
-                if (!s || s->width != W || s->height != H || strcmp(s->format, "NV12") != 0)
-                    FAIL("stream info does not describe a %dx%d NV12 stream", W, H);
+                if (!s || s->width != W || s->height != H || !decoded_format(s->format))
+                    FAIL("stream info does not describe a %dx%d NV12 or MM21 stream", W, H);
                 printf("  decoder: %s, %u buffers, transfer %u\n",
                        ef_codec_engine_name(s->engine), s->buffers, s->transfer);
                 reconfigured++;
                 continue;
             }
             ef_tensor *t = ef_video_frame_tensor(f);
-            if (!t || strcmp(ef_tensor_format(t), "NV12") != 0) FAIL("frame tensor");
+            if (!t || !decoded_format(ef_tensor_format(t))) FAIL("frame tensor");
             if (ef_video_frame_pts(f) != frames) FAIL("frame %u has pts %llu", frames,
                                                       (unsigned long long)ef_video_frame_pts(f));
             ef_video_frame_free(f);

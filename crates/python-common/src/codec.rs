@@ -329,6 +329,19 @@ impl From<PyH264Profile> for video::H264Profile {
     }
 }
 
+impl PyH264Profile {
+    /// The Python profile of `p`, `None` for one this enum does not name.
+    fn of(p: video::H264Profile) -> Option<Self> {
+        match p {
+            video::H264Profile::Baseline => Some(PyH264Profile::Baseline),
+            video::H264Profile::ConstrainedBaseline => Some(PyH264Profile::ConstrainedBaseline),
+            video::H264Profile::Main => Some(PyH264Profile::Main),
+            video::H264Profile::High => Some(PyH264Profile::High),
+            _ => None,
+        }
+    }
+}
+
 /// H.264 level (ITU-T H.264 Table A-1).
 #[pyclass(
     name = "H264Level",
@@ -386,6 +399,34 @@ impl From<PyH264Level> for video::H264Level {
             PyH264Level::L6_0 => L::L6_0,
             PyH264Level::L6_1 => L::L6_1,
             PyH264Level::L6_2 => L::L6_2,
+        }
+    }
+}
+
+impl From<video::H264Level> for PyH264Level {
+    fn from(l: video::H264Level) -> Self {
+        use video::H264Level as L;
+        match l {
+            L::L1_0 => PyH264Level::L1_0,
+            L::L1b => PyH264Level::L1b,
+            L::L1_1 => PyH264Level::L1_1,
+            L::L1_2 => PyH264Level::L1_2,
+            L::L1_3 => PyH264Level::L1_3,
+            L::L2_0 => PyH264Level::L2_0,
+            L::L2_1 => PyH264Level::L2_1,
+            L::L2_2 => PyH264Level::L2_2,
+            L::L3_0 => PyH264Level::L3_0,
+            L::L3_1 => PyH264Level::L3_1,
+            L::L3_2 => PyH264Level::L3_2,
+            L::L4_0 => PyH264Level::L4_0,
+            L::L4_1 => PyH264Level::L4_1,
+            L::L4_2 => PyH264Level::L4_2,
+            L::L5_0 => PyH264Level::L5_0,
+            L::L5_1 => PyH264Level::L5_1,
+            L::L5_2 => PyH264Level::L5_2,
+            L::L6_0 => PyH264Level::L6_0,
+            L::L6_1 => PyH264Level::L6_1,
+            L::L6_2 => PyH264Level::L6_2,
         }
     }
 }
@@ -671,6 +712,14 @@ pub struct PyEncoderInfo {
     hardware: bool,
     /// How sources reach it, for a source in the memory it prefers.
     transfer: PyTransfer,
+    /// The H.264 profile of the stream: the one its latest sequence
+    /// parameter set carries, or before the first one the profile the
+    /// encoder was set to, which can differ from the profile asked for;
+    /// `None` when not known.
+    profile: Option<PyH264Profile>,
+    /// The H.264 level of the stream, reported as ``profile`` is. It can
+    /// differ from the level asked for.
+    level: Option<PyH264Level>,
 }
 
 #[py_guard]
@@ -678,8 +727,9 @@ pub struct PyEncoderInfo {
 impl PyEncoderInfo {
     fn __repr__(&self) -> String {
         format!(
-            "EncoderInfo(engine={:?}, device={:?}, hardware={}, transfer={:?})",
-            self.engine, self.device, self.hardware, self.transfer
+            "EncoderInfo(engine={:?}, device={:?}, hardware={}, transfer={:?}, profile={:?}, \
+             level={:?})",
+            self.engine, self.device, self.hardware, self.transfer, self.profile, self.level
         )
     }
 }
@@ -717,8 +767,14 @@ impl PyVideoEncoder {
     ///     gop: Frames from one key frame to the next; the device's default
     ///         when omitted.
     ///     repeat_headers: Repeat SPS and PPS before every key frame.
-    ///     profile: H.264 profile; High when omitted.
+    ///     profile: H.264 profile; High when omitted. A request: a device
+    ///         that does not offer it writes the highest profile it offers
+    ///         below it, else the lowest it offers above it, else its
+    ///         default, in the order ConstrainedBaseline, Baseline, Main,
+    ///         High. ``info().profile`` reports the profile used.
     ///     level: H.264 level; the lowest that covers the stream when omitted.
+    ///         A device that does not write it writes another;
+    ///         ``info().level`` reports it.
     ///     quality: MJPEG quality, 1 to 100; 85 when omitted.
     ///
     /// Raises:
@@ -840,6 +896,8 @@ impl PyVideoEncoder {
             device: info.device,
             hardware: info.hardware,
             transfer: info.transfer.try_into()?,
+            profile: info.profile.and_then(PyH264Profile::of),
+            level: info.level.map(PyH264Level::from),
         })
     }
 

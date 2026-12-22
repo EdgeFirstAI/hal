@@ -286,7 +286,7 @@ mod tests {
     fn submitter() -> Submitter {
         let shared = Arc::new(Shared {
             repeat_headers: false,
-            constrained: false,
+            constrained: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::default(),
         });
         Submitter::start(shared).expect("a submission thread")

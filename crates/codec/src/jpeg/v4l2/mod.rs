@@ -18,10 +18,11 @@
 //!   tensor with MCU(16)-aligned dimensions and the driver accepts a
 //!   single-plane contiguous CAPTURE at the tensor pitch, the tensor's dmabuf
 //!   fd is imported as the CAPTURE buffer and the hardware decodes into it.
-//! - **Scratch ([`CaptureTarget::Scratch`]):** the hardware decodes into a
-//!   persistent codec-owned DMA scratch buffer and the planes are copied into
-//!   the destination: `NV12`/`GREY` cropped, `YUV3` (packed 4:4:4)
-//!   deinterleaved to `NV24`.
+//! - **Scratch ([`CaptureTarget::Scratch`]):** the hardware decodes into
+//!   persistent codec-owned DMA scratch buffers, one per CAPTURE plane, and
+//!   the planes are copied into the destination: `NV12`/`GREY` cropped,
+//!   `YUV3` (packed 4:4:4) deinterleaved to `NV24`, three-plane 4:2:0 and
+//!   4:2:2 interleaved to `NV12` and `NV16`.
 //!
 //! Hardware decode requires DMA buffer allocation (dma_heap). Platforms
 //! without it, and single-planar M2M devices, use the CPU decoder.
@@ -57,6 +58,9 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 8;
 const OUT_SIZE_FLOOR: u32 = 2 * 1024 * 1024;
 /// Minimum CAPTURE scratch allocation.
 const SCRATCH_SIZE_FLOOR: usize = 2 * 1024 * 1024;
+/// The most CAPTURE planes a decode writes, each in a scratch buffer of its
+/// own.
+const MAX_CAPTURE_PLANES: usize = 3;
 /// Row width of the scratch tensor, a GREY image used as a linear byte buffer.
 const SCRATCH_ROW_BYTES: usize = 4096;
 
@@ -129,7 +133,7 @@ impl V4l2Probe {
     pub(crate) fn release_buffers(&mut self) {
         if let V4l2Probe::Ready(ctx) = self {
             ctx.drop_stream();
-            ctx.scratch = None;
+            ctx.scratch = Default::default();
             ctx.scratch_counters.record_release();
         }
     }
@@ -272,10 +276,10 @@ pub(crate) struct V4l2Context {
     /// The live streaming session (both queues `STREAMON` with buffers
     /// attached), or `None` before the first decode / after a reset.
     stream: Option<Stream>,
-    /// Persistent CAPTURE scratch: a codec-owned DMA buffer the hardware
-    /// decodes into when zero-copy is not possible. Grows on a new high-water
-    /// mark and survives stream resets.
-    scratch: Option<Tensor<u8>>,
+    /// Persistent CAPTURE scratch: codec-owned DMA buffers, one per CAPTURE
+    /// plane, the hardware decodes into when zero-copy is not possible. Each
+    /// grows on a new high-water mark, and all survive stream resets.
+    scratch: [Option<Tensor<u8>>; MAX_CAPTURE_PLANES],
     /// Usage of [`Self::scratch`].
     scratch_counters: BufferCounters,
     /// Usage of the OUTPUT buffer the stream maps.
@@ -285,6 +289,9 @@ pub(crate) struct V4l2Context {
     scratch_failed: bool,
     /// Consecutive hardware-failure count.
     failures: u32,
+    /// Set when the queued JPEG's OUTPUT buffer was dequeued while waiting
+    /// for its source change.
+    output_returned: bool,
     /// Makes a stream build fail once its OUTPUT buffer is mapped.
     #[cfg(test)]
     fail_after_output_map: bool,
@@ -310,13 +317,30 @@ struct Stream {
 }
 
 /// The CAPTURE side of a stream: driver-chosen format and decode target.
-/// The CAPTURE queue is always single-plane DMABUF; multi-plane formats
-/// (NV12M) are renegotiated to their contiguous single-plane equivalents.
+/// The CAPTURE queue is DMABUF. A multi-plane 4:2:0 format (NV12M, YUV420M)
+/// is renegotiated to single-plane NV12 where the driver allows; a planar
+/// format the driver keeps takes a buffer per plane.
 struct Capture {
     kind: CapKind,
     cap_h: usize,
     luma_stride: usize,
+    /// Row stride of each chroma plane of a planar format.
+    chroma_stride: usize,
+    /// V4L2 buffers per picture: 1, or 3 for a planar format with a buffer
+    /// per plane.
+    buffers: usize,
     target: CaptureTarget,
+}
+
+/// What the device did with a JPEG queued before its CAPTURE side is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parsed {
+    /// It raised `V4L2_EVENT_SOURCE_CHANGE`.
+    Signalled,
+    /// It returned the JPEG flagged as an error.
+    Rejected,
+    /// Neither, within [`SOURCE_CHANGE_TIMEOUT`].
+    Silent,
 }
 
 /// Where the hardware writes the decoded image.
@@ -337,11 +361,12 @@ impl V4l2Context {
             device,
             m2m,
             stream: None,
-            scratch: None,
+            scratch: Default::default(),
             scratch_counters: BufferCounters::new("v4l2_capture_scratch", BufferMemory::DmaBuf),
             output_counters: BufferCounters::new("v4l2_output_buffer", BufferMemory::DriverMapped),
             scratch_failed: false,
             failures: 0,
+            output_returned: false,
             #[cfg(test)]
             fail_after_output_map: false,
         })
@@ -387,7 +412,9 @@ impl V4l2Context {
         );
         // Reconfigure keeps the OUTPUT buffer and re-imports the CAPTURE buffers;
         // it requires the OUTPUT capacity to fit.
-        let reconfigure = !reuse && matches!(&self.stream, Some(s) if s.out_sizeimage >= needed);
+        let reconfigure = !reuse
+            && self.device.reports_change_unprompted
+            && matches!(&self.stream, Some(s) if s.out_sizeimage >= needed);
 
         if reuse {
             if matches!(&self.stream, Some(s) if matches!(s.cap.target, CaptureTarget::Scratch)) {
@@ -473,10 +500,27 @@ impl V4l2Context {
             .map_err(|e| DecodeErr::Reset(format!("{what}: {e}")))
     }
 
-    /// Wait for the driver to raise `SOURCE_CHANGE` for the queued JPEG, then
-    /// drain the pending events. Errors are ignored.
-    fn await_source_change(&self) {
-        let _ = events::wait(&self.device.dev, Some(SOURCE_CHANGE_TIMEOUT));
+    /// Wait for the driver to raise `SOURCE_CHANGE` for the queued JPEG, or
+    /// to return it flagged as an error, then drain the pending events. An
+    /// OUTPUT buffer returned without an error sets
+    /// [`Self::output_returned`].
+    fn await_source_change(&mut self) -> Parsed {
+        let parsed = match self.m2m.wait(Some(SOURCE_CHANGE_TIMEOUT)) {
+            Ok(ready) if ready.event => Parsed::Signalled,
+            Ok(ready) if ready.output => match self.m2m.output().dequeue() {
+                Ok(Some(done)) if done.flags.is_error() => Parsed::Rejected,
+                Ok(Some(_)) => {
+                    self.output_returned = true;
+                    Parsed::Silent
+                }
+                _ => Parsed::Silent,
+            },
+            Ok(_) => Parsed::Silent,
+            Err(_) => match events::wait(&self.device.dev, Some(SOURCE_CHANGE_TIMEOUT)) {
+                Ok(true) => Parsed::Signalled,
+                _ => Parsed::Silent,
+            },
+        };
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/335
         #[cfg(feature = "known-issues")]
         if edgefirst_tensor::known_issue::workaround_part_off(335, "cap") {
@@ -486,11 +530,12 @@ impl V4l2Context {
                     break;
                 }
             }
-            return;
+            return parsed;
         }
         // ABORT: edgefirst-v4l2 `events::drain` collects up to `MAX_EVENTS`
         // events, and aborts when that allocation fails.
         let _ = events::drain(&self.device.dev, MAX_EVENTS);
+        parsed
     }
 
     /// The driver's current CAPTURE format (`G_FMT`).
@@ -582,7 +627,9 @@ impl V4l2Context {
         self.queue_output(staged, "QBUF OUTPUT")?;
 
         // Wait for the driver to determine the CAPTURE format.
-        self.await_source_change();
+        if self.await_source_change() == Parsed::Rejected {
+            return Err(DecodeErr::Unsupported("the device refused the JPEG".into()));
+        }
 
         let cap = self.configure_capture(
             output_fmt,
@@ -641,7 +688,18 @@ impl V4l2Context {
         // CAPTURE format.
         let staged = self.stage_output(data)?;
         self.queue_output(staged, "QBUF OUTPUT (reconf)")?;
-        self.await_source_change();
+        match self.await_source_change() {
+            Parsed::Signalled => {}
+            Parsed::Rejected => {
+                return Err(DecodeErr::Unsupported("the device refused the JPEG".into()));
+            }
+            Parsed::Silent => {
+                self.device.reports_change_unprompted = false;
+                return Err(DecodeErr::Reset(
+                    "no source change for the queued JPEG".into(),
+                ));
+            }
+        }
 
         let cap = self.configure_capture(
             output_fmt,
@@ -698,6 +756,12 @@ impl V4l2Context {
                 uapi::fourcc_str(cap.pixelformat)
             ))
         })?;
+        if let Some(planar) = planar_output(&kind).filter(|&f| f != output_fmt) {
+            return Err(DecodeErr::Unsupported(format!(
+                "{} capture decodes to {planar:?}, not {output_fmt:?}",
+                uapi::fourcc_str(cap.pixelformat)
+            )));
+        }
         if !colorimetry_ok(cap.colorspace, cap.ycbcr_enc, cap.quantization) {
             return Err(DecodeErr::Unsupported(format!(
                 "capture colorimetry (cs={}, enc={}, quant={}) not BT.601 full-range",
@@ -828,15 +892,17 @@ impl V4l2Context {
                 kind,
                 cap_h: cap.height as usize,
                 luma_stride: cap.plane_fmt[0].bytesperline as usize,
+                chroma_stride: cap.plane_fmt[0].bytesperline as usize,
+                buffers: 1,
                 target: CaptureTarget::DstDma,
             });
         }
 
         // Scratch: the hardware decodes into the codec-owned DMA buffer and the
-        // planes are copied out. Multi-plane formats are renegotiated to
-        // single-plane.
+        // planes are copied out. Multi-plane 4:2:0 formats are renegotiated
+        // to single-plane NV12; a three-plane 4:2:2 capture is kept.
         let mut single = cap;
-        if cap.num_planes != 1 {
+        if cap.num_planes != 1 && !matches!(kind, CapKind::Yuv422Planar) {
             let mut sfmt = uapi::v4l2_format {
                 type_: CAP,
                 ..Default::default()
@@ -857,12 +923,6 @@ impl V4l2Context {
             // Read back the result.
             let _ = self.device.dev.set_format(&mut sfmt);
             single = self.capture_format("G_FMT CAPTURE (scratch)")?;
-            if single.num_planes != 1 {
-                return Err(DecodeErr::Unsupported(format!(
-                    "driver insists on a {}-plane CAPTURE; single-plane DMABUF required",
-                    single.num_planes
-                )));
-            }
         }
         let kind = format::classify(single.pixelformat).ok_or_else(|| {
             DecodeErr::Unsupported(format!(
@@ -870,8 +930,33 @@ impl V4l2Context {
                 uapi::fourcc_str(single.pixelformat)
             ))
         })?;
-        let sizeimage = single.plane_fmt[0].sizeimage as usize;
-        if !self.ensure_scratch(sizeimage) {
+        // A planar format may take a buffer per plane; any other takes one.
+        let buffers = single.num_planes as usize;
+        if buffers != 1 && !(kind.is_planar() && buffers == 3) {
+            return Err(DecodeErr::Unsupported(format!(
+                "driver insists on a {buffers}-plane {} CAPTURE",
+                uapi::fourcc_str(single.pixelformat)
+            )));
+        }
+        let luma_stride = single.plane_fmt[0].bytesperline as usize;
+        let chroma_stride = match (kind.is_planar(), buffers) {
+            (true, 3) if single.plane_fmt[1].bytesperline != single.plane_fmt[2].bytesperline => {
+                return Err(DecodeErr::Unsupported(format!(
+                    "{} CAPTURE with Cb rows {} bytes apart and Cr rows {}",
+                    uapi::fourcc_str(single.pixelformat),
+                    single.plane_fmt[1].bytesperline,
+                    single.plane_fmt[2].bytesperline
+                )));
+            }
+            (true, 3) => single.plane_fmt[1].bytesperline as usize,
+            (true, _) => luma_stride / 2,
+            (false, _) => luma_stride,
+        };
+        let mut sizes = [0usize; 3];
+        for (size, plane) in sizes.iter_mut().zip(&single.plane_fmt[..buffers]) {
+            *size = plane.sizeimage as usize;
+        }
+        if !self.ensure_scratch(&sizes[..buffers]) {
             return Err(DecodeErr::Unsupported(
                 "hardware decode requires DMA buffers (dma_heap unavailable)".into(),
             ));
@@ -880,7 +965,9 @@ impl V4l2Context {
         Ok(Capture {
             kind,
             cap_h: single.height as usize,
-            luma_stride: single.plane_fmt[0].bytesperline as usize,
+            luma_stride,
+            chroma_stride,
+            buffers,
             target: CaptureTarget::Scratch,
         })
     }
@@ -899,54 +986,75 @@ impl V4l2Context {
             .map_err(|e| DecodeErr::Reset(format!("STREAMON CAPTURE: {e}")))
     }
 
-    /// Queue `fd` as the CAPTURE buffer, wait for the decode, and dequeue both
-    /// the decoded CAPTURE buffer and the consumed OUTPUT buffer.
+    /// Queue `planes` as the CAPTURE buffer, wait for the decode, and dequeue
+    /// the decoded CAPTURE buffer and, unless `output_returned`, the consumed
+    /// OUTPUT buffer. Either buffer flagged as an error fails with
+    /// `Unsupported`.
     fn decode_into(
         &self,
-        fd: std::os::fd::BorrowedFd<'_>,
-        length: usize,
+        planes: &[Plane<'_>],
         target: &str,
+        output_returned: bool,
     ) -> Result<(), DecodeErr> {
         self.m2m
             .capture()
-            .enqueue(
-                0,
-                &[Plane::DmaBuf {
-                    fd,
-                    length: length as u32,
-                    bytesused: 0,
-                    data_offset: 0,
-                }],
-                None,
-            )
+            .enqueue(0, planes, None)
             .map_err(|e| DecodeErr::Reset(format!("QBUF CAPTURE ({target}): {e}")))?;
-        match dequeue_within(self.m2m.capture(), DECODE_TIMEOUT) {
-            Ok(Some(_)) => {}
+        let capture_error = match dequeue_within(self.m2m.capture(), DECODE_TIMEOUT) {
+            Ok(Some(done)) => done.flags.is_error(),
             Ok(None) => return Err(DecodeErr::Reset("CAPTURE decode timeout".into())),
             Err(e) => return Err(DecodeErr::Reset(format!("DQBUF CAPTURE ({target}): {e}"))),
+        };
+        let output_error = if output_returned {
+            false
+        } else {
+            match dequeue_within(self.m2m.output(), DECODE_TIMEOUT) {
+                Ok(Some(done)) => done.flags.is_error(),
+                Ok(None) => return Err(DecodeErr::Reset("OUTPUT not returned".into())),
+                Err(e) => return Err(DecodeErr::Reset(format!("DQBUF OUTPUT: {e}"))),
+            }
+        };
+        if capture_error || output_error {
+            return Err(DecodeErr::Unsupported("the device refused the JPEG".into()));
         }
-        match dequeue_within(self.m2m.output(), DECODE_TIMEOUT) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(DecodeErr::Reset("OUTPUT not returned".into())),
-            Err(e) => Err(DecodeErr::Reset(format!("DQBUF OUTPUT: {e}"))),
-        }
+        Ok(())
     }
 
-    /// Ensure the persistent scratch dmabuf holds at least `sizeimage` bytes,
-    /// growing on a new high-water mark. Returns whether the scratch is usable; a
-    /// failed DMA allocation sets [`Self::scratch_failed`].
-    fn ensure_scratch(&mut self, sizeimage: usize) -> bool {
-        if let Some(s) = &self.scratch {
-            if s.capacity_bytes() >= sizeimage {
-                return true;
+    /// Ensure the persistent scratch holds a dmabuf of at least `sizes[i]`
+    /// bytes for each CAPTURE plane `i`, growing on a new high-water mark.
+    /// Returns whether the scratch is usable; a failed DMA allocation sets
+    /// [`Self::scratch_failed`].
+    fn ensure_scratch(&mut self, sizes: &[usize]) -> bool {
+        for (plane, &size) in sizes.iter().enumerate() {
+            if self.scratch[plane]
+                .as_ref()
+                .is_some_and(|s| s.capacity_bytes() >= size)
+            {
+                continue;
             }
+            // Free the outgrown buffer before allocating its replacement.
+            self.scratch[plane] = None;
+            self.scratch_counters.record_release();
+            let Some(t) = self.allocate_scratch(size) else {
+                return false;
+            };
+            self.scratch[plane] = Some(t);
+            let bytes = self
+                .scratch
+                .iter()
+                .flatten()
+                .map(|t| t.capacity_bytes())
+                .sum();
+            self.scratch_counters.record_allocation(bytes);
         }
-        // Allocate 3/2 of the request, and at least the floor.
-        let want = (sizeimage + sizeimage / 2).max(SCRATCH_SIZE_FLOOR);
+        true
+    }
+
+    /// A scratch dmabuf of 3/2 of `size` bytes, and at least the floor;
+    /// `None`, with [`Self::scratch_failed`] set, when DMA allocation fails.
+    fn allocate_scratch(&mut self, size: usize) -> Option<Tensor<u8>> {
+        let want = (size + size / 2).max(SCRATCH_SIZE_FLOOR);
         let rows = want.div_ceil(SCRATCH_ROW_BYTES);
-        // Free the outgrown scratch before allocating its replacement.
-        self.scratch = None;
-        self.scratch_counters.record_release();
         match Tensor::<u8>::image(
             SCRATCH_ROW_BYTES,
             rows,
@@ -960,14 +1068,12 @@ impl V4l2Context {
                     "v4l2: capture scratch dmabuf allocated ({} bytes)",
                     t.capacity_bytes()
                 );
-                self.scratch_counters.record_allocation(t.capacity_bytes());
-                self.scratch = Some(t);
-                true
+                Some(t)
             }
             Err(e) => {
                 log::debug!("v4l2: no DMA scratch ({e}); hardware decode unavailable");
                 self.scratch_failed = true;
-                false
+                None
             }
         }
     }
@@ -983,6 +1089,7 @@ impl V4l2Context {
         final_h: usize,
         dst_stride: usize,
     ) -> Result<ImageInfo, DecodeErr> {
+        let output_returned = std::mem::take(&mut self.output_returned);
         let is_dst_dma = {
             let s = self
                 .stream
@@ -1001,7 +1108,7 @@ impl V4l2Context {
             // whole image (Y, then CbCr for NV12) is one contiguous plane at offset 0.
             let capacity = dst.capacity_bytes();
             let dmabuf = dst.dmabuf().map_err(|e| DecodeErr::Fatal(e.into()))?;
-            self.decode_into(dmabuf, capacity, "dmabuf")?;
+            self.decode_into(&[dmabuf_plane(dmabuf, capacity)], "dmabuf", output_returned)?;
             return Ok(ImageInfo {
                 width: final_w,
                 height: final_h,
@@ -1016,42 +1123,45 @@ impl V4l2Context {
         require_scratch_copy_out(dst)?;
         self.scratch_counters.record_use();
 
-        // Scratch: the hardware decodes into the codec-owned DMA buffer,
+        // Scratch: the hardware decodes into the codec-owned DMA buffers,
         // imported by capacity, then the planes are copied out.
-        {
-            let t = self
-                .scratch
-                .as_ref()
-                .ok_or_else(|| DecodeErr::Reset("capture scratch missing".into()))?;
-            let dmabuf = t.dmabuf().map_err(|e| DecodeErr::Fatal(e.into()))?;
-            self.decode_into(dmabuf, t.capacity_bytes(), "scratch")?;
-        }
-
         let stream = self
             .stream
             .as_ref()
             .ok_or_else(|| DecodeErr::Reset("no stream".into()))?;
-        let smap = self
-            .scratch
-            .as_mut()
-            .ok_or_else(|| DecodeErr::Reset("capture scratch missing".into()))?
-            .map_read()
-            .map_err(|e| DecodeErr::Fatal(e.into()))?;
-        write_planes(
-            &stream.cap,
-            &smap,
-            dst,
-            output_fmt,
-            final_w,
-            final_h,
-            dst_stride,
-        )
+        let write = |src: &[&[u8]], dst: &mut Tensor<T>| {
+            write_planes(
+                &stream.cap,
+                src,
+                dst,
+                output_fmt,
+                final_w,
+                final_h,
+                dst_stride,
+            )
+        };
+        match &self.scratch[..stream.cap.buffers] {
+            [Some(y)] => {
+                self.decode_into(&[scratch_plane(y)?], "scratch", output_returned)?;
+                write(&[&map_scratch(y)?], dst)
+            }
+            [Some(y), Some(cb), Some(cr)] => {
+                let planes = [scratch_plane(y)?, scratch_plane(cb)?, scratch_plane(cr)?];
+                self.decode_into(&planes, "scratch", output_returned)?;
+                write(
+                    &[&map_scratch(y)?, &map_scratch(cb)?, &map_scratch(cr)?],
+                    dst,
+                )
+            }
+            _ => Err(DecodeErr::Reset("capture scratch missing".into())),
+        }
     }
 
     /// Stop both queues and release their buffer pools, dropping the stream.
     /// The CAPTURE scratch is kept. Also cleans up queues left active by a failed
     /// rebuild. Errors are ignored.
     fn drop_stream(&mut self) {
+        self.output_returned = false;
         let stream = self.stream.take();
         let active = |q: &Queue| q.is_streaming() || !q.is_empty();
         if stream.is_none() && !active(self.m2m.output()) && !active(self.m2m.capture()) {
@@ -1082,11 +1192,12 @@ impl Drop for V4l2Context {
 }
 
 /// Write the decoded CAPTURE planes into `dst`, cropping to the logical image.
-/// Handles single-plane NV12, GREY, and YUV3 (4:4:4 packed → NV24
-/// deinterleave). `src` is the scratch buffer the hardware decoded into.
+/// Handles single-plane NV12, GREY, YUV3 (4:4:4 packed → NV24
+/// deinterleave), and planar 4:2:0 and 4:2:2 (→ NV12 and NV16). `src` holds
+/// the scratch buffers the hardware decoded into, one per CAPTURE plane.
 fn write_planes<T: ImagePixel>(
     cap: &Capture,
-    src: &[u8],
+    src: &[&[u8]],
     dst: &mut Tensor<T>,
     output_fmt: PixelFormat,
     final_w: usize,
@@ -1099,10 +1210,18 @@ fn write_planes<T: ImagePixel>(
             CapKind::Yuv444Packed => "yuv24_to_nv24",
             CapKind::Nv12 => "nv12",
             CapKind::Grey => "grey",
+            CapKind::Yuv420Planar => "yuv420_planar",
+            CapKind::Yuv422Planar => "yuv422_planar",
         },
     )
     .entered();
     let y_stride = cap.luma_stride;
+    let Some(&first) = src.first() else {
+        return Err(DecodeErr::Reset("no capture plane".into()));
+    };
+    if cap.kind.is_planar() {
+        return write_planar(cap, src, dst, output_fmt, final_w, final_h, dst_stride);
+    }
 
     // YUV3 to NV24: deinterleave packed [Y,Cb,Cr] triples
     // (V4L2_PIX_FMT_YUV24) into the semi-planar NV24 layout. Cb is at
@@ -1119,7 +1238,7 @@ fn write_planes<T: ImagePixel>(
         let d: &mut [u8] = unsafe {
             std::slice::from_raw_parts_mut(dst_bytes.as_mut_ptr() as *mut u8, dst_bytes.len())
         };
-        deinterleave_yuv24_to_nv24(src, y_stride, d, dst_stride, final_w, final_h);
+        deinterleave_yuv24_to_nv24(first, y_stride, d, dst_stride, final_w, final_h);
         drop(map);
         return Ok(ImageInfo {
             width: final_w,
@@ -1137,10 +1256,12 @@ fn write_planes<T: ImagePixel>(
     let (y_plane, chroma): (&[u8], Option<(&[u8], usize)>) = match &cap.kind {
         CapKind::Nv12 => {
             let ys = cap.luma_stride * cap.cap_h;
-            (&src[..ys], Some((&src[ys..], cap.luma_stride)))
+            (&first[..ys], Some((&first[ys..], cap.luma_stride)))
         }
-        CapKind::Grey => (src, None),
-        CapKind::Yuv444Packed => unreachable!("handled above"),
+        CapKind::Grey => (first, None),
+        CapKind::Yuv444Packed | CapKind::Yuv420Planar | CapKind::Yuv422Planar => {
+            unreachable!("handled above")
+        }
     };
 
     // Derive the format written from what the hardware produced and
@@ -1148,7 +1269,9 @@ fn write_planes<T: ImagePixel>(
     let actual_fmt = match &cap.kind {
         CapKind::Grey => PixelFormat::Grey,
         CapKind::Nv12 => PixelFormat::Nv12,
-        CapKind::Yuv444Packed => unreachable!("handled above"),
+        CapKind::Yuv444Packed | CapKind::Yuv420Planar | CapKind::Yuv422Planar => {
+            unreachable!("handled above")
+        }
     };
     if actual_fmt != output_fmt {
         dst.configure_image(final_w, final_h, actual_fmt)
@@ -1210,6 +1333,122 @@ fn write_planes<T: ImagePixel>(
         rotation_degrees: 0,
         flip_horizontal: false,
     })
+}
+
+/// A CAPTURE plane imported from `fd`, `length` bytes long.
+fn dmabuf_plane(fd: std::os::fd::BorrowedFd<'_>, length: usize) -> Plane<'_> {
+    Plane::DmaBuf {
+        fd,
+        length: length.min(u32::MAX as usize) as u32,
+        bytesused: 0,
+        data_offset: 0,
+    }
+}
+
+/// A scratch buffer as a CAPTURE plane.
+fn scratch_plane(t: &Tensor<u8>) -> Result<Plane<'_>, DecodeErr> {
+    let dmabuf = t.dmabuf().map_err(|e| DecodeErr::Fatal(e.into()))?;
+    Ok(dmabuf_plane(dmabuf, t.capacity_bytes()))
+}
+
+/// A scratch buffer mapped for the copy-out.
+fn map_scratch(t: &Tensor<u8>) -> Result<edgefirst_tensor::view::HostView<'_, u8>, DecodeErr> {
+    t.map_read().map_err(|e| DecodeErr::Fatal(e.into()))
+}
+
+/// The Y, Cb and Cr planes of a planar capture: one buffer per plane, or
+/// three planes in one buffer, each chroma plane `cap.chroma_stride` wide.
+fn planar_planes<'a>(cap: &Capture, src: &[&'a [u8]]) -> Result<[&'a [u8]; 3], DecodeErr> {
+    if let [y, cb, cr] = *src {
+        return Ok([y, cb, cr]);
+    }
+    let [one] = *src else {
+        return Err(DecodeErr::Reset(format!(
+            "{} capture buffers for a planar format",
+            src.len()
+        )));
+    };
+    let luma = cap.luma_stride * cap.cap_h;
+    let chroma = cap.chroma_stride * cap.kind.chroma_rows(cap.cap_h);
+    if one.len() < luma + 2 * chroma {
+        return Err(DecodeErr::Reset("planar capture buffer too small".into()));
+    }
+    let (y, rest) = one.split_at(luma);
+    let (cb, rest) = rest.split_at(chroma);
+    Ok([y, cb, &rest[..chroma]])
+}
+
+/// The format a planar capture of `kind` is written in: NV12 for 4:2:0 and
+/// NV16 for 4:2:2. `None` for a format that is not planar.
+fn planar_output(kind: &CapKind) -> Option<PixelFormat> {
+    match kind {
+        CapKind::Yuv420Planar => Some(PixelFormat::Nv12),
+        CapKind::Yuv422Planar => Some(PixelFormat::Nv16),
+        _ => None,
+    }
+}
+
+/// Writes a planar 4:2:0 or 4:2:2 capture into `dst` as NV12 or NV16, the
+/// format `output_fmt` must be: Y copied through, Cb and Cr interleaved.
+fn write_planar<T: ImagePixel>(
+    cap: &Capture,
+    src: &[&[u8]],
+    dst: &mut Tensor<T>,
+    output_fmt: PixelFormat,
+    final_w: usize,
+    final_h: usize,
+    dst_stride: usize,
+) -> Result<ImageInfo, DecodeErr> {
+    let [y_plane, cb, cr] = planar_planes(cap, src)?;
+    if planar_output(&cap.kind) != Some(output_fmt) {
+        return Err(DecodeErr::Unsupported(format!(
+            "planar capture but output format is {output_fmt:?}"
+        )));
+    }
+    let mut map = dst.map_write().map_err(|e| DecodeErr::Fatal(e.into()))?;
+    let dst_bytes: &mut [T] = &mut map;
+    // SAFETY: NV12/NV16 are u8; the JPEG entry guarantees T == u8.
+    let d: &mut [u8] = unsafe {
+        std::slice::from_raw_parts_mut(dst_bytes.as_mut_ptr() as *mut u8, dst_bytes.len())
+    };
+    for y in 0..final_h {
+        let s = y * cap.luma_stride;
+        let o = y * dst_stride;
+        d[o..o + final_w].copy_from_slice(&y_plane[s..s + final_w]);
+    }
+    let pairs = final_w.div_ceil(2);
+    let c_stride = cap.chroma_stride;
+    let chroma = &mut d[final_h * dst_stride..];
+    for cy in 0..cap.kind.chroma_rows(final_h) {
+        let out = &mut chroma[cy * dst_stride..cy * dst_stride + 2 * pairs];
+        interleave_uv_row(
+            chroma_row(cb, c_stride, cy, pairs),
+            chroma_row(cr, c_stride, cy, pairs),
+            out,
+        );
+    }
+    drop(map);
+    Ok(ImageInfo {
+        width: final_w,
+        height: final_h,
+        format: output_fmt,
+        row_stride: dst_stride,
+        rotation_degrees: 0,
+        flip_horizontal: false,
+    })
+}
+
+/// The first `n` bytes of row `r` of a plane with rows `stride` bytes apart.
+fn chroma_row(plane: &[u8], stride: usize, r: usize, n: usize) -> &[u8] {
+    &plane[r * stride..r * stride + n]
+}
+
+/// Interleaves a Cb row and a Cr row into one CbCr row.
+fn interleave_uv_row(cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    for ((pair, &b), &r) in out.chunks_exact_mut(2).zip(cb).zip(cr) {
+        pair[0] = b;
+        pair[1] = r;
+    }
 }
 
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/328
@@ -1535,6 +1774,136 @@ mod tests {
 
     /// `copy_nv12_chroma` with an odd `final_w` copies `even(final_w)` bytes per chroma
     /// row.
+    /// A planar capture of `kind` in `buffers` scratch buffers: luma rows
+    /// 8 bytes apart, chroma rows 4 bytes apart, 6 rows coded.
+    fn planar_capture(kind: CapKind, buffers: usize) -> Capture {
+        Capture {
+            kind,
+            cap_h: 6,
+            luma_stride: 8,
+            chroma_stride: 4,
+            buffers,
+            target: CaptureTarget::Scratch,
+        }
+    }
+
+    /// Y samples `y * 16 + x`, Cb `100 + r * 4 + c`, Cr `200 + r * 4 + c`.
+    fn planar_source(cap: &Capture) -> [Vec<u8>; 3] {
+        let luma = (0..cap.cap_h * cap.luma_stride)
+            .map(|i| ((i / cap.luma_stride) * 16 + i % cap.luma_stride) as u8)
+            .collect();
+        let rows = cap.kind.chroma_rows(cap.cap_h);
+        let chroma = |base: usize| -> Vec<u8> {
+            (0..rows * cap.chroma_stride)
+                .map(|i| (base + i) as u8)
+                .collect()
+        };
+        [luma, chroma(100), chroma(200)]
+    }
+
+    fn decode_planar(
+        cap: &Capture,
+        src: &[&[u8]],
+        output_fmt: PixelFormat,
+        (w, h): (usize, usize),
+    ) -> (PixelFormat, Vec<u8>) {
+        let mut dst = Tensor::<u8>::image(
+            w,
+            h,
+            output_fmt,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let stride = dst.effective_row_stride().unwrap();
+        let info = write_planes(cap, src, &mut dst, output_fmt, w, h, stride)
+            .unwrap_or_else(|_| panic!("planar write failed"));
+        let map = dst.map_read().unwrap();
+        let rows = match info.format {
+            PixelFormat::Nv16 => 2 * h,
+            _ => h + h.div_ceil(2),
+        };
+        let bytes = (0..rows)
+            .flat_map(|r| map[r * stride..r * stride + w.next_multiple_of(2)].to_vec())
+            .collect();
+        (info.format, bytes)
+    }
+
+    #[test]
+    fn planar_4_2_0_interleaves_into_nv12() {
+        let cap = planar_capture(CapKind::Yuv420Planar, 3);
+        let [y, cb, cr] = planar_source(&cap);
+        let (format, got) = decode_planar(&cap, &[&y, &cb, &cr], PixelFormat::Nv12, (6, 5));
+        assert_eq!(format, PixelFormat::Nv12);
+        let mut want = Vec::new();
+        for r in 0..5 {
+            want.extend((0..6).map(|x| (r * 16 + x) as u8));
+        }
+        for r in 0..3 {
+            for c in 0..3 {
+                want.extend([(100 + r * 4 + c) as u8, (200 + r * 4 + c) as u8]);
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn planar_4_2_0_in_one_buffer_matches_three() {
+        let three = planar_capture(CapKind::Yuv420Planar, 3);
+        let [y, cb, cr] = planar_source(&three);
+        let one = planar_capture(CapKind::Yuv420Planar, 1);
+        let contiguous = [y.clone(), cb.clone(), cr.clone()].concat();
+        let size = (6, 6);
+        assert_eq!(
+            decode_planar(&one, &[&contiguous], PixelFormat::Nv12, size),
+            decode_planar(&three, &[&y, &cb, &cr], PixelFormat::Nv12, size)
+        );
+        assert!(planar_planes(&one, &[&contiguous[..contiguous.len() - 1]]).is_err());
+        assert!(planar_planes(&one, &[&y, &cb]).is_err());
+    }
+
+    #[test]
+    fn planar_4_2_2_interleaves_into_nv16() {
+        let cap = planar_capture(CapKind::Yuv422Planar, 3);
+        let [y, cb, mut cr] = planar_source(&cap);
+        cr[4] = 255;
+        let (format, nv16) = decode_planar(&cap, &[&y, &cb, &cr], PixelFormat::Nv16, (4, 5));
+        assert_eq!(format, PixelFormat::Nv16);
+        let chroma = &nv16[5 * 4..];
+        assert_eq!(&chroma[..4], &[100, 200, 101, 201]);
+        assert_eq!(&chroma[4..8], &[104, 255, 105, 205]);
+        assert_eq!(chroma.len(), 5 * 4);
+    }
+
+    #[test]
+    fn a_planar_capture_writes_only_its_own_format() {
+        assert_eq!(
+            planar_output(&CapKind::Yuv420Planar),
+            Some(PixelFormat::Nv12)
+        );
+        assert_eq!(
+            planar_output(&CapKind::Yuv422Planar),
+            Some(PixelFormat::Nv16)
+        );
+        assert_eq!(planar_output(&CapKind::Nv12), None);
+        let cap = planar_capture(CapKind::Yuv422Planar, 3);
+        let [y, cb, cr] = planar_source(&cap);
+        let mut dst = Tensor::<u8>::image(
+            4,
+            5,
+            PixelFormat::Nv12,
+            Some(TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let stride = dst.effective_row_stride().unwrap();
+        let src: [&[u8]; 3] = [&y, &cb, &cr];
+        assert!(matches!(
+            write_planes(&cap, &src, &mut dst, PixelFormat::Nv12, 4, 5, stride),
+            Err(DecodeErr::Unsupported(_))
+        ));
+    }
+
     #[test]
     fn copy_nv12_chroma_odd_w_preserves_last_cr() {
         let final_w = 5usize;
