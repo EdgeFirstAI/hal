@@ -70,6 +70,15 @@ def _first_of(items, check):
     return ABSENT, detail
 
 
+def _listing_error(directory, exc):
+    """``(state, detail)`` for ``exc`` from listing ``directory``."""
+    if exc.errno == errno.ENOENT:
+        return ABSENT, f"no {directory}"
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return DENIED, f"{directory}: {exc}"
+    return FAILING, f"{directory}: {exc}"
+
+
 def _check_heap(path):
     """Allocates DMA_CHECK_BYTES from the heap at ``path``, maps them, writes a
     pattern and reads it back."""
@@ -115,8 +124,8 @@ def host(feature):
     if feature == "gl":
         try:
             nodes = sorted(n for n in os.listdir("/dev/dri") if n.startswith("renderD"))
-        except OSError:
-            nodes = []
+        except OSError as exc:
+            return _listing_error("/dev/dri", exc)
         if not nodes:
             return ABSENT, "no /dev/dri/renderD* node"
         return _first_of([f"/dev/dri/{n}" for n in nodes], _open_read_write)
