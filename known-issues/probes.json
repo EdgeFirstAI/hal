@@ -1119,7 +1119,7 @@
       "needs": ["v4l2"]
     },
     {
-      "issue": 9991,
+      "issue": 403,
       "id": "mtk-vdec-source-change-without-last",
       "kind": "probe",
       "boards": ["mt8390-tungsten"],
@@ -1131,7 +1131,7 @@
       "needs": ["v4l2", "dma"]
     },
     {
-      "issue": 9992,
+      "issue": 404,
       "id": "mtk-venc-padded-rows",
       "kind": "probe",
       "boards": ["mt8390-tungsten"],
@@ -1143,11 +1143,24 @@
       "needs": ["v4l2", "dma"]
     },
     {
-      "issue": 9993,
-      "id": "mtk-venc-early-frame-interval",
+      "issue": 405,
+      "id": "mtk-venc-zero-frame-rate",
       "kind": "probe",
       "boards": ["mt8390-tungsten"],
-      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_early_frame_interval", "--ignored", "--nocapture", "--test-threads=1"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_zero_frame_rate", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: zero-frame-rate"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 406,
+      "id": "mtk-venc-profile-override",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_profile_override", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"off": {"KNOWN_ISSUE_PART": "frame-interval"}},
       "bug": {"outcome": "fail", "output": "known-issue-bug: profile-not-applied"},
       "repeat": 1,
       "timeout_s": 60,
@@ -1155,11 +1168,12 @@
       "needs": ["v4l2", "dma"]
     },
     {
-      "issue": 9994,
+      "issue": 406,
       "id": "mtk-venc-level-floor",
       "kind": "probe",
       "boards": ["mt8390-tungsten"],
       "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_venc_level_floor", "--ignored", "--nocapture", "--test-threads=1"],
+      "env": {"off": {"KNOWN_ISSUE_PART": "level-floor"}},
       "bug": {"outcome": "fail", "output": "known-issue-bug: level-raised"},
       "repeat": 1,
       "timeout_s": 60,
@@ -1167,12 +1181,24 @@
       "needs": ["v4l2", "dma"]
     },
     {
-      "issue": 9995,
+      "issue": 407,
       "id": "mtk-jpeg-enc-full-last-buffer",
       "kind": "probe",
       "boards": ["mt8390-tungsten"],
       "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_jpeg_enc_full_last_buffer", "--ignored", "--nocapture", "--test-threads=1"],
       "bug": {"outcome": "fail", "output": "known-issue-bug: empty-last-picture"},
+      "repeat": 1,
+      "timeout_s": 60,
+      "hang_risk": false,
+      "needs": ["v4l2", "dma"]
+    },
+    {
+      "issue": 408,
+      "id": "mtk-jpeg-enc-stopped-after-drain",
+      "kind": "probe",
+      "boards": ["mt8390-tungsten"],
+      "command": ["bin/known_issue_v4l2_mediatek", "--exact", "known_issue_mtk_jpeg_enc_stopped_after_drain", "--ignored", "--nocapture", "--test-threads=1"],
+      "bug": {"outcome": "fail", "output": "known-issue-bug: stopped-after-drain"},
       "repeat": 1,
       "timeout_s": 60,
       "hang_risk": false,

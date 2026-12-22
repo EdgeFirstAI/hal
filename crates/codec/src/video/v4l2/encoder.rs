@@ -53,8 +53,6 @@ const OUTPUT_BUFFERS: u32 = 2;
 const CID_JPEG_COMPRESSION_QUALITY: u32 = 0x009d_0903;
 /// Alignment of the chroma plane in a two-plane staging buffer.
 const PLANE_ALIGN: usize = 4096;
-/// The start-of-image marker that begins every JPEG.
-const JPEG_SOI: [u8; 2] = [0xff, 0xd8];
 
 /// The smallest coded buffer the encoder asks for, in bytes.
 const MIN_CODED_BUFFER: u32 = 64 * 1024;
@@ -86,7 +84,7 @@ fn coded_buffer_size(width: u32, height: u32) -> u32 {
         .max(MIN_CODED_BUFFER)
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/406
 /// The lowest H.264 level a device with [`Quirks::level_floor`] writes for a
 /// `width` x `height` picture, by its macroblock count.
 ///
@@ -598,7 +596,7 @@ impl V4l2Encoder {
             )));
         }
 
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
         if !self.device.quirks.early_frame_interval_overrides_coding {
             self.set_frame_interval();
         }
@@ -755,7 +753,7 @@ impl V4l2Encoder {
     /// changed the value the device reports.
     fn confirm_coding_controls(&self) {
         let profile = self.profile.unwrap_or(self.config.target_profile());
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
         let level = coding_level(&self.config, profile, self.device.quirks.level_floor);
         for c in coding_controls(self.profile, level) {
             let Some(info) = self.control(c.id) else {
@@ -870,7 +868,7 @@ impl V4l2Encoder {
             );
         }
         let written = profile.unwrap_or(requested);
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
         let level = coding_level(cfg, written, self.device.quirks.level_floor);
         if let (Some(from), Some(to)) = (cfg.level_in(written), level) {
             if from != to {
@@ -906,7 +904,7 @@ impl V4l2Encoder {
     /// Sets the OUTPUT format, asking for `stride` as the row stride (the
     /// device's choice when `None`), and returns the format the device set.
     fn set_output_format(&self, stride: Option<usize>) -> Result<OutputFormat> {
-        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+        // known-issue: https://github.com/EdgeFirstAI/hal/issues/404
         if self.device.quirks.ignores_output_bytesperline {
             if let Some(format) = stride.and_then(|s| self.set_padded_output_format(s)) {
                 return Ok(format);
@@ -919,7 +917,7 @@ impl V4l2Encoder {
             .map(|(f, _)| f)
     }
 
-    // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+    // known-issue: https://github.com/EdgeFirstAI/hal/issues/404
     /// Sets an OUTPUT format whose width spans `stride` bytes and crops it to
     /// the configured size, so the device reads rows `stride` bytes apart.
     /// `None` when the device cannot take a format of that width or that
@@ -1075,7 +1073,7 @@ impl V4l2Encoder {
                 }
             }
             m2m.stream_on().map_err(device_error)?;
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
             if self.device.quirks.early_frame_interval_overrides_coding {
                 self.set_frame_interval();
             }
@@ -1220,7 +1218,10 @@ impl V4l2Encoder {
         };
         if self.stream.is_none() {
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/376
-            if self.streamed && self.device.quirks.streams_once {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/408
+            if self.streamed
+                && (self.device.quirks.streams_once || self.device.quirks.stopped_after_drain)
+            {
                 self.reopen()?;
             }
             self.start(stride)?;
@@ -1698,9 +1699,14 @@ impl V4l2Encoder {
                 .enqueue(done.index, &[Plane::mmap()], None)
                 .map_err(device_error)?;
             let mut bytes = bytes?;
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9995
-            if last && self.device.quirks.full_empty_last_buffer && !bytes.starts_with(&JPEG_SOI) {
-                bytes.clear();
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/407
+            if self.device.quirks.full_empty_last_buffer {
+                let seq = done.timestamp.as_micros();
+                if done.flags.is_error() {
+                    self.in_flight.retain(|&(s, _)| u128::from(s) != seq);
+                } else if last && !self.in_flight.iter().any(|&(s, _)| u128::from(s) == seq) {
+                    bytes.clear();
+                }
             }
             if !bytes.is_empty() {
                 self.accept(bytes, done.flags.is_keyframe(), done.timestamp)?;
@@ -1750,8 +1756,8 @@ impl V4l2Encoder {
             AccessUnit::parse(&data)
         };
         if au.parameter_sets {
-            // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
-            if self.device.quirks.early_frame_interval_overrides_coding {
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/405
+            if self.device.quirks.zero_vui_timing {
                 let (num_units_in_tick, time_scale) = vui_timing(self.config.frame_rate);
                 if let Some(repaired) =
                     h264_syntax::repair_vui_timing(&data, num_units_in_tick, time_scale)?
@@ -2053,7 +2059,7 @@ fn menu_offers(info: &ControlInfo, value: i32) -> bool {
             .any(|m| i64::from(m.index) == i64::from(value))
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/406
 /// The level to set for `cfg` written in `profile`: its level in `profile`
 /// (see [`EncoderConfig::level`]), raised to [`level_floor`] for its picture
 /// size when `level_floor` is set and that level is below it.
