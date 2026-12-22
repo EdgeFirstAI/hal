@@ -839,10 +839,10 @@ impl VideoEncoder {
         Ok(frames)
     }
 
-    /// Records the profile and level of the sequence parameter set at the
-    /// head of `frame`, when it is an H.264 key frame that carries one.
+    /// Records the profile and level of the last sequence parameter set at
+    /// the head of `frame`, when it is an H.264 access unit that carries one.
     fn observe(&mut self, frame: &EncodedFrame) {
-        if self.codec != Codec::H264 || !frame.keyframe {
+        if self.codec != Codec::H264 {
             return;
         }
         if let Some(sps) = h264_syntax::leading_sps(&frame.data) {
@@ -1357,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_and_level_follow_the_latest_key_frame_sps() {
+    fn the_profile_and_level_follow_the_latest_sps() {
         /// A Main profile, level 4.0 SPS.
         const SPS: &[u8] = &[
             0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x28, 0xec, 0xa0, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x22,
@@ -1383,14 +1383,18 @@ mod tests {
             (info.profile, info.level)
         };
 
-        let mut enc = open(Codec::H264, vec![frame(false, true), frame(true, false)]);
+        let main_4_0 = (Some(H264Profile::Main), Some(H264Level::L4_0));
+        let mut enc = open(Codec::H264, vec![frame(false, false), frame(true, false)]);
         assert_eq!(coding(&enc), set);
         enc.flush().unwrap();
         assert_eq!(coding(&enc), set);
 
+        let mut enc = open(Codec::H264, vec![frame(false, true), frame(true, false)]);
+        enc.flush().unwrap();
+        assert_eq!(coding(&enc), main_4_0);
+
         let mut enc = open(Codec::H264, vec![frame(true, true), frame(true, false)]);
         enc.flush().unwrap();
-        let main_4_0 = (Some(H264Profile::Main), Some(H264Level::L4_0));
         assert_eq!(coding(&enc), main_4_0);
 
         let mut enc = open(Codec::Mjpeg, vec![frame(true, true)]);

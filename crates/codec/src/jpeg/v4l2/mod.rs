@@ -289,6 +289,9 @@ pub(crate) struct V4l2Context {
     scratch_failed: bool,
     /// Consecutive hardware-failure count.
     failures: u32,
+    /// Set when the queued JPEG's OUTPUT buffer was dequeued while waiting
+    /// for its source change.
+    output_returned: bool,
     /// Makes a stream build fail once its OUTPUT buffer is mapped.
     #[cfg(test)]
     fail_after_output_map: bool,
@@ -314,8 +317,9 @@ struct Stream {
 }
 
 /// The CAPTURE side of a stream: driver-chosen format and decode target.
-/// The CAPTURE queue is always single-plane DMABUF; multi-plane formats
-/// (NV12M) are renegotiated to their contiguous single-plane equivalents.
+/// The CAPTURE queue is DMABUF. A multi-plane 4:2:0 format (NV12M, YUV420M)
+/// is renegotiated to single-plane NV12 where the driver allows; a planar
+/// format the driver keeps takes a buffer per plane.
 struct Capture {
     kind: CapKind,
     cap_h: usize,
@@ -362,6 +366,7 @@ impl V4l2Context {
             output_counters: BufferCounters::new("v4l2_output_buffer", BufferMemory::DriverMapped),
             scratch_failed: false,
             failures: 0,
+            output_returned: false,
             #[cfg(test)]
             fail_after_output_map: false,
         })
@@ -496,11 +501,20 @@ impl V4l2Context {
     }
 
     /// Wait for the driver to raise `SOURCE_CHANGE` for the queued JPEG, or
-    /// to return it flagged as an error, then drain the pending events.
-    fn await_source_change(&self) -> Parsed {
+    /// to return it flagged as an error, then drain the pending events. An
+    /// OUTPUT buffer returned without an error sets
+    /// [`Self::output_returned`].
+    fn await_source_change(&mut self) -> Parsed {
         let parsed = match self.m2m.wait(Some(SOURCE_CHANGE_TIMEOUT)) {
             Ok(ready) if ready.event => Parsed::Signalled,
-            Ok(ready) if ready.output && self.output_rejected() => Parsed::Rejected,
+            Ok(ready) if ready.output => match self.m2m.output().dequeue() {
+                Ok(Some(done)) if done.flags.is_error() => Parsed::Rejected,
+                Ok(Some(_)) => {
+                    self.output_returned = true;
+                    Parsed::Silent
+                }
+                _ => Parsed::Silent,
+            },
             Ok(_) => Parsed::Silent,
             Err(_) => match events::wait(&self.device.dev, Some(SOURCE_CHANGE_TIMEOUT)) {
                 Ok(true) => Parsed::Signalled,
@@ -522,12 +536,6 @@ impl V4l2Context {
         // events, and aborts when that allocation fails.
         let _ = events::drain(&self.device.dev, MAX_EVENTS);
         parsed
-    }
-
-    /// Dequeues the returned OUTPUT buffer; whether it was flagged as an
-    /// error.
-    fn output_rejected(&self) -> bool {
-        matches!(self.m2m.output().dequeue(), Ok(Some(done)) if done.flags.is_error())
     }
 
     /// The driver's current CAPTURE format (`G_FMT`).
@@ -891,10 +899,10 @@ impl V4l2Context {
         }
 
         // Scratch: the hardware decodes into the codec-owned DMA buffer and the
-        // planes are copied out. Multi-plane formats are renegotiated to
-        // single-plane.
+        // planes are copied out. Multi-plane 4:2:0 formats are renegotiated
+        // to single-plane NV12; a three-plane 4:2:2 capture is kept.
         let mut single = cap;
-        if cap.num_planes != 1 {
+        if cap.num_planes != 1 && !matches!(kind, CapKind::Yuv422Planar) {
             let mut sfmt = uapi::v4l2_format {
                 type_: CAP,
                 ..Default::default()
@@ -932,6 +940,14 @@ impl V4l2Context {
         }
         let luma_stride = single.plane_fmt[0].bytesperline as usize;
         let chroma_stride = match (kind.is_planar(), buffers) {
+            (true, 3) if single.plane_fmt[1].bytesperline != single.plane_fmt[2].bytesperline => {
+                return Err(DecodeErr::Unsupported(format!(
+                    "{} CAPTURE with Cb rows {} bytes apart and Cr rows {}",
+                    uapi::fourcc_str(single.pixelformat),
+                    single.plane_fmt[1].bytesperline,
+                    single.plane_fmt[2].bytesperline
+                )));
+            }
             (true, 3) => single.plane_fmt[1].bytesperline as usize,
             (true, _) => luma_stride / 2,
             (false, _) => luma_stride,
@@ -971,22 +987,37 @@ impl V4l2Context {
     }
 
     /// Queue `planes` as the CAPTURE buffer, wait for the decode, and dequeue
-    /// both the decoded CAPTURE buffer and the consumed OUTPUT buffer.
-    fn decode_into(&self, planes: &[Plane<'_>], target: &str) -> Result<(), DecodeErr> {
+    /// the decoded CAPTURE buffer and, unless `output_returned`, the consumed
+    /// OUTPUT buffer. Either buffer flagged as an error fails with
+    /// `Unsupported`.
+    fn decode_into(
+        &self,
+        planes: &[Plane<'_>],
+        target: &str,
+        output_returned: bool,
+    ) -> Result<(), DecodeErr> {
         self.m2m
             .capture()
             .enqueue(0, planes, None)
             .map_err(|e| DecodeErr::Reset(format!("QBUF CAPTURE ({target}): {e}")))?;
-        match dequeue_within(self.m2m.capture(), DECODE_TIMEOUT) {
-            Ok(Some(_)) => {}
+        let capture_error = match dequeue_within(self.m2m.capture(), DECODE_TIMEOUT) {
+            Ok(Some(done)) => done.flags.is_error(),
             Ok(None) => return Err(DecodeErr::Reset("CAPTURE decode timeout".into())),
             Err(e) => return Err(DecodeErr::Reset(format!("DQBUF CAPTURE ({target}): {e}"))),
+        };
+        let output_error = if output_returned {
+            false
+        } else {
+            match dequeue_within(self.m2m.output(), DECODE_TIMEOUT) {
+                Ok(Some(done)) => done.flags.is_error(),
+                Ok(None) => return Err(DecodeErr::Reset("OUTPUT not returned".into())),
+                Err(e) => return Err(DecodeErr::Reset(format!("DQBUF OUTPUT: {e}"))),
+            }
+        };
+        if capture_error || output_error {
+            return Err(DecodeErr::Unsupported("the device refused the JPEG".into()));
         }
-        match dequeue_within(self.m2m.output(), DECODE_TIMEOUT) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(DecodeErr::Reset("OUTPUT not returned".into())),
-            Err(e) => Err(DecodeErr::Reset(format!("DQBUF OUTPUT: {e}"))),
-        }
+        Ok(())
     }
 
     /// Ensure the persistent scratch holds a dmabuf of at least `sizes[i]`
@@ -1058,6 +1089,7 @@ impl V4l2Context {
         final_h: usize,
         dst_stride: usize,
     ) -> Result<ImageInfo, DecodeErr> {
+        let output_returned = std::mem::take(&mut self.output_returned);
         let is_dst_dma = {
             let s = self
                 .stream
@@ -1076,7 +1108,7 @@ impl V4l2Context {
             // whole image (Y, then CbCr for NV12) is one contiguous plane at offset 0.
             let capacity = dst.capacity_bytes();
             let dmabuf = dst.dmabuf().map_err(|e| DecodeErr::Fatal(e.into()))?;
-            self.decode_into(&[dmabuf_plane(dmabuf, capacity)], "dmabuf")?;
+            self.decode_into(&[dmabuf_plane(dmabuf, capacity)], "dmabuf", output_returned)?;
             return Ok(ImageInfo {
                 width: final_w,
                 height: final_h,
@@ -1110,12 +1142,12 @@ impl V4l2Context {
         };
         match &self.scratch[..stream.cap.buffers] {
             [Some(y)] => {
-                self.decode_into(&[scratch_plane(y)?], "scratch")?;
+                self.decode_into(&[scratch_plane(y)?], "scratch", output_returned)?;
                 write(&[&map_scratch(y)?], dst)
             }
             [Some(y), Some(cb), Some(cr)] => {
                 let planes = [scratch_plane(y)?, scratch_plane(cb)?, scratch_plane(cr)?];
-                self.decode_into(&planes, "scratch")?;
+                self.decode_into(&planes, "scratch", output_returned)?;
                 write(
                     &[&map_scratch(y)?, &map_scratch(cb)?, &map_scratch(cr)?],
                     dst,
@@ -1129,6 +1161,7 @@ impl V4l2Context {
     /// The CAPTURE scratch is kept. Also cleans up queues left active by a failed
     /// rebuild. Errors are ignored.
     fn drop_stream(&mut self) {
+        self.output_returned = false;
         let stream = self.stream.take();
         let active = |q: &Queue| q.is_streaming() || !q.is_empty();
         if stream.is_none() && !active(self.m2m.output()) && !active(self.m2m.capture()) {

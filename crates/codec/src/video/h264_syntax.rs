@@ -238,10 +238,12 @@ pub(crate) fn other_visible_size(stream: &[u8], want: (usize, usize)) -> Option<
         .find(|&size| size != want)
 }
 
-/// The first SPS that parses among the NAL units before the first slice of
+/// The last SPS that parses among the NAL units before the first slice of
 /// Annex B `access_unit`.
 pub(crate) fn leading_sps(access_unit: &[u8]) -> Option<Sps> {
-    leading_nal_units(access_unit).find_map(|nal| Sps::parse(nal).ok())
+    leading_nal_units(access_unit)
+        .filter_map(|nal| Sps::parse(nal).ok())
+        .last()
 }
 
 impl Sps {
@@ -1854,10 +1856,10 @@ mod tests {
     }
 
     #[test]
-    fn the_leading_sps_is_the_first_before_the_slices() {
+    fn the_leading_sps_is_the_last_before_the_slices() {
         let first = sps_nal(77, 0, 31, 2, None);
         let second = sps_nal(100, 0, 41, 2, None);
-        let au = annex_b(&[&first, &pps(0, 0), &second, &[0x65, 0x88], &second]);
+        let au = annex_b(&[&second, &pps(0, 0), &first, &[0x65, 0x88], &second]);
         assert_eq!(leading_sps(&au).map(|s| s.level_idc), Some(31));
         let au = annex_b(&[&[0x09, 0x10], &second, &[0x65, 0x88]]);
         assert_eq!(leading_sps(&au).map(|s| s.level_idc), Some(41));

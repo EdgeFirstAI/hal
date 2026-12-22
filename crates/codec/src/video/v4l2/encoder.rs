@@ -908,10 +908,8 @@ impl V4l2Encoder {
     fn set_output_format(&self, stride: Option<usize>) -> Result<OutputFormat> {
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
         if self.device.quirks.ignores_output_bytesperline {
-            if let Some(stride) = stride {
-                if let Some(format) = self.set_padded_output_format(stride)? {
-                    return Ok(format);
-                }
+            if let Some(format) = stride.and_then(|s| self.set_padded_output_format(s)) {
+                return Ok(format);
             }
             return self
                 .apply_output_format(self.config.width, None)
@@ -926,26 +924,30 @@ impl V4l2Encoder {
     /// the configured size, so the device reads rows `stride` bytes apart.
     /// `None` when the device cannot take a format of that width or that
     /// crop, or when `stride` is the configured width's tight row.
-    fn set_padded_output_format(&self, stride: usize) -> Result<Option<OutputFormat>> {
+    fn set_padded_output_format(&self, stride: usize) -> Option<OutputFormat> {
         let (w, h) = (self.config.width, self.config.height);
         let row = copy::plane_shapes(self.config.input_format, w as usize, h as usize)
             .and_then(|s| s.first().map(|&(len, _)| len))
             .unwrap_or(w as usize);
         let bytes_per_pixel = row / (w as usize).max(1);
         if stride == row || bytes_per_pixel == 0 || !stride.is_multiple_of(bytes_per_pixel) {
-            return Ok(None);
+            return None;
         }
-        let Ok(width) = u32::try_from(stride / bytes_per_pixel) else {
-            return Ok(None);
+        let width = u32::try_from(stride / bytes_per_pixel).ok()?;
+        let format = match self.apply_output_format(width, Some(stride)) {
+            Ok((format, set_width)) if set_width == width && format.strides[0] == stride => format,
+            Ok(_) => {
+                log::debug!(
+                    "{}: no {width}-pixel OUTPUT format for {stride}-byte rows",
+                    self.path
+                );
+                return None;
+            }
+            Err(e) => {
+                log::debug!("{}: no {width}-pixel OUTPUT format: {e}", self.path);
+                return None;
+            }
         };
-        let (format, set_width) = self.apply_output_format(width, Some(stride))?;
-        if set_width != width || format.strides[0] != stride {
-            log::debug!(
-                "{}: no {width}-pixel OUTPUT format for {stride}-byte rows",
-                self.path
-            );
-            return Ok(None);
-        }
         let visible = Rect {
             left: 0,
             top: 0,
@@ -957,14 +959,14 @@ impl V4l2Encoder {
             .dev
             .set_selection(self.device.output, uapi::V4L2_SEL_TGT_CROP, visible, 0)
         {
-            Ok(r) if r == visible => Ok(Some(format)),
+            Ok(r) if r == visible => Some(format),
             Ok(r) => {
                 log::debug!("{}: OUTPUT crop is {r:?}, not {visible:?}", self.path);
-                Ok(None)
+                None
             }
             Err(e) => {
                 log::debug!("{}: no OUTPUT crop: {e}", self.path);
-                Ok(None)
+                None
             }
         }
     }
