@@ -42,6 +42,12 @@ const MTK_JPEG_ENC: &str = "mtk-jpeg-enc";
 const MTK_VDEC: &str = "mtk-vcodec-dec";
 /// The MediaTek H.264 encoder's `VIDIOC_QUERYCAP` driver name.
 const MTK_VENC: &str = "mtk-vcodec-enc";
+/// The prefix of the `VIDIOC_QUERYCAP` card of the MediaTek H.264 encoder
+/// built outside the kernel tree.
+const MTK_VENC_CARD: &str = "platform:";
+/// Pictures encoded before one drain: more than the V4L2 encoder's CAPTURE
+/// buffers.
+const JPEG_DRAIN_PICTURES: usize = 6;
 /// The `D` (a kernel oops occurred) bit of `/proc/sys/kernel/tainted`.
 const TAINT_DIE: u64 = 1 << 7;
 
@@ -140,17 +146,17 @@ fn known_issue_mtk_jpeg_greyscale() {
     }
 }
 
-/// The node of the V4L2 H.264 encoder or decoder in `direction`, when its
-/// `VIDIOC_QUERYCAP` driver name is `driver`; otherwise reports the skip
-/// and returns `None`.
-fn h264_node(direction: Direction, driver: &str) -> Option<String> {
-    codec_node(Codec::H264, direction, driver)
+/// The node of the V4L2 H.264 encoder, when its `VIDIOC_QUERYCAP` driver
+/// name is [`MTK_VENC`] and its card begins with [`MTK_VENC_CARD`];
+/// otherwise reports the skip and returns `None`.
+fn venc_node() -> Option<String> {
+    codec_node(Codec::H264, Direction::Encode, MTK_VENC, MTK_VENC_CARD)
 }
 
 /// The node of the V4L2 `codec` encoder or decoder in `direction`, when its
-/// `VIDIOC_QUERYCAP` driver name is `driver`; otherwise reports the skip
-/// and returns `None`.
-fn codec_node(codec: Codec, direction: Direction, driver: &str) -> Option<String> {
+/// `VIDIOC_QUERYCAP` driver name is `driver` and its card begins with
+/// `card`; otherwise reports the skip and returns `None`.
+fn codec_node(codec: Codec, direction: Direction, driver: &str, card: &str) -> Option<String> {
     let Some(node) = capabilities()
         .unwrap()
         .into_iter()
@@ -160,14 +166,21 @@ fn codec_node(codec: Codec, direction: Direction, driver: &str) -> Option<String
         probe::skip(&format!("no V4L2 {codec:?} {direction:?} device"));
         return None;
     };
-    let found = Device::open(&node)
-        .map(|d| d.capabilities().driver.clone())
+    let (found, found_card) = Device::open(&node)
+        .map(|d| {
+            (
+                d.capabilities().driver.clone(),
+                d.capabilities().card.clone(),
+            )
+        })
         .unwrap_or_default();
-    if found != driver {
-        probe::skip(&format!("{node} is {found}, not {driver}"));
+    if found != driver || !found_card.starts_with(card) {
+        probe::skip(&format!(
+            "{node} is {found} ({found_card}), not {driver} ({card}...)"
+        ));
         return None;
     }
-    probe::note(&format!("{direction:?} {node} ({found})"));
+    probe::note(&format!("{direction:?} {node} ({found}, {found_card})"));
     Some(node)
 }
 
@@ -200,12 +213,185 @@ fn sps_profile_and_level(au: &[u8]) -> Option<(u8, u8)> {
         .map(|i| (au[i + 4], au[i + 6]))
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+/// Reads an H.264 RBSP bit by bit.
+struct Bits {
+    rbsp: Vec<u8>,
+    pos: usize,
+}
+
+impl Bits {
+    /// The RBSP of `nal` after its header byte, without emulation
+    /// prevention bytes.
+    fn new(nal: &[u8]) -> Self {
+        let mut rbsp = Vec::with_capacity(nal.len());
+        let mut zeros = 0;
+        for &b in nal.iter().skip(1) {
+            if zeros >= 2 && b == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            rbsp.push(b);
+        }
+        Self { rbsp, pos: 0 }
+    }
+
+    fn u(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.rbsp.get(self.pos / 8)?;
+            v = (v << 1) | u32::from((byte >> (7 - self.pos % 8)) & 1);
+            self.pos += 1;
+        }
+        Some(v)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.u(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.u(zeros)?)
+    }
+
+    fn se(&mut self) -> Option<i64> {
+        let k = i64::from(self.ue()?);
+        Some(if k % 2 == 1 { (k + 1) / 2 } else { -k / 2 })
+    }
+
+    fn skip_scaling_list(&mut self, size: usize) -> Option<()> {
+        let (mut last, mut next) = (8i64, 8i64);
+        for _ in 0..size {
+            if next != 0 {
+                next = (last + self.se()?).rem_euclid(256);
+            }
+            if next != 0 {
+                last = next;
+            }
+        }
+        Some(())
+    }
+}
+
+/// `num_units_in_tick` and `time_scale` of the VUI timing of the first SPS
+/// in `au`; `None` when it has none.
+fn sps_vui_timing(au: &[u8]) -> Option<(u32, u32)> {
+    let start = (0..au.len().saturating_sub(4))
+        .find(|&i| au[i..i + 3] == [0, 0, 1] && au[i + 3] & 0x1f == 7)?;
+    let mut b = Bits::new(&au[start + 3..]);
+    let profile_idc = b.u(8)?;
+    b.u(16)?;
+    b.ue()?;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = b.ue()?;
+        if chroma_format_idc == 3 {
+            b.u(1)?;
+        }
+        b.ue()?;
+        b.ue()?;
+        b.u(1)?;
+        if b.u(1)? == 1 {
+            let lists = if chroma_format_idc == 3 { 12 } else { 8 };
+            for i in 0..lists {
+                if b.u(1)? == 1 {
+                    b.skip_scaling_list(if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    b.ue()?;
+    match b.ue()? {
+        0 => {
+            b.ue()?;
+        }
+        1 => {
+            b.u(1)?;
+            b.se()?;
+            b.se()?;
+            for _ in 0..b.ue()? {
+                b.se()?;
+            }
+        }
+        _ => {}
+    }
+    b.ue()?;
+    b.u(1)?;
+    b.ue()?;
+    b.ue()?;
+    if b.u(1)? == 0 {
+        b.u(1)?;
+    }
+    b.u(1)?;
+    if b.u(1)? == 1 {
+        for _ in 0..4 {
+            b.ue()?;
+        }
+    }
+    if b.u(1)? == 0 {
+        return None;
+    }
+    if b.u(1)? == 1 && b.u(8)? == 255 {
+        b.u(32)?;
+    }
+    if b.u(1)? == 1 {
+        b.u(1)?;
+    }
+    if b.u(1)? == 1 {
+        b.u(4)?;
+        if b.u(1)? == 1 {
+            b.u(24)?;
+        }
+    }
+    if b.u(1)? == 1 {
+        b.ue()?;
+        b.ue()?;
+    }
+    if b.u(1)? == 0 {
+        return None;
+    }
+    Some((b.u(32)?, b.u(32)?))
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/405
 #[test]
 #[ignore = "known-issue probe"]
-fn known_issue_mtk_venc_early_frame_interval() {
+fn known_issue_mtk_venc_zero_frame_rate() {
     let _sessions = sessions::take(1);
-    if h264_node(Direction::Encode, MTK_VENC).is_none() {
+    if venc_node().is_none() {
+        return;
+    }
+    let config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
+    let mut enc = VideoEncoder::new(config).expect("encoder open");
+    let src = nv12(1920, 1080);
+    let out = encode_frames(&mut enc, &src, 3, None);
+    let timing = out.first().and_then(|f| sps_vui_timing(&f.data));
+    probe::note(&format!(
+        "30 fps asked for: VUI num_units_in_tick and time_scale {timing:?}"
+    ));
+    let rate = timing
+        .filter(|&(tick, _)| tick != 0)
+        .map(|(tick, scale)| f64::from(scale) / (2.0 * f64::from(tick)));
+    if rate.is_none_or(|r| (r - 30.0).abs() > 0.01) {
+        let failure = format!("30 fps was asked for and the VUI timing is {timing:?}");
+        if probe::mode() == Mode::Off {
+            probe::bug("zero-frame-rate", &failure);
+        }
+        panic!("{failure}");
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/406
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_mtk_venc_profile_override() {
+    let _sessions = sessions::take(1);
+    if venc_node().is_none() {
         return;
     }
     let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
@@ -226,12 +412,12 @@ fn known_issue_mtk_venc_early_frame_interval() {
     }
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/406
 #[test]
 #[ignore = "known-issue probe"]
 fn known_issue_mtk_venc_level_floor() {
     let _sessions = sessions::take(1);
-    if h264_node(Direction::Encode, MTK_VENC).is_none() {
+    if venc_node().is_none() {
         return;
     }
     let mut config = EncoderConfig::h264(1920, 1080, PixelFormat::Nv12, 30.0);
@@ -263,12 +449,12 @@ fn known_issue_mtk_venc_level_floor() {
     );
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/404
 #[test]
 #[ignore = "known-issue probe"]
 fn known_issue_mtk_venc_padded_rows() {
     let _sessions = sessions::take(2);
-    if h264_node(Direction::Encode, MTK_VENC).is_none() {
+    if venc_node().is_none() {
         return;
     }
     let crop = Region::new(0, 0, 640, 480);
@@ -315,12 +501,12 @@ fn known_issue_mtk_venc_padded_rows() {
     }
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9991
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/403
 #[test]
 #[ignore = "known-issue probe"]
 fn known_issue_mtk_vdec_source_change_without_last() {
     let _sessions = sessions::take(1);
-    if h264_node(Direction::Decode, MTK_VDEC).is_none() {
+    if codec_node(Codec::H264, Direction::Decode, MTK_VDEC, "").is_none() {
         return;
     }
     let stream = testdata("h264_resolution_change.h264");
@@ -363,27 +549,86 @@ fn known_issue_mtk_vdec_source_change_without_last() {
     }
 }
 
-// known-issue: https://github.com/EdgeFirstAI/hal/issues/9995
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/407
 #[test]
 #[ignore = "known-issue probe"]
 fn known_issue_mtk_jpeg_enc_full_last_buffer() {
     let _sessions = sessions::take(1);
-    if codec_node(Codec::Mjpeg, Direction::Encode, MTK_JPEG_ENC).is_none() {
+    if codec_node(Codec::Mjpeg, Direction::Encode, MTK_JPEG_ENC, "").is_none() {
         return;
     }
     let config = EncoderConfig::new(Codec::Mjpeg, 640, 480, PixelFormat::Nv12, 30.0);
     let mut enc = VideoEncoder::new(config).expect("encoder open");
     let src = nv12(640, 480);
-    let out = encode_frames(&mut enc, &src, 3, None);
-    let sizes: Vec<usize> = out.iter().map(|f| f.data.len()).collect();
-    probe::note(&format!(
-        "3 pictures encoded to {} frames of {sizes:?} bytes",
-        out.len()
-    ));
-    if out.len() != 3 || !out.iter().all(|f| f.data.starts_with(&[0xff, 0xd8])) {
-        let failure = format!("3 pictures encoded to frames of {sizes:?} bytes");
+    let mut failure = None;
+    for count in [3, JPEG_DRAIN_PICTURES] {
+        let out = encode_frames(&mut enc, &src, count, None);
+        let sizes: Vec<usize> = out.iter().map(|f| f.data.len()).collect();
+        let pts: Vec<u64> = out.iter().map(|f| f.pts).collect();
+        probe::note(&format!(
+            "{count} pictures encoded to {} frames of {sizes:?} bytes, pts {pts:?}",
+            out.len()
+        ));
+        let whole = out.iter().all(|f| f.data.starts_with(&[0xff, 0xd8]));
+        if failure.is_none() && (!whole || !pts.iter().copied().eq(0..count as u64)) {
+            failure = Some(format!(
+                "{count} pictures encoded to frames of {sizes:?} bytes, pts {pts:?}"
+            ));
+        }
+    }
+    if let Some(failure) = failure {
         if probe::mode() == Mode::Off {
             probe::bug("empty-last-picture", &failure);
+        }
+        panic!("{failure}");
+    }
+}
+
+// known-issue: https://github.com/EdgeFirstAI/hal/issues/408
+#[test]
+#[ignore = "known-issue probe"]
+fn known_issue_mtk_jpeg_enc_stopped_after_drain() {
+    let _sessions = sessions::take(1);
+    if codec_node(Codec::Mjpeg, Direction::Encode, MTK_JPEG_ENC, "").is_none() {
+        return;
+    }
+    let config = EncoderConfig::new(Codec::Mjpeg, 640, 480, PixelFormat::Nv12, 30.0);
+    let mut enc = VideoEncoder::new(config).expect("encoder open");
+    let src = nv12(640, 480);
+    let first = encode_frames(&mut enc, &src, 3, None).len();
+    let mut second = 0;
+    let mut failure = None;
+    for i in 0..3 {
+        paint(&src, i);
+        let opts = FrameOptions {
+            pts: i as u64,
+            ..FrameOptions::default()
+        };
+        match enc.encode(&src, &opts) {
+            Ok(frame) => second += usize::from(frame.is_some()),
+            Err(e) => {
+                failure = Some(format!("picture {i} after a drain: {e}"));
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        match enc.flush() {
+            Ok(frames) => second += frames.len(),
+            Err(e) => failure = Some(format!("second drain: {e}")),
+        }
+    }
+    probe::note(&format!(
+        "3 pictures encoded to {first} frames, then to {second} after the drain"
+    ));
+    if failure.is_none() && second != 3 {
+        failure = Some(format!(
+            "3 pictures after a drain encoded to {second} frames"
+        ));
+    }
+    if let Some(failure) = failure {
+        if probe::mode() == Mode::Off {
+            probe::bug("stopped-after-drain", &failure);
         }
         panic!("{failure}");
     }

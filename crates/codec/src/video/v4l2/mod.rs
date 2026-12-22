@@ -94,8 +94,11 @@ pub(crate) struct Quirks {
     /// Encodes a profile and level of its own, whatever
     /// `V4L2_CID_MPEG_VIDEO_H264_PROFILE` and `V4L2_CID_MPEG_VIDEO_H264_LEVEL`
     /// select, when the OUTPUT frame interval is set before streaming
-    /// starts, and writes a VUI `num_units_in_tick` of zero when it is not.
+    /// starts.
     pub early_frame_interval_overrides_coding: bool,
+    /// Writes a VUI `num_units_in_tick` of zero when the OUTPUT frame
+    /// interval is not set before streaming starts.
+    pub zero_vui_timing: bool,
     /// Writes at least the H.264 level `encoder::level_floor` gives for the
     /// picture size, whatever lower level `V4L2_CID_MPEG_VIDEO_H264_LEVEL`
     /// selects.
@@ -108,13 +111,19 @@ pub(crate) struct Quirks {
     /// `V4L2_BUF_FLAG_LAST`.
     pub no_last_at_source_change: bool,
     /// Returns the empty CAPTURE buffer flagged `V4L2_BUF_FLAG_LAST` that
-    /// ends a drain with a `bytesused` of its whole length.
+    /// ends a drain with a `bytesused` of its whole length, holding the
+    /// data and timestamp it last held.
     pub full_empty_last_buffer: bool,
+    /// Runs no job on an open file after a drain, whatever
+    /// `V4L2_ENC_CMD_START` or streaming both queues off and on again.
+    pub stopped_after_drain: bool,
 }
 
 impl Quirks {
-    /// The quirks of the driver `VIDIOC_QUERYCAP` names.
-    pub fn of(driver: &str) -> Self {
+    /// The quirks of the driver `VIDIOC_QUERYCAP` names, with the card it
+    /// names.
+    pub fn of(driver: &str, card: &str) -> Self {
+        let mtk_vcodec_enc = card.starts_with("platform:");
         match driver {
             "berlin-h1-venc" => Self {
                 // known-issue: https://github.com/EdgeFirstAI/hal/issues/374
@@ -130,23 +139,27 @@ impl Quirks {
                 ..Self::default()
             },
             "mtk-jpeg-enc" => Self {
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9995
-                full_empty_last_buffer: !edgefirst_tensor::known_issue::workaround_off(9995),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/407
+                full_empty_last_buffer: !edgefirst_tensor::known_issue::workaround_off(407),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/408
+                stopped_after_drain: !edgefirst_tensor::known_issue::workaround_off(408),
                 ..Self::default()
             },
             "mtk-vcodec-dec" => Self {
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9991
-                no_last_at_source_change: !edgefirst_tensor::known_issue::workaround_off(9991),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/403
+                no_last_at_source_change: !edgefirst_tensor::known_issue::workaround_off(403),
                 ..Self::default()
             },
-            "mtk-vcodec-enc" => Self {
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9993
+            "mtk-vcodec-enc" if mtk_vcodec_enc => Self {
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
                 early_frame_interval_overrides_coding:
-                    !edgefirst_tensor::known_issue::workaround_off(9993),
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9994
-                level_floor: !edgefirst_tensor::known_issue::workaround_off(9994),
-                // known-issue: https://github.com/EdgeFirstAI/hal/issues/9992
-                ignores_output_bytesperline: !edgefirst_tensor::known_issue::workaround_off(9992),
+                    !edgefirst_tensor::known_issue::workaround_off(406),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/405
+                zero_vui_timing: !edgefirst_tensor::known_issue::workaround_off(405),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/406
+                level_floor: !edgefirst_tensor::known_issue::workaround_off(406),
+                // known-issue: https://github.com/EdgeFirstAI/hal/issues/404
+                ignores_output_bytesperline: !edgefirst_tensor::known_issue::workaround_off(404),
                 ..Self::default()
             },
             "syna-v4g-vdec" => Self {
@@ -216,7 +229,7 @@ impl M2mDevice {
         }
         let output = caps.output_buf_type()?;
         let capture = caps.capture_buf_type()?;
-        let quirks = Quirks::of(&caps.driver);
+        let quirks = Quirks::of(&caps.driver, &caps.card);
         Some(Self {
             dev,
             output,
@@ -286,7 +299,7 @@ mod tests {
 
     #[test]
     fn quirks_follow_the_driver_name() {
-        let encoder = Quirks::of("berlin-h1-venc");
+        let encoder = Quirks::of("berlin-h1-venc", "");
         assert!(
             encoder.needs_registration
                 && encoder.ignores_force_key_frame
@@ -295,33 +308,47 @@ mod tests {
                 && encoder.dirty_capture_buffers
         );
         assert_eq!(
-            Quirks::of("syna-v4g-vdec"),
+            Quirks::of("syna-v4g-vdec", ""),
             Quirks {
                 needs_registration: true,
                 ..Quirks::default()
             }
         );
-        let encoder = Quirks::of("mtk-vcodec-enc");
+        let encoder = Quirks::of("mtk-vcodec-enc", "platform:mt8188");
         assert!(
             encoder.early_frame_interval_overrides_coding
+                && encoder.zero_vui_timing
                 && encoder.level_floor
                 && encoder.ignores_output_bytesperline
         );
         assert!(!encoder.needs_registration && !encoder.baseline_only);
         assert_eq!(
-            Quirks::of("mtk-jpeg-enc"),
+            Quirks::of("mtk-jpeg-enc", "mtk-jpeg-enc"),
             Quirks {
                 full_empty_last_buffer: true,
+                stopped_after_drain: true,
                 ..Quirks::default()
             }
         );
         assert_eq!(
-            Quirks::of("mtk-vcodec-dec"),
+            Quirks::of("mtk-vcodec-dec", "platform:mt8188"),
             Quirks {
                 no_last_at_source_change: true,
                 ..Quirks::default()
             }
         );
-        assert_eq!(Quirks::of("hantro-vpu"), Quirks::default());
+        assert_eq!(Quirks::of("hantro-vpu", ""), Quirks::default());
+    }
+
+    #[test]
+    fn mediatek_encoder_quirks_follow_the_card() {
+        assert_eq!(
+            Quirks::of("mtk-vcodec-enc", "MT8188 video encoder"),
+            Quirks::default()
+        );
+        assert_eq!(
+            Quirks::of("mtk-vcodec-dec", "MT8173 video decoder"),
+            Quirks::of("mtk-vcodec-dec", "platform:mt8188")
+        );
     }
 }

@@ -685,9 +685,9 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/376 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/377 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/387 -->
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9992 -->
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9993 -->
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9994 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/404 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/405 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/406 -->
 - **Discovery is by capability.** Any streaming M2M node whose CAPTURE queue
   lists H.264 and whose OUTPUT queue lists the input format qualifies. Names are
   never used to find a device: `vsi_v4l2` on the i.MX 8M Plus leaves its sysfs
@@ -705,11 +705,13 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
   profile or level until the stream's first SPS; and its `MMAP` CAPTURE buffers come with dirty
   CPU cache lines, which the encoder drops with a read-write
   `DMA_BUF_IOCTL_SYNC` on each buffer's export before first queueing it.
-  MediaTek's `mtk-vcodec-enc` on the Genio 700 (MT8390) has three: with an
-  OUTPUT frame interval set before `STREAMON` it encodes a profile and level
-  of its own, so the encoder sets the interval after `STREAMON`, where the
-  device writes a VUI `num_units_in_tick` of zero, and the encoder writes the
-  configured frame rate into each SPS it returns; it writes at least the level
+  MediaTek's `mtk-vcodec-enc` built outside the kernel tree, on the Genio
+  700 (MT8390), has four, and is told apart from the in-tree driver of the
+  same name by a card beginning `platform:`: with an OUTPUT frame interval
+  set before `STREAMON` it encodes a profile and level of its own, so the
+  encoder sets the interval after `STREAMON`; without an interval set before
+  `STREAMON` it writes a VUI `num_units_in_tick` of zero, so the encoder
+  writes the configured frame rate into each SPS it returns; it writes at least the level
   its picture size in macroblocks calls for, so the encoder raises a level
   below that floor, asked for or chosen, to the floor and sets it, so the
   level `EncoderInfo` reports from `new()` is the one the stream carries; and it reads OUTPUT rows at the format width
@@ -796,7 +798,7 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 
 - **CAPTURE formats.** The backend takes the first the device writes of `NV12` (one buffer), `NV12M` (luma and chroma in two buffers) and `MM21`, MediaTek's tiled NV12 in two buffers; `capabilities()` lists what each decoder can write. `NV12M` frames are `Nv12` tensors and `MM21` frames `Mm21` tensors, both built with `from_planes`. A device that writes two buffers needs two-plane tensors in an `OutputPool::Provided`. An `MM21` frame whose visible rectangle does not start at the origin is refused, since a tile has no row-major offset.
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9991 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/403 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/334 -->
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/374 -->
 - **Resolution changes.** The driver reports `V4L2_EVENT_SOURCE_CHANGE` and flags the last CAPTURE buffer of the old format with `V4L2_BUF_FLAG_LAST`. Drivers deliver the two in either order, or in the same wake-up (`msm_vidc` on the IQ-9075), so the backend reads pending events before it dequeues pictures and again when it dequeues the last buffer. A change that arrives after the last buffer is applied at once. MediaTek's `mtk-vcodec-dec` flags no buffer last: it returns every picture of the old format before the event, so the backend dequeues what is ready and applies the change on the event. Only then is the CAPTURE queue freed and set up for the new format.
@@ -806,8 +808,9 @@ The UAPI structs must match the kernel's `sizeof`: a wrong size yields the wrong
 
 ## MJPEG
 
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/9995 -->
-MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the stateful encoder takes a JPEG CAPTURE format (`V4L2_PIX_FMT_JPEG`, else `MJPEG`): the H.264 controls and access-unit parsing are skipped, `V4L2_CID_JPEG_COMPRESSION_QUALITY` is set, and every CAPTURE buffer is one key-frame picture. MediaTek's `mtk-jpeg-enc` ends a drain with an empty buffer flagged last whose `bytesused` is its whole length, so on that device a last buffer that does not begin with a JPEG start-of-image marker carries no picture. Decoding goes through `video::v4l2::mjpeg`, a thin `DecoderBackend` over the image path's V4L2 JPEG decoder (`ImageDecoder` on `Engine::V4l2`) that decodes each picture into a pool tensor and returns it at once; a size or format change rebuilds an allocated pool. On Media Foundation the decoder takes `MFVideoFormat_MJPG`, hardware transforms first (NVIDIA's MJPEG decoder is D3D11-aware, so its pictures take the same GPU copy as DXVA H.264). MJPEG decoders need a frame size on the input type, so the decoder opens with a placeholder size and, when a picture of another size arrives, drains and sets the picture's size (`Transform::change_input_type`). Windows has no MJPEG encoder transform, so MJPEG encoding is `Unsupported` there.
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/407 -->
+<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/408 -->
+MJPEG reuses the H.264 backends where the platform's model fits. On V4L2 the stateful encoder takes a JPEG CAPTURE format (`V4L2_PIX_FMT_JPEG`, else `MJPEG`): the H.264 controls and access-unit parsing are skipped, `V4L2_CID_JPEG_COMPRESSION_QUALITY` is set, and every CAPTURE buffer is one key-frame picture. MediaTek's `mtk-jpeg-enc` ends a drain with an empty buffer flagged last whose `bytesused` is its whole length and which holds the data and timestamp it last held, so on that device a last buffer whose timestamp matches no source still in flight carries no picture. It also runs no job on an open file after a drain, whatever `V4L2_ENC_CMD_START` or streaming both queues off and on again, so the encoder opens the device again for each stream after the first there. Decoding goes through `video::v4l2::mjpeg`, a thin `DecoderBackend` over the image path's V4L2 JPEG decoder (`ImageDecoder` on `Engine::V4l2`) that decodes each picture into a pool tensor and returns it at once; a size or format change rebuilds an allocated pool. On Media Foundation the decoder takes `MFVideoFormat_MJPG`, hardware transforms first (NVIDIA's MJPEG decoder is D3D11-aware, so its pictures take the same GPU copy as DXVA H.264). MJPEG decoders need a frame size on the input type, so the decoder opens with a placeholder size and, when a picture of another size arrives, drains and sets the picture's size (`Transform::change_input_type`). Windows has no MJPEG encoder transform, so MJPEG encoding is `Unsupported` there.
 
 ## Media Foundation backend (Windows)
 

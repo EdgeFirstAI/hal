@@ -950,7 +950,7 @@ impl V4l2Decoder {
                         stream.changing = true;
                         self.after_last()?;
                     } else if self.device.quirks.no_last_at_source_change {
-                        // known-issue: https://github.com/EdgeFirstAI/hal/issues/9991
+                        // known-issue: https://github.com/EdgeFirstAI/hal/issues/403
                         // The old format's pictures precede the event.
                         stream.changing = true;
                         self.collect()?;
