@@ -79,7 +79,7 @@ jobs:
       publishing: ${{ steps.resolve.outputs.publishing }}
     steps:
       - id: resolve
-        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@f02c0b43c8fb9f122b92534534f5bc1fe376fd40
+        uses: EdgeFirstAI/.github/.github/actions/resolve-release-build@5bdc1387aacd35adbcfcc00833ab224048fd1157
         with:
           build-workflow: release.yml
           tag: ${{ inputs.tag }}
@@ -475,7 +475,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Create Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60  # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           tag_name: ${{ needs.resolve.outputs.tag }}
           files: dist/*
