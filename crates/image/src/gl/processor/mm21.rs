@@ -274,6 +274,8 @@ impl GLProcessorST {
         let chroma = src.chroma().ok_or(Error::NotAnImage)?;
         for offset in [src.plane_offset(), chroma.plane_offset()] {
             let offset = offset.unwrap_or(0);
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/306
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/311
             if rejects_unaligned_import_offset(self.misplaces_unaligned_offsets(), offset) {
                 return Err(Error::NotSupported(format!(
                     "MM21 plane offset {offset} is not {DMA_IMPORT_OFFSET_ALIGN}-byte aligned"
