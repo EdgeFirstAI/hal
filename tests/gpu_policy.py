@@ -3,7 +3,8 @@
 
 """GPU test policy.
 
-Linux skips when the destination is host memory. Windows skips unless
+Linux skips when the destination is host memory, and fails instead where the GL
+tests must run (``tests.host_env.requirement("gl")``). Windows skips unless
 ``HAL_TEST_REQUIRE_GL=1`` opts in (ANGLE configured via ``EDGEFIRST_ANGLE_PATH``), in
 which case it must run and pass like macOS; the destination is normally ``DMA_BUF`` (a
 D3D11 texture), falling back to PBO for dtypes the display cannot render into. macOS
@@ -17,6 +18,8 @@ import sys
 
 import pytest
 
+from tests.host_env import requirement
+
 
 def skip_unless_gpu_backed(dst) -> None:
     """Enforce the GPU test policy on a ``create_image()`` result.
@@ -24,7 +27,8 @@ def skip_unless_gpu_backed(dst) -> None:
     - Windows: skip unless ``HAL_TEST_REQUIRE_GL=1`` (ANGLE configured via
       ``EDGEFIRST_ANGLE_PATH``); once opted in, require a GPU-backed tensor, normally
       ``DMA_BUF`` (a D3D11 texture), or PBO for dtypes the display cannot render into.
-    - Linux: skip when the destination is host memory.
+    - Linux: skip when the destination is host memory, or fail where the GL tests
+      must run.
     - macOS: require a GPU-backed tensor.
     """
     mem = str(dst.memory)
@@ -43,9 +47,13 @@ def skip_unless_gpu_backed(dst) -> None:
         return
     if sys.platform.startswith("linux"):
         if host:
-            pytest.skip(
-                "Linux CI has no real GPU; create_image() fell back to host memory"
-            )
+            cause = requirement("gl")
+            if cause is not None:
+                pytest.fail(
+                    f"create_image() yielded {dst.memory!r}, and GPU tests must "
+                    f"run here because {cause}"
+                )
+            pytest.skip("no GPU here; create_image() fell back to host memory")
         return
     if sys.platform == "darwin":
         assert not host, (

@@ -542,9 +542,9 @@ fn known_issue_cuda_d3d11_padded_texture_import() {
         probe::skip("the WARP adapter has no CUDA device");
         return;
     }
-    let required = std::env::var("HAL_TEST_REQUIRE_CUDA").as_deref() == Ok("1");
     let cuda = edgefirst_tensor::is_cuda_available();
-    if !cuda_require::decide(cuda, required, NAME, "no CUDA runtime") {
+    let required = cuda_require::required();
+    if !edgefirst_test_env::decide(cuda, required.as_deref(), NAME, "no CUDA runtime") {
         probe::skip("no CUDA runtime");
         return;
     }

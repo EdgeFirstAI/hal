@@ -38,7 +38,7 @@ pub(crate) fn dma_allocated<T, E: std::fmt::Debug>(result: Result<T, E>, what: &
         Err(e) => {
             let usable = dma_require::decide(
                 edgefirst_tensor::is_dma_available(),
-                dma_require::required(),
+                dma_require::required().as_deref(),
                 what,
                 "no usable DMA heap",
             );

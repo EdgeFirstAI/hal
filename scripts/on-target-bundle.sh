@@ -23,8 +23,7 @@
 #                         Python codec tests
 #   python-cpXY/          with PYTHON_WHEELS: the unpacked wheels built for
 #                         one CPython version only, such as numpy
-#   scripts/              on-target-run.sh, check-single-home.sh,
-#                         dma-heap-setup.sh
+#   scripts/              on-target-run.sh, check-single-home.sh
 #   testdata/             testdata/ merged with every crates/*/testdata
 #   MANIFEST              commit, arch, glibc floor, features
 # bench bundle:
@@ -278,8 +277,7 @@ if [[ "${MODE}" == tests ]]; then
     mkdir -p "${OUT}/crates/${c}"
     cp -a "crates/${c}/src" "crates/${c}/include" "${OUT}/crates/${c}/"
   done
-  cp scripts/on-target-run.sh scripts/check-single-home.sh \
-     .github/scripts/dma-heap-setup.sh "${OUT}/scripts/"
+  cp scripts/on-target-run.sh scripts/check-single-home.sh "${OUT}/scripts/"
   if [[ -n "${PYTHON_WHEELS}" ]]; then
     bundle_python "${PYTHON_WHEELS}"
   fi

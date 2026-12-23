@@ -3,6 +3,12 @@
 
 //! Test-only helpers: skip reporting and the allocation policy live in the
 //! shared `outcome` file; this module adds the DMA and G2D probes.
+//!
+//! The test binary checks GL and G2D against the host when it starts.
+
+edgefirst_test_env::launch_check!(Gl, G2d);
+
+use edgefirst_test_env::Feature;
 
 #[path = "../../tensor/tests/support/outcome.rs"]
 #[allow(dead_code)]
@@ -14,13 +20,13 @@ pub(crate) use outcome::{allocated, current_test, report_skip, Expect};
 #[allow(dead_code)]
 mod dma_require;
 
-/// [`edgefirst_tensor::is_dma_available`] under the `HAL_TEST_REQUIRE_DMA=1`
-/// policy: on a lane that requires a DMA heap, an unavailable one fails the
-/// calling test.
+/// [`edgefirst_tensor::is_dma_available`]; when DMA tests must run here (a DMA
+/// heap on this host, or `HAL_TEST_REQUIRE_DMA=1`), an unavailable heap fails
+/// the calling test.
 pub(crate) fn is_dma_available() -> bool {
     dma_require::decide(
         edgefirst_tensor::is_dma_available(),
-        dma_require::required(),
+        dma_require::required().as_deref(),
         &current_test(),
         "no usable DMA heap (no /dev/dma_heap node, or it is not openable by this user)",
     )
@@ -33,8 +39,8 @@ pub(crate) fn dma_if_available() -> Option<edgefirst_tensor::TensorMemory> {
     edgefirst_tensor::is_dma_available().then_some(edgefirst_tensor::TensorMemory::DmaBuf)
 }
 
-/// [`edgefirst_tensor::is_gpu_buffer_available`], under the `HAL_TEST_REQUIRE_DMA=1` policy on Linux
-/// where the buffers are DMA-BUFs.
+/// [`edgefirst_tensor::is_gpu_buffer_available`], through [`is_dma_available`] on Linux where the
+/// buffers are DMA-BUFs.
 #[cfg_attr(not(feature = "opengl"), allow(dead_code))]
 pub(crate) fn is_gpu_buffer_available() -> bool {
     #[cfg(target_os = "linux")]
@@ -43,8 +49,8 @@ pub(crate) fn is_gpu_buffer_available() -> bool {
     edgefirst_tensor::is_gpu_buffer_available()
 }
 
-/// Unwraps a DMA-BUF allocation: it must succeed when the heap probe (under
-/// `HAL_TEST_REQUIRE_DMA`) says the heap is usable, and may fail with a warning otherwise.
+/// Unwraps a DMA-BUF allocation: it must succeed when [`is_dma_available`] says the heap is
+/// usable, and may fail with a warning otherwise.
 pub(crate) fn dma_allocated<T, E: std::fmt::Debug>(result: Result<T, E>, what: &str) -> Option<T> {
     match result {
         Ok(value) => Some(value),
@@ -72,44 +78,31 @@ pub(crate) fn gpu_buffer_allocated<T, E: std::fmt::Debug>(
     }
 }
 
-/// Why a G2D test skips on this host, or `None` when it runs. Applies the
-/// `HAL_TEST_REQUIRE_G2D=1` policy to `available`.
+/// Why a G2D test skips on this host, or `None` when it runs.
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_G2D=1` and `available` is `false`.
+/// When `available` is `false` and G2D tests must run here
+/// ([`edgefirst_test_env::Feature::requirement`]).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn g2d_skip_reason(available: bool) -> Option<&'static str> {
     (!g2d_required_or(available)).then_some("G2D library (libg2d.so.2) not available")
 }
 
-/// Applies the `HAL_TEST_REQUIRE_G2D=1` policy to a G2D availability probe.
+/// `available`, for a G2D availability probe.
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_G2D=1` and `available` is `false`.
+/// When `available` is `false` and G2D tests must run here: the host offers
+/// G2D or the lane sets `HAL_TEST_REQUIRE_G2D=1`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn g2d_required_or(available: bool) -> bool {
-    let required = std::env::var("HAL_TEST_REQUIRE_G2D").as_deref() == Ok("1");
-    g2d_decide(available, required, &current_test())
-}
-
-fn g2d_decide(available: bool, required: bool, what: &str) -> bool {
-    assert!(
-        available || !required,
-        "HAL_TEST_REQUIRE_G2D=1 but {what} would have skipped while reporting success: \
-         libg2d.so.2 did not load or G2D failed to initialize"
-    );
-    available
-}
-
-#[test]
-fn g2d_policy_skips_unless_required() {
-    assert!(g2d_decide(true, true, "t"));
-    assert!(g2d_decide(true, false, "t"));
-    assert!(!g2d_decide(false, false, "t"));
-    let required_but_missing = std::panic::catch_unwind(|| g2d_decide(false, true, "t"));
-    assert!(required_but_missing.is_err());
+    edgefirst_test_env::decide(
+        available,
+        Feature::G2d.requirement().as_deref(),
+        &current_test(),
+        "libg2d.so.2 did not load or G2D failed to initialize",
+    )
 }
 
 /// Source crops `(x, y, width, height)` of a 1920x1080 frame, in the order

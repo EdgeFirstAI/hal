@@ -827,7 +827,7 @@ mod tests {
     use super::*;
 
     // ─── DmaImportAttrs::from_tensor tests ───────────────────────────
-    // These require real DMA-BUF allocations; they skip without a heap unless HAL_TEST_REQUIRE_DMA=1.
+    // These require real DMA-BUF allocations; they skip without a heap unless DMA tests must run here.
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use crate::test_support::is_dma_available;

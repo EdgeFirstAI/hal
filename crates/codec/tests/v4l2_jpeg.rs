@@ -347,7 +347,7 @@ fn v4l2_zero_copy_dma_nv12() {
     );
     let usable = dma_require::decide(
         edgefirst_tensor::is_dma_available(),
-        dma_require::required(),
+        dma_require::required().as_deref(),
         "v4l2_zero_copy_dma_nv12",
         "no usable DMA heap",
     );

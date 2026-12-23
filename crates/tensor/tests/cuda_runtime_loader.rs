@@ -3,33 +3,16 @@
 
 //! The CUDA runtime loader against a real libcudart.
 //!
-//! Without a runtime this skips; under `HAL_TEST_REQUIRE_CUDA=1` that skip is
-//! a failure.
+//! Without a runtime this skips; where the CUDA tests must run that skip is a
+//! failure.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
-/// Only `decide` is used.
 #[path = "support/cuda_require.rs"]
-#[allow(dead_code)]
 mod cuda_require;
 
-fn cuda_required() -> bool {
-    std::env::var("HAL_TEST_REQUIRE_CUDA").as_deref() == Ok("1")
-}
+edgefirst_test_env::launch_check!(Cuda);
 
-fn cuda_or_skip(what: &str) -> bool {
-    use std::io::Write;
-    let why = "no CUDA runtime (libcudart / cudart64_*.dll not found by the loader)";
-    let run = cuda_require::decide(
-        edgefirst_tensor::is_cuda_available(),
-        cuda_required(),
-        what,
-        why,
-    );
-    if !run {
-        let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {what} - {why}");
-    }
-    run
-}
+use cuda_require::cuda_available_or_skip as cuda_or_skip;
 
 #[test]
 fn a_loaded_cuda_runtime_names_its_library_and_creates_a_stream() {
@@ -59,9 +42,12 @@ fn a_loaded_cuda_runtime_names_its_library_and_creates_a_stream() {
                 edgefirst_tensor::stream_destroy(stream);
             }
         }
-        None => assert!(
-            !cuda_required(),
-            "HAL_TEST_REQUIRE_CUDA=1 but the loaded runtime could not create a stream"
-        ),
+        None => {
+            if let Some(why) = cuda_require::required() {
+                panic!(
+                    "the loaded runtime could not create a stream, and it must here because {why}"
+                );
+            }
+        }
     }
 }

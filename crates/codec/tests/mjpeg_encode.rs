@@ -14,12 +14,16 @@ use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 #[path = "common/sessions.rs"]
 mod sessions;
 
+/// The DMA require gate: a skip here fails under `HAL_TEST_REQUIRE_DMA=1`.
+#[path = "../../tensor/tests/support/dma_require.rs"]
+mod dma_require;
+
 fn skip(test: &str, why: &str) {
     use std::io::Write;
     let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {test} - {why}");
 }
 
-fn source(w: usize, h: usize, frame: usize) -> Option<TensorDyn> {
+fn source(w: usize, h: usize, frame: usize) -> TensorDyn {
     let t = TensorDyn::image(
         w,
         h,
@@ -28,7 +32,7 @@ fn source(w: usize, h: usize, frame: usize) -> Option<TensorDyn> {
         Some(TensorMemory::DmaBuf),
         CpuAccess::ReadWrite,
     )
-    .ok()?;
+    .expect("DMA-BUF image");
     let stride = t.effective_row_stride().unwrap();
     {
         let mut m = t.map_bytes(CpuAccess::Write).unwrap();
@@ -43,7 +47,7 @@ fn source(w: usize, h: usize, frame: usize) -> Option<TensorDyn> {
             }
         }
     }
-    Some(t)
+    t
 }
 
 /// The mean luma difference between `jpeg`, decoded on the CPU, and `src`.
@@ -84,6 +88,9 @@ fn luma_difference(jpeg: &[u8], src: &TensorDyn) -> f64 {
 fn mjpeg_pictures_decode_to_their_sources() {
     let _sessions = sessions::take(2);
     const TEST: &str = "mjpeg_pictures_decode_to_their_sources";
+    if !dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), TEST) {
+        return;
+    }
     let (w, h) = (640usize, 480usize);
     let mut config = EncoderConfig::new(Codec::Mjpeg, w as u32, h as u32, PixelFormat::Nv12, 30.0);
     config.quality = Some(90);
@@ -93,10 +100,7 @@ fn mjpeg_pictures_decode_to_their_sources() {
         Err(CodecError::Unsupported(why)) => return skip(TEST, &why.to_string()),
         Err(e) => panic!("{e}"),
     };
-    let sources: Vec<TensorDyn> = (0..3).filter_map(|f| source(w, h, f)).collect();
-    if sources.len() < 3 {
-        return skip(TEST, "no DMA-BUF images");
-    }
+    let sources: Vec<TensorDyn> = (0..3).map(|f| source(w, h, f)).collect();
     let mut frames = Vec::new();
     for (pts, src) in sources.iter().enumerate() {
         let opts = FrameOptions {
@@ -119,9 +123,10 @@ fn mjpeg_pictures_decode_to_their_sources() {
 fn a_hardware_image_encoder_writes_the_source() {
     let _sessions = sessions::take(2);
     const TEST: &str = "a_hardware_image_encoder_writes_the_source";
-    let Some(src) = source(640, 480, 0) else {
-        return skip(TEST, "no DMA-BUF images");
-    };
+    if !dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), TEST) {
+        return;
+    }
+    let src = source(640, 480, 0);
     let mut encoder = ImageEncoder::new(Codec::Jpeg).unwrap();
     encoder.set_engine(Engine::V4l2);
     let jpeg = match encoder.encode(&src) {

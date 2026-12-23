@@ -208,7 +208,7 @@ jobs:
       runner-class-linux: larger
       runner-class-linux-arm: larger
       pre-command: bash .github/scripts/ci-setup.sh
-      board-pre-command: BOARD=1 SKIP_PACKAGES=1 SKIP_TESTDATA=1 bash .github/scripts/ci-setup.sh
+      board-pre-command: SKIP_PACKAGES=1 SKIP_TESTDATA=1 bash .github/scripts/ci-setup.sh
       # One test at a time in each board binary.
       board-binary-args: --test-threads=1
       # One process per binary: the image and tensor lib binaries filtered to

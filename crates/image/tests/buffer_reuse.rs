@@ -21,6 +21,30 @@ use edgefirst_tensor::{
 #[allow(dead_code)]
 mod outcome;
 
+/// The DMA require gate: a skip here fails under `HAL_TEST_REQUIRE_DMA=1`.
+#[path = "../../tensor/tests/support/dma_require.rs"]
+#[allow(dead_code)]
+mod dma_require;
+
+edgefirst_test_env::launch_check!(Gl);
+
+/// Whether `p` has an OpenGL backend. Writes a skip and returns `false` when
+/// it has none.
+///
+/// # Panics
+///
+/// When it has none and GL tests must run here
+/// (`edgefirst_test_env::Feature::requirement`).
+fn gl_or_skip(p: &ImageProcessor, what: &str) -> bool {
+    let why = "OpenGL not available";
+    let require = edgefirst_test_env::Feature::Gl.requirement();
+    let run = edgefirst_test_env::decide(p.opengl.is_some(), require.as_deref(), what, why);
+    if !run {
+        edgefirst_test_env::skipped(what, why);
+    }
+    run
+}
+
 type Crop = (usize, usize, usize, usize);
 
 const CROPS: [Crop; 14] = [
@@ -239,8 +263,7 @@ fn auto_backend_reuses_buffers_on_every_path() {
 fn gl_buffers_are_listed_and_released_when_gl_is_available() {
     let _serial = serial();
     let mut p = processor(ComputeBackend::OpenGl);
-    if p.opengl.is_none() {
-        outcome::report_skip("gl_buffers_are_listed_and_released: OpenGL not available");
+    if !gl_or_skip(&p, "gl_buffers_are_listed_and_released") {
         return;
     }
     let stats = assert_reuse(&mut p, PixelFormat::Yuyv, PixelFormat::Rgba);
@@ -387,13 +410,11 @@ fn repeated_release_and_convert_neither_grows_nor_leaks_descriptors() {
 fn repeated_release_of_a_staged_dma_upscale_neither_grows_nor_leaks_descriptors() {
     const NAME: &str = "repeated_release_of_a_staged_dma_upscale";
     let _serial = serial();
-    if !edgefirst_tensor::is_dma_available() {
-        outcome::report_skip(&format!("{NAME}: no DMA heap"));
+    if !dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), NAME) {
         return;
     }
     let mut p = processor(ComputeBackend::OpenGl);
-    if p.opengl.is_none() {
-        outcome::report_skip(&format!("{NAME}: OpenGL not available"));
+    if !gl_or_skip(&p, NAME) {
         return;
     }
     let dma_image = |w: usize, h: usize, format: PixelFormat| {

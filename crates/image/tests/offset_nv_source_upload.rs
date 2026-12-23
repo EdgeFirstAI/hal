@@ -21,6 +21,8 @@
 use edgefirst_image::{CPUProcessor, GLProcessorThreaded, ImageProcessorTrait};
 use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory};
 
+edgefirst_test_env::launch_check!(Gl);
+
 const W: usize = 32;
 const H: usize = 16;
 const N: usize = 3;
@@ -54,19 +56,21 @@ fn bytes(t: &TensorDyn) -> Vec<u8> {
 
 #[test]
 fn gl_uploads_an_offset_nv12_frame_from_its_own_offset_not_twice_it() {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     #[cfg(target_os = "macos")]
-    if require_gl && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
+    if require_gl.is_some() && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
         skip("ANGLE dlopen gate closed");
         return;
     }
     let mut gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => {
-            assert!(
-                !require_gl,
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = &require_gl {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!("no GL backend: {e}"));
             return;
         }

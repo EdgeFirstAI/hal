@@ -91,6 +91,8 @@ serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 # `tests/alloc_failure.rs` installs its failing global allocator.
 edgefirst-alloc-fault = { path = "../alloc-fault" }
+# Test binaries check the host for the DMA, GL, G2D, CUDA and nvJPEG tests' features.
+edgefirst-test-env = { path = "../test-env" }
 
 [[test]]
 name = "known_issue_g2d"

@@ -31,15 +31,15 @@ crates/image/
 │   ├── dma_rgb_row_stride.rs  # Rgb DMA-BUF rows are a multiple of 64 bytes and
 │   │                       # of 3; CPU and automatic converts into and out of
 │   │                       # them match host memory (Linux; skips without a
-│   │                       # DMA heap, honours HAL_TEST_REQUIRE_DMA)
+│   │                       # DMA heap, follows the DMA host check)
 │   ├── write_only_destinations.rs  # CPU convert never reads a Write destination
 │   │                       # (pre-filled two ways through a ReadWrite alias);
 │   │                       # CPU draw/convert refuse None/Write images;
-│   │                       # honours HAL_TEST_REQUIRE_DMA
+│   │                       # follows the DMA host check
 │   ├── uncached_device_import.rs   # GL and G2D render into / read from uncached
 │   │                       # None/Write DMA-BUF images; runs where a probe
-│   │                       # allocation is served uncached, honours
-│   │                       # HAL_TEST_REQUIRE_{DMA,GL,G2D}
+│   │                       # allocation is served uncached; follows the
+│   │                       # DMA, GL and G2D host checks
 │   ├── known_issue_*.rs    # Known-issue probes (gl_import, gl_perf, gl_context,
 │   │                       # g2d, cpu_resize): #[ignore]d, built only with the
 │   │                       # known-issues feature, run by
@@ -86,6 +86,20 @@ cargo test -p edgefirst-image --doc
 
 `edgefirst-image` tests run in parallel like the rest of the workspace ([root TESTING.md § Parallel Execution](https://github.com/EdgeFirstAI/hal/blob/main/TESTING.md#parallel-execution)), under nextest and under `cargo test`. Tests that need a GL environment setting (`EDGEFIRST_PROTO_COMPUTE`, `EDGEFIRST_GL_NO_FLOAT_LINEAR`, `EDGEFIRST_NV_CONVERT_PATH`, `EDGEFIRST_GL_SERIALIZE`) build their processor with `GLProcessorThreaded::with_env` instead of setting the variable, and the `ImageProcessor` tests do the same for `EDGEFIRST_FORCE_BACKEND`, `EDGEFIRST_DISABLE_*` and `EDGEFIRST_INTERPOLATION` with `ImageProcessor::with_config_env`. A test that needs `GLProcessorST` itself runs it through `GLProcessorThreaded::with_st`, on the worker thread and under the driver's serialization policy. Don't construct a `GLProcessorThreaded` or an `ImageProcessor` inside a `with_st` closure: under the `Full` policy the closure holds the lock the new worker waits for. See [`ARCHITECTURE.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/ARCHITECTURE.md#gl-concurrency-model-serialization-policy) for the `GL_MUTEX` implementation.
 
+### Host checks
+
+Each test binary checks its host itself, through the `edgefirst-test-env` crate, so `cargo test` needs no setup script. A test skips when its feature is missing, and the skip becomes a failure where the feature's tests must run: the host offers the feature, or the lane promises it with `HAL_TEST_REQUIRE_DMA=1`, `HAL_TEST_REQUIRE_GL=1`, `HAL_TEST_REQUIRE_G2D=1`, `HAL_TEST_REQUIRE_CUDA=1` or `HAL_TEST_REQUIRE_NVJPEG=1`. The failure names the test, why it would have skipped, and the reason it must run.
+
+| Feature | The host offers it when | Lane promise |
+|---------|-------------------------|--------------|
+| DMA heap | a DMA heap allocates, maps and reads back | `HAL_TEST_REQUIRE_DMA=1` |
+| GL | Linux: a `/dev/dri/renderD*` node this user can open, or no check where there is none and `EDGEFIRST_ALLOW_SOFTWARE_GL=1`; macOS and Windows: no host check | `HAL_TEST_REQUIRE_GL=1` |
+| G2D | `libg2d.so.2` loads | `HAL_TEST_REQUIRE_G2D=1` |
+| CUDA | a CUDA runtime library loads | `HAL_TEST_REQUIRE_CUDA=1` |
+| nvJPEG | an nvJPEG library loads | `HAL_TEST_REQUIRE_NVJPEG=1` |
+
+A host check that finds the feature present but failing also makes its tests required. On macOS and Windows only `HAL_TEST_REQUIRE_GL=1` makes the GL tests required. The variables are a lane's promise about its host: no setup script sets them, and `.github/scripts/ci-setup.sh` sets none. A test binary started in a lane that promises a feature the host lacks refuses to run, with one `ENVIRONMENT:` line on stderr; where the host denies this user permission to a feature, the binary warns once and that feature's tests skip.
+
 ### GL hardware-gated tests
 
 OpenGL tests in
@@ -99,10 +113,7 @@ fn is_opengl_available() -> bool {
 }
 ```
 
-A test that requires OpenGL calls `is_opengl_available()` at the start and
-returns early if it returns `false`. This keeps the suite green on developer
-machines without GPU hardware while still exercising the full hardware path
-on target boards and CI runners.
+A test that requires OpenGL calls `is_opengl_available()` at the start and returns early if it returns `false`. This keeps the suite green on developer machines without GPU hardware while still exercising the full hardware path on target boards and CI runners. Where GL tests must run ([Host checks](#host-checks)), `gl_backend_available_canary` in `src/lib.rs` fails when the GL backend does not initialize, and the tests that check the requirement themselves fail instead of skipping.
 
 The module runs on **Linux, macOS/ANGLE and Windows/ANGLE** in four tiers,
 selected by per-item `cfg` gates:
@@ -110,7 +121,7 @@ selected by per-item `cfg` gates:
 | Tier | Gate | Contents |
 |------|------|----------|
 | Portable | none | mask/segmentation/box render, proto suite, src_rect crops, decision tables, F16 zero-copy roundtrip |
-| Zero-copy | `cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))` + run-time DMA probe (`HAL_TEST_REQUIRE_DMA=1` fails instead of skipping) | `@Dma` fixtures that allocate on all three platforms (RGBA/BGRA/GREY/NV*/YUYV — DMA-BUF on Linux, IOSurface on macOS, D3D11 textures on Windows): pool/recycle/steady-state, NV12/YUYV references, subview no-aliasing, NV16/NV24 Path-B oracles, odd-geometry `g01–g06`/grey/64×64 GPU-vs-CPU oracles. Runs wherever `is_gpu_buffer_available()` is true, Windows included: every format the tier uses has a D3D11 texture layout |
+| Zero-copy | `cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))` + run-time DMA probe (fails instead of skipping where DMA tests must run) | `@Dma` fixtures that allocate on all three platforms (RGBA/BGRA/GREY/NV*/YUYV — DMA-BUF on Linux, IOSurface on macOS, D3D11 textures on Windows): pool/recycle/steady-state, NV12/YUYV references, subview no-aliasing, NV16/NV24 Path-B oracles, odd-geometry `g01–g06`/grey/64×64 GPU-vs-CPU oracles. Runs wherever `is_gpu_buffer_available()` is true, Windows included: every format the tier uses has a D3D11 texture layout |
 | PBO destinations | `cfg(any(target_os = "linux", target_os = "windows"))` | PBO u8/i8/float destinations, cross-handle PBO map exclusion, `float_pbo_eligible` |
 | Linux-only | `cfg(target_os = "linux")` (± the feature) | display probing, CUDA destinations, packed-RGB `@Dma` incl. the int8 odd-geometry oracles (no IOSurface FourCC for 3-byte RGB), DMA stride guards, multi-plane fd imports, Neutron scenarios, NV path-selection asserts and divergence probes |
 
@@ -123,18 +134,7 @@ The zero-copy tier probes `is_gpu_image_buffer_available()`
 (`edgefirst_tensor::is_gpu_buffer_available`) instead of the Linux-flavored
 `is_dma_available()`.
 
-The six CUDA device-pointer tests in the Linux-only tier are the one place
-this self-skip rule is deliberately overridden: `make test-cuda` exports
-`HAL_TEST_REQUIRE_CUDA=1` whenever it locates a `libcudart`, and under that
-opt-in every skip inside those tests — no runtime, no GL, no F32 render
-support, a destination that didn't land on a PBO, `cuda_map()` returning
-`None` — is a failure instead of a pass. `crates/image/src/gl/cuda_policy.rs`
-is the shared guard; a developer machine without CUDA still sees ordinary
-skips, since the opt-in is unset there. The Windows counterpart is
-`crates/tensor/tests/d3d11_tensor.rs`'s three D3D11 CUDA interop tests,
-gated the same way under `HAL_TEST_REQUIRE_CUDA=1` via
-`scripts/test-windows.ps1 -RequireCuda` — see
-[`crates/tensor/TESTING.md § Windows D3D11 CUDA interop tests`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#windows-d3d11-cuda-interop-tests).
+The six CUDA device-pointer tests in the Linux-only tier go further: where CUDA tests must run ([Host checks](#host-checks)), every skip inside those tests — no runtime, no GL, no F32 render support, a destination that didn't land on a PBO, `cuda_map()` returning `None` — is a failure instead of a pass. `make test-cuda` puts the `libcudart` it locates on `LD_LIBRARY_PATH`, where the host check finds it. `crates/image/src/gl/cuda_policy.rs` is the shared guard; a developer machine without a CUDA runtime still sees ordinary skips. The Windows counterpart is `crates/tensor/tests/d3d11_tensor.rs`'s three D3D11 CUDA interop tests, gated the same way; `scripts/test-windows.ps1 -RequireCuda` sets `HAL_TEST_REQUIRE_CUDA=1` — see [`crates/tensor/TESTING.md § Windows D3D11 CUDA interop tests`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/TESTING.md#windows-d3d11-cuda-interop-tests).
 
 The `test_opengl_*` integration tests in `src/lib.rs` (resize, grey, a zero-copy grey source to every RGB layout,
 src/dst crop, the rotation × flip × backing matrix, 10-thread bring-up,
@@ -165,15 +165,10 @@ discriminator for i.MX 95 with Mali GPU. This device node indicates that
 large-offset DMA-BUF EGLImage imports are supported — these fail with
 `EGL(BadAccess)` on Vivante (i.MX 8M Plus) even without the NPU driver.
 
-G2D tests live in
-[`crates/image/src/g2d.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/src/g2d.rs)
-and always build on Linux. They check DMA and G2D availability at run time
-and skip without them; `HAL_TEST_REQUIRE_G2D=1` (armed on boards that ship
-`libg2d.so.2`) turns a G2D skip into a failure. To exercise them locally on
-i.MX hardware:
+G2D tests live in [`crates/image/src/g2d.rs`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/src/g2d.rs) and always build on Linux. They check DMA and G2D availability at run time and skip without them; on a host where `libg2d.so.2` loads, or in a lane that sets `HAL_TEST_REQUIRE_G2D=1`, a G2D skip is a failure ([Host checks](#host-checks)). To exercise them on i.MX hardware:
 
 ```bash
-HAL_TEST_REQUIRE_DMA=1 HAL_TEST_REQUIRE_G2D=1 cargo test -p edgefirst-image g2d
+cargo test -p edgefirst-image g2d
 ```
 
 ### Device-node gates

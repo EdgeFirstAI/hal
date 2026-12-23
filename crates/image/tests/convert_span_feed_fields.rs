@@ -18,6 +18,8 @@ use edgefirst_tensor::{
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::layer::SubscriberExt;
 
+edgefirst_test_env::launch_check!(Gl);
+
 const W: usize = 320;
 const H: usize = 240;
 const BPP: usize = 4;
@@ -123,10 +125,12 @@ fn the_convert_span_records_the_feed_fields() {
     let mut gl = match GLProcessorThreaded::new(None) {
         Ok(gl) => gl,
         Err(e) => {
-            assert!(
-                !std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1"),
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = edgefirst_test_env::Feature::Gl.requirement() {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!("no GL backend: {e}"));
             return;
         }

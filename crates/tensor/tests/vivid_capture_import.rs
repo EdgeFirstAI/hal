@@ -9,16 +9,21 @@
 //! requested `bytesperline`. Load it with
 //! `sudo modprobe vivid n_devs=2 node_types=0x1,0x1 multiplanar=1,2` and
 //! give the user read-write access to its nodes. Without it the tests skip;
-//! `HAL_TEST_REQUIRE_VIVID=1` makes that a failure.
+//! where a vivid node is on the host, or the lane sets
+//! `HAL_TEST_REQUIRE_VIVID=1`, that is a failure.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", not(edgefirst_tensor_dynamic)))]
 
 use std::time::Duration;
 
+use edgefirst_test_env::Feature;
+
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMapTrait, TensorMemory, TensorTrait};
 use edgefirst_v4l2::device::{self, Device};
 use edgefirst_v4l2::queue::{BufType, Memory, Plane, Queue};
 use edgefirst_v4l2::uapi;
+
+edgefirst_test_env::launch_check!(Vivid);
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
@@ -37,15 +42,9 @@ fn vivid(buf_type: BufType) -> Option<Device> {
                 .flatten()
         })
     });
-    if found.is_none() {
-        let why = format!("no vivid {buf_type:?} node");
-        assert!(
-            std::env::var("HAL_TEST_REQUIRE_VIVID").as_deref() != Ok("1"),
-            "HAL_TEST_REQUIRE_VIVID=1 but the test would have skipped: {why}"
-        );
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "WARNING: SKIPPED: {why}");
-    }
+    let what = format!("the vivid {buf_type:?} capture test");
+    let why = format!("no vivid {buf_type:?} node this user can open");
+    edgefirst_test_env::run_or_skip(Feature::Vivid, found.is_some(), &what, &why);
     found
 }
 

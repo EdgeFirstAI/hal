@@ -36,6 +36,8 @@ edgefirst-build-support = { path = "../build-support" }
 
 [dev-dependencies]
 edgefirst-tensor-ffi = { path = "../tensor-ffi" }
+# The DMA test gates in `crates/tensor/tests/support/` check the host when a test binary starts.
+edgefirst-test-env = { path = "../test-env" }
 
 # Excluded from the workspace: the root's [workspace.lints] and profiles are
 # restated here.

@@ -8,7 +8,8 @@
 //! contiguous NV12 copy.
 //!
 //! Skips (prints `SKIPPED`) without a decoder or GL, and without a DMA-BUF
-//! heap unless `HAL_TEST_REQUIRE_DMA=1`.
+//! heap unless DMA tests must run here
+//! (`edgefirst_test_env::Feature::requirement`).
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "opengl", feature = "codec"))]

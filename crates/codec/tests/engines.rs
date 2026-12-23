@@ -15,6 +15,10 @@ use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 #[path = "common/sessions.rs"]
 mod sessions;
 
+/// The DMA require gate: a skip here fails under `HAL_TEST_REQUIRE_DMA=1`.
+#[path = "../../tensor/tests/support/dma_require.rs"]
+mod dma_require;
+
 fn skip(test: &str, why: &str) {
     use std::io::Write;
     let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {test} - {why}");
@@ -191,8 +195,8 @@ fn takes_only_registered_sources(_node: &str) -> bool {
 fn an_encoder_reports_its_engine_and_how_sources_reach_it() {
     let _sessions = sessions::take(1);
     const TEST: &str = "an_encoder_reports_its_engine_and_how_sources_reach_it";
-    if !edgefirst_tensor::is_gpu_buffer_available() {
-        return skip(TEST, "no GPU buffers");
+    if !dma_require::available_or_skip(edgefirst_tensor::is_gpu_buffer_available(), TEST) {
+        return;
     }
     let config = EncoderConfig::h264(640, 480, PixelFormat::Nv12, 30.0);
     let mut encoder = match VideoEncoder::new(config) {

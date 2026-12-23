@@ -13632,9 +13632,9 @@ mod gl_tests {
             ));
             return;
         }
-        let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+        let require_gl = edgefirst_test_env::Feature::Gl.requirement();
         #[cfg(target_os = "macos")]
-        if require_gl && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
+        if require_gl.is_some() && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none() {
             crate::test_support::report_skip(&format!(
                 "{} - ANGLE dlopen gate closed",
                 function!()
@@ -13787,13 +13787,14 @@ mod gl_tests {
             let fallbacks_before = proc.convert_fallback_count();
             proc.convert(&pool, &mut zc_recycled, None).unwrap();
             proc.convert(&fresh, &mut zc_oracle, None).unwrap();
-            // A CPU fallback is a skip, or a failure under `HAL_TEST_REQUIRE_GL=1`.
+            // A CPU fallback is a skip, or a failure when GL tests must run here.
             if proc.convert_fallback_count() != fallbacks_before {
-                assert!(
-                    !require_gl,
-                    "HAL_TEST_REQUIRE_GL=1 but frame {i}'s zero-copy float destination \
-                     convert fell back to the CPU"
-                );
+                if let Some(why) = &require_gl {
+                    panic!(
+                        "frame {i}'s zero-copy float destination convert fell back to \
+                         the CPU, and GL tests must run here because {why}"
+                    );
+                }
                 crate::test_support::report_skip(&format!(
                     "(zero-copy float dst): {} - the GL float path declined and the \
                      CPU served the convert",
@@ -13822,7 +13823,7 @@ mod gl_tests {
             return;
         }
         #[cfg(target_os = "macos")]
-        if std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+        if edgefirst_test_env::Feature::Gl.requirement().is_some()
             && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none()
         {
             crate::test_support::report_skip(&format!(
@@ -13975,7 +13976,7 @@ mod gl_tests {
             return;
         }
         #[cfg(target_os = "macos")]
-        if std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1")
+        if edgefirst_test_env::Feature::Gl.requirement().is_some()
             && std::env::var_os("HAL_TEST_ALLOW_DLOPEN_ANGLE").is_none()
         {
             crate::test_support::report_skip(&format!(

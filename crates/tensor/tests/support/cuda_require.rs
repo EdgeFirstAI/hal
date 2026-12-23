@@ -1,54 +1,36 @@
 // SPDX-FileCopyrightText: Copyright 2026 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
-//! CUDA test policy for the D3D11 interop tests.
+//! CUDA test policy.
 //!
-//! When `edgefirst_tensor::is_cuda_available()` is false the CUDA tests in
-//! `d3d11_tensor.rs` skip. `HAL_TEST_REQUIRE_CUDA=1` turns that skip into a
-//! failure naming the test and the reason.
-//!
-//! [`decide`] is the pure core; [`cuda_available_or_skip`] reads the
-//! environment and reports the skip.
+//! When `edgefirst_tensor::is_cuda_available()` is false the CUDA tests skip.
+//! The skip becomes a failure naming the test and the reason when the CUDA
+//! tests must run here (`edgefirst_test_env::Feature::requirement`): a CUDA
+//! runtime library on this host loads or fails to, or the lane sets
+//! `HAL_TEST_REQUIRE_CUDA=1`.
 
-/// `true` when `HAL_TEST_REQUIRE_CUDA=1` is set.
-fn required() -> bool {
-    std::env::var("HAL_TEST_REQUIRE_CUDA").as_deref() == Ok("1")
+/// Why this host's CUDA tests must run rather than skip, or `None` when they
+/// may skip.
+pub fn required() -> Option<String> {
+    edgefirst_test_env::Feature::Cuda.requirement()
 }
 
-/// The pure decision: `true` when `satisfied`; otherwise a failure or a skip
-/// depending on `require`. No environment access and no output: the caller
-/// reports the skip on a `false` return.
+/// `true` when the caller should run; `false` when it should return early,
+/// after writing `SKIPPED: {what} - {why}` straight to stderr.
 ///
 /// # Panics
 ///
-/// When `require` is `true` and `satisfied` is `false`. The panic message
-/// names `HAL_TEST_REQUIRE_CUDA=1`, `what`, and `why`.
-pub fn decide(satisfied: bool, require: bool, what: &str, why: &str) -> bool {
-    if satisfied {
-        return true;
-    }
-    assert!(
-        !require,
-        "HAL_TEST_REQUIRE_CUDA=1 but {what} would have skipped while \
-         reporting success: {why}"
-    );
-    false
-}
-
-/// `true` when the caller should run; `false` when it should return early.
-/// Writes `SKIPPED: {what} - {why}` straight to stderr on a `false` return.
-///
-/// # Panics
-///
-/// When `HAL_TEST_REQUIRE_CUDA=1` and CUDA is unavailable; see [`decide`].
+/// When [`required`] gives a reason and CUDA is unavailable.
 pub fn cuda_available_or_skip(what: &str) -> bool {
-    use std::io::Write;
-    let why = "no CUDA runtime (a supported soname missing from cuda.rs's \
-         probe list -- cudart64_13.dll, cudart64_12.dll, cudart64_110.dll -- \
-         or it is not on PATH or CUDA_PATH\\bin)";
-    let run = decide(edgefirst_tensor::is_cuda_available(), required(), what, why);
+    let why = "no CUDA runtime (no libcudart or cudart64_*.dll the loader can open)";
+    let run = edgefirst_test_env::decide(
+        edgefirst_tensor::is_cuda_available(),
+        required().as_deref(),
+        what,
+        why,
+    );
     if !run {
-        let _ = writeln!(&mut std::io::stderr(), "WARNING: SKIPPED: {what} - {why}");
+        edgefirst_test_env::skipped(what, why);
     }
     run
 }

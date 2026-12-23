@@ -28,11 +28,10 @@
 #   REMOTE_DIR         remote bundle dir       (default: /tmp/hal-ontarget)
 #   SYNC_TESTDATA      1 to rsync testdata/    (default: 1); 0 keeps the
 #                      testdata already on the host
-#   REQUIRE_GPU        1 to fail a host without a DRM render node as NO-GPU
-#                      (default: 0)
-#   REQUIRE_DMA        1 to fail a host whose DMA heap probe cannot allocate as
-#                      NO-DMA, and to fail every DMA test that would skip
-#                      (default: 0)
+#   HAL_TEST_REQUIRE_<FEATURE>
+#                      1 to promise every host has the feature (DMA, GL, G2D,
+#                      CUDA, NVJPEG, VIVID): a test binary on a host without
+#                      it refuses to run, and the host's result is ENVIRONMENT
 #   GDB                1 to run each test binary under gdb on the host, which
 #                      logs every thread's backtrace if it crashes or hangs
 #                      (default: 0)
@@ -57,8 +56,6 @@ FEATURES="${FEATURES:-}"
 FILTER="${FILTER:-}"
 REMOTE_DIR="${REMOTE_DIR:-/tmp/hal-ontarget}"
 SYNC_TESTDATA="${SYNC_TESTDATA:-1}"
-REQUIRE_GPU="${REQUIRE_GPU:-0}"
-REQUIRE_DMA="${REQUIRE_DMA:-0}"
 GDB="${GDB:-0}"
 GDB_TIMEOUT="${GDB_TIMEOUT:-900}"
 RESULTS="${ROOT}/target/on-target-results"
@@ -222,7 +219,10 @@ for i in "${!OK_HOSTS[@]}"; do
     echo "SKIP: bundle sync failed"; SUMMARY+=("${target}|SYNCFAIL|${arch}|-"); continue
   fi
 
-  run_env="FILTER=$(printf '%q' "${FILTER}") HAL_ONTARGET_REQUIRE_GPU=$(printf '%q' "${REQUIRE_GPU}") HAL_ONTARGET_REQUIRE_DMA=$(printf '%q' "${REQUIRE_DMA}") HAL_ONTARGET_GDB=$(printf '%q' "${GDB}") HAL_ONTARGET_GDB_TIMEOUT=$(printf '%q' "${GDB_TIMEOUT}")"
+  run_env="FILTER=$(printf '%q' "${FILTER}") HAL_ONTARGET_GDB=$(printf '%q' "${GDB}") HAL_ONTARGET_GDB_TIMEOUT=$(printf '%q' "${GDB_TIMEOUT}")"
+  for promise in $(compgen -e HAL_TEST_REQUIRE_); do
+    run_env+=" ${promise}=$(printf '%q' "${!promise}")"
+  done
   ssh_q "${target}" "${run_env} '${REMOTE_DIR}/scripts/on-target-run.sh' '${REMOTE_DIR}/results'"
   rc=$?
 

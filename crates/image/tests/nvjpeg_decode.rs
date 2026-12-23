@@ -3,8 +3,10 @@
 
 //! nvJPEG decodes a JPEG into a CUDA-backed destination.
 //!
-//! Skips on a host without nvJPEG, CUDA or a CUDA-backed destination.
-//! `HAL_TEST_REQUIRE_NVJPEG=1` turns each skip into a failure.
+//! Skips on a host without nvJPEG, CUDA or a CUDA-backed destination. Each
+//! skip is a failure when nvJPEG tests must run here
+//! (`edgefirst_test_env::Feature::requirement`): the host offers nvJPEG or the
+//! lane sets `HAL_TEST_REQUIRE_NVJPEG=1`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(all(target_os = "linux", feature = "codec", feature = "opengl"))]
 
@@ -14,6 +16,8 @@ use edgefirst_tensor::{
     CpuAccess, DType, PixelFormat, TensorDyn, TensorMapTrait, TensorMemory, TensorTrait,
 };
 
+edgefirst_test_env::launch_check!(Nvjpeg);
+
 /// Largest mean absolute difference per byte from the CPU decode.
 const MAX_MEAN_ABS_DIFF: f64 = 2.0;
 
@@ -21,13 +25,13 @@ const MAX_MEAN_ABS_DIFF: f64 = 2.0;
 ///
 /// # Panics
 ///
-/// When `HAL_TEST_REQUIRE_NVJPEG=1`.
+/// When nvJPEG tests must run here.
 fn skip(why: &str) {
-    assert!(
-        std::env::var("HAL_TEST_REQUIRE_NVJPEG").as_deref() != Ok("1"),
-        "HAL_TEST_REQUIRE_NVJPEG=1 but the nvJPEG decode test would have skipped: {why}"
-    );
-    eprintln!("SKIPPED: nvjpeg_decodes_rgb_into_a_cuda_destination: {why}");
+    const TEST: &str = "nvjpeg_decodes_rgb_into_a_cuda_destination";
+    if let Some(r) = edgefirst_test_env::Feature::Nvjpeg.requirement() {
+        panic!("{TEST} would have skipped: {why}; nvJPEG tests must run here because {r}");
+    }
+    edgefirst_test_env::skipped(TEST, why);
 }
 
 /// The CPU decode of `data` converted to tightly packed RGB.

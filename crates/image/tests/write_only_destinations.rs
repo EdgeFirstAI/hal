@@ -8,8 +8,8 @@
 //! that succeeds writes identical bytes both times, and one that would read
 //! back is refused.
 //!
-//! Needs a DMA heap; skips without one, and fails without one under
-//! `HAL_TEST_REQUIRE_DMA=1`.
+//! Needs a DMA heap; skips without one, and fails without one when DMA tests
+//! must run here (`edgefirst_test_env::Feature::requirement`).
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 #![cfg(target_os = "linux")]
@@ -33,7 +33,7 @@ mod dma_require;
 mod outcome;
 
 /// Whether the test named `what` runs: a usable DMA heap, under the
-/// `HAL_TEST_REQUIRE_DMA` policy.
+/// `dma_require` policy.
 fn dma_or_skip(what: &str) -> bool {
     dma_require::available_or_skip(edgefirst_tensor::is_dma_available(), what)
 }

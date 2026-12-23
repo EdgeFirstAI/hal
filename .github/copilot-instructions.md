@@ -55,6 +55,7 @@ crates/
 ├── gl/             # Vendored trimmed GLES bindings
 ├── bench/          # Shared benchmark harness + testdata helpers
 ├── alloc-fault/    # Test-only global allocator that refuses large requests while armed
+├── test-env/       # Test-only host checks a test binary makes when it starts
 └── gpu-probe/      # Standalone Linux GPU capability probe
 ```
 

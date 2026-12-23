@@ -186,11 +186,23 @@ jobs:
         with:
           tool: cargo-mutants
 
-      # Probes the DMA heap; when it allocates, HAL_TEST_REQUIRE_DMA=1 makes a
-      # DMA test that would skip fail.
+      # Opens the DMA heap to the job user on a hosted runner and records
+      # whether the job user can open it, for the report.
       - name: DMA heap
         if: runner.os == 'Linux'
-        run: bash .github/scripts/dma-heap-setup.sh
+        run: |
+          node=/dev/dma_heap/system
+          if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && -e "${node}" ]]; then
+            sudo chmod a+rw "${node}"
+          fi
+          if [[ -r "${node}" && -w "${node}" ]]; then
+            state=open
+          elif [[ -e "${node}" ]]; then
+            state=denied
+          else
+            state=absent
+          fi
+          echo "HAL_CI_DMA_STATE=${state}" >> "$GITHUB_ENV"
 
       # Selects the WARP adapter. See crates/tensor/src/d3d11/adapter.rs for the
       # selection rules.
@@ -216,7 +228,7 @@ jobs:
             --sharding slice
             --output mutants-report
           )
-          echo "DMA require gate: HAL_TEST_REQUIRE_DMA=${HAL_TEST_REQUIRE_DMA:-unset}"
+          echo "DMA heap: ${HAL_CI_DMA_STATE:-n/a}"
           rc=0
           # shellcheck disable=SC2086
           cargo mutants "${args[@]}" $PACKAGES || rc=$?

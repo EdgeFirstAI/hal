@@ -16,6 +16,8 @@ use edgefirst_tensor::{
     TensorMapTrait, TensorMemory,
 };
 
+edgefirst_test_env::launch_check!(Gl);
+
 const W: usize = 64;
 const H: usize = 64;
 const SIDE: usize = 16;
@@ -44,14 +46,16 @@ fn want(x: usize, y: usize) -> [u8; BPP] {
 }
 
 fn gl_or_skip() -> Option<GLProcessorThreaded> {
-    let require_gl = std::env::var("HAL_TEST_REQUIRE_GL").is_ok_and(|v| v == "1");
+    let require_gl = edgefirst_test_env::Feature::Gl.requirement();
     match GLProcessorThreaded::new(None) {
         Ok(gl) => Some(gl),
         Err(e) => {
-            assert!(
-                !require_gl,
-                "HAL_TEST_REQUIRE_GL=1 but the GL backend failed to come up: {e}"
-            );
+            if let Some(why) = &require_gl {
+                panic!(
+                    "the GL backend failed to come up: {e}, and GL tests must run here \
+                     because {why}"
+                );
+            }
             skip(&format!("no GL backend: {e}"));
             None
         }
