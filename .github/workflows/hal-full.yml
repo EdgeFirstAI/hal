@@ -332,12 +332,15 @@ jobs:
             -- -D warnings
       - run: make lint-capi-modular
       - name: Signed Rust tests with coverage
+        id: rust-tests
         env:
           COVERAGE: "1"
           COV_LCOV: target/coverage_rust.lcov
           HAL_TEST_REQUIRE_GL: "1"
         run: ./scripts/test-macos.sh --profile ci
+      # Runs whether the Rust tests passed or failed.
       - name: C-API and dynamic-backend tests
+        if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         run: |
           set -o pipefail
           mkdir -p target/test-logs

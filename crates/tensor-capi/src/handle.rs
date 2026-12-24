@@ -622,13 +622,25 @@ fn fill_caches(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes [`reserve_rank`] request an impossible capacity.
+    pub(crate) static REFUSE_CACHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Grow `shape_u64` and `strides_i64` to hold `rank` entries each.
 fn reserve_rank(
     shape_u64: &mut Vec<u64>,
     strides_i64: &mut Vec<i64>,
     rank: usize,
 ) -> edgefirst_tensor::Result<()> {
-    let need = |len: usize| rank.saturating_sub(len);
+    let need = |len: usize| {
+        #[cfg(test)]
+        if REFUSE_CACHES.with(std::cell::Cell::get) {
+            return usize::MAX;
+        }
+        rank.saturating_sub(len)
+    };
     shape_u64.try_reserve(need(shape_u64.len())).map_err(|_| {
         edgefirst_tensor::Error::AllocationFailed {
             bytes: rank.saturating_mul(std::mem::size_of::<u64>()),
