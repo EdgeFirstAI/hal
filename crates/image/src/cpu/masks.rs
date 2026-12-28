@@ -542,9 +542,8 @@ impl CPUProcessor {
                 let m = t.map_read()?;
                 let src_slice = m.as_slice();
                 let nchw = proto_data.layout == edgefirst_tensor::ProtoLayout::Nchw;
-                // The planes are read in place by the NEON kernel.
+                // The planes are read in place.
                 let in_place = nchw
-                    && cfg!(target_arch = "aarch64")
                     && matches!(
                         quant.mode(),
                         edgefirst_tensor::QuantMode::PerTensor { .. }
@@ -1874,7 +1873,6 @@ unsafe fn fused_dot_sign_f16_slice_f16c(
 /// i8 protos (with quant) × f32 coefficients → sign threshold → binary {0, 255}.
 /// Used for per-channel quant and mixed-dtype cases.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 fn fused_dequant_dot_sign_i8_slice(
     protos: &[i8],
     coeff: &[f32],
@@ -1962,9 +1960,25 @@ fn fused_dequant_dot_sign_i8_slice(
     }
     #[cfg(not(target_arch = "aarch64"))]
     if nchw {
-        return Err(crate::Error::NotSupported(
-            "NCHW protos are read in place on aarch64 only".into(),
-        ));
+        let hw = proto_h * proto_w;
+        let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
+        for (y, out_row) in mask_buf.chunks_exact_mut(roi_w.max(1)).enumerate() {
+            let row = (y0 + y) * proto_w + x0;
+            for (x, out_px) in out_row.iter_mut().enumerate() {
+                let mut acc = 0.0_f32;
+                for (k, &c) in scaled_coeff.iter().enumerate() {
+                    let p = protos.get(k * hw + row + x).ok_or_else(|| {
+                        crate::Error::InvalidShape("proto crop outside the proto buffer".into())
+                    })?;
+                    acc += c * f32::from(*p);
+                }
+                if acc > zp_offset {
+                    *out_px = 255;
+                }
+            }
+        }
+        return Ok(ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), mask_buf)
+            .expect("mask_buf length matches roi_h * roi_w"));
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(mask) = shared::sign_f32(

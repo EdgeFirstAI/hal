@@ -1344,7 +1344,7 @@ Proto formats each path accepts:
 | `i8` NHWC | `i8`, `i16` | NEON exact integer kernels | CPU repack, `R8I` | Scalar |
 | `i8` NHWC | `f32`, `f16` | NEON f32 kernel | CPU repack, `R8I` | Scalar |
 | `i8` NCHW | `i8` | NEON exact integer kernel on the planes | Direct `R8I` upload | Scalar |
-| `i8` NCHW | `f32`, `f16` | NEON f32 kernel on the planes; transposed to NHWC first off aarch64 or with per-channel quantization | Direct `R8I` upload | Scalar |
+| `i8` NCHW | `f32`, `f16` | NEON f32 kernel on the planes, a scalar loop off aarch64; transposed to NHWC first with per-channel quantization | Direct `R8I` upload | Scalar |
 | `i8` NCHW | `i16` | Channel-major scalar loop | Direct `R8I` upload | Scalar |
 | `f32`, `f16` NHWC | `f32`, `f16` | NEON f32 kernel | Repack to `R32F` or `RGBA16F` | Scalar |
 | `f32`, `f16` NCHW | any | `NotSupported` | `NotSupported` | Scalar |
