@@ -1319,9 +1319,37 @@ mask APIs:
 | Workflow | Decoder source (public API) | Image-side render | Best for |
 |----------|-----------------------------|-------------------|----------|
 | Materialized | [`Decoder::decode()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode) | `draw_decoded_masks` | Already have mask matrices |
-| Fused proto path | [`Decoder::decode_proto()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode_proto) | `draw_proto_masks` | Real-time GPU overlay (preferred) |
+| Fused proto path | [`Decoder::decode_proto()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode_proto) | `draw_proto_masks` | Real-time overlay from protos; see the backend table below |
 | Tracked materialized | [`Decoder::decode_tracked()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode_tracked) (via [`edgefirst-tracker`](https://github.com/EdgeFirstAI/hal/blob/main/crates/tracker/)) | `draw_masks_tracked` | Single-call decode + track + render |
-| Tracked proto | [`Decoder::decode_proto_tracked()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode_proto_tracked) | `draw_proto_masks` (with track-augmented detections) | Tracked GPU-fused path |
+| Tracked proto | [`Decoder::decode_proto_tracked()`](https://docs.rs/edgefirst-decoder/latest/edgefirst_decoder/struct.Decoder.html#method.decode_proto_tracked) | `draw_proto_masks` (with track-augmented detections) | Tracked overlay from protos |
+
+### Which backend draws `draw_proto_masks`
+
+`ImageProcessor::draw_proto_masks` does not run the fused shader unless OpenGL is forced. The path depends on the backends the processor holds and on `EDGEFIRST_FORCE_BACKEND`:
+
+| Processor | Path | Mask |
+|-----------|------|------|
+| Default, CPU and OpenGL present | Hybrid: `CPUProcessor::materialize_segmentations` builds each detection's mask over its proto crop, then OpenGL `draw_decoded_masks` overlays them. If the overlay fails the fused CPU draw runs. | Binary, at proto resolution, scaled by the overlay |
+| Default, no OpenGL | Fused CPU draw | Per destination pixel, bilinear over the protos |
+| Default, no detections, G2D present | G2D | None |
+| Forced `opengl` | Fused OpenGL draw (`render_proto_segmentation`) | Per destination pixel, in the fragment shader |
+| Forced `cpu` | Fused CPU draw | Per destination pixel, bilinear over the protos |
+
+The fused CPU draw is a scalar loop over every destination pixel of every box and is two orders of magnitude slower than the hybrid path; a CPU-only caller gets the hybrid path's speed from `materialize_masks` followed by `draw_decoded_masks`.
+
+Proto formats each path accepts:
+
+| Protos | Coefficients | Hybrid (CPU materialize) | Fused OpenGL | Fused CPU |
+|--------|--------------|--------------------------|--------------|-----------|
+| `i8` NHWC | `i8`, `i16` | NEON exact integer kernels | CPU repack, `R8I` | Scalar |
+| `i8` NHWC | `f32`, `f16` | NEON f32 kernel | CPU repack, `R8I` | Scalar |
+| `i8` NCHW | `i8` | NEON exact integer kernel on the planes | Direct `R8I` upload | Scalar |
+| `i8` NCHW | `f32`, `f16` | NEON f32 kernel on the planes; transposed to NHWC first off aarch64 or with per-channel quantization | Direct `R8I` upload | Scalar |
+| `i8` NCHW | `i16` | Channel-major scalar loop | Direct `R8I` upload | Scalar |
+| `f32`, `f16` NHWC | `f32`, `f16` | NEON f32 kernel | Repack to `R32F` or `RGBA16F` | Scalar |
+| `f32`, `f16` NCHW | any | `NotSupported` | `NotSupported` | Scalar |
+
+`mask_benchmark` measures every cell as `materialize_masks/<protos>/n<count>` and `draw_proto_masks/<backend>/<protos>/n<count>`.
 
 ### MaskOverlay
 
@@ -1430,8 +1458,8 @@ Control quantized proto interpolation via
 
 #### Vivante shader performance cliff and the eager-materialize workaround
 
-The fused `draw_proto_masks` path is the preferred GPU pipeline on
-Mali / Panfrost (i.MX 95) and on desktop GPUs, where the per-pixel
+The fused OpenGL `draw_proto_masks` path (a processor forced to
+`opengl`) runs on Mali / Panfrost (i.MX 95) and on desktop GPUs, where the per-pixel
 sigmoid + dot product runs comfortably under real-time even at large
 detection counts. **On Vivante GC7000UL (i.MX 8M Plus)** the same
 shader can fall off a cliff for models with many detections or large
@@ -1467,7 +1495,7 @@ Mali / desktop GPUs, switching back to the fused `draw_proto_masks`
 is straightforward — the data flow is the same up to the choice of
 render call.
 
-On aarch64 the CPU materialize kernels take their dot products from `edgefirst_kernels::prim::neon_mask`, shared with the decoder's materialized masks, one proto-crop row at a time. `i8` coefficients with `i8` NHWC protos (per-tensor zero points) get the exact i32 logit `Σ (c − zp_c)(p − zp_p)`, `sdot` on CPUs with FEAT_DotProd (detected at run time) and `smull` + `sadalp` otherwise, with no per-frame proto-sum pass, so every mask value is the exact sign of the integer logit; zero points outside i8 or more than 32767 channels take the scalar i32 loop, exact only while the logit and its partial terms fit in i32. `f32` and `f16` protos (and `i8` protos with float coefficients) get an f32 FMA dot product, `f16` widened with `FCVTL`; a mask value can then differ from the x86 build's sequential sum only where the exact logit is within `(3K + 12)·2⁻²⁴·Σ|c·p|` of the threshold. `i16` coefficients with `i8` NHWC protos and a coefficient zero point take the shared exact wide kernel (`mask_dot_wide_nhwc_neon`, i64) at proto resolution, and sum each pixel's protos inside the image's own NEON dot product when scaled, so neither path sums every proto pixel per call; symmetric `i16` coefficients and NCHW protos keep their own NEON and channel-major kernels.
+On aarch64 the CPU materialize kernels take their dot products from `edgefirst_kernels::prim::neon_mask`, shared with the decoder's materialized masks, one proto-crop row at a time. `i8` coefficients with `i8` protos (per-tensor zero points) get the exact i32 logit `Σ (c − zp_c)(p − zp_p)`: for NHWC protos `sdot` on CPUs with FEAT_DotProd (detected at run time) and `smull` + `sadalp` otherwise, and for NCHW protos at proto resolution `smlal` over the planes (`mask_dot8_nchw_neon`), with no per-frame proto-sum pass, so every mask value is the exact sign of the integer logit; zero points outside i8 or more than 32767 channels take the scalar i32 loop, exact only while the logit and its partial terms fit in i32. `f32` and `f16` protos (and `i8` protos with float coefficients, NCHW ones read plane by plane at proto resolution without a transpose) get an f32 FMA dot product, `f16` widened with `FCVTL`; a mask value can then differ from the x86 build's sequential sum only where the exact logit is within `(3K + 12)·2⁻²⁴·Σ|c·p|` of the threshold. `i16` coefficients with `i8` NHWC protos and a coefficient zero point take the shared exact wide kernel (`mask_dot_wide_nhwc_neon`, i64) at proto resolution, and sum each pixel's protos inside the image's own NEON dot product when scaled, so neither path sums every proto pixel per call; symmetric `i16` coefficients and NCHW protos keep their own NEON and channel-major kernels.
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/316 -->
 ## Retained Buffers

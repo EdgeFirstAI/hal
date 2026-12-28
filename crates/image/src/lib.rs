@@ -13049,6 +13049,79 @@ mod image_tests {
         );
     }
 
+    /// The fused CPU draw gives the same pixels for channel-first int8 protos as for the
+    /// channel-last ones.
+    #[test]
+    fn cpu_draw_proto_masks_reads_channel_first_int8_protos() {
+        use edgefirst_tensor::{Quantization, Tensor, TensorDyn};
+
+        let (h, w, k) = (8usize, 6usize, 4usize);
+        let hwc: Vec<i8> = (0..h * w * k)
+            .map(|i| ((i * 37 + 11) % 251) as u8 as i8)
+            .collect();
+        let mut chw = vec![0i8; hwc.len()];
+        for y in 0..h {
+            for x in 0..w {
+                for p in 0..k {
+                    chw[p * h * w + y * w + x] = hwc[(y * w + x) * k + p];
+                }
+            }
+        }
+        let proto_data = |values: &[i8], shape: &[usize], layout| {
+            let mut protos = Tensor::<i8>::from_slice(values, shape).unwrap();
+            protos
+                .set_quantization(Quantization::per_tensor(0.02, -3))
+                .unwrap();
+            ProtoData {
+                mask_coefficients: TensorDyn::F32(
+                    Tensor::<f32>::from_slice(&[0.9, -0.4, 0.7, -0.2], &[1, k]).unwrap(),
+                ),
+                protos: TensorDyn::I8(protos),
+                layout,
+            }
+        };
+        let det = [DetectBox {
+            bbox: edgefirst_tensor::BoundingBox {
+                xmin: 0.1,
+                ymin: 0.1,
+                xmax: 0.9,
+                ymax: 0.9,
+            },
+            score: 0.9,
+            label: 0,
+        }];
+        let mut converter = ImageProcessor::with_config_env(
+            ImageProcessorConfig::default(),
+            &ProcessorEnv {
+                force_backend: Some("cpu".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut render = |proto: &ProtoData| {
+            let mut dst = TensorDyn::image(
+                64,
+                64,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            converter
+                .draw_proto_masks(&mut dst, &det, proto, Default::default())
+                .unwrap();
+            dst.as_u8().unwrap().map().unwrap().as_slice().to_vec()
+        };
+        let nhwc = render(&proto_data(&hwc, &[h, w, k], ProtoLayout::Nhwc));
+        let nchw = render(&proto_data(&chw, &[k, h, w], ProtoLayout::Nchw));
+        assert!(
+            nhwc.chunks_exact(4).any(|px| px != &nhwc[..4]),
+            "flat render"
+        );
+        assert_eq!(nhwc, nchw);
+    }
+
     #[test]
     fn test_draw_proto_masks_cpu_fallback_works() {
         let mut converter = ImageProcessor::with_config_env(

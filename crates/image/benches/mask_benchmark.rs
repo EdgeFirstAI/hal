@@ -629,6 +629,33 @@ fn tile_proto_data(
     )
 }
 
+/// `proto` with its int8 mask coefficients dequantized to float32.
+fn float32_coefficients(proto: ProtoData) -> ProtoData {
+    let TensorDyn::I8(t) = &proto.mask_coefficients else {
+        panic!(
+            "expected int8 coefficients, got {:?}",
+            proto.mask_coefficients.dtype()
+        );
+    };
+    let (scale, zp) = match t.quantization().unwrap() {
+        Some(q) => (q.scale()[0], q.zero_point().map_or(0, |z| z[0])),
+        None => (1.0, 0),
+    };
+    let values: Vec<f32> = {
+        let m = t.map().unwrap();
+        m.as_slice()
+            .iter()
+            .map(|&v| (v as i32 - zp) as f32 * scale)
+            .collect()
+    };
+    let coeffs = Tensor::<f32>::from_slice(&values, TensorTrait::shape(t)).unwrap();
+    ProtoData {
+        mask_coefficients: TensorDyn::F32(coeffs),
+        protos: proto.protos,
+        layout: proto.layout,
+    }
+}
+
 /// `proto`, whose int8 protos are channel-last, with them channel-first.
 fn int8_protos_channel_first(proto: ProtoData) -> ProtoData {
     let TensorDyn::I8(t) = &proto.protos else {
@@ -769,6 +796,107 @@ fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
             det,
             &proto_i8_nchw_n,
         );
+    }
+}
+
+// =============================================================================
+// draw_proto_masks/<backend>/<protos>: every backend on every proto format
+// =============================================================================
+
+/// The CPU materialize, and `draw_proto_masks` on the default processor and
+/// on one forced to the CPU and to OpenGL, for int8 protos channel-last and
+/// channel-first, each with int8 and with float32 mask coefficients, and for
+/// float32 and float16 protos.
+fn bench_draw_proto_masks_backends(suite: &mut BenchSuite) {
+    println!("\n== draw_proto_masks/<backend>/<protos>: backend by proto format ==\n");
+    println!("  auto: CPU materialize then OpenGL overlay when both backends exist, else CPU.");
+    println!("  cpu: fused CPU draw. opengl: fused OpenGL draw.\n");
+
+    let (detect, proto_i8) = decode_proto_data();
+    if detect.is_empty() {
+        println!("  [skipped: no detections from fixture]");
+        return;
+    }
+    let (proto_f32, proto_f16) = build_proto_dtypes(&detect, &proto_i8);
+
+    let formats = |count: usize| {
+        let tiled = || tile_proto_data(&detect, &proto_i8, count).1;
+        let (det, i8_n) = tile_proto_data(&detect, &proto_i8, count);
+        let cells = [
+            ("i8", tiled()),
+            ("i8_nchw", int8_protos_channel_first(i8_n)),
+            ("i8_f32coef", float32_coefficients(tiled())),
+            (
+                "i8_nchw_f32coef",
+                float32_coefficients(int8_protos_channel_first(tiled())),
+            ),
+            ("f32", tile_proto_data(&detect, &proto_f32, count).1),
+            ("f16", tile_proto_data(&detect, &proto_f16, count).1),
+        ];
+        (det, cells)
+    };
+
+    // The CPU half of the `auto` draw.
+    let cpu = CPUProcessor::new();
+    for count in [8usize, 32] {
+        let (det, cells) = formats(count);
+        for (protos, proto) in &cells {
+            let name = format!("materialize_masks/{protos}/n{count}");
+            if let Err(e) = cpu.materialize_segmentations(&det, proto, None) {
+                println!("  {name:50} [unsupported: {e}]");
+                continue;
+            }
+            let r = run_bench(&name, WARMUP, ITERATIONS, || {
+                let _ = cpu.materialize_segmentations(&det, proto, None).unwrap();
+            });
+            r.print_summary();
+            suite.record(&r);
+        }
+    }
+
+    for (backend, forced) in [
+        ("auto", None),
+        ("cpu", Some("cpu")),
+        ("opengl", Some("opengl")),
+    ] {
+        // SAFETY: benchmarks are single-threaded.
+        match forced {
+            Some(name) => unsafe { std::env::set_var("EDGEFIRST_FORCE_BACKEND", name) },
+            None => unsafe { std::env::remove_var("EDGEFIRST_FORCE_BACKEND") },
+        }
+        let proc = ImageProcessor::new();
+        unsafe { std::env::remove_var("EDGEFIRST_FORCE_BACKEND") };
+        let Ok(mut proc) = proc else {
+            println!("  [skipped {backend}: ImageProcessor creation failed]");
+            continue;
+        };
+        let Ok(mut dst) = proc.create_image(
+            OUTPUT_W,
+            OUTPUT_H,
+            PixelFormat::Rgba,
+            DType::U8,
+            None,
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        ) else {
+            println!("  [skipped {backend}: destination allocation failed]");
+            continue;
+        };
+        for count in [8usize, 32] {
+            let (det, cells) = formats(count);
+            for (protos, proto) in &cells {
+                let name = format!("draw_proto_masks/{backend}/{protos}/n{count}");
+                if let Err(e) = proc.draw_proto_masks(&mut dst, &det, proto, Default::default()) {
+                    println!("  {name:50} [unsupported: {e}]");
+                    continue;
+                }
+                let r = run_bench(&name, WARMUP, ITERATIONS, || {
+                    proc.draw_proto_masks(&mut dst, &det, proto, Default::default())
+                        .unwrap();
+                });
+                r.print_summary();
+                suite.record(&r);
+            }
+        }
     }
 }
 
@@ -1090,6 +1218,7 @@ fn main() {
     bench_draw_proto_masks(&mut proc, &mut suite);
     bench_draw_proto_masks_forced_opengl(&mut suite);
     bench_draw_proto_masks_gl_dtypes(&mut suite);
+    bench_draw_proto_masks_backends(&mut suite);
     bench_hybrid_materialize_and_draw(&mut proc, &mut suite);
 
     suite.finish();

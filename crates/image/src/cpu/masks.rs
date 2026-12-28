@@ -541,8 +541,16 @@ impl CPUProcessor {
                 })?;
                 let m = t.map_read()?;
                 let src_slice = m.as_slice();
-                let transposed_storage = if proto_data.layout == edgefirst_tensor::ProtoLayout::Nchw
-                {
+                let nchw = proto_data.layout == edgefirst_tensor::ProtoLayout::Nchw;
+                // The planes are read in place by the NEON kernel.
+                let in_place = nchw
+                    && cfg!(target_arch = "aarch64")
+                    && matches!(
+                        quant.mode(),
+                        edgefirst_tensor::QuantMode::PerTensor { .. }
+                            | edgefirst_tensor::QuantMode::PerTensorSymmetric { .. }
+                    );
+                let transposed_storage = if nchw && !in_place {
                     // Checks the proto geometry before the per-plane slice.
                     let hw = proto_h.checked_mul(proto_w).ok_or_else(|| {
                         crate::Error::InvalidShape(format!(
@@ -591,6 +599,7 @@ impl CPUProcessor {
                             roi_h,
                             roi_w,
                             num_protos,
+                            in_place,
                         )?;
                         seg_from_roi(
                             mask, x0, y0, x1, y1, proto_w, proto_h, lx0, inv_lw, ly0, inv_lh,
@@ -1054,6 +1063,20 @@ mod shared {
         }
     }
 
+    /// The exact `Σ (c − zp_c)(p − zp_p)` of every pixel of a row of NCHW `planes`, `stride`
+    /// apart, into `dst`.
+    pub(super) fn dot_i8_nchw(
+        coeff: &[i8],
+        zp_c: i32,
+        planes: &[i8],
+        stride: usize,
+        zp_p: i32,
+        dst: &mut [i32],
+    ) -> bool {
+        // SAFETY: NEON is part of the aarch64 baseline.
+        unsafe { nm::mask_dot8_nchw_neon(coeff, zp_c, planes, stride, zp_p, dst) }
+    }
+
     /// Whether the exact wide kernel takes these i16 x i8 zero points and channel count.
     pub(super) fn i16_ok(zp_c: i32, zp_p: i32, k: usize) -> bool {
         i16::try_from(zp_c).is_ok() && i8::try_from(zp_p).is_ok() && k <= nm::MAX_K
@@ -1098,6 +1121,32 @@ mod shared {
         true
     }
 
+    /// [`sign_rows`] of `Σ c·p > bias` over a crop of NCHW `protos`, planes `stride` apart;
+    /// `Ok(None)` when the crop leaves `protos`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sign_f32_nchw<P: nm::MaskFloatIn>(
+        protos: &[P],
+        coeff: &[f32],
+        bias: f32,
+        proto_w: usize,
+        stride: usize,
+        y0: usize,
+        x0: usize,
+        roi_h: usize,
+        roi_w: usize,
+    ) -> crate::Result<Option<ndarray::Array3<u8>>> {
+        let mut out = super::super::filled(&[roi_h, roi_w], 0u8)?;
+        let ok = sign_rows(&mut out, roi_w, bias, |y, x, d: &mut [f32]| {
+            protos.get((y0 + y) * proto_w + x0 + x..).is_some_and(|p| {
+                // SAFETY: NEON is part of the aarch64 baseline.
+                unsafe { nm::mask_dot_f32_nchw_neon(coeff, p, stride, d) }
+            })
+        });
+        Ok(ok
+            .then(|| ndarray::Array3::from_shape_vec((roi_h, roi_w, 1), out).ok())
+            .flatten())
+    }
+
     /// [`sign_rows`] of `Σ c·p > bias` over an NHWC crop of `protos`; `Ok(None)` when the crop
     /// leaves `protos`.
     #[allow(clippy::too_many_arguments)]
@@ -1134,6 +1183,18 @@ fn shared_i8(zp_c: i32, zp_p: i32, k: usize, layout: edgefirst_tensor::ProtoLayo
 /// Whether the shared exact i8 x i8 kernel serves this call.
 #[cfg(not(target_arch = "aarch64"))]
 fn shared_i8(_: i32, _: i32, _: usize, _: edgefirst_tensor::ProtoLayout) -> bool {
+    false
+}
+
+/// Whether the shared exact i8 x i8 kernels serve this call in either proto layout.
+#[cfg(target_arch = "aarch64")]
+fn shared_i8_any_layout(zp_c: i32, zp_p: i32, k: usize) -> bool {
+    shared::i8_ok(zp_c, zp_p, k)
+}
+
+/// Whether the shared exact i8 x i8 kernels serve this call in either proto layout.
+#[cfg(not(target_arch = "aarch64"))]
+fn shared_i8_any_layout(_: i32, _: i32, _: usize) -> bool {
     false
 }
 
@@ -1238,7 +1299,7 @@ fn proto_segmentations_i8_i8(
     };
 
     let hw = proto_h * proto_w;
-    let use_shared = shared_i8(zp_c, zp_p, num_protos, layout);
+    let use_shared = shared_i8_any_layout(zp_c, zp_p, num_protos);
 
     // Precompute per-pixel proto sums for zero-point correction.
     let proto_sums: Vec<i32> = if zp_c != 0 && !use_shared {
@@ -1320,6 +1381,21 @@ fn proto_segmentations_i8_i8(
                         if l > 0 {
                             *m = 255;
                         }
+                    }
+                }
+            }
+            edgefirst_tensor::ProtoLayout::Nchw if use_shared => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let ok = shared::sign_rows(&mut mask_buf, roi_w, 0, |y, x, d| {
+                        protos
+                            .get((y0 + y) * proto_w + x0 + x..)
+                            .is_some_and(|p| shared::dot_i8_nchw(coeff, zp_c, p, hw, zp_p, d))
+                    });
+                    if !ok {
+                        return Err(crate::Error::InvalidShape(
+                            "proto crop outside the proto buffer".into(),
+                        ));
                     }
                 }
             }
@@ -1798,17 +1874,19 @@ unsafe fn fused_dot_sign_f16_slice_f16c(
 /// i8 protos (with quant) × f32 coefficients → sign threshold → binary {0, 255}.
 /// Used for per-channel quant and mixed-dtype cases.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
 fn fused_dequant_dot_sign_i8_slice(
     protos: &[i8],
     coeff: &[f32],
     quant: &edgefirst_tensor::Quantization,
-    _proto_h: usize,
+    proto_h: usize,
     proto_w: usize,
     y0: usize,
     x0: usize,
     roi_h: usize,
     roi_w: usize,
     num_protos: usize,
+    nchw: bool,
 ) -> crate::Result<ndarray::Array3<u8>> {
     use edgefirst_tensor::QuantMode;
     let stride_y = proto_w * num_protos;
@@ -1867,6 +1945,27 @@ fn fused_dequant_dot_sign_i8_slice(
         }
     };
 
+    #[cfg(target_arch = "aarch64")]
+    if nchw {
+        return shared::sign_f32_nchw(
+            protos,
+            &scaled_coeff[..num_protos],
+            zp_offset,
+            proto_w,
+            proto_h * proto_w,
+            y0,
+            x0,
+            roi_h,
+            roi_w,
+        )?
+        .ok_or_else(|| crate::Error::InvalidShape("proto crop outside the proto buffer".into()));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if nchw {
+        return Err(crate::Error::NotSupported(
+            "NCHW protos are read in place on aarch64 only".into(),
+        ));
+    }
     #[cfg(target_arch = "aarch64")]
     if let Some(mask) = shared::sign_f32(
         protos,
@@ -3599,9 +3698,10 @@ mod tests {
                 c8[k - 1] = (-s / f64::from(last)) as f32;
                 let quant = edgefirst_tensor::Quantization::per_tensor(scale, zp);
                 assert!(matches!(quant.mode(), QuantMode::PerTensor { .. }));
-                let new_dq =
-                    super::fused_dequant_dot_sign_i8_slice(&p8, &c8, &quant, 1, 1, 0, 0, 1, 1, k)
-                        .unwrap();
+                let new_dq = super::fused_dequant_dot_sign_i8_slice(
+                    &p8, &c8, &quant, 1, 1, 0, 0, 1, 1, k, false,
+                )
+                .unwrap();
                 let sc: Vec<f32> = c8.iter().map(|&c| c * scale).collect();
                 let zp_offset = zp as f32 * sc.iter().take(k).sum::<f32>();
                 let old_dq = sequential(&sc, |i| p8[i] as f32) > zp_offset;
@@ -3743,6 +3843,56 @@ mod tests {
                 mask_bytes(&scaled(&b)),
                 "scaled {ctx}"
             );
+        }
+    }
+
+    /// `f32` coefficients over NHWC `i8` protos give the same masks as the same data in NCHW.
+    /// Every product and sum is exact in `f32`.
+    #[test]
+    fn f32_coefficient_masks_match_between_nhwc_and_nchw() {
+        use edgefirst_tensor::{Tensor, TensorDyn};
+        let (h, w, k) = (24usize, 20usize, 32usize);
+        let mut rng = Sweep(0x3c6e_f372_fe94_f82b);
+        let nhwc: Vec<i8> = (0..h * w * k).map(|_| rng.i8()).collect();
+        let mut nchw = vec![0i8; nhwc.len()];
+        for (p, px) in nhwc.chunks_exact(k).enumerate() {
+            for (c, &v) in px.iter().enumerate() {
+                nchw[c * h * w + p] = v;
+            }
+        }
+        let detect = vec![
+            det(0.1, 0.1, 0.9, 0.9),
+            det(0.0, 0.0, 0.4, 0.6),
+            det(0.55, 0.3, 1.0, 1.0),
+            det(0.3, 0.45, 0.35, 0.5),
+        ];
+        let coeffs: Vec<f32> = (0..detect.len() * k)
+            .map(|_| f32::from(rng.i8()) / 8.0)
+            .collect();
+        let cpu = CPUProcessor::new();
+        for zp_p in [-115, 0, 3] {
+            let data = |layout: ProtoLayout| {
+                let (shape, src) = match layout {
+                    ProtoLayout::Nhwc => ([h, w, k], &nhwc),
+                    ProtoLayout::Nchw => ([k, h, w], &nchw),
+                };
+                ProtoData {
+                    mask_coefficients: TensorDyn::F32(
+                        Tensor::<f32>::from_slice(&coeffs, &[detect.len(), k]).unwrap(),
+                    ),
+                    protos: make_i8_quant(&shape, src, 0.03125, zp_p),
+                    layout,
+                }
+            };
+            let masks = |layout| {
+                let segs = cpu
+                    .materialize_segmentations(&detect, &data(layout), None)
+                    .unwrap();
+                mask_bytes(&segs)
+            };
+            let (a, b) = (masks(ProtoLayout::Nhwc), masks(ProtoLayout::Nchw));
+            assert!(a.iter().flatten().any(|&v| v == 255) && a.iter().flatten().any(|&v| v == 0));
+            assert_eq!(a, b, "zp {zp_p}");
         }
     }
 
