@@ -1893,103 +1893,128 @@ fn joined_output(
     )
 }
 
+/// Each part's quantization, `scale` widened per part, or `None` for float16.
+fn joined_quants(int8: bool, scale: f32, zp: i32) -> [Option<(f32, i32)>; 3] {
+    [0, 1, 2].map(|i| int8.then_some((scale * (1.0 + 0.01 * i as f32), zp)))
+}
+
+/// `boxes`, `scores` and, when `seg`, `mask_coefs` outputs, each joined per
+/// stride, with one tensor per child.
+fn joined_split_outputs(
+    values: &[[Vec<f32>; 3]],
+    int8: bool,
+    seg: bool,
+    outputs: &mut Vec<serde_json::Value>,
+    tensors: &mut Vec<TensorDyn>,
+) {
+    let unit = joined_quants(int8, 1.0 / 255.0, -128);
+    let mut roles = vec![
+        ("boxes", "box_coords", 4, unit),
+        ("scores", "num_classes", JOINED_NC, unit),
+    ];
+    if seg {
+        let quants = joined_quants(int8, 3.0 / 255.0, 0);
+        roles.push(("mask_coefs", "num_protos", JOINED_NP, quants));
+    }
+    for (r, (name, dim, rows, quants)) in roles.into_iter().enumerate() {
+        let extra = match name {
+            "boxes" => serde_json::json!({"encoding": "direct", "normalized": true}),
+            "scores" => serde_json::json!({"score_format": "per_class"}),
+            _ => serde_json::json!({}),
+        };
+        outputs.push(joined_merge(
+            joined_output(name, dim, rows, true, &quants),
+            extra,
+        ));
+        for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
+            tensors.push(joined_tensor(&[1, rows, n], &part[r], q));
+        }
+    }
+}
+
+/// One `detection` output, joined per stride with one tensor per child when
+/// `joined`, else unsplit with one tensor.
+fn joined_detection_output(
+    values: &[[Vec<f32>; 3]],
+    int8: bool,
+    seg: bool,
+    joined: bool,
+    outputs: &mut Vec<serde_json::Value>,
+    tensors: &mut Vec<TensorDyn>,
+) {
+    let rows = 4 + JOINED_NC + if seg { JOINED_NP } else { 0 };
+    let quants = if seg {
+        joined_quants(int8, 3.0 / 255.0, 0)
+    } else {
+        joined_quants(int8, 1.0 / 255.0, -128)
+    };
+    let mut output = joined_output("detection", "num_features", rows, joined, &quants);
+    output["name"] = "output0".into();
+    outputs.push(joined_merge(
+        output,
+        serde_json::json!({
+            "encoding": "direct", "normalized": true, "score_format": "per_class",
+        }),
+    ));
+    let rows_of = |part: &[Vec<f32>; 3]| {
+        let mut v = part[0].clone();
+        v.extend_from_slice(&part[1]);
+        if seg {
+            v.extend_from_slice(&part[2]);
+        }
+        v
+    };
+    if joined {
+        for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
+            tensors.push(joined_tensor(&[1, rows, n], &rows_of(part), q));
+        }
+        return;
+    }
+    let total: usize = JOINED_PARTS.iter().sum();
+    let mut flat = vec![0.0f32; rows * total];
+    let mut start = 0;
+    for (part, &n) in values.iter().zip(&JOINED_PARTS) {
+        for (row, chunk) in rows_of(part).chunks_exact(n).enumerate() {
+            flat[row * total + start..row * total + start + n].copy_from_slice(chunk);
+        }
+        start += n;
+    }
+    tensors.push(joined_tensor(&[1, rows, total], &flat, quants[0]));
+}
+
+/// The unsplit `protos` output and its tensor.
+fn joined_protos(int8: bool, outputs: &mut Vec<serde_json::Value>, tensors: &mut Vec<TensorDyn>) {
+    let quant = int8.then_some((0.0203, -83));
+    let shape = [1, JOINED_NP, JOINED_PROTO, JOINED_PROTO];
+    outputs.push(joined_merge(
+        serde_json::json!({
+            "name": "protos", "type": "protos", "shape": shape,
+            "dshape": [{"batch": 1}, {"num_protos": JOINED_NP},
+                       {"height": JOINED_PROTO}, {"width": JOINED_PROTO}],
+        }),
+        joined_data(quant),
+    ));
+    let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+    let protos: Vec<f32> = (0..shape.iter().product())
+        .map(|_| rng.below(2000) as f32 / 1000.0 - 1.0)
+        .collect();
+    tensors.push(joined_tensor(&shape, &protos, quant));
+}
+
 /// The schema and inputs of a 640x640 COCO model in `layout`, int8 when
 /// `int8` else float16, with mask coefficients and protos when `seg`.
 fn joined_model(layout: JoinedLayout, int8: bool, seg: bool) -> (SchemaV2, Vec<TensorDyn>) {
     let values = joined_values();
-    let per_part = |scale: f32, zp: i32| -> [Option<(f32, i32)>; 3] {
-        [0, 1, 2].map(|i| int8.then_some((scale * (1.0 + 0.01 * i as f32), zp)))
-    };
-    let protos_quant = int8.then_some((0.0203, -83));
     let mut outputs = Vec::new();
     let mut tensors = Vec::new();
     if layout == JoinedLayout::Split {
-        let mut roles = vec![
-            ("boxes", "box_coords", 4, per_part(1.0 / 255.0, -128)),
-            (
-                "scores",
-                "num_classes",
-                JOINED_NC,
-                per_part(1.0 / 255.0, -128),
-            ),
-        ];
-        if seg {
-            roles.push((
-                "mask_coefs",
-                "num_protos",
-                JOINED_NP,
-                per_part(3.0 / 255.0, 0),
-            ));
-        }
-        for (r, (name, dim, rows, quants)) in roles.into_iter().enumerate() {
-            let mut output = joined_output(name, dim, rows, true, &quants);
-            let extra = match name {
-                "boxes" => serde_json::json!({"encoding": "direct", "normalized": true}),
-                "scores" => serde_json::json!({"score_format": "per_class"}),
-                _ => serde_json::json!({}),
-            };
-            output = joined_merge(output, extra);
-            outputs.push(output);
-            for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
-                tensors.push(joined_tensor(&[1, rows, n], &part[r], q));
-            }
-        }
+        joined_split_outputs(&values, int8, seg, &mut outputs, &mut tensors);
     } else {
-        let rows = 4 + JOINED_NC + if seg { JOINED_NP } else { 0 };
-        let quants = if seg {
-            per_part(3.0 / 255.0, 0)
-        } else {
-            per_part(1.0 / 255.0, -128)
-        };
         let joined = layout == JoinedLayout::Combined;
-        let mut output = joined_output("detection", "num_features", rows, joined, &quants);
-        output["name"] = "output0".into();
-        outputs.push(joined_merge(
-            output,
-            serde_json::json!({
-                "encoding": "direct", "normalized": true, "score_format": "per_class",
-            }),
-        ));
-        let rows_of = |part: &[Vec<f32>; 3]| {
-            let mut v = part[0].clone();
-            v.extend_from_slice(&part[1]);
-            if seg {
-                v.extend_from_slice(&part[2]);
-            }
-            v
-        };
-        if joined {
-            for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
-                tensors.push(joined_tensor(&[1, rows, n], &rows_of(part), q));
-            }
-        } else {
-            let total: usize = JOINED_PARTS.iter().sum();
-            let mut flat = vec![0.0f32; rows * total];
-            let mut start = 0;
-            for (part, &n) in values.iter().zip(&JOINED_PARTS) {
-                for (row, chunk) in rows_of(part).chunks_exact(n).enumerate() {
-                    flat[row * total + start..row * total + start + n].copy_from_slice(chunk);
-                }
-                start += n;
-            }
-            tensors.push(joined_tensor(&[1, rows, total], &flat, quants[0]));
-        }
+        joined_detection_output(&values, int8, seg, joined, &mut outputs, &mut tensors);
     }
     if seg {
-        let shape = [1, JOINED_NP, JOINED_PROTO, JOINED_PROTO];
-        outputs.push(joined_merge(
-            serde_json::json!({
-                "name": "protos", "type": "protos", "shape": shape,
-                "dshape": [{"batch": 1}, {"num_protos": JOINED_NP},
-                           {"height": JOINED_PROTO}, {"width": JOINED_PROTO}],
-            }),
-            joined_data(protos_quant),
-        ));
-        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
-        let protos: Vec<f32> = (0..shape.iter().product())
-            .map(|_| rng.below(2000) as f32 / 1000.0 - 1.0)
-            .collect();
-        tensors.push(joined_tensor(&shape, &protos, protos_quant));
+        joined_protos(int8, &mut outputs, &mut tensors);
     }
     let schema = serde_json::from_value(serde_json::json!({
         "schema_version": 2,
