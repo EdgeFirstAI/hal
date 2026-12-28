@@ -446,17 +446,54 @@ where
     f32: AsPrimitive<T>,
 {
     let (output, quant) = part;
-    if score_threshold / quant.scale + quant.zero_point as f32 > T::max_value().as_() {
+    let (boxes, scores, _) = postprocess_yolo_seg(&output, num_protos);
+    yolo_split_part_candidates_quant(
+        isa,
+        (boxes, quant),
+        (scores, quant),
+        offset,
+        score_threshold,
+        multi_label,
+        candidates,
+    )
+}
+
+/// [`yolo_part_candidates_quant`] for a part whose boxes and scores are
+/// separate tensors, each with its own quantization. A part whose largest
+/// score dequantizes below `score_threshold` appends nothing.
+///
+/// Expected shapes: `boxes` (num_part_boxes, 4) in XYWH, `scores`
+/// (num_part_boxes, num_classes).
+///
+/// # Errors
+/// As [`yolo_part_candidates_quant`].
+pub(crate) fn yolo_split_part_candidates_quant<
+    BOX: PrimInt + AsPrimitive<f32> + Send + Sync,
+    SCORE: PrimInt + AsPrimitive<f32> + Send + Sync,
+>(
+    isa: Isa,
+    boxes: (ArrayView2<BOX>, Quantization),
+    scores: (ArrayView2<SCORE>, Quantization),
+    offset: usize,
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<(DetectBox, usize)>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<SCORE>,
+{
+    let (boxes, quant_boxes) = boxes;
+    let (scores, quant) = scores;
+    if score_threshold / quant.scale + quant.zero_point as f32 > SCORE::max_value().as_() {
         return Ok(());
     }
-    let (boxes, scores, _) = postprocess_yolo_seg(&output, num_protos);
     let found = decode_candidates_quant::<XYWH, _, _, _>(
         isa,
         multi_label,
         quantize_score_threshold(score_threshold, quant),
         boxes,
         scores,
-        quant,
+        quant_boxes,
         |b, i| (dequant_detect_box(&b, quant), i + offset),
     )?;
     alloc::try_extend(candidates, found)
@@ -480,6 +517,34 @@ where
     f32: AsPrimitive<T>,
 {
     let (boxes, scores, _) = postprocess_yolo_seg(&part, num_protos);
+    yolo_split_part_candidates_float(
+        isa,
+        boxes,
+        scores,
+        offset,
+        score_threshold,
+        multi_label,
+        candidates,
+    )
+}
+
+/// [`yolo_split_part_candidates_quant`] for float boxes and scores, compared
+/// against `score_threshold` in the scores' own type.
+///
+/// # Errors
+/// As [`yolo_part_candidates_quant`].
+pub(crate) fn yolo_split_part_candidates_float<T: Float + AsPrimitive<f32> + Send + Sync>(
+    isa: Isa,
+    boxes: ArrayView2<T>,
+    scores: ArrayView2<T>,
+    offset: usize,
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<(DetectBox, usize)>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<T>,
+{
     let found =
         decode_candidates::<XYWH, _, _>(isa, multi_label, score_threshold.as_(), boxes, scores)?;
     alloc::try_extend(candidates, found.into_iter().map(|(b, i)| (b, i + offset)))

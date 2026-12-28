@@ -2905,7 +2905,9 @@ where
     }
 
     /// Construct a tensor from a 3-D ndarray view. Respects strides — one
-    /// copy in all cases; contiguous views take a memcpy fast path.
+    /// copy in all cases; contiguous views take a memcpy fast path, and a
+    /// view whose last axis has the larger stride, such as a channel-first
+    /// buffer viewed channel-last, is read one row of one channel at a time.
     ///
     /// Only available when the `ndarray` feature is enabled.
     #[cfg(feature = "ndarray")]
@@ -2920,9 +2922,21 @@ where
             let dst = m.as_mut_slice();
             if let Some(src) = view.as_slice() {
                 dst.copy_from_slice(src);
+            } else if dst.is_empty() {
+                // `chunks_exact_mut` takes no zero chunk size.
+            } else if view.strides()[2].unsigned_abs() > view.strides()[1].unsigned_abs() {
+                for (row, plane) in dst.chunks_exact_mut(w * c).zip(view.outer_iter()) {
+                    for (channel, column) in plane.axis_iter(ndarray::Axis(1)).enumerate() {
+                        for (d, &s) in row.iter_mut().skip(channel).step_by(c).zip(column) {
+                            *d = s;
+                        }
+                    }
+                }
             } else {
-                for (d, &s) in dst.iter_mut().zip(view.iter()) {
-                    *d = s;
+                for (pixel, lane) in dst.chunks_exact_mut(c).zip(view.lanes(ndarray::Axis(2))) {
+                    for (d, &s) in pixel.iter_mut().zip(lane) {
+                        *d = s;
+                    }
                 }
             }
         }
@@ -8597,6 +8611,44 @@ mod tests {
         view_mut[[0, 0, 0]] = 42.0;
         assert_eq!(view_mut[[0, 0, 0]], 42.0);
         assert_eq!(tensor_map[0], 42.0, "Value at index 0 should be 42");
+    }
+
+    #[cfg(feature = "ndarray")]
+    #[test]
+    fn from_arrayview3_copies_every_axis_order_in_logical_order() {
+        let _lock = crate::tests::fd_lock_shared();
+        let source =
+            ndarray::Array3::from_shape_fn((3, 4, 5), |(a, b, c)| (a * 100 + b * 10 + c) as i32);
+        for axes in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut view = source.view().permuted_axes(axes);
+            for reversed in [None, Some(1), Some(2)] {
+                if let Some(axis) = reversed {
+                    view.invert_axis(ndarray::Axis(axis));
+                }
+                let tensor = Tensor::<i32>::from_arrayview3(view).expect("tensor");
+                let (h, w, c) = view.dim();
+                assert_eq!(tensor.shape(), &[h, w, c]);
+                let expected: Vec<i32> = view.iter().copied().collect();
+                assert_eq!(
+                    tensor.map().expect("map").as_slice(),
+                    &expected[..],
+                    "{axes:?} {reversed:?}"
+                );
+            }
+        }
+        let empty = ndarray::Array3::<i32>::zeros((2, 0, 3));
+        let view = empty.view().permuted_axes([1, 2, 0]);
+        assert_eq!(
+            Tensor::<i32>::from_arrayview3(view).expect("tensor").len(),
+            0
+        );
     }
 
     #[test]

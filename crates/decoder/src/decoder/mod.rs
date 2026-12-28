@@ -1299,6 +1299,27 @@ impl Decoder {
         }
     }
 
+    /// The settings of a decode of joined `boxes`, `scores` and `mask_coefs`
+    /// outputs, for a split YOLO detection or segmentation model.
+    fn split_joined(&self, multi_label: bool) -> Option<postprocess::SplitJoined<'_>> {
+        let (boxes, scores, masks) = match &self.model_type {
+            ModelType::YoloSplitDet { boxes, scores } => (boxes, scores, None),
+            ModelType::YoloSplitSegDet {
+                boxes,
+                scores,
+                mask_coeff,
+                protos,
+            } => (boxes, scores, Some((mask_coeff, protos))),
+            _ => return None,
+        };
+        Some(postprocess::SplitJoined {
+            boxes,
+            scores,
+            masks,
+            multi_label,
+        })
+    }
+
     /// [`Self::decode`] with an explicit multi-label setting.
     fn decode_impl(
         &self,
@@ -1359,6 +1380,17 @@ impl Decoder {
                         return Ok(());
                     }
                     _ => {}
+                }
+            }
+            if let Some(joined) = self.split_joined(multi_label) {
+                if let Some(inputs) = program.bind_split_join(outputs)? {
+                    self.decode_yolo_split_joined(
+                        &inputs,
+                        &joined,
+                        output_boxes,
+                        Some(output_masks),
+                    )?;
+                    return Ok(());
                 }
             }
             let merged = program.execute(outputs)?;
@@ -1480,6 +1512,11 @@ impl Decoder {
                         );
                     }
                     _ => {}
+                }
+            }
+            if let Some(joined) = self.split_joined(multi_label) {
+                if let Some(inputs) = program.bind_split_join(outputs)? {
+                    return self.decode_yolo_split_joined(&inputs, &joined, output_boxes, None);
                 }
             }
             let merged = program.execute(outputs)?;

@@ -7,6 +7,10 @@
 //! logical detection output is split along its anchor axis into one output
 //! per stride, captured on an RK3588, and the source ONNX model's unsplit
 //! output for the same input. See `testdata/decoder/README.md`.
+//!
+//! The same capture, with each child cut into its box rows and its score
+//! rows, also stands for a model whose `boxes` and `scores` outputs are
+//! each joined along the anchor axis.
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
@@ -164,4 +168,80 @@ fn rknn_joined_outputs_find_every_confident_onnx_detection() {
             .fold(0.0f32, f32::max);
         assert!(best >= 0.6, "{r:?}: best NPU IoU {best}");
     }
+}
+
+/// The capture as `boxes` and `scores` logical outputs, each joined from
+/// the box rows or the score rows of every child, with that child's
+/// quantization.
+fn as_boxes_and_scores(capture: &Capture) -> (SchemaV2, Vec<TensorDyn>) {
+    let logical = &capture.schema.outputs[0];
+    let (rows, total) = (logical.shape[1], logical.shape[2]);
+    let mut tensors = Vec::new();
+    let mut outputs = Vec::new();
+    for (name, dim, first, count, extra) in [
+        (
+            "boxes",
+            "box_coords",
+            0,
+            4,
+            r#""encoding": "direct", "normalized": true"#,
+        ),
+        (
+            "scores",
+            "num_classes",
+            4,
+            rows - 4,
+            r#""score_format": "per_class""#,
+        ),
+    ] {
+        let dshape =
+            |n: usize| format!(r#"[{{"batch": 1}}, {{"{dim}": {count}}}, {{"num_boxes": {n}}}]"#);
+        let mut children = Vec::new();
+        for (child, tensor) in logical.outputs.iter().zip(&capture.children) {
+            let n = child.shape[2];
+            let q = child.quantization.as_ref().expect("int8 child");
+            let (scale, zp) = (q.scale[0], q.zero_point.as_ref().map_or(0, |z| z[0]));
+            children.push(format!(
+                r#"{{"name": "{name}_{}", "type": "{name}", "shape": [1, {count}, {n}],
+                    "dshape": {}, "dtype": "int8",
+                    "quantization": {{"scale": {scale}, "zero_point": {zp}, "dtype": "int8"}}}}"#,
+                child.name,
+                dshape(n)
+            ));
+            let TensorDyn::I8(source) = tensor else {
+                panic!("int8 child")
+            };
+            let t = Tensor::<i8>::new(&[1, count, n], Some(TensorMemory::Mem), None).unwrap();
+            t.map()
+                .unwrap()
+                .as_mut_slice()
+                .copy_from_slice(&source.map().unwrap().as_slice()[first * n..(first + count) * n]);
+            tensors.push(TensorDyn::I8(t));
+        }
+        outputs.push(format!(
+            r#"{{"name": "{name}", "type": "{name}", "shape": [1, {count}, {total}],
+                "dshape": {}, "decoder": "ultralytics", {extra}, "join_axis": 2,
+                "outputs": [{}]}}"#,
+            dshape(total),
+            children.join(",")
+        ));
+    }
+    let mut schema = capture.schema.clone();
+    schema.outputs = outputs
+        .iter()
+        .map(|o| serde_json::from_str(o).expect("logical output"))
+        .collect();
+    (schema, tensors)
+}
+
+#[test]
+fn rknn_outputs_as_joined_boxes_and_scores_decode_as_the_joined_output() {
+    let Some(capture) = load() else {
+        return;
+    };
+    let joined = detect(capture.schema.clone(), &capture.children);
+    let (schema, tensors) = as_boxes_and_scores(&capture);
+    let split = detect(schema, &tensors);
+    assert!(!joined.is_empty());
+    assert_eq!(split, joined);
 }

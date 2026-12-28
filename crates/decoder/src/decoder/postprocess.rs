@@ -1,14 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2025 Au-Zone Technologies
 // SPDX-License-Identifier: Apache-2.0
 
-use ndarray::{s, Array3, ArrayViewD};
-#[cfg(feature = "tracker")]
-use ndarray::{ArrayView2, ArrayView3};
+use ndarray::{s, Array3, ArrayView2, ArrayView3, ArrayViewD};
 use ndarray_stats::QuantileExt;
 use num_traits::{AsPrimitive, Float};
 
 use super::configs::{self};
-use super::merge::JoinedInputs;
+use super::merge::{JoinedInputs, SplitJoinedInputs};
 use super::{tensor_bridge, ArrayViewDQuantized, Decoder};
 use crate::alloc::TryCollectOrdered;
 use crate::{
@@ -26,7 +24,8 @@ use crate::{
         impl_yolo_segdet_quant, impl_yolo_split_segdet_quant_get_boxes,
         impl_yolo_split_segdet_quant_process_masks, map_by_part, maybe_normalize_boxes_in_place,
         nms_and_cap, postprocess_yolo_seg, push_masks, quant_protos_tensor,
-        yolo_part_candidates_float, yolo_part_candidates_quant,
+        yolo_part_candidates_float, yolo_part_candidates_quant, yolo_split_part_candidates_float,
+        yolo_split_part_candidates_quant,
     },
     DecoderError, DetectBox, ProtoData, ProtoLayout, Quantization, Segmentation, XYWH,
 };
@@ -39,6 +38,35 @@ struct Joined<'c> {
     boxes: &'c configs::Detection,
     protos: Option<&'c configs::Protos>,
     multi_label: bool,
+}
+
+/// The model-level settings of a decode of `boxes`, `scores` and
+/// `mask_coefs` outputs each joined along its anchor axis.
+#[derive(Clone, Copy)]
+pub(super) struct SplitJoined<'c> {
+    pub(super) boxes: &'c configs::Boxes,
+    pub(super) scores: &'c configs::Scores,
+    pub(super) masks: Option<(&'c configs::MaskCoefficients, &'c configs::Protos)>,
+    pub(super) multi_label: bool,
+}
+
+/// The quantization of each part of each role of a [`SplitJoined`] decode;
+/// `masks` is empty without mask coefficients.
+struct SplitQuants {
+    boxes: Vec<Quantization>,
+    scores: Vec<Quantization>,
+    masks: Vec<Quantization>,
+}
+
+/// Each part's first anchor in the joined output, for parts of `sizes`
+/// anchors.
+fn part_offsets(sizes: impl Iterator<Item = usize>) -> Result<Vec<usize>, DecoderError> {
+    let mut offset = 0;
+    alloc::try_collect(sizes.map(|n| {
+        let first = offset;
+        offset += n;
+        first
+    }))
 }
 
 macro_rules! dequant_3d {
@@ -545,7 +573,7 @@ impl Decoder {
             })
             .try_collect_ordered()?;
         let candidates = alloc::concat(found)?;
-        let mut kept = nms_and_cap(
+        let kept = nms_and_cap(
             isa,
             candidates,
             self.nms,
@@ -556,12 +584,50 @@ impl Decoder {
         let Some(protos_view) = protos_view else {
             return self.finish_joined_detection(kept, output_boxes, output_masks);
         };
-        maybe_normalize_boxes_in_place(&mut kept, self.normalized, self.input_dims);
         let masks = alloc::try_collect(
             parts
                 .iter()
                 .map(|part| postprocess_yolo_seg(part, num_protos).2),
         )?;
+        self.finish_joined_masks_float(
+            isa,
+            kept,
+            &offsets,
+            &masks,
+            protos_view,
+            output_boxes,
+            output_masks,
+        )
+    }
+
+    /// Writes the survivors of a joined float segmentation decode: each
+    /// survivor's coefficients are the row of its part of `masks`,
+    /// (num_part_boxes, num_protos) each, at its part-local anchor.
+    ///
+    /// The masks go to `output_masks` when it is given and to the returned
+    /// [`ProtoData`] otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_joined_masks_float<T>(
+        &self,
+        isa: Isa,
+        mut kept: Vec<(DetectBox, usize)>,
+        offsets: &[usize],
+        masks: &[ArrayView2<T>],
+        protos_view: ArrayView3<T>,
+        output_boxes: &mut Vec<DetectBox>,
+        output_masks: Option<&mut Vec<Segmentation>>,
+    ) -> Result<Option<ProtoData>, DecoderError>
+    where
+        T: Float + AsPrimitive<f32> + Send + Sync + FloatProtoElem + 'static,
+        f32: AsPrimitive<T>,
+    {
+        let num_protos = protos_view.dim().2;
+        if masks.iter().any(|m| m.ncols() != num_protos) {
+            return Err(DecoderError::InvalidShape(format!(
+                "mask coefficients don't match the {num_protos} protos channels"
+            )));
+        }
+        maybe_normalize_boxes_in_place(&mut kept, self.normalized, self.input_dims);
 
         let n = kept.len();
         let mut coefficients = alloc::try_vec_with_capacity(alloc::mul(n, num_protos)?)?;
@@ -592,6 +658,327 @@ impl Decoder {
             protos: T::arrayview3_into_tensor_dyn(protos_view)?,
             layout: ProtoLayout::Nhwc,
         }))
+    }
+
+    /// Decodes YOLO `boxes` and `scores` outputs, and a `mask_coefs` output
+    /// if any, each joined along its anchor axis into the same parts,
+    /// reading each part in place, integer parts with their own
+    /// quantization; NMS runs once over the candidates of every part.
+    ///
+    /// With mask coefficients, the survivors' masks go to `output_masks`
+    /// when it is given and to the returned [`ProtoData`] otherwise.
+    /// Without them, `output_masks` is cleared and nothing is returned.
+    ///
+    /// # Errors
+    /// Returns [`DecoderError::Internal`] when `inputs` and `joined`
+    /// disagree, [`DecoderError::InvalidShape`] when the mask coefficients
+    /// don't match the protos, and the errors of candidate decoding, NMS and
+    /// mask decoding.
+    pub(super) fn decode_yolo_split_joined(
+        &self,
+        inputs: &SplitJoinedInputs<'_>,
+        joined: &SplitJoined<'_>,
+        output_boxes: &mut Vec<DetectBox>,
+        output_masks: Option<&mut Vec<Segmentation>>,
+    ) -> Result<Option<ProtoData>, DecoderError> {
+        let parts = inputs.boxes.len();
+        let _span =
+            tracing::trace_span!("decoder.decode.yolo_split_joined", parts = parts).entered();
+        let mask_parts = if joined.masks.is_some() { parts } else { 0 };
+        if inputs.scores.len() != parts
+            || inputs.mask_coefs.len() != mask_parts
+            || inputs.protos.is_some() != joined.masks.is_some()
+        {
+            return Err(DecoderError::Internal(
+                "joined boxes, scores and mask coefficients binding disagrees with the model"
+                    .into(),
+            ));
+        }
+        let roles = [&inputs.boxes, &inputs.scores, &inputs.mask_coefs];
+        let mut tensors = alloc::try_vec_with_capacity(2 * parts + mask_parts + 1)?;
+        for role in roles {
+            alloc::try_extend(&mut tensors, role.iter().map(|(t, _)| *t))?;
+        }
+        alloc::try_extend(&mut tensors, inputs.protos)?;
+        let isa = Isa::current()?;
+        match &tensor_bridge::map_tensors(&tensors)? {
+            tensor_bridge::MappedOutputs::Quantized(maps) => {
+                let views = tensor_bridge::quantized_views(maps)?;
+                let quants = |role: &[(_, Option<Quantization>)]| {
+                    alloc::try_collect_results(role.iter().map(|(_, q)| {
+                        q.ok_or_else(|| {
+                            DecoderError::Internal(
+                                "integer joined part without quantization".into(),
+                            )
+                        })
+                    }))
+                };
+                let quants = SplitQuants {
+                    boxes: quants(&inputs.boxes)?,
+                    scores: quants(&inputs.scores)?,
+                    masks: quants(&inputs.mask_coefs)?,
+                };
+                self.decode_yolo_split_joined_quant(
+                    isa,
+                    joined,
+                    &views,
+                    &quants,
+                    output_boxes,
+                    output_masks,
+                )
+            }
+            tensor_bridge::MappedOutputs::Float16(maps) => self.decode_yolo_split_joined_float(
+                isa,
+                joined,
+                &tensor_bridge::f16_views(maps)?,
+                parts,
+                output_boxes,
+                output_masks,
+            ),
+            tensor_bridge::MappedOutputs::Float32(maps) => self.decode_yolo_split_joined_float(
+                isa,
+                joined,
+                &tensor_bridge::f32_views(maps)?,
+                parts,
+                output_boxes,
+                output_masks,
+            ),
+            tensor_bridge::MappedOutputs::Float64(maps) => self.decode_yolo_split_joined_float(
+                isa,
+                joined,
+                &tensor_bridge::f64_views(maps)?,
+                parts,
+                output_boxes,
+                output_masks,
+            ),
+        }
+    }
+
+    /// [`Self::decode_yolo_split_joined`] on mapped integer `views`: the
+    /// boxes parts, the scores parts, the mask-coefficient parts, then the
+    /// protos, if any.
+    fn decode_yolo_split_joined_quant(
+        &self,
+        isa: Isa,
+        joined: &SplitJoined<'_>,
+        views: &[ArrayViewDQuantized],
+        quants: &SplitQuants,
+        output_boxes: &mut Vec<DetectBox>,
+        output_masks: Option<&mut Vec<Segmentation>>,
+    ) -> Result<Option<ProtoData>, DecoderError> {
+        let SplitJoined {
+            boxes,
+            scores,
+            masks,
+            multi_label,
+        } = *joined;
+        let parts = quants.boxes.len();
+        let (box_views, rest) = views.split_at(parts);
+        let (score_views, rest) = rest.split_at(parts);
+        let (mask_views, protos_view) = rest.split_at(quants.masks.len());
+
+        let mut sizes = alloc::try_vec_with_capacity(parts)?;
+        for view in box_views {
+            alloc::try_push(
+                &mut sizes,
+                with_quantized!(view, v, {
+                    Self::swap_axes_if_needed(v, boxes.into())?.dim()[2]
+                }),
+            )?;
+        }
+        let offsets = part_offsets(sizes.into_iter())?;
+        let score_threshold = self.score_threshold;
+        let found = (0..parts)
+            .into_par_iter()
+            .map(|i| {
+                let mut found = Vec::new();
+                with_quantized!(&box_views[i], b, {
+                    with_quantized!(&score_views[i], sc, {
+                        let b = Self::swap_axes_if_needed(b, boxes.into())?;
+                        let sc = Self::swap_axes_if_needed(sc, scores.into())?;
+                        yolo_split_part_candidates_quant(
+                            isa,
+                            (b.slice(s![0, .., ..]).reversed_axes(), quants.boxes[i]),
+                            (sc.slice(s![0, .., ..]).reversed_axes(), quants.scores[i]),
+                            offsets[i],
+                            score_threshold,
+                            multi_label,
+                            &mut found,
+                        )?;
+                    })
+                });
+                Ok(found)
+            })
+            .try_collect_ordered()?;
+        let candidates = alloc::concat(found)?;
+        let mut kept = nms_and_cap(
+            isa,
+            candidates,
+            self.nms,
+            self.iou_threshold,
+            self.pre_nms_top_k_for(multi_label),
+            self.max_det,
+        )?;
+        let (Some((mask_coeff, protos)), Some(protos_view)) = (masks, protos_view.first()) else {
+            return self.finish_joined_detection(kept, output_boxes, output_masks);
+        };
+        let num_protos = with_quantized!(protos_view, p, {
+            Self::swap_axes_if_needed(p, protos.into())?.dim()[3]
+        });
+        for view in mask_views {
+            let coefficients = with_quantized!(view, m, {
+                Self::swap_axes_if_needed(m, mask_coeff.into())?.dim()[1]
+            });
+            if coefficients != num_protos {
+                return Err(DecoderError::InvalidShape(format!(
+                    "Mask coefficients count ({coefficients}) doesn't match protos channel count ({num_protos})"
+                )));
+            }
+        }
+        maybe_normalize_boxes_in_place(&mut kept, self.normalized, self.input_dims);
+        let quant_protos = protos
+            .quantization
+            .map(Quantization::from)
+            .unwrap_or_default();
+
+        if let Some(output_masks) = output_masks {
+            let done = map_by_part(kept, &offsets, |part, group| {
+                with_quantized!(&mask_views[part], m, {
+                    with_quantized!(protos_view, p, {
+                        let m = Self::swap_axes_if_needed(m, mask_coeff.into())?;
+                        let p = Self::swap_axes_if_needed(p, protos.into())?;
+                        decode_segdet_quant_on(
+                            isa,
+                            group,
+                            m.slice(s![0, .., ..]).reversed_axes(),
+                            p.slice(s![0, .., .., ..]),
+                            quants.masks[part],
+                            quant_protos,
+                        )
+                    })
+                })
+            })?;
+            output_boxes.clear();
+            output_masks.clear();
+            push_masks(done, output_boxes, output_masks)?;
+            return Ok(None);
+        }
+
+        let n = kept.len();
+        let mut coefficients = alloc::try_vec_with_capacity(alloc::mul(n, num_protos)?)?;
+        output_boxes.clear();
+        alloc::reserve_output(output_boxes, n)?;
+        for (b, anchor) in kept {
+            let part = offsets.partition_point(|&o| o <= anchor).saturating_sub(1);
+            let quant = quants.masks[part];
+            with_quantized!(&mask_views[part], m, {
+                let m = Self::swap_axes_if_needed(m, mask_coeff.into())?;
+                let m = m.slice(s![0, .., ..]).reversed_axes();
+                alloc::try_extend(
+                    &mut coefficients,
+                    m.row(anchor - offsets[part]).iter().map(|&c| {
+                        let c: f32 = c.as_();
+                        (c - quant.zero_point as f32) * quant.scale
+                    }),
+                )?;
+            });
+            alloc::try_push(output_boxes, b)?;
+        }
+        let mask_coefficients = f32::slice_into_tensor_dyn(&coefficients, &[n, num_protos])?;
+        let (protos_tensor, layout) = with_quantized!(protos_view, p, {
+            let p = Self::swap_axes_if_needed(p, protos.into())?;
+            quant_protos_tensor(isa, p.slice(s![0, .., .., ..]), quant_protos, n > 0)?
+        });
+        Ok(Some(ProtoData {
+            mask_coefficients,
+            protos: protos_tensor,
+            layout,
+        }))
+    }
+
+    /// Each of `views`, a `[1, features, num_boxes]` output in the axis
+    /// order of `config`, as (num_boxes, features).
+    fn anchor_rows<'a, T>(
+        views: &[ArrayViewD<'a, T>],
+        config: crate::ConfigOutputRef,
+    ) -> Result<Vec<ArrayView2<'a, T>>, DecoderError> {
+        alloc::try_collect_results(views.iter().map(|v| {
+            Ok(Self::swap_axes_if_needed(v, config.clone())?
+                .slice_move(s![0, .., ..])
+                .reversed_axes())
+        }))
+    }
+
+    /// [`Self::decode_yolo_split_joined`] on mapped float `views`: `parts`
+    /// boxes parts, as many scores parts, the mask-coefficient parts, then
+    /// the protos, if any.
+    fn decode_yolo_split_joined_float<T>(
+        &self,
+        isa: Isa,
+        joined: &SplitJoined<'_>,
+        views: &[ArrayViewD<T>],
+        parts: usize,
+        output_boxes: &mut Vec<DetectBox>,
+        output_masks: Option<&mut Vec<Segmentation>>,
+    ) -> Result<Option<ProtoData>, DecoderError>
+    where
+        T: Float + AsPrimitive<f32> + Send + Sync + FloatProtoElem + 'static,
+        f32: AsPrimitive<T>,
+    {
+        let SplitJoined {
+            boxes,
+            scores,
+            masks,
+            multi_label,
+        } = *joined;
+        let (box_views, rest) = views.split_at(parts);
+        let (score_views, rest) = rest.split_at(parts);
+        let (mask_views, protos_view) = rest.split_at(if masks.is_some() { parts } else { 0 });
+        let box_parts = Self::anchor_rows(box_views, boxes.into())?;
+        let score_parts = Self::anchor_rows(score_views, scores.into())?;
+
+        let offsets = part_offsets(box_parts.iter().map(|b| b.nrows()))?;
+        let score_threshold = self.score_threshold;
+        let found = (0..parts)
+            .into_par_iter()
+            .map(|i| {
+                let mut found = Vec::new();
+                yolo_split_part_candidates_float(
+                    isa,
+                    box_parts[i].view(),
+                    score_parts[i].view(),
+                    offsets[i],
+                    score_threshold,
+                    multi_label,
+                    &mut found,
+                )?;
+                Ok(found)
+            })
+            .try_collect_ordered()?;
+        let candidates = alloc::concat(found)?;
+        let kept = nms_and_cap(
+            isa,
+            candidates,
+            self.nms,
+            self.iou_threshold,
+            self.pre_nms_top_k_for(multi_label),
+            self.max_det,
+        )?;
+        let (Some((mask_coeff, protos)), Some(protos_view)) = (masks, protos_view.first()) else {
+            return self.finish_joined_detection(kept, output_boxes, output_masks);
+        };
+        let mask_parts = Self::anchor_rows(mask_views, mask_coeff.into())?;
+        let protos_view =
+            Self::swap_axes_if_needed(protos_view, protos.into())?.slice_move(s![0, .., .., ..]);
+        self.finish_joined_masks_float(
+            isa,
+            kept,
+            &offsets,
+            &mask_parts,
+            protos_view,
+            output_boxes,
+            output_masks,
+        )
     }
 
     /// Writes the detection survivors of a joined decode to `output_boxes`

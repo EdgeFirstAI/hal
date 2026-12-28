@@ -1747,6 +1747,311 @@ fn bench_per_scale_seg(suite: &mut BenchSuite) {
     }
 }
 
+/// Anchors per stride of a 640x640 model.
+const JOINED_PARTS: [usize; 3] = [6400, 1600, 400];
+/// Candidates scoring 0.25 or more in each part of a captured yolo11n frame.
+const JOINED_CANDIDATES: [usize; 3] = [17, 85, 50];
+const JOINED_NC: usize = 80;
+const JOINED_NP: usize = 32;
+const JOINED_PROTO: usize = 160;
+
+/// How a joined bench presents the head: one unsplit `detection` output,
+/// a `detection` output joined per stride, or `boxes`, `scores` and
+/// `mask_coefs` outputs each joined per stride.
+#[derive(Clone, Copy, PartialEq)]
+enum JoinedLayout {
+    Flat,
+    Combined,
+    Split,
+}
+
+/// Each part's row-major `[4, n]` boxes, `[nc, n]` scores and `[np, n]`
+/// mask coefficients: twelve objects, each part's candidates spread over
+/// them, and low scores on about 0.6% of the remaining cells.
+fn joined_values() -> Vec<[Vec<f32>; 3]> {
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let unit = |rng: &mut XorShift| rng.below(10_000) as f32 / 10_000.0;
+    let objects: Vec<[f32; 5]> = (0..12)
+        .map(|_| {
+            [
+                0.15 + 0.7 * unit(&mut rng),
+                0.15 + 0.7 * unit(&mut rng),
+                0.05 + 0.2 * unit(&mut rng),
+                0.05 + 0.2 * unit(&mut rng),
+                rng.below(JOINED_NC as u32) as f32,
+            ]
+        })
+        .collect();
+    JOINED_PARTS
+        .iter()
+        .zip(JOINED_CANDIDATES)
+        .map(|(&n, candidates)| {
+            let mut boxes = vec![0.0f32; 4 * n];
+            let mut scores = vec![0.0f32; JOINED_NC * n];
+            let mut masks = vec![0.0f32; JOINED_NP * n];
+            for a in 0..n {
+                for (row, half) in [0.5, 0.5, 0.05, 0.05].into_iter().enumerate() {
+                    boxes[row * n + a] = half + 0.4 * unit(&mut rng);
+                }
+            }
+            for v in scores.iter_mut() {
+                if rng.below(1000) < 6 {
+                    *v = 0.004 + 0.046 * unit(&mut rng);
+                }
+            }
+            for v in masks.iter_mut() {
+                *v = 3.0 * unit(&mut rng) - 1.5;
+            }
+            for j in 0..candidates {
+                let a = rng.below(n as u32) as usize;
+                let o = objects[j % objects.len()];
+                for row in 0..4 {
+                    boxes[row * n + a] = o[row] + 0.02 * (unit(&mut rng) - 0.5);
+                }
+                scores[o[4] as usize * n + a] = 0.3 + 0.65 * unit(&mut rng);
+            }
+            [boxes, scores, masks]
+        })
+        .collect()
+}
+
+/// A tensor of `values`: int8 with `quant`, else float16.
+fn joined_tensor(shape: &[usize], values: &[f32], quant: Option<(f32, i32)>) -> TensorDyn {
+    match quant {
+        Some((scale, zp)) => {
+            let t = Tensor::<i8>::new(shape, Some(TensorMemory::Mem), None).unwrap();
+            for (d, &v) in t.map().unwrap().as_mut_slice().iter_mut().zip(values) {
+                *d = ((v / scale).round() as i32 + zp).clamp(-128, 127) as i8;
+            }
+            TensorDyn::I8(t)
+        }
+        None => {
+            let t = Tensor::<half::f16>::new(shape, Some(TensorMemory::Mem), None).unwrap();
+            for (d, &v) in t.map().unwrap().as_mut_slice().iter_mut().zip(values) {
+                *d = half::f16::from_f32(v);
+            }
+            TensorDyn::F16(t)
+        }
+    }
+}
+
+/// The `dtype` and `quantization` members of a joined bench output.
+fn joined_data(quant: Option<(f32, i32)>) -> serde_json::Value {
+    match quant {
+        Some((scale, zp)) => serde_json::json!({
+            "dtype": "int8",
+            "quantization": {"scale": scale, "zero_point": zp, "dtype": "int8"},
+        }),
+        None => serde_json::json!({"dtype": "float16"}),
+    }
+}
+
+/// `into` with the members of `from`.
+fn joined_merge(mut into: serde_json::Value, from: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(from) = from else {
+        panic!("object")
+    };
+    into.as_object_mut().expect("object").extend(from);
+    into
+}
+
+/// One logical output named and typed `name` with `rows` features on axis
+/// `dim`: joined from one child per part, each with its entry of `quants`,
+/// or unsplit with `quants[0]` when `joined` is false.
+fn joined_output(
+    name: &str,
+    dim: &str,
+    rows: usize,
+    joined: bool,
+    quants: &[Option<(f32, i32)>; 3],
+) -> serde_json::Value {
+    let total: usize = JOINED_PARTS.iter().sum();
+    let dshape = |n: usize| serde_json::json!([{"batch": 1}, {dim: rows}, {"num_boxes": n}]);
+    let logical = serde_json::json!({
+        "name": name, "type": name, "shape": [1, rows, total], "dshape": dshape(total),
+        "decoder": "ultralytics",
+    });
+    if !joined {
+        return joined_merge(logical, joined_data(quants[0]));
+    }
+    let children: Vec<serde_json::Value> = JOINED_PARTS
+        .iter()
+        .zip(quants)
+        .map(|(&n, &q)| {
+            joined_merge(
+                serde_json::json!({
+                    "name": format!("{name}_stride_{}", 640 * 640 / n), "type": name,
+                    "shape": [1, rows, n], "dshape": dshape(n),
+                }),
+                joined_data(q),
+            )
+        })
+        .collect();
+    joined_merge(
+        logical,
+        serde_json::json!({"join_axis": 2, "outputs": children}),
+    )
+}
+
+/// The schema and inputs of a 640x640 COCO model in `layout`, int8 when
+/// `int8` else float16, with mask coefficients and protos when `seg`.
+fn joined_model(layout: JoinedLayout, int8: bool, seg: bool) -> (SchemaV2, Vec<TensorDyn>) {
+    let values = joined_values();
+    let per_part = |scale: f32, zp: i32| -> [Option<(f32, i32)>; 3] {
+        [0, 1, 2].map(|i| int8.then_some((scale * (1.0 + 0.01 * i as f32), zp)))
+    };
+    let protos_quant = int8.then_some((0.0203, -83));
+    let mut outputs = Vec::new();
+    let mut tensors = Vec::new();
+    if layout == JoinedLayout::Split {
+        let mut roles = vec![
+            ("boxes", "box_coords", 4, per_part(1.0 / 255.0, -128)),
+            (
+                "scores",
+                "num_classes",
+                JOINED_NC,
+                per_part(1.0 / 255.0, -128),
+            ),
+        ];
+        if seg {
+            roles.push((
+                "mask_coefs",
+                "num_protos",
+                JOINED_NP,
+                per_part(3.0 / 255.0, 0),
+            ));
+        }
+        for (r, (name, dim, rows, quants)) in roles.into_iter().enumerate() {
+            let mut output = joined_output(name, dim, rows, true, &quants);
+            let extra = match name {
+                "boxes" => serde_json::json!({"encoding": "direct", "normalized": true}),
+                "scores" => serde_json::json!({"score_format": "per_class"}),
+                _ => serde_json::json!({}),
+            };
+            output = joined_merge(output, extra);
+            outputs.push(output);
+            for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
+                tensors.push(joined_tensor(&[1, rows, n], &part[r], q));
+            }
+        }
+    } else {
+        let rows = 4 + JOINED_NC + if seg { JOINED_NP } else { 0 };
+        let quants = if seg {
+            per_part(3.0 / 255.0, 0)
+        } else {
+            per_part(1.0 / 255.0, -128)
+        };
+        let joined = layout == JoinedLayout::Combined;
+        let mut output = joined_output("detection", "num_features", rows, joined, &quants);
+        output["name"] = "output0".into();
+        outputs.push(joined_merge(
+            output,
+            serde_json::json!({
+                "encoding": "direct", "normalized": true, "score_format": "per_class",
+            }),
+        ));
+        let rows_of = |part: &[Vec<f32>; 3]| {
+            let mut v = part[0].clone();
+            v.extend_from_slice(&part[1]);
+            if seg {
+                v.extend_from_slice(&part[2]);
+            }
+            v
+        };
+        if joined {
+            for (part, (&n, q)) in values.iter().zip(JOINED_PARTS.iter().zip(quants)) {
+                tensors.push(joined_tensor(&[1, rows, n], &rows_of(part), q));
+            }
+        } else {
+            let total: usize = JOINED_PARTS.iter().sum();
+            let mut flat = vec![0.0f32; rows * total];
+            let mut start = 0;
+            for (part, &n) in values.iter().zip(&JOINED_PARTS) {
+                for (row, chunk) in rows_of(part).chunks_exact(n).enumerate() {
+                    flat[row * total + start..row * total + start + n].copy_from_slice(chunk);
+                }
+                start += n;
+            }
+            tensors.push(joined_tensor(&[1, rows, total], &flat, quants[0]));
+        }
+    }
+    if seg {
+        let shape = [1, JOINED_NP, JOINED_PROTO, JOINED_PROTO];
+        outputs.push(joined_merge(
+            serde_json::json!({
+                "name": "protos", "type": "protos", "shape": shape,
+                "dshape": [{"batch": 1}, {"num_protos": JOINED_NP},
+                           {"height": JOINED_PROTO}, {"width": JOINED_PROTO}],
+            }),
+            joined_data(protos_quant),
+        ));
+        let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+        let protos: Vec<f32> = (0..shape.iter().product())
+            .map(|_| rng.below(2000) as f32 / 1000.0 - 1.0)
+            .collect();
+        tensors.push(joined_tensor(&shape, &protos, protos_quant));
+    }
+    let schema = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "decoder_version": "yolo11",
+        "nms": "class_aware",
+        "input": {
+            "shape": [1, 640, 640, 3],
+            "dshape": [{"batch": 1}, {"height": 640}, {"width": 640}, {"num_features": 3}],
+            "cameraadaptor": "rgb",
+        },
+        "outputs": outputs,
+    }))
+    .expect("schema parse");
+    (schema, tensors)
+}
+
+/// A 640x640 COCO detection and segmentation head, int8 and float16, as one unsplit output, as a `detection` output joined per stride, and as `boxes`, `scores` and `mask_coefs` outputs each joined per stride: `decode`, and `decode_proto` for segmentation.
+fn bench_joined(suite: &mut BenchSuite) {
+    let layouts = [
+        ("flat", JoinedLayout::Flat),
+        ("combined", JoinedLayout::Combined),
+        ("split", JoinedLayout::Split),
+    ];
+    for (kind, seg) in [("det", false), ("seg", true)] {
+        for (dtype, int8) in [("i8", true), ("f16", false)] {
+            for (label, layout) in layouts {
+                let (schema, tensors) = joined_model(layout, int8, seg);
+                let inputs: Vec<&TensorDyn> = tensors.iter().collect();
+                let decoder = DecoderBuilder::default()
+                    .with_schema(schema)
+                    .with_iou_threshold(0.7)
+                    .with_score_threshold(0.25)
+                    .build()
+                    .expect("decoder build");
+                let (mut boxes, mut masks) = (Vec::new(), Vec::new());
+                decoder.decode(&inputs, &mut boxes, &mut masks).unwrap();
+                println!(
+                    "  joined 640x640_{kind} {dtype} {label}: {} detections",
+                    boxes.len()
+                );
+                let name = format!("decoder/joined/640x640_{kind}/{dtype}/{label}");
+                run_bench_cpu(suite, &format!("{name}/decode"), WARMUP, ITERATIONS, || {
+                    let (mut boxes, mut masks) = (Vec::with_capacity(50), Vec::with_capacity(50));
+                    decoder.decode(&inputs, &mut boxes, &mut masks).unwrap();
+                });
+                if seg {
+                    run_bench_cpu(
+                        suite,
+                        &format!("{name}/decode_proto"),
+                        WARMUP,
+                        ITERATIONS,
+                        || {
+                            let mut boxes = Vec::with_capacity(50);
+                            decoder.decode_proto(&inputs, &mut boxes).unwrap();
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Tiers a cell bench runs on, as `EDGEFIRST_DECODER_FORCE_KERNEL` names.
 const CELL_TIERS: [&str; 3] = ["scalar", "neon", "neon_fp16"];
 
@@ -2584,7 +2889,7 @@ fn main() {
         .windows(2)
         .find(|w| w[0] == "--section")
         .map(|w| w[1].to_ascii_lowercase());
-    let sections: [(&str, &[Bench]); 15] = [
+    let sections: [(&str, &[Bench]); 16] = [
         ("YOLO", &[bench_yolo_quant, bench_yolo_f32]),
         (
             "Quant",
@@ -2648,6 +2953,7 @@ fn main() {
         ),
         ("Per-Scale-Boxes", &[bench_per_scale_box_cells]),
         ("Per-Scale-Dtype", &[bench_per_scale_dtype]),
+        ("Joined", &[bench_joined]),
     ];
     for (name, benches) in sections {
         if only
