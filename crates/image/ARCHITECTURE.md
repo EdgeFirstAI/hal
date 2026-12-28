@@ -1411,6 +1411,7 @@ change (`ensure_proto_texture`).
 |---------|---------------|---------------|-------|
 | `I8CpuRepack` / int8-nearest | `R8I` quantized | Nearest `texelFetch` | |
 | `I8CpuRepack` / int8-bilinear | `R8I` quantized | Manual 4-tap bilinear | Default int8 mode. |
+| `I8Layers` / (any int8 program) | `R8I` quantized | As selected | Channel-first (`ProtoLayout::Nchw`) int8 protos, uploaded as they are with no repack, with or without `EDGEFIRST_PROTO_COMPUTE`. Channel-first float protos return `NotSupported`. |
 | `I8Compute` / (any int8 program) | `R8I` data via SSBO → `R32I` | As selected | GLES 3.1 compute HWC→CHW repack; opt-in via `EDGEFIRST_PROTO_COMPUTE=1`. |
 | `I8…` / int8-two-pass | dequant render → `RGBA16F` | Hardware `GL_LINEAR` | Dequant pass into a persistent, dims-gated FBO texture; tail layer zero-guarded for `num_protos % 4 != 0`. |
 | `F32R32f` / f32 | `R32F` float | Hardware `GL_LINEAR` | Requires `GL_OES_texture_float_linear`. |

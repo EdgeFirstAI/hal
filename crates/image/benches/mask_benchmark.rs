@@ -629,6 +629,29 @@ fn tile_proto_data(
     )
 }
 
+/// `proto`, whose int8 protos are channel-last, with them channel-first.
+fn int8_protos_channel_first(proto: ProtoData) -> ProtoData {
+    let TensorDyn::I8(t) = &proto.protos else {
+        panic!("expected int8 protos, got {:?}", proto.protos.dtype());
+    };
+    let shape = TensorTrait::shape(t);
+    let (h, w, k) = (shape[0], shape[1], shape[2]);
+    let mut nt = {
+        let m = t.map().unwrap();
+        let hwc = ndarray::ArrayView3::from_shape((h, w, k), m.as_slice()).unwrap();
+        let chw: Vec<i8> = hwc.permuted_axes([2, 0, 1]).iter().copied().collect();
+        Tensor::<i8>::from_slice(&chw, &[k, h, w]).unwrap()
+    };
+    if let Some(q) = t.quantization().unwrap() {
+        nt.set_quantization(q.clone()).unwrap();
+    }
+    ProtoData {
+        mask_coefficients: proto.mask_coefficients,
+        protos: TensorDyn::I8(nt),
+        layout: ProtoLayout::Nchw,
+    }
+}
+
 fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
     println!("\n== draw_proto_masks/gl: per-dtype proto-render cells ==\n");
 
@@ -682,6 +705,8 @@ fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
         let (det, proto_i8_n) = tile_proto_data(&detect, &proto_i8, count);
         let (_, proto_f32_n) = tile_proto_data(&detect, &proto_f32, count);
         let (_, proto_f16_n) = tile_proto_data(&detect, &proto_f16, count);
+        let proto_i8_nchw_n =
+            int8_protos_channel_first(tile_proto_data(&detect, &proto_i8, count).1);
         let det = &det[..];
         run_cell(
             &mut proc,
@@ -717,6 +742,13 @@ fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
                     det,
                     &proto_i8_n,
                 );
+                run_cell(
+                    &mut proc,
+                    &mut dst,
+                    &format!("draw_proto_masks/gl/i8_nchw_{tag}/n{count}"),
+                    det,
+                    &proto_i8_nchw_n,
+                );
             }
             // Restore the default mode.
             let _ = proc.set_int8_interpolation_mode(Int8InterpolationMode::Bilinear);
@@ -728,6 +760,14 @@ fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
             &format!("draw_proto_masks/gl/i8/n{count}"),
             det,
             &proto_i8_n,
+        );
+        #[cfg(not(all(target_os = "linux", feature = "opengl")))]
+        run_cell(
+            &mut proc,
+            &mut dst,
+            &format!("draw_proto_masks/gl/i8_nchw/n{count}"),
+            det,
+            &proto_i8_nchw_n,
         );
     }
 }

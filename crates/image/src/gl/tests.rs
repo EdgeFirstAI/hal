@@ -5785,6 +5785,55 @@ mod gl_tests {
         compare_images(&dst_cpu_repack, &dst_compute, 0.99, function!());
     }
 
+    /// Channel-first int8 protos render the same pixels as the channel-last ones, in every
+    /// interpolation mode.
+    #[test]
+    fn proto_int8_nchw_matches_nhwc() {
+        use crate::Int8InterpolationMode;
+
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let (boxes, proto_nhwc) = decode_yolov8_proto_fixture();
+        let (_, again) = decode_yolov8_proto_fixture();
+        let proto_nchw = {
+            let t = proto_nhwc.protos.as_i8().expect("int8 fixture");
+            let (h, w, k) = (t.shape()[0], t.shape()[1], t.shape()[2]);
+            let m = t.map().unwrap();
+            let hwc = ndarray::ArrayView3::from_shape((h, w, k), m.as_slice()).unwrap();
+            let chw = hwc.permuted_axes([2, 0, 1]);
+            let values: Vec<i8> = chw.iter().copied().collect();
+            let mut protos = Tensor::<i8>::from_slice(&values, &[k, h, w]).unwrap();
+            protos
+                .set_quantization(t.quantization().unwrap().unwrap().clone())
+                .unwrap();
+            ProtoData {
+                mask_coefficients: again.mask_coefficients,
+                protos: protos.into(),
+                layout: ProtoLayout::Nchw,
+            }
+        };
+
+        let mut gl = GLProcessorThreaded::new(None).unwrap();
+        for mode in [
+            Int8InterpolationMode::Bilinear,
+            Int8InterpolationMode::TwoPass,
+            Int8InterpolationMode::Nearest,
+        ] {
+            gl.set_int8_interpolation_mode(mode).unwrap();
+            let nhwc = render_proto_to_rgba(&mut gl, &boxes, &proto_nhwc);
+            let nchw = render_proto_to_rgba(&mut gl, &boxes, &proto_nchw);
+            let a = nhwc.as_u8().unwrap().map().unwrap();
+            let b = nchw.as_u8().unwrap().map().unwrap();
+            assert_eq!(a.as_slice(), b.as_slice(), "{mode:?}");
+            assert!(
+                a.as_slice().iter().any(|&v| v != 0),
+                "{mode:?}: empty render"
+            );
+        }
+    }
+
     /// The three int8 proto interpolation modes agree on the rendered masks, on one processor.
     #[test]
     fn proto_int8_interpolation_modes_agree() {
