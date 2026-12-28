@@ -81,14 +81,19 @@ pub(crate) struct JoinedInputs<'a> {
 
 /// `boxes` and `scores` outputs, and a `mask_coefs` output if any, each
 /// joined along its `num_boxes` axis into the same parts: each role's
-/// children in declaration order, and the shape of the schema's unsplit
-/// `protos` output, present with `mask_coefs`.
+/// children in declaration order, the roles in schema order, and the shape
+/// of the schema's unsplit `protos` output, present with `mask_coefs`.
 #[derive(Debug, Clone)]
 struct SplitJoin {
-    boxes: Vec<PhysicalBinding>,
-    scores: Vec<PhysicalBinding>,
-    mask_coefs: Vec<PhysicalBinding>,
+    roles: Vec<(SplitRole, Vec<PhysicalBinding>)>,
     protos_shape: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitRole {
+    Boxes,
+    Scores,
+    MaskCoefs,
 }
 
 /// One part's tensor with its quantization, `None` for a float tensor.
@@ -277,9 +282,9 @@ impl DecodeProgram {
 
     /// The children of `boxes`, `scores` and `mask_coefs` outputs each
     /// joined along its `num_boxes` axis and the schema's `protos` output,
-    /// each bound to the first unbound input of its exact shape: the boxes
-    /// children in declaration order, then the scores children, the
-    /// mask-coefficient children and the protos.
+    /// each bound to the first unbound input of its exact shape: the roles
+    /// in schema order, each role's children in declaration order, then the
+    /// protos.
     ///
     /// Returns `Ok(None)` under the conditions of
     /// [`Self::bind_anchor_join`].
@@ -291,15 +296,17 @@ impl DecodeProgram {
             return Ok(None);
         };
         let mut binder = Binder::new(inputs)?;
-        let Some(boxes) = binder.take_parts(&join.boxes)? else {
-            return Ok(None);
-        };
-        let Some(scores) = binder.take_parts(&join.scores)? else {
-            return Ok(None);
-        };
-        let Some(mask_coefs) = binder.take_parts(&join.mask_coefs)? else {
-            return Ok(None);
-        };
+        let (mut boxes, mut scores, mut mask_coefs) = (Vec::new(), Vec::new(), Vec::new());
+        for (role, children) in &join.roles {
+            let Some(parts) = binder.take_parts(children)? else {
+                return Ok(None);
+            };
+            match role {
+                SplitRole::Boxes => boxes = parts,
+                SplitRole::Scores => scores = parts,
+                SplitRole::MaskCoefs => mask_coefs = parts,
+            }
+        }
         let Some(protos) = binder.take_protos(join.protos_shape.as_ref())? else {
             return Ok(None);
         };
@@ -394,14 +401,22 @@ fn anchor_join_axis(logical: &LogicalOutput) -> Option<usize> {
     (logical.shape.len() == 3 && *name == DimName::NumBoxes).then_some(axis)
 }
 
+/// The size of each child of `logical` along `axis`.
+fn part_anchors(logical: &LogicalOutput, axis: usize) -> impl Iterator<Item = Option<usize>> + '_ {
+    logical
+        .outputs
+        .iter()
+        .map(move |child| child.shape.get(axis).copied())
+}
+
 fn plan_split_join(schema: &SchemaV2) -> DecoderResult<Option<SplitJoin>> {
-    let (mut boxes, mut scores, mut mask_coefs) = (None, None, None);
+    let mut found: Vec<(SplitRole, &LogicalOutput, usize)> = alloc::try_vec_with_capacity(3)?;
     let mut protos_shape = None;
     for logical in schema.outputs.iter().filter(|l| l.type_.is_some()) {
-        let slot = match logical.type_ {
-            Some(schema::LogicalType::Boxes) => &mut boxes,
-            Some(schema::LogicalType::Scores) => &mut scores,
-            Some(schema::LogicalType::MaskCoefs) => &mut mask_coefs,
+        let role = match logical.type_ {
+            Some(schema::LogicalType::Boxes) => SplitRole::Boxes,
+            Some(schema::LogicalType::Scores) => SplitRole::Scores,
+            Some(schema::LogicalType::MaskCoefs) => SplitRole::MaskCoefs,
             Some(schema::LogicalType::Protos)
                 if protos_shape.is_none()
                     && logical.outputs.is_empty()
@@ -415,40 +430,34 @@ fn plan_split_join(schema: &SchemaV2) -> DecoderResult<Option<SplitJoin>> {
         let Some(axis) = anchor_join_axis(logical) else {
             return Ok(None);
         };
-        if slot.is_some() {
+        if found.iter().any(|(r, ..)| *r == role) {
             return Ok(None);
         }
-        *slot = Some((logical, axis));
+        alloc::try_push(&mut found, (role, logical, axis))?;
     }
-    let (Some(boxes), Some(scores)) = (boxes, scores) else {
+    let has = |role| found.iter().any(|(r, ..)| *r == role);
+    if !has(SplitRole::Boxes) || !has(SplitRole::Scores) {
+        return Ok(None);
+    }
+    if has(SplitRole::MaskCoefs) != protos_shape.is_some() {
+        return Ok(None);
+    }
+    let Some(&(_, first, first_axis)) = found.first() else {
         return Ok(None);
     };
-    if mask_coefs.is_some() != protos_shape.is_some() {
+    if found
+        .iter()
+        .skip(1)
+        .any(|&(_, logical, axis)| !part_anchors(first, first_axis).eq(part_anchors(logical, axis)))
+    {
         return Ok(None);
     }
-    let same_parts = |other: (&LogicalOutput, usize)| {
-        let anchors = |(logical, axis): (&LogicalOutput, usize)| {
-            logical
-                .outputs
-                .iter()
-                .map(|child| child.shape.get(axis).copied())
-                .collect::<Vec<_>>()
-        };
-        anchors(boxes) == anchors(other)
-    };
-    if !same_parts(scores) || mask_coefs.is_some_and(|m| !same_parts(m)) {
-        return Ok(None);
-    }
-    let bindings = |(logical, _): (&LogicalOutput, usize)| {
+    let roles = alloc::try_collect_results(found.iter().map(|(role, logical, _)| {
         alloc::try_collect_results(logical.outputs.iter().map(physical_binding))
-    };
+            .map(|children| (*role, children))
+    }))?;
     Ok(Some(SplitJoin {
-        boxes: bindings(boxes)?,
-        scores: bindings(scores)?,
-        mask_coefs: match mask_coefs {
-            Some(m) => bindings(m)?,
-            None => Vec::new(),
-        },
+        roles,
         protos_shape,
     }))
 }
@@ -1377,6 +1386,38 @@ mod tests {
             .bind_split_join(&[&boxes[0], &boxes[1], &scores[0]])
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn split_join_binds_equal_shaped_roles_in_schema_order() {
+        let mut schema = joined_boxes_and_scores([3, 2]);
+        let scores = &mut schema.outputs[1];
+        scores.shape[1] = 4;
+        scores.dshape[1].1 = 4;
+        for child in &mut scores.outputs {
+            child.shape[1] = 4;
+            child.dshape[1].1 = 4;
+        }
+        schema.outputs.swap(0, 1);
+        let program = DecodeProgram::try_from_schema(&schema).unwrap().unwrap();
+        let tensors = [
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+        ];
+        let refs: Vec<&TensorDyn> = tensors.iter().collect();
+        let bound = program.bind_split_join(&refs).unwrap().unwrap();
+        let bound_to = |parts: &[BoundPart<'_>]| -> Vec<usize> {
+            parts
+                .iter()
+                .map(|(t, _)| refs.iter().position(|r| std::ptr::eq(*r, *t)).unwrap())
+                .collect()
+        };
+        assert_eq!(bound_to(&bound.scores), [0, 1]);
+        assert_eq!(bound_to(&bound.boxes), [2, 3]);
+        assert_eq!(bound.scores[0].1.unwrap().scale, 0.125);
+        assert_eq!(bound.boxes[0].1.unwrap().scale, 0.5);
     }
 
     #[test]

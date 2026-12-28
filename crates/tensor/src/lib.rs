@@ -2621,6 +2621,32 @@ where
     view_marked: bool,
 }
 
+/// Copies `view` into `dst` in logical order. `dst` holds `view.len()`
+/// elements.
+#[cfg(feature = "ndarray")]
+pub(crate) fn copy_arrayview3<T: Copy>(view: ndarray::ArrayView3<'_, T>, dst: &mut [T]) {
+    let (_, w, c) = view.dim();
+    if let Some(src) = view.as_slice() {
+        dst.copy_from_slice(src);
+    } else if dst.is_empty() {
+        // `chunks_exact_mut` takes no zero chunk size.
+    } else if view.strides()[2].unsigned_abs() > view.strides()[1].unsigned_abs() {
+        for (row, plane) in dst.chunks_exact_mut(w * c).zip(view.outer_iter()) {
+            for (channel, column) in plane.axis_iter(ndarray::Axis(1)).enumerate() {
+                for (d, &s) in row.iter_mut().skip(channel).step_by(c).zip(column) {
+                    *d = s;
+                }
+            }
+        }
+    } else {
+        for (pixel, lane) in dst.chunks_exact_mut(c).zip(view.lanes(ndarray::Axis(2))) {
+            for (d, &s) in pixel.iter_mut().zip(lane) {
+                *d = s;
+            }
+        }
+    }
+}
+
 #[cfg(not(edgefirst_tensor_dynamic))]
 impl<T> Tensor<T>
 where
@@ -2919,26 +2945,7 @@ where
         let t = Self::new(&[h, w, c], Some(TensorMemory::Mem), None)?;
         {
             let mut m = t.map()?;
-            let dst = m.as_mut_slice();
-            if let Some(src) = view.as_slice() {
-                dst.copy_from_slice(src);
-            } else if dst.is_empty() {
-                // `chunks_exact_mut` takes no zero chunk size.
-            } else if view.strides()[2].unsigned_abs() > view.strides()[1].unsigned_abs() {
-                for (row, plane) in dst.chunks_exact_mut(w * c).zip(view.outer_iter()) {
-                    for (channel, column) in plane.axis_iter(ndarray::Axis(1)).enumerate() {
-                        for (d, &s) in row.iter_mut().skip(channel).step_by(c).zip(column) {
-                            *d = s;
-                        }
-                    }
-                }
-            } else {
-                for (pixel, lane) in dst.chunks_exact_mut(c).zip(view.lanes(ndarray::Axis(2))) {
-                    for (d, &s) in pixel.iter_mut().zip(lane) {
-                        *d = s;
-                    }
-                }
-            }
+            copy_arrayview3(view, m.as_mut_slice());
         }
         Ok(t)
     }

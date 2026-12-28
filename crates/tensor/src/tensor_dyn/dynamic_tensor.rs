@@ -78,7 +78,9 @@ impl<T: Element> Tensor<T> {
     }
 
     /// Construct a tensor from a 3-D ndarray view. Respects strides: one copy
-    /// in all cases; contiguous views take a memcpy fast path.
+    /// in all cases; contiguous views take a memcpy fast path, and a view
+    /// whose last axis has the larger stride, such as a channel-first buffer
+    /// viewed channel-last, is read one row of one channel at a time.
     ///
     /// Only available when the `ndarray` feature is enabled.
     #[cfg(feature = "ndarray")]
@@ -90,14 +92,7 @@ impl<T: Element> Tensor<T> {
         let t = Self::new(&[h, w, c], Some(TensorMemory::Mem), None)?;
         {
             let mut m = TensorTrait::map(&t)?;
-            let dst = m.as_mut_slice();
-            if let Some(src) = view.as_slice() {
-                dst.copy_from_slice(src);
-            } else {
-                for (d, &s) in dst.iter_mut().zip(view.iter()) {
-                    *d = s;
-                }
-            }
+            crate::copy_arrayview3(view, m.as_mut_slice());
         }
         Ok(t)
     }

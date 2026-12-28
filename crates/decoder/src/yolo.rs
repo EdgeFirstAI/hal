@@ -530,8 +530,9 @@ where
     )
 }
 
-/// [`yolo_split_part_candidates_quant`] for float boxes and scores, compared
-/// against `score_threshold` in the scores' own type.
+/// [`yolo_split_part_candidates_quant`] for float boxes and scores. A
+/// candidate is kept when its score is at or above `score_threshold` as an
+/// `f32`.
 ///
 /// # Errors
 /// As [`yolo_part_candidates_quant`].
@@ -547,8 +548,9 @@ pub(crate) fn yolo_split_part_candidates_float<T: Float + AsPrimitive<f32> + Sen
 where
     f32: AsPrimitive<T>,
 {
-    let found =
+    let mut found =
         decode_candidates::<XYWH, _, _>(isa, multi_label, score_threshold.as_(), boxes, scores)?;
+    found.retain(|(b, _)| b.score >= score_threshold);
     alloc::try_extend(candidates, found.into_iter().map(|(b, i)| (b, i + offset)))
 }
 
@@ -2681,6 +2683,29 @@ pub(crate) fn yolo_segmentation_to_mask(
 mod tests {
     use super::*;
     use ndarray::Array2;
+
+    #[test]
+    fn float_part_candidates_keep_the_f32_threshold_for_f16_scores() {
+        use half::f16;
+        let below = f16::from_f32(0.4);
+        assert!(below.to_f32() < 0.4);
+        let above = f16::from_bits(below.to_bits() + 1);
+        let boxes = Array2::from_elem((2, 4), f16::from_f32(0.5));
+        let scores = Array2::from_shape_vec((2, 1), vec![below, above]).unwrap();
+        let mut candidates = Vec::new();
+        yolo_split_part_candidates_float(
+            Isa::current().unwrap(),
+            boxes.view(),
+            scores.view(),
+            10,
+            0.4,
+            false,
+            &mut candidates,
+        )
+        .unwrap();
+        let anchors: Vec<usize> = candidates.iter().map(|(_, i)| *i).collect();
+        assert_eq!(anchors, [11]);
+    }
 
     #[test]
     fn part_candidates_skip_a_part_whose_range_ends_below_the_threshold() {
