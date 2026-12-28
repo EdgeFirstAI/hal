@@ -1961,6 +1961,11 @@ fn fused_dequant_dot_sign_i8_slice(
     #[cfg(not(target_arch = "aarch64"))]
     if nchw {
         let hw = proto_h * proto_w;
+        if x0 + roi_w > proto_w || y0 + roi_h > proto_h {
+            return Err(crate::Error::InvalidShape(
+                "proto crop outside the proto buffer".into(),
+            ));
+        }
         let mut mask_buf = super::filled(&[roi_h, roi_w], 0u8)?;
         for (y, out_row) in mask_buf.chunks_exact_mut(roi_w.max(1)).enumerate() {
             let row = (y0 + y) * proto_w + x0;
