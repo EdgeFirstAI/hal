@@ -483,18 +483,20 @@ where
     f32: AsPrimitive<SCORE>,
 {
     let (boxes, quant_boxes) = boxes;
-    let (scores, quant) = scores;
-    if score_threshold / quant.scale + quant.zero_point as f32 > SCORE::max_value().as_() {
+    let (scores, quant_scores) = scores;
+    if score_threshold / quant_scores.scale + quant_scores.zero_point as f32
+        > SCORE::max_value().as_()
+    {
         return Ok(());
     }
     let found = decode_candidates_quant::<XYWH, _, _, _>(
         isa,
         multi_label,
-        quantize_score_threshold(score_threshold, quant),
+        quantize_score_threshold(score_threshold, quant_scores),
         boxes,
         scores,
         quant_boxes,
-        |b, i| (dequant_detect_box(&b, quant), i + offset),
+        |b, i| (dequant_detect_box(&b, quant_scores), i + offset),
     )?;
     alloc::try_extend(candidates, found)
 }

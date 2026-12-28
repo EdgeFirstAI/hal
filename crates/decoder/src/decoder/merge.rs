@@ -1365,7 +1365,7 @@ mod tests {
         assert_eq!(scales(&bound.scores), [0.125, 0.25]);
         assert!(bound.mask_coefs.is_empty());
         assert!(bound.protos.is_none());
-        assert!(program.bind_anchor_join(&[&boxes[0]]).unwrap().is_none());
+        assert!(program.bind_split_join(&[&boxes[0]]).unwrap().is_none());
 
         let float_scores = [
             make_f32_tensor(&[1, 7, 3], &[0.0; 21]),
