@@ -351,7 +351,11 @@ A logical output whose children carry no `stride` is rebuilt by the merge progra
 }
 ```
 
-When such a detection output is the schema's only typed output besides an unsplit `protos` output without `padding` axes, its `num_boxes` axis is `join_axis`, every child has an input of its declared shape, and the children and the protos are all integer tensors, integer children with `quantization`, or all of one float type, the decoder reads each child in place instead (`Decoder::decode_yolo_joined`). The children's candidate scans run in parallel: each child yields its candidates in anchor order, with its own quantization or in its own float type, a quantized child whose largest value dequantizes below the score threshold yields none, and NMS runs once over the candidates of every child, keeping each candidate's anchor index in the joined output. For a segmentation model the survivors' mask coefficients are read from their own children: float rows are gathered into one `[survivors, num_protos]` array for one mask pass or one `ProtoData`; integer survivors are masked per child with that child's quantization, and `decode_proto` dequantizes their coefficients to f32, since `ProtoData` carries one quantization. The protos are used as the unsplit path uses them. Nothing is dequantized or copied beyond the candidates and the survivors' coefficients. Other joins go through the merge program; `PerScalePlan::try_from_schema` declines outputs that carry `join_axis`, so joined `boxes` and `scores` outputs reach it too.
+When such a detection output is the schema's only typed output besides an unsplit `protos` output without `padding` axes, its `num_boxes` axis is `join_axis`, every child has an input of its declared shape, and the children and the protos are all integer tensors, integer children with `quantization`, or all of one float type, the decoder reads each child in place instead (`Decoder::decode_yolo_joined`). The children's candidate scans run in parallel: each child yields its candidates in anchor order, with its own quantization or in its own float type, a quantized child whose largest value dequantizes below the score threshold yields none, and NMS runs once over the candidates of every child, keeping each candidate's anchor index in the joined output. For a segmentation model the survivors' mask coefficients are read from their own children: float rows are gathered into one `[survivors, num_protos]` array for one mask pass or one `ProtoData`; integer survivors are masked per child with that child's quantization, and `decode_proto` dequantizes their coefficients to f32, since `ProtoData` carries one quantization. The protos are used as the unsplit path uses them. Nothing is dequantized or copied beyond the candidates and the survivors' coefficients.
+
+`boxes` and `scores` outputs that are each joined along `num_boxes`, with a `mask_coefs` output joined the same way beside an unsplit `protos` output without `padding` axes, are read in place too (`Decoder::decode_yolo_split_joined`), under the same conditions on the inputs: an RKNN model whose logical outputs are each kept as one output per stride, `boxes_stride_8` to `boxes_stride_32`, `scores_stride_8` to `scores_stride_32` and `mask_coefs_stride_8` to `mask_coefs_stride_32`. Every role has to be split into the same parts, child for child the same anchor count. Part `i` of the scan reads child `i` of `boxes` with its quantization and child `i` of `scores` with its own, a part whose largest score dequantizes below the score threshold yields nothing, and the survivors' mask coefficients are read from the `mask_coefs` child of their part with that child's quantization. The roles are bound in schema order, each role's children in declaration order, and the protos last, each to the first unbound input of its shape, so inputs in schema order bind correctly when two roles have children of one shape (four classes, or as many classes as protos). Float candidates are kept by their score as an `f32` against the threshold, so a float16 score just below a threshold float16 cannot represent is dropped.
+
+Other joins go through the merge program; `PerScalePlan::try_from_schema` declines outputs that carry `join_axis`, so they reach it too.
 
 ### Quantization on output tensors
 
@@ -553,6 +557,8 @@ decoder.decode                                          [user-facing fn]
 ├── decoder.decode.yolo_float_split
 ├── decoder.decode.yolo_joined                          [parts joined on the anchor axis, read in place]
 │   fields: parts
+├── decoder.decode.yolo_split_joined                    [boxes, scores and mask coefficients each joined on the anchor axis, read in place]
+│   fields: parts
 │
 ├── decoder.decode.process_masks                        [coeff @ protos → per-detect mask, materialised path]
 │   fields: n, mode = "float" | "quant"
@@ -569,6 +575,7 @@ decoder.decode_proto                                    [user-facing fn]
 ├── decoder.decode_proto.extract_proto_data             [build ProtoData; no mask materialisation]
 │   fields: n, num_protos, layout, mode = "float" | "quant"
 ├── decoder.decode.yolo_joined                          [parts joined on the anchor axis, read in place]
+├── decoder.decode.yolo_split_joined                    [boxes, scores and mask coefficients each joined on the anchor axis, read in place]
 │
 └── decoder.decode_proto.per_scale_to_proto_data        [per-scale → ProtoData bridge]
     ├── decoder.decode_proto.per_scale_to_proto_data.get_boxes

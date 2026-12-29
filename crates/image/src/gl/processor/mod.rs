@@ -10327,7 +10327,7 @@ impl GLProcessorST {
         let texture_target = edgefirst_gl::gl::TEXTURE_2D_ARRAY;
 
         // Plans the upload strategy, program and count uniform; rejects NCHW
-        // layouts and unsupported proto dtypes.
+        // float layouts and unsupported proto dtypes.
         let plan = super::proto_dispatch::plan_proto(
             proto_data.protos.dtype(),
             proto_data.layout,
@@ -10417,17 +10417,12 @@ impl GLProcessorST {
                         )));
                     }
                 };
-                let protos_view = ndarray::ArrayView3::<i8>::from_shape(
-                    (height, width, num_protos),
-                    m.as_slice(),
-                )
-                .map_err(|e| crate::Error::InvalidShape(format!("{e}")))?;
                 let quantization = (scale, zp);
                 self.render_proto_segmentation_int8(
                     plan,
                     detect,
                     coeff_slice,
-                    protos_view,
+                    m.as_slice(),
                     quantization,
                     height,
                     width,
@@ -10612,7 +10607,7 @@ impl GLProcessorST {
         plan: super::proto_dispatch::ProtoPlan,
         detect: &[DetectBox],
         mask_coefficients: &[f32],
-        protos: ndarray::ArrayView3<'_, i8>,
+        protos: &[i8],
         quantization: (f32, i32),
         height: usize,
         width: usize,
@@ -10620,8 +10615,44 @@ impl GLProcessorST {
         texture_target: u32,
         color_mode: crate::ColorMode,
     ) -> crate::Result<()> {
-        // Protos are (H, W, num_protos) in row-major HWC. The GL texture is
-        // layer-first CHW (one proto per layer).
+        // The GL texture is layer-first CHW (one proto per layer).
+        if plan.upload == super::proto_dispatch::ProtoUpload::I8Layers {
+            if height
+                .checked_mul(width)
+                .and_then(|n| n.checked_mul(num_protos))
+                != Some(protos.len())
+            {
+                return Err(crate::Error::InvalidShape(format!(
+                    "protos hold {} values, expected [{num_protos}, {height}, {width}]",
+                    protos.len()
+                )));
+            }
+            self.upload_proto_texture(
+                texture_target,
+                edgefirst_gl::gl::R8I,
+                width,
+                height,
+                num_protos,
+                edgefirst_gl::gl::RED_INTEGER,
+                edgefirst_gl::gl::BYTE,
+                edgefirst_gl::gl::NEAREST,
+                protos,
+            )?;
+            return self.draw_proto_segmentation_int8(
+                plan,
+                detect,
+                mask_coefficients,
+                quantization,
+                height,
+                width,
+                num_protos,
+                texture_target,
+                color_mode,
+            );
+        }
+        // Protos are (H, W, num_protos) in row-major HWC.
+        let protos = ndarray::ArrayView3::<i8>::from_shape((height, width, num_protos), protos)
+            .map_err(|e| crate::Error::InvalidShape(format!("{e}")))?;
         if plan.upload == super::proto_dispatch::ProtoUpload::I8Compute {
             let compute_program = self.proto_repack_compute_program.ok_or_else(|| {
                 crate::Error::InvalidShape(
@@ -10749,6 +10780,34 @@ impl GLProcessorST {
             )?;
         }
 
+        self.draw_proto_segmentation_int8(
+            plan,
+            detect,
+            mask_coefficients,
+            quantization,
+            height,
+            width,
+            num_protos,
+            texture_target,
+            color_mode,
+        )
+    }
+
+    /// Renders the detections from the int8 proto texture per
+    /// `plan.program`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_proto_segmentation_int8(
+        &mut self,
+        plan: super::proto_dispatch::ProtoPlan,
+        detect: &[DetectBox],
+        mask_coefficients: &[f32],
+        quantization: (f32, i32),
+        height: usize,
+        width: usize,
+        num_protos: usize,
+        texture_target: u32,
+        color_mode: crate::ColorMode,
+    ) -> crate::Result<()> {
         let (proto_scale, proto_zp) = quantization;
         let proto_scaled_zp = -(proto_zp as f32) * proto_scale;
 

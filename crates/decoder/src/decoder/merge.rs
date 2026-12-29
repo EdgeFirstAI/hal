@@ -22,7 +22,10 @@
 //! A detection output joined along its `num_boxes` axis, as the schema's only
 //! typed output besides an unsplit `protos` output without padding axes, is
 //! not merged: [`DecodeProgram::bind_anchor_join`] binds its children and the
-//! protos for a decode that reads each in place.
+//! protos for a decode that reads each in place. `boxes` and `scores` outputs
+//! each joined along `num_boxes`, with a `mask_coefs` output joined the same
+//! way beside such a `protos` output, are bound by
+//! [`DecodeProgram::bind_split_join`] instead.
 //!
 //! Per-scale FPN splits (children carrying `stride`) are handled by
 //! [`crate::per_scale::PerScalePlan`], not here.
@@ -55,6 +58,9 @@ pub(crate) struct DecodeProgram {
     /// The detection output joined along its `num_boxes` axis, when the
     /// schema has one.
     anchor_join: Option<AnchorJoin>,
+    /// The `boxes`, `scores` and `mask_coefs` outputs each joined along
+    /// their `num_boxes` axis, when the schema has them.
+    split_join: Option<SplitJoin>,
 }
 
 /// A detection output joined along its `num_boxes` axis: its children in
@@ -69,8 +75,116 @@ struct AnchorJoin {
 /// The inputs bound to an [`AnchorJoin`]: each child's tensor with its
 /// quantization, `None` for a float child, and the protos tensor.
 pub(crate) struct JoinedInputs<'a> {
-    pub(crate) parts: Vec<(&'a TensorDyn, Option<Quantization>)>,
+    pub(crate) parts: Vec<BoundPart<'a>>,
     pub(crate) protos: Option<&'a TensorDyn>,
+}
+
+/// `boxes` and `scores` outputs, and a `mask_coefs` output if any, each
+/// joined along its `num_boxes` axis into the same parts: each role's
+/// children in declaration order, the roles in schema order, and the shape
+/// of the schema's unsplit `protos` output, present with `mask_coefs`.
+#[derive(Debug, Clone)]
+struct SplitJoin {
+    roles: Vec<(SplitRole, Vec<PhysicalBinding>)>,
+    protos_shape: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitRole {
+    Boxes,
+    Scores,
+    MaskCoefs,
+}
+
+/// One part's tensor with its quantization, `None` for a float tensor.
+pub(crate) type BoundPart<'a> = (&'a TensorDyn, Option<Quantization>);
+
+/// The inputs bound to a [`SplitJoin`]: each role's parts in declaration
+/// order, `mask_coefs` empty without a `mask_coefs` output, and the protos
+/// tensor.
+pub(crate) struct SplitJoinedInputs<'a> {
+    pub(crate) boxes: Vec<BoundPart<'a>>,
+    pub(crate) scores: Vec<BoundPart<'a>>,
+    pub(crate) mask_coefs: Vec<BoundPart<'a>>,
+    pub(crate) protos: Option<&'a TensorDyn>,
+}
+
+/// Binds schema outputs to the inputs of a joined decode, each to the first
+/// unbound input of its exact shape.
+struct Binder<'i, 'a> {
+    inputs: &'i [&'a TensorDyn],
+    used: Vec<usize>,
+    /// The float dtype of the bound tensors, `None` for integer tensors,
+    /// once one is bound.
+    class: Option<Option<DType>>,
+}
+
+impl<'i, 'a> Binder<'i, 'a> {
+    fn new(inputs: &'i [&'a TensorDyn]) -> DecoderResult<Self> {
+        Ok(Self {
+            inputs,
+            used: alloc::try_vec_with_capacity(inputs.len())?,
+            class: None,
+        })
+    }
+
+    /// The first unbound input of `shape`, or `None` when there is none or
+    /// it mixes integer and float dtypes, or float dtypes, with the tensors
+    /// already bound.
+    fn take(&mut self, shape: &[usize]) -> DecoderResult<Option<&'a TensorDyn>> {
+        let inputs = self.inputs;
+        let Some(i) =
+            (0..inputs.len()).find(|i| !self.used.contains(i) && inputs[*i].shape() == shape)
+        else {
+            return Ok(None);
+        };
+        let t = inputs[i];
+        let class = is_float(t).then(|| t.dtype());
+        if self.class.is_some_and(|c| c != class) {
+            return Ok(None);
+        }
+        self.class = Some(class);
+        alloc::try_push(&mut self.used, i)?;
+        Ok(Some(t))
+    }
+
+    /// The tensors of `children`, in order, each with its quantization, or
+    /// `None` when one has no input or is an integer tensor without
+    /// quantization.
+    fn take_parts(
+        &mut self,
+        children: &[PhysicalBinding],
+    ) -> DecoderResult<Option<Vec<BoundPart<'a>>>> {
+        let mut parts = alloc::try_vec_with_capacity(children.len())?;
+        for child in children {
+            let Some(t) = self.take(&child.shape)? else {
+                return Ok(None);
+            };
+            let quant = match (is_float(t), child.quant) {
+                (true, _) => None,
+                (false, Some(q)) => Some(q),
+                (false, None) => return Ok(None),
+            };
+            alloc::try_push(&mut parts, (t, quant))?;
+        }
+        Ok(Some(parts))
+    }
+
+    /// The tensor of the protos output, if the schema has one: `Some(None)`
+    /// without one, `None` when it has no input.
+    fn take_protos(
+        &mut self,
+        shape: Option<&Vec<usize>>,
+    ) -> DecoderResult<Option<Option<&'a TensorDyn>>> {
+        match shape {
+            Some(shape) => Ok(self.take(shape)?.map(Some)),
+            None => Ok(Some(None)),
+        }
+    }
+}
+
+fn is_float(t: &TensorDyn) -> bool {
+    matches!(t.dtype(), DType::F16 | DType::F32 | DType::F64)
 }
 
 /// One merge recipe per logical output.
@@ -137,6 +251,7 @@ impl DecodeProgram {
         Ok(Some(Self {
             merges,
             anchor_join: plan_anchor_join(schema)?,
+            split_join: plan_split_join(schema)?,
         }))
     }
 
@@ -155,46 +270,52 @@ impl DecodeProgram {
         let Some(join) = &self.anchor_join else {
             return Ok(None);
         };
-        let is_float = |t: &TensorDyn| matches!(t.dtype(), DType::F16 | DType::F32 | DType::F64);
-        let mut used = alloc::try_vec_with_capacity(join.children.len() + 1)?;
-        let mut take = |shape: &[usize]| -> DecoderResult<Option<&'a TensorDyn>> {
-            let found =
-                (0..inputs.len()).find(|i| !used.contains(i) && inputs[*i].shape() == shape);
-            if let Some(i) = found {
-                alloc::try_push(&mut used, i)?;
-            }
-            Ok(found.map(|i| inputs[i]))
+        let mut binder = Binder::new(inputs)?;
+        let Some(parts) = binder.take_parts(&join.children)? else {
+            return Ok(None);
         };
-        let mut parts = alloc::try_vec_with_capacity(join.children.len())?;
-        for child in &join.children {
-            let Some(t) = take(&child.shape)? else {
+        let Some(protos) = binder.take_protos(join.protos_shape.as_ref())? else {
+            return Ok(None);
+        };
+        Ok(Some(JoinedInputs { parts, protos }))
+    }
+
+    /// The children of `boxes`, `scores` and `mask_coefs` outputs each
+    /// joined along its `num_boxes` axis and the schema's `protos` output,
+    /// each bound to the first unbound input of its exact shape: the roles
+    /// in schema order, each role's children in declaration order, then the
+    /// protos.
+    ///
+    /// Returns `Ok(None)` under the conditions of
+    /// [`Self::bind_anchor_join`].
+    pub(crate) fn bind_split_join<'a>(
+        &self,
+        inputs: &[&'a TensorDyn],
+    ) -> DecoderResult<Option<SplitJoinedInputs<'a>>> {
+        let Some(join) = &self.split_join else {
+            return Ok(None);
+        };
+        let mut binder = Binder::new(inputs)?;
+        let (mut boxes, mut scores, mut mask_coefs) = (Vec::new(), Vec::new(), Vec::new());
+        for (role, children) in &join.roles {
+            let Some(parts) = binder.take_parts(children)? else {
                 return Ok(None);
             };
-            let quant = match (is_float(t), child.quant) {
-                (true, _) => None,
-                (false, Some(q)) => Some(q),
-                (false, None) => return Ok(None),
-            };
-            alloc::try_push(&mut parts, (t, quant))?;
+            match role {
+                SplitRole::Boxes => boxes = parts,
+                SplitRole::Scores => scores = parts,
+                SplitRole::MaskCoefs => mask_coefs = parts,
+            }
         }
-        let protos = match &join.protos_shape {
-            Some(shape) => match take(shape)? {
-                Some(t) => Some(t),
-                None => return Ok(None),
-            },
-            None => None,
-        };
-        let class = |t: &TensorDyn| is_float(t).then(|| t.dtype());
-        let first = parts.first().map(|(t, _)| class(t));
-        if parts
-            .iter()
-            .map(|(t, _)| *t)
-            .chain(protos)
-            .any(|t| Some(class(t)) != first)
-        {
+        let Some(protos) = binder.take_protos(join.protos_shape.as_ref())? else {
             return Ok(None);
-        }
-        Ok(Some(JoinedInputs { parts, protos }))
+        };
+        Ok(Some(SplitJoinedInputs {
+            boxes,
+            scores,
+            mask_coefs,
+            protos,
+        }))
     }
 
     /// Run the program against the provided tensors, producing one
@@ -263,16 +384,80 @@ fn plan_anchor_join(schema: &SchemaV2) -> DecoderResult<Option<AnchorJoin>> {
     let Some(logical) = detection else {
         return Ok(None);
     };
-    let joined_on_anchors = logical.shape.len() == 3
-        && logical
-            .join_axis
-            .and_then(|axis| logical.dshape.get(axis))
-            .is_some_and(|(name, _)| *name == DimName::NumBoxes);
-    if !joined_on_anchors {
+    if anchor_join_axis(logical).is_none() {
         return Ok(None);
     }
     Ok(Some(AnchorJoin {
         children: alloc::try_collect_results(logical.outputs.iter().map(physical_binding))?,
+        protos_shape,
+    }))
+}
+
+/// The `num_boxes` axis of `logical` when it is a rank-3 output joined along
+/// it.
+fn anchor_join_axis(logical: &LogicalOutput) -> Option<usize> {
+    let axis = logical.join_axis?;
+    let (name, _) = logical.dshape.get(axis)?;
+    (logical.shape.len() == 3 && *name == DimName::NumBoxes).then_some(axis)
+}
+
+/// The size of each child of `logical` along `axis`.
+fn part_anchors(logical: &LogicalOutput, axis: usize) -> impl Iterator<Item = Option<usize>> + '_ {
+    logical
+        .outputs
+        .iter()
+        .map(move |child| child.shape.get(axis).copied())
+}
+
+fn plan_split_join(schema: &SchemaV2) -> DecoderResult<Option<SplitJoin>> {
+    let mut found: Vec<(SplitRole, &LogicalOutput, usize)> = alloc::try_vec_with_capacity(3)?;
+    let mut protos_shape = None;
+    for logical in schema.outputs.iter().filter(|l| l.type_.is_some()) {
+        let role = match logical.type_ {
+            Some(schema::LogicalType::Boxes) => SplitRole::Boxes,
+            Some(schema::LogicalType::Scores) => SplitRole::Scores,
+            Some(schema::LogicalType::MaskCoefs) => SplitRole::MaskCoefs,
+            Some(schema::LogicalType::Protos)
+                if protos_shape.is_none()
+                    && logical.outputs.is_empty()
+                    && padding_axes(&logical.dshape).is_empty() =>
+            {
+                protos_shape = Some(logical.shape.clone());
+                continue;
+            }
+            _ => return Ok(None),
+        };
+        let Some(axis) = anchor_join_axis(logical) else {
+            return Ok(None);
+        };
+        if found.iter().any(|(r, ..)| *r == role) {
+            return Ok(None);
+        }
+        alloc::try_push(&mut found, (role, logical, axis))?;
+    }
+    let has = |role| found.iter().any(|(r, ..)| *r == role);
+    if !has(SplitRole::Boxes) || !has(SplitRole::Scores) {
+        return Ok(None);
+    }
+    if has(SplitRole::MaskCoefs) != protos_shape.is_some() {
+        return Ok(None);
+    }
+    let Some(&(_, first, first_axis)) = found.first() else {
+        return Ok(None);
+    };
+    if found
+        .iter()
+        .skip(1)
+        .any(|&(_, logical, axis)| !part_anchors(first, first_axis).eq(part_anchors(logical, axis)))
+    {
+        return Ok(None);
+    }
+    let roles = alloc::try_collect_results(found.iter().map(|(role, logical, _)| {
+        alloc::try_collect_results(logical.outputs.iter().map(physical_binding))
+            .map(|children| (*role, children))
+    }))?;
+    Ok(Some(SplitJoin {
+        roles,
         protos_shape,
     }))
 }
@@ -1095,6 +1280,159 @@ mod tests {
         let a = make_i16_tensor(&[1, 6, 5], &[0; 30]);
         let b = make_i16_tensor(&[1, 6, 5], &[0; 30]);
         assert!(program.bind_anchor_join(&[&a, &b]).unwrap().is_none());
+    }
+
+    /// `boxes` and `scores` outputs joined along `num_boxes` from children
+    /// of 3 and 2 anchors, the scores of `score_parts` anchors.
+    fn joined_boxes_and_scores(score_parts: [usize; 2]) -> SchemaV2 {
+        let joined = |type_, dim, rows: usize, parts: [usize; 2], scale: f32| {
+            let dshape = |anchors| {
+                vec![
+                    (DimName::Batch, 1),
+                    (dim, rows),
+                    (DimName::NumBoxes, anchors),
+                ]
+            };
+            let child = |i: usize, anchors| PhysicalOutput {
+                name: format!("part_{i}"),
+                type_: None,
+                shape: vec![1, rows, anchors],
+                dshape: dshape(anchors),
+                dtype: DType::Int16,
+                quantization: Some(per_tensor_q(scale * (i + 1) as f32, 0, DType::Int16)),
+                stride: None,
+                scale_index: None,
+                activation_applied: None,
+                activation_required: None,
+                layout: None,
+            };
+            LogicalOutput {
+                name: None,
+                type_: Some(type_),
+                shape: vec![1, rows, 5],
+                dshape: dshape(5),
+                decoder: Some(DecoderKind::Ultralytics),
+                encoding: None,
+                score_format: None,
+                normalized: Some(true),
+                anchors: None,
+                stride: None,
+                dtype: None,
+                quantization: None,
+                outputs: vec![child(0, parts[0]), child(1, parts[1])],
+                activation_applied: None,
+                activation_required: None,
+                layout: None,
+                semantic: Default::default(),
+                join_axis: Some(2),
+            }
+        };
+        let mut schema = SchemaV2::default();
+        schema.outputs.push(joined(
+            LogicalType::Boxes,
+            DimName::BoxCoords,
+            4,
+            [3, 2],
+            0.5,
+        ));
+        schema.outputs.push(joined(
+            LogicalType::Scores,
+            DimName::NumClasses,
+            7,
+            score_parts,
+            0.125,
+        ));
+        schema
+    }
+
+    #[test]
+    fn split_join_binds_each_role_in_declaration_order() {
+        let program = DecodeProgram::try_from_schema(&joined_boxes_and_scores([3, 2]))
+            .unwrap()
+            .unwrap();
+        let boxes = [
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+        ];
+        let scores = [
+            make_i16_tensor(&[1, 7, 3], &[0; 21]),
+            make_i16_tensor(&[1, 7, 2], &[0; 14]),
+        ];
+        let bound = program
+            .bind_split_join(&[&scores[1], &boxes[1], &scores[0], &boxes[0]])
+            .unwrap()
+            .unwrap();
+        let shapes = |parts: &[BoundPart<'_>]| -> Vec<Vec<usize>> {
+            parts.iter().map(|(t, _)| t.shape().to_vec()).collect()
+        };
+        let scales = |parts: &[BoundPart<'_>]| -> Vec<f32> {
+            parts.iter().map(|(_, q)| q.unwrap().scale).collect()
+        };
+        assert_eq!(shapes(&bound.boxes), [[1, 4, 3], [1, 4, 2]]);
+        assert_eq!(scales(&bound.boxes), [0.5, 1.0]);
+        assert_eq!(shapes(&bound.scores), [[1, 7, 3], [1, 7, 2]]);
+        assert_eq!(scales(&bound.scores), [0.125, 0.25]);
+        assert!(bound.mask_coefs.is_empty());
+        assert!(bound.protos.is_none());
+        assert!(program.bind_split_join(&[&boxes[0]]).unwrap().is_none());
+
+        let float_scores = [
+            make_f32_tensor(&[1, 7, 3], &[0.0; 21]),
+            make_f32_tensor(&[1, 7, 2], &[0.0; 14]),
+        ];
+        let mixed = [&boxes[0], &boxes[1], &float_scores[0], &float_scores[1]];
+        assert!(program.bind_split_join(&mixed).unwrap().is_none());
+        assert!(program
+            .bind_split_join(&[&boxes[0], &boxes[1], &scores[0]])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn split_join_binds_equal_shaped_roles_in_schema_order() {
+        let mut schema = joined_boxes_and_scores([3, 2]);
+        let scores = &mut schema.outputs[1];
+        scores.shape[1] = 4;
+        scores.dshape[1].1 = 4;
+        for child in &mut scores.outputs {
+            child.shape[1] = 4;
+            child.dshape[1].1 = 4;
+        }
+        schema.outputs.swap(0, 1);
+        let program = DecodeProgram::try_from_schema(&schema).unwrap().unwrap();
+        let tensors = [
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+        ];
+        let refs: Vec<&TensorDyn> = tensors.iter().collect();
+        let bound = program.bind_split_join(&refs).unwrap().unwrap();
+        let bound_to = |parts: &[BoundPart<'_>]| -> Vec<usize> {
+            parts
+                .iter()
+                .map(|(t, _)| refs.iter().position(|r| std::ptr::eq(*r, *t)).unwrap())
+                .collect()
+        };
+        assert_eq!(bound_to(&bound.scores), [0, 1]);
+        assert_eq!(bound_to(&bound.boxes), [2, 3]);
+        assert_eq!(bound.scores[0].1.unwrap().scale, 0.125);
+        assert_eq!(bound.boxes[0].1.unwrap().scale, 0.5);
+    }
+
+    #[test]
+    fn split_join_needs_every_role_in_the_same_parts() {
+        let program = DecodeProgram::try_from_schema(&joined_boxes_and_scores([4, 1]))
+            .unwrap()
+            .unwrap();
+        let tensors = [
+            make_i16_tensor(&[1, 4, 3], &[0; 12]),
+            make_i16_tensor(&[1, 4, 2], &[0; 8]),
+            make_i16_tensor(&[1, 7, 4], &[0; 28]),
+            make_i16_tensor(&[1, 7, 1], &[0; 7]),
+        ];
+        let refs: Vec<&TensorDyn> = tensors.iter().collect();
+        assert!(program.bind_split_join(&refs).unwrap().is_none());
     }
 
     #[test]

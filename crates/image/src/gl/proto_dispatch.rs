@@ -22,6 +22,8 @@ pub(super) enum ProtoUpload {
     I8Compute,
     /// CPU HWC→CHW repack, uploaded as R8I.
     I8CpuRepack,
+    /// CHW int8 bytes uploaded as R8I as they are, one proto per layer.
+    I8Layers,
     /// CPU HWC→CHW repack, uploaded as R32F (one proto per layer).
     F32R32f,
     /// f32→f16 repack packing 4 protos per RGBA16F layer, for GPUs without
@@ -69,8 +71,8 @@ pub(super) struct ProtoPlan {
 ///
 /// # Errors
 ///
-/// An NCHW layout returns `NotSupported`; an unsupported proto dtype returns
-/// `InvalidShape`.
+/// An NCHW layout of a dtype other than int8 returns `NotSupported`; an
+/// unsupported proto dtype returns `InvalidShape`.
 pub(super) fn plan_proto(
     proto_dtype: DType,
     layout: ProtoLayout,
@@ -78,9 +80,9 @@ pub(super) fn plan_proto(
     has_float_linear: bool,
     int8_mode: Int8InterpolationMode,
 ) -> crate::Result<ProtoPlan> {
-    if layout == ProtoLayout::Nchw {
+    if layout == ProtoLayout::Nchw && proto_dtype != DType::I8 {
         return Err(crate::Error::NotSupported(
-            "GL segmentation path does not yet support NCHW proto layout; \
+            "GL segmentation path does not yet support NCHW float proto layout; \
              caller should use CPU fallback"
                 .into(),
         ));
@@ -88,7 +90,9 @@ pub(super) fn plan_proto(
 
     let plan = match proto_dtype {
         DType::I8 => {
-            let upload = if compute_active {
+            let upload = if layout == ProtoLayout::Nchw {
+                ProtoUpload::I8Layers
+            } else if compute_active {
                 ProtoUpload::I8Compute
             } else {
                 ProtoUpload::I8CpuRepack
@@ -297,8 +301,25 @@ mod tests {
     }
 
     #[test]
-    fn plan_proto_rejects_nchw_for_every_dtype() {
-        for dtype in [DType::I8, DType::F32, DType::F16] {
+    fn plan_proto_uploads_nchw_int8_without_a_repack() {
+        for compute in [false, true] {
+            for mode in [
+                Int8InterpolationMode::Nearest,
+                Int8InterpolationMode::Bilinear,
+                Int8InterpolationMode::TwoPass,
+            ] {
+                let nchw = plan_proto(DType::I8, ProtoLayout::Nchw, compute, true, mode).unwrap();
+                let nhwc = plan_proto(DType::I8, ProtoLayout::Nhwc, compute, true, mode).unwrap();
+                assert_eq!(nchw.upload, ProtoUpload::I8Layers);
+                assert_eq!(nchw.program, nhwc.program);
+                assert_eq!(nchw.count_uniform, nhwc.count_uniform);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_proto_rejects_nchw_for_float_dtypes() {
+        for dtype in [DType::F32, DType::F16] {
             let err = plan_proto(
                 dtype,
                 ProtoLayout::Nchw,

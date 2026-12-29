@@ -1838,9 +1838,11 @@ impl CPUProcessor {
                 "protos tensor must be rank-3, got {proto_shape:?}"
             )));
         }
-        let proto_h = proto_shape[0];
-        let proto_w = proto_shape[1];
-        let num_protos = proto_shape[2];
+        let layout = proto_data.layout;
+        let (proto_h, proto_w, num_protos) = match layout {
+            edgefirst_tensor::ProtoLayout::Nhwc => (proto_shape[0], proto_shape[1], proto_shape[2]),
+            edgefirst_tensor::ProtoLayout::Nchw => (proto_shape[1], proto_shape[2], proto_shape[0]),
+        };
         let coeff_shape = proto_data.mask_coefficients.shape();
         if coeff_shape.len() != 2 {
             return Err(Error::InvalidShape(format!(
@@ -1946,6 +1948,7 @@ impl CPUProcessor {
                     proto_h,
                     proto_w,
                     num_protos,
+                    layout,
                     opacity,
                     (lx0, lx_range, ly0, ly_range),
                     color_mode,
@@ -1968,6 +1971,7 @@ impl CPUProcessor {
                     proto_h,
                     proto_w,
                     num_protos,
+                    layout,
                     opacity,
                     (lx0, lx_range, ly0, ly_range),
                     color_mode,
@@ -2005,6 +2009,7 @@ impl CPUProcessor {
                     proto_h,
                     proto_w,
                     num_protos,
+                    layout,
                     opacity,
                     (lx0, lx_range, ly0, ly_range),
                     color_mode,
@@ -2036,6 +2041,7 @@ impl CPUProcessor {
         proto_h: usize,
         proto_w: usize,
         num_protos: usize,
+        layout: edgefirst_tensor::ProtoLayout,
         opacity: f32,
         letterbox_xy: (f32, f32, f32, f32),
         color_mode: crate::ColorMode,
@@ -2043,7 +2049,12 @@ impl CPUProcessor {
         load_f32: impl Fn(&P, f32) -> f32 + Copy,
     ) {
         let (lx0, lx_range, ly0, ly_range) = letterbox_xy;
-        let stride_y = proto_w * num_protos;
+        // Proto `p` at `(y, x)` is at `(y * proto_w + x) * pixel + p * proto`.
+        let (pixel, proto) = match layout {
+            edgefirst_tensor::ProtoLayout::Nhwc => (num_protos, 1),
+            edgefirst_tensor::ProtoLayout::Nchw => (1, proto_h * proto_w),
+        };
+        let stride_y = proto_w * pixel;
         for (idx, det) in detect.iter().enumerate() {
             let coeff = &coeff_all_f32[idx * num_protos..(idx + 1) * num_protos];
             let color_index = color_mode.index(idx, det.label);
@@ -2075,16 +2086,16 @@ impl CPUProcessor {
                     let w10 = fx * (1.0 - fy);
                     let w01 = (1.0 - fx) * fy;
                     let w11 = fx * fy;
-                    let b00 = y0 * stride_y + x0 * num_protos;
-                    let b10 = y0 * stride_y + x1 * num_protos;
-                    let b01 = y1 * stride_y + x0 * num_protos;
-                    let b11 = y1 * stride_y + x1 * num_protos;
+                    let b00 = y0 * stride_y + x0 * pixel;
+                    let b10 = y0 * stride_y + x1 * pixel;
+                    let b01 = y1 * stride_y + x0 * pixel;
+                    let b11 = y1 * stride_y + x1 * pixel;
                     let mut acc = 0.0_f32;
                     for p in 0..num_protos {
-                        let v00 = load_f32(&protos[b00 + p], 0.0);
-                        let v10 = load_f32(&protos[b10 + p], 0.0);
-                        let v01 = load_f32(&protos[b01 + p], 0.0);
-                        let v11 = load_f32(&protos[b11 + p], 0.0);
+                        let v00 = load_f32(&protos[b00 + p * proto], 0.0);
+                        let v10 = load_f32(&protos[b10 + p * proto], 0.0);
+                        let v01 = load_f32(&protos[b01 + p * proto], 0.0);
+                        let v11 = load_f32(&protos[b11 + p * proto], 0.0);
                         let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
                         acc += coeff[p] * val;
                     }

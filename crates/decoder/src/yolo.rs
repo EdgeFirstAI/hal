@@ -446,18 +446,57 @@ where
     f32: AsPrimitive<T>,
 {
     let (output, quant) = part;
-    if score_threshold / quant.scale + quant.zero_point as f32 > T::max_value().as_() {
+    let (boxes, scores, _) = postprocess_yolo_seg(&output, num_protos);
+    yolo_split_part_candidates_quant(
+        isa,
+        (boxes, quant),
+        (scores, quant),
+        offset,
+        score_threshold,
+        multi_label,
+        candidates,
+    )
+}
+
+/// [`yolo_part_candidates_quant`] for a part whose boxes and scores are
+/// separate tensors, each with its own quantization. A part whose largest
+/// score dequantizes below `score_threshold` appends nothing.
+///
+/// Expected shapes: `boxes` (num_part_boxes, 4) in XYWH, `scores`
+/// (num_part_boxes, num_classes).
+///
+/// # Errors
+/// As [`yolo_part_candidates_quant`].
+pub(crate) fn yolo_split_part_candidates_quant<
+    BOX: PrimInt + AsPrimitive<f32> + Send + Sync,
+    SCORE: PrimInt + AsPrimitive<f32> + Send + Sync,
+>(
+    isa: Isa,
+    boxes: (ArrayView2<BOX>, Quantization),
+    scores: (ArrayView2<SCORE>, Quantization),
+    offset: usize,
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<(DetectBox, usize)>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<SCORE>,
+{
+    let (boxes, quant_boxes) = boxes;
+    let (scores, quant_scores) = scores;
+    if score_threshold / quant_scores.scale + quant_scores.zero_point as f32
+        > SCORE::max_value().as_()
+    {
         return Ok(());
     }
-    let (boxes, scores, _) = postprocess_yolo_seg(&output, num_protos);
     let found = decode_candidates_quant::<XYWH, _, _, _>(
         isa,
         multi_label,
-        quantize_score_threshold(score_threshold, quant),
+        quantize_score_threshold(score_threshold, quant_scores),
         boxes,
         scores,
-        quant,
-        |b, i| (dequant_detect_box(&b, quant), i + offset),
+        quant_boxes,
+        |b, i| (dequant_detect_box(&b, quant_scores), i + offset),
     )?;
     alloc::try_extend(candidates, found)
 }
@@ -480,8 +519,38 @@ where
     f32: AsPrimitive<T>,
 {
     let (boxes, scores, _) = postprocess_yolo_seg(&part, num_protos);
-    let found =
+    yolo_split_part_candidates_float(
+        isa,
+        boxes,
+        scores,
+        offset,
+        score_threshold,
+        multi_label,
+        candidates,
+    )
+}
+
+/// [`yolo_split_part_candidates_quant`] for float boxes and scores. A
+/// candidate is kept when its score is at or above `score_threshold` as an
+/// `f32`.
+///
+/// # Errors
+/// As [`yolo_part_candidates_quant`].
+pub(crate) fn yolo_split_part_candidates_float<T: Float + AsPrimitive<f32> + Send + Sync>(
+    isa: Isa,
+    boxes: ArrayView2<T>,
+    scores: ArrayView2<T>,
+    offset: usize,
+    score_threshold: f32,
+    multi_label: bool,
+    candidates: &mut Vec<(DetectBox, usize)>,
+) -> crate::DecoderResult<()>
+where
+    f32: AsPrimitive<T>,
+{
+    let mut found =
         decode_candidates::<XYWH, _, _>(isa, multi_label, score_threshold.as_(), boxes, scores)?;
+    found.retain(|(b, _)| b.score >= score_threshold);
     alloc::try_extend(candidates, found.into_iter().map(|(b, i)| (b, i + offset)))
 }
 
@@ -2614,6 +2683,29 @@ pub(crate) fn yolo_segmentation_to_mask(
 mod tests {
     use super::*;
     use ndarray::Array2;
+
+    #[test]
+    fn float_part_candidates_keep_the_f32_threshold_for_f16_scores() {
+        use half::f16;
+        let below = f16::from_f32(0.4);
+        assert!(below.to_f32() < 0.4);
+        let above = f16::from_bits(below.to_bits() + 1);
+        let boxes = Array2::from_elem((2, 4), f16::from_f32(0.5));
+        let scores = Array2::from_shape_vec((2, 1), vec![below, above]).unwrap();
+        let mut candidates = Vec::new();
+        yolo_split_part_candidates_float(
+            Isa::current().unwrap(),
+            boxes.view(),
+            scores.view(),
+            10,
+            0.4,
+            false,
+            &mut candidates,
+        )
+        .unwrap();
+        let anchors: Vec<usize> = candidates.iter().map(|(_, i)| *i).collect();
+        assert_eq!(anchors, [11]);
+    }
 
     #[test]
     fn part_candidates_skip_a_part_whose_range_ends_below_the_threshold() {
