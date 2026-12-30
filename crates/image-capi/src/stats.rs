@@ -17,8 +17,9 @@ const UNKNOWN: &CStr = c"unknown";
 const BACKENDS: [&CStr; 2] = [c"cpu", c"opengl"];
 
 /// Every buffer name `ImageProcessor::buffer_stats` reports.
-const NAMES: [&CStr; 30] = [
+const NAMES: [&CStr; 31] = [
     c"resizer",
+    c"resize_rows",
     c"widen_scratch",
     c"resize_destride_scratch",
     c"resize_dst_destride_scratch",
