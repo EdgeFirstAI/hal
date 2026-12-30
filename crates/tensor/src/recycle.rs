@@ -9,12 +9,12 @@ use crate::{Element, Tensor};
 use std::sync::{Arc, Mutex};
 
 /// Buffers a recycler keeps at most.
-#[cfg(not(edgefirst_tensor_dynamic))]
 const KEPT_BUFFERS: usize = 2;
 
 #[derive(Debug, Default)]
 struct Kept {
-    free: Mutex<Vec<Vec<u64>>>,
+    /// One slot per held buffer; a slot without storage is empty.
+    free: Mutex<[Vec<u64>; KEPT_BUFFERS]>,
 }
 
 /// Keeps the buffers of dropped tensors for the tensors it makes next.
@@ -37,14 +37,16 @@ impl TensorRecycler {
 
     /// The number of buffers held for later tensors.
     pub fn kept_buffers(&self) -> usize {
-        self.kept.free.lock().map_or(0, |free| free.len())
+        self.kept
+            .free
+            .lock()
+            .map_or(0, |free| free.iter().filter(|b| b.capacity() > 0).count())
     }
 
     /// Frees the held buffers. Tensors already made keep theirs.
     pub fn release(&self) {
         if let Ok(mut free) = self.kept.free.lock() {
-            free.clear();
-            free.shrink_to_fit();
+            *free = Default::default();
         }
     }
 
@@ -128,33 +130,33 @@ impl TensorRecycler {
 
 #[cfg(not(edgefirst_tensor_dynamic))]
 impl Kept {
-    /// An empty buffer with room for `bytes` bytes, a held one when it is large enough. A held
-    /// buffer that cannot grow stays held.
+    /// An empty buffer with room for `bytes` bytes: a held one when it is large enough, or a
+    /// new one that replaces a smaller held one. The held buffers are unchanged on error.
     fn buffer(&self, bytes: usize) -> Result<Vec<u64>> {
         let words = bytes.div_ceil(std::mem::size_of::<u64>());
-        let mut buffer = match self.free.lock() {
-            Ok(mut free) => match free.iter().position(|b| b.capacity() >= words) {
-                Some(at) => free.swap_remove(at),
-                None => free.pop().unwrap_or_default(),
-            },
-            Err(_) => Vec::new(),
-        };
-        buffer.clear();
-        if buffer.try_reserve_exact(words).is_err() {
-            self.hold(buffer);
-            return Err(crate::Error::AllocationFailed { bytes });
+        let mut free = self.free.lock().ok();
+        let slots = free.as_deref_mut().map(|slots| &mut slots[..]);
+        let slots = slots.unwrap_or_default();
+        if let Some(slot) = slots.iter_mut().find(|b| b.capacity() >= words) {
+            let mut buffer = std::mem::take(slot);
+            buffer.clear();
+            return Ok(buffer);
+        }
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(words)
+            .map_err(|_| crate::Error::AllocationFailed { bytes })?;
+        if let Some(slot) = slots.iter_mut().find(|b| b.capacity() > 0) {
+            *slot = Vec::new();
         }
         Ok(buffer)
     }
 
-    /// Holds `buffer` when it has storage and fewer than [`KEPT_BUFFERS`] are held.
+    /// Holds `buffer` in an empty slot, or frees it when every slot is taken.
     fn hold(&self, buffer: Vec<u64>) {
-        if buffer.capacity() == 0 {
-            return;
-        }
         if let Ok(mut free) = self.free.lock() {
-            if free.len() < KEPT_BUFFERS && free.try_reserve(1).is_ok() {
-                free.push(buffer);
+            if let Some(slot) = free.iter_mut().find(|b| b.capacity() == 0) {
+                *slot = buffer;
             }
         }
     }
@@ -237,6 +239,14 @@ mod tests {
         let tensor = recycler.tensor_from_slice(&[6u8; 4096], &[4096]).unwrap();
         assert_eq!(recycler.kept_buffers(), 0);
         assert!(tensor.map().unwrap().as_slice().iter().all(|&v| v == 6));
+        let other = recycler.tensor_from_slice(&[7u8; 64], &[64]).unwrap();
+        let held = [address(&tensor), address(&other)];
+        drop((tensor, other));
+        assert_eq!(recycler.kept_buffers(), KEPT_BUFFERS);
+        assert!(recycler.kept.buffer(usize::MAX - 7).is_err());
+        assert_eq!(recycler.kept_buffers(), KEPT_BUFFERS);
+        let again = recycler.tensor_from_slice(&[8u8; 4096], &[4096]).unwrap();
+        assert_eq!(address(&again), held[0]);
     }
 
     #[test]

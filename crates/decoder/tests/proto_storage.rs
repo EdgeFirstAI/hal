@@ -24,6 +24,7 @@ const QUANT: (f32, i32) = (0.005, -128);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     I8,
+    U8,
     F32,
     F16,
 }
@@ -36,7 +37,11 @@ fn recycles() -> bool {
 }
 
 fn decoder(kind: Kind, planar: bool) -> Decoder {
-    let quantization = (kind == Kind::I8).then_some(QuantTuple(QUANT.0, QUANT.1));
+    let quantization = match kind {
+        Kind::I8 => Some(QuantTuple(QUANT.0, QUANT.1)),
+        Kind::U8 => Some(QuantTuple(QUANT.0, 0)),
+        Kind::F32 | Kind::F16 => None,
+    };
     let (shape, dshape) = if planar {
         (
             vec![1, NM, SIDE, SIDE],
@@ -72,7 +77,7 @@ fn decoder(kind: Kind, planar: bool) -> Decoder {
         .expect("decoder must build")
 }
 
-/// `values` as a tensor of `kind`, quantized for `Kind::I8`.
+/// `values` as a tensor of `kind`, quantized for the integer kinds.
 fn tensor(kind: Kind, values: &[f32], shape: &[usize]) -> TensorDyn {
     match kind {
         Kind::I8 => {
@@ -81,6 +86,13 @@ fn tensor(kind: Kind, values: &[f32], shape: &[usize]) -> TensorDyn {
                 .map(|v| ((v / QUANT.0).round() as i32 + QUANT.1).clamp(-128, 127) as i8)
                 .collect();
             TensorDyn::I8(Tensor::<i8>::from_slice(&raw, shape).unwrap())
+        }
+        Kind::U8 => {
+            let raw: Vec<u8> = values
+                .iter()
+                .map(|v| (v / QUANT.0).round().clamp(0.0, 255.0) as u8)
+                .collect();
+            TensorDyn::U8(Tensor::<u8>::from_slice(&raw, shape).unwrap())
         }
         Kind::F32 => TensorDyn::F32(Tensor::<f32>::from_slice(values, shape).unwrap()),
         Kind::F16 => {
@@ -199,5 +211,35 @@ fn a_frame_without_detections_gets_zeroed_prototypes_in_a_reused_buffer() {
     assert!(bytes(&empty.protos).iter().all(|&b| b == 0));
     if recycles() {
         assert_eq!(address(&empty.protos), held);
+    }
+}
+
+#[test]
+fn a_frame_without_detections_gets_zeroed_f32_prototypes_for_dequantized_types() {
+    let decoder = decoder(Kind::U8, false);
+    let filled = protos(Kind::U8, false, 9);
+    let (boxes, with_boxes) = decode(&decoder, &head(Kind::U8, true), &filled);
+    assert_eq!(boxes.len(), 1);
+    assert!(matches!(with_boxes.protos, TensorDyn::F32(_)));
+    assert!(bytes(&with_boxes.protos).iter().any(|&b| b != 0));
+
+    let (boxes, first) = decode(&decoder, &head(Kind::U8, false), &filled);
+    assert!(boxes.is_empty());
+    assert!(matches!(first.protos, TensorDyn::F32(_)));
+    assert_eq!(first.protos.shape(), &[SIDE, SIDE, NM]);
+    assert!(bytes(&first.protos).iter().all(|&b| b == 0));
+    let held = address(&first.protos);
+    first
+        .protos
+        .map_bytes(CpuAccess::ReadWrite)
+        .unwrap()
+        .fill(0xa5);
+    drop(first);
+
+    let (_, second) = decode(&decoder, &head(Kind::U8, false), &filled);
+    assert_eq!(second.protos.shape(), &[SIDE, SIDE, NM]);
+    assert!(bytes(&second.protos).iter().all(|&b| b == 0));
+    if recycles() {
+        assert_eq!(address(&second.protos), held);
     }
 }
