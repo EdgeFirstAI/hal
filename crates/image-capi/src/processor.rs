@@ -992,6 +992,40 @@ pub unsafe extern "C" fn ef_image_processor_set_interpolation(
     })
 }
 
+/// Set how `ef_image_processor_convert` trades accuracy for speed.
+///
+/// `mode` is an `EF_CONVERT_MODE_*` code: `EF_CONVERT_MODE_ACCURATE` (the
+/// default) or `EF_CONVERT_MODE_FAST`, under which a backend may take a
+/// faster route whose result stays within a few 8-bit levels of the accurate
+/// one. With the OpenGL backend on a Vivante GPU, the fast mode draws a
+/// zero-copy YUYV source that is BT.601 limited range through the driver's
+/// YUV sampler when the convert downscales under bilinear interpolation; every
+/// other convert is unchanged. The `EDGEFIRST_CONVERT_MODE` environment
+/// variable (`accurate` | `fast`), read when the processor is created,
+/// overrides it.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+/// unknown mode, `EIO` when a backend cannot apply the mode or on an
+/// internal error.
+///
+/// # Safety
+/// `p` must be `NULL` or a live processor.
+#[no_mangle]
+pub unsafe extern "C" fn ef_image_processor_set_convert_mode(
+    p: *mut EfImageProcessor,
+    mode: u32,
+) -> c_int {
+    const WHAT: &str = "ef_image_processor_set_convert_mode";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        let mode = edgefirst_image::ConvertMode::from_code(mode)
+            .ok_or_else(|| invalid(&format!("{WHAT}: unknown mode {mode}")))?;
+        proc.set_convert_mode(mode)
+            .map_err(|e| fail_or(WHAT, &e, libc::EIO))
+    })
+}
+
 /// Flush any queued GPU work and wait for it.
 ///
 /// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor, `EIO`
@@ -1484,6 +1518,26 @@ mod tests {
                     std::ptr::null_mut(),
                     0
                 )),
+                libc::EINVAL
+            );
+            ef_image_processor_free(p);
+        }
+    }
+
+    #[test]
+    fn every_convert_mode_code_is_accepted() {
+        let p = ef_image_processor_new_with_backend(1);
+        assert!(!p.is_null());
+        unsafe {
+            for &mode in edgefirst_image::ConvertMode::all() {
+                assert_eq!(ef_image_processor_set_convert_mode(p, mode.code()), 0);
+            }
+            assert_eq!(
+                outcome(ef_image_processor_set_convert_mode(p, 2)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_processor_set_convert_mode(std::ptr::null_mut(), 0)),
                 libc::EINVAL
             );
             ef_image_processor_free(p);

@@ -436,6 +436,21 @@ edgefirst_tensor::ef_vocabulary! {
     pub mod color_mode_code;
 }
 
+edgefirst_tensor::ef_vocabulary! {
+    /// How a convert trades accuracy for speed.
+    #[derive(Default)]
+    pub enum ConvertMode {
+        /// Every backend takes its most accurate route. Default.
+        #[default]
+        Accurate = 0, "accurate", ACCURATE,
+        /// A backend may take a faster route whose result stays within a few
+        /// 8-bit levels of the accurate one.
+        Fast = 1, "fast", FAST,
+    }
+    #[doc(hidden)]
+    pub mod convert_mode_code;
+}
+
 impl ColorMode {
     /// Return the palette index for a detection given its loop index and label.
     #[inline]
@@ -2290,6 +2305,38 @@ impl ImageProcessor {
             (None, None) => self.interpolation,
         };
         options.with_interpolation(Some(mode))
+    }
+
+    /// Sets how `convert()` trades accuracy for speed (see [`ConvertMode`])
+    /// on the OpenGL backend. No-op if OpenGL is not available.
+    ///
+    /// Under [`ConvertMode::Fast`] the OpenGL backend on a Vivante GPU draws
+    /// a zero-copy YUYV source tagged, or resolved by its height, as BT.601
+    /// limited range through the driver's YUV sampler when the convert
+    /// downscales under bilinear interpolation. Every other convert is
+    /// unchanged. The `EDGEFIRST_CONVERT_MODE` environment variable
+    /// (`accurate` | `fast`), read when the processor is created, takes
+    /// precedence over this call.
+    ///
+    /// # Errors
+    ///
+    /// The OpenGL worker's error when it cannot take the setting.
+    pub fn set_convert_mode(&mut self, mode: ConvertMode) -> Result<()> {
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "windows"
+            ),
+            feature = "opengl"
+        ))]
+        if let Some(ref mut gl) = self.opengl {
+            gl.set_convert_mode(mode)?;
+        }
+        let _ = mode;
+        Ok(())
     }
 
     /// Sets the interpolation mode for int8 proto textures on the OpenGL

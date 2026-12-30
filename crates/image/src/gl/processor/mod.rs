@@ -4,7 +4,7 @@
 use edgefirst_tensor::{
     DType, PixelFormat, PixelLayout, Tensor, TensorMapTrait, TensorMemory, TensorTrait,
 };
-use edgefirst_tensor::{DetectBox, ProtoData, ProtoLayout, Segmentation};
+use edgefirst_tensor::{DetectBox, ProtoData, Segmentation};
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void, CStr};
 use std::time::Instant;
@@ -610,6 +610,13 @@ impl NvSampleRect {
         }
     }
 
+    /// Whether the draw rescales the rectangle into fewer pixels than it
+    /// holds.
+    fn downscales(&self) -> bool {
+        self.resample
+            && self.dst_pixels < (self.right - self.left).saturating_mul(self.bottom - self.top)
+    }
+
     /// The rectangle as the [`RegionOfInterest`] of a `src_w`x`src_h` source,
     /// for the draws that sample through a filtered sampler.
     fn roi(&self, src_w: usize, src_h: usize) -> RegionOfInterest {
@@ -643,6 +650,31 @@ fn nv_colorimetry(
 /// Largest source-to-output pixel ratio at which a bilinear NV resize takes
 /// [`NvSampling::HardwareYuv`].
 const Y2Y_MAX_SOURCE_PER_OUTPUT_PIXEL: usize = 10;
+
+/// A view of `rect` of `src` that keeps the row pitch of `src`; `None` when
+/// the view cannot be made or has another pitch.
+fn pitch_keeping_view(src: &Tensor<u8>, rect: crate::Rect) -> Option<Tensor<u8>> {
+    let view = src
+        .view(crate::Region::new(
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+        ))
+        .ok()?;
+    (view.effective_row_stride() == src.effective_row_stride()).then_some(view)
+}
+
+/// The int8 proto interpolation mode a processor starts with: two-pass on
+/// Broadcom V3D (`v3d`), PowerVR (`powervr`) and Mali (`mali`), bilinear
+/// elsewhere.
+fn default_int8_mode(v3d: bool, powervr: bool, mali: bool) -> Int8InterpolationMode {
+    if v3d || powervr || mali {
+        Int8InterpolationMode::TwoPass
+    } else {
+        Int8InterpolationMode::Bilinear
+    }
+}
 
 /// Whether a bilinear resample of a zero-copy YUYV region of `src_pixels`
 /// into `dst_pixels` converts the region unscaled into the staging image
@@ -1223,6 +1255,10 @@ pub struct GLProcessorST {
     pub(super) defer_finish: bool,
     /// Whether a wait for GPU completion polls before it blocks.
     spin_wait: bool,
+    /// How converts trade accuracy for speed.
+    convert_mode: crate::ConvertMode,
+    /// The mode `EDGEFIRST_CONVERT_MODE` pins, when it names one.
+    env_convert_mode: Option<crate::ConvertMode>,
     /// Whether a cropped zero-copy source is imported as its crop alone:
     /// Broadcom V3D.
     imports_src_windows: bool,
@@ -1582,6 +1618,8 @@ pub(crate) struct GlEnv {
     pub(crate) no_float_linear: bool,
     /// `EDGEFIRST_NV_CONVERT_PATH`.
     pub(crate) nv_convert_path: Option<String>,
+    /// `EDGEFIRST_CONVERT_MODE`, when it names a mode.
+    pub(crate) convert_mode: Option<crate::ConvertMode>,
     /// Test hook: processor construction fails before it opens a display.
     #[cfg(test)]
     pub(crate) fail_setup: bool,
@@ -1602,6 +1640,8 @@ impl GlEnv {
             proto_compute: flag("EDGEFIRST_PROTO_COMPUTE"),
             no_float_linear: flag("EDGEFIRST_GL_NO_FLOAT_LINEAR"),
             nv_convert_path: lookup("EDGEFIRST_NV_CONVERT_PATH"),
+            convert_mode: lookup("EDGEFIRST_CONVERT_MODE")
+                .and_then(|v| crate::ConvertMode::from_str_code(&v.to_ascii_lowercase())),
             #[cfg(test)]
             fail_setup: false,
         }
@@ -2898,7 +2938,7 @@ impl GLProcessorST {
             has_bgra,
             supports_f32_color,
             supports_f16_color,
-            int8_interpolation_mode: Int8InterpolationMode::Bilinear,
+            int8_interpolation_mode: default_int8_mode(imports_src_windows, is_powervr, is_mali),
             proto_dequant_texture,
             proto_dequant_tex_dims: (0, 0, 0, 0),
             proto_dequant_counters: BufferCounters::new(
@@ -3040,6 +3080,8 @@ impl GLProcessorST {
             defer_finish: false,
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
             spin_wait: super::cpu_latency::spin_wait(is_adreno),
+            convert_mode: env.convert_mode.unwrap_or_default(),
+            env_convert_mode: env.convert_mode,
             imports_src_windows,
             pending_flush: false,
             pending_submit: false,
@@ -3222,6 +3264,13 @@ impl GLProcessorST {
     pub fn set_int8_interpolation_mode(&mut self, mode: Int8InterpolationMode) {
         self.int8_interpolation_mode = mode;
         log::debug!("Int8 interpolation mode set to {:?}", mode);
+    }
+
+    /// Sets how converts trade accuracy for speed, unless
+    /// `EDGEFIRST_CONVERT_MODE` pins a mode.
+    pub fn set_convert_mode(&mut self, mode: crate::ConvertMode) {
+        self.convert_mode = self.env_convert_mode.unwrap_or(mode);
+        log::debug!("Convert mode set to {:?}", self.convert_mode);
     }
 
     /// Sets how resizing converts resample (see [`crate::Interpolation`]).
@@ -3492,7 +3541,10 @@ impl GLProcessorST {
             crate::Region::new(r.left, r.top, r.width, r.height)
         });
         let (cw, ch) = crop.dst_rect.map_or((dw, dh), |r| (r.width, r.height));
-        let staged = stages_yuyv_resample(self.is_vivante, cw * ch, region.width * region.height);
+        let (dst_pixels, src_pixels) = (cw * ch, region.width * region.height);
+        let staged = stages_yuyv_resample(self.is_vivante, dst_pixels, src_pixels)
+            && !(dst_pixels < src_pixels
+                && self.fast_yuyv_sampler(src.colorimetry(), src.height()));
         Ok(staged.then_some(region))
     }
 
@@ -3992,6 +4044,27 @@ impl GLProcessorST {
         self.convert_via_engine(dst, dst_fmt, src, src_fmt, is_int8, rotation, flip, crop)
     }
 
+    /// Whether a bilinear downscale of a zero-copy `Yuyv` source of this
+    /// colorimetry and height is drawn through the external sampler: in
+    /// [`crate::ConvertMode::Fast`] on Vivante, whose sampler decodes every
+    /// source as BT.601 limited range, for a source that is BT.601 limited.
+    fn fast_yuyv_sampler(
+        &self,
+        colorimetry: Option<edgefirst_tensor::Colorimetry>,
+        height: Option<usize>,
+    ) -> bool {
+        use edgefirst_tensor::{ColorEncoding, ColorRange};
+        if self.convert_mode != crate::ConvertMode::Fast
+            || !self.is_vivante
+            || !Platform::EXTERNAL_OES
+            || self.interpolation.supported() != crate::Interpolation::Bilinear
+        {
+            return false;
+        }
+        let cm = crate::colorimetry::resolve_colorimetry(colorimetry, height);
+        cm.encoding == Some(ColorEncoding::Bt601) && cm.range == Some(ColorRange::Limited)
+    }
+
     /// A view of the source crop of a zero-copy `Rgba` or `Grey` DMA-BUF
     /// source with the crop rebased onto it, on a GPU whose imports cost time
     /// in proportion to their size, when the crop covers at most half of the
@@ -4016,14 +4089,7 @@ impl GLProcessorST {
         if texels == 0 || texels.checked_mul(2)? > width.checked_mul(height)? {
             return None;
         }
-        let view = src
-            .view(crate::Region::new(
-                rect.left,
-                rect.top,
-                rect.width,
-                rect.height,
-            ))
-            .ok()?;
+        let view = pitch_keeping_view(src, rect)?;
         let rebased = ResolvedCrop {
             src_rect: Some(crate::Rect {
                 left: 0,
@@ -6421,6 +6487,7 @@ impl GLProcessorST {
             && Platform::EXTERNAL_OES
             && self.nv_path_pref != NvPathPref::ForceSampler
             && !src.is_multiplane()
+            && !(nv_rect.downscales() && self.fast_yuyv_sampler(src.colorimetry(), src.height()))
         {
             match self.get_or_create_yuyv_pairs_egl_image(src) {
                 Ok(_) => {
@@ -10430,16 +10497,8 @@ impl GLProcessorST {
             return Ok(());
         }
         let proto_shape = proto_data.protos.shape();
-        if proto_shape.len() != 3 {
-            return Err(crate::Error::InvalidShape(format!(
-                "protos tensor must be rank-3, got {proto_shape:?}"
-            )));
-        }
-        // Interpret shape based on physical layout.
-        let (height, width, num_protos) = match proto_data.layout {
-            ProtoLayout::Nhwc => (proto_shape[0], proto_shape[1], proto_shape[2]),
-            ProtoLayout::Nchw => (proto_shape[1], proto_shape[2], proto_shape[0]),
-        };
+        let (height, width, num_protos) =
+            super::proto_dispatch::proto_dims(proto_shape, proto_data.layout)?;
         let coeff_shape = proto_data.mask_coefficients.shape();
         if coeff_shape.len() != 2 || coeff_shape[1] != num_protos {
             return Err(crate::Error::InvalidShape(format!(
@@ -10605,8 +10664,6 @@ impl GLProcessorST {
                 )));
             }
         }
-
-        unsafe { edgefirst_gl::gl::Finish() };
         Ok(())
     }
 
@@ -10743,186 +10800,74 @@ impl GLProcessorST {
         texture_target: u32,
         color_mode: crate::ColorMode,
     ) -> crate::Result<()> {
-        // Channel-first protos, as R8I layers or repacked into RGBA8I layers.
-        let layers = plan.upload == super::proto_dispatch::ProtoUpload::I8Layers;
-        if layers || plan.upload == super::proto_dispatch::ProtoUpload::I8LayersRepack {
-            if height
-                .checked_mul(width)
-                .and_then(|n| n.checked_mul(num_protos))
-                != Some(protos.len())
-            {
-                return Err(crate::Error::InvalidShape(format!(
-                    "protos hold {} values, expected [{num_protos}, {height}, {width}]",
-                    protos.len()
-                )));
-            }
-            if layers {
-                self.upload_proto_texture(
-                    texture_target,
-                    edgefirst_gl::gl::R8I,
-                    width,
-                    height,
-                    num_protos,
-                    edgefirst_gl::gl::RED_INTEGER,
-                    edgefirst_gl::gl::BYTE,
-                    edgefirst_gl::gl::NEAREST,
-                    protos,
-                )?;
-            } else {
-                let (tex_data, num_layers) = super::proto_dispatch::repack_planes_rgba_layers(
-                    protos,
-                    (num_protos, height, width),
-                )?;
-                self.upload_proto_texture(
-                    texture_target,
-                    edgefirst_gl::gl::RGBA8I,
-                    width,
-                    height,
-                    num_layers,
-                    edgefirst_gl::gl::RGBA_INTEGER,
-                    edgefirst_gl::gl::BYTE,
-                    edgefirst_gl::gl::NEAREST,
-                    &tex_data,
-                )?;
-            }
-            return self.draw_proto_segmentation_int8(
-                plan,
-                detect,
-                mask_coefficients,
-                quantization,
-                height,
-                width,
-                num_protos,
+        use super::proto_dispatch::ProtoUpload;
+        match plan.upload {
+            ProtoUpload::I8Layers | ProtoUpload::I8LayersRepack => self.upload_proto_planes_int8(
+                plan.upload == ProtoUpload::I8Layers,
                 texture_target,
-                color_mode,
-            );
-        }
-        // Protos are (H, W, num_protos) in row-major HWC.
-        let protos = ndarray::ArrayView3::<i8>::from_shape((height, width, num_protos), protos)
-            .map_err(|e| crate::Error::InvalidShape(format!("{e}")))?;
-        if plan.upload == super::proto_dispatch::ProtoUpload::I8Compute {
-            let compute_program = self.proto_repack_compute_program.ok_or_else(|| {
-                crate::Error::InvalidShape(
-                    "plan selected I8Compute without a compiled compute program".into(),
-                )
-            })?;
-            // GLES 3.1 compute shader path: uploads the HWC data to an SSBO and
-            // transposes it on the GPU. A non-contiguous proto array is copied
-            // first.
-            let mut data = match protos.as_slice() {
-                Some(s) => std::borrow::Cow::Borrowed(s),
-                None => std::borrow::Cow::Owned(edgefirst_tensor::alloc::try_collect(
-                    protos.iter().copied(),
-                )?),
-            };
-            // Pads a copy to a 4-byte boundary for SSBO int[] alignment.
-            if data.len() % 4 != 0 {
-                let mut owned = data.into_owned();
-                let padded = owned.len().next_multiple_of(4);
-                edgefirst_tensor::alloc::try_resize(&mut owned, padded, 0)?;
-                data = std::borrow::Cow::Owned(owned);
-            }
-            let data_bytes = data.len();
-
-            // Allocates the proto texture as R32I.
-            if self.ensure_proto_texture(
-                texture_target,
-                edgefirst_gl::gl::R32I,
-                width,
-                height,
-                num_protos,
-            )? {
-                Self::set_proto_tex_params(texture_target, edgefirst_gl::gl::NEAREST);
-            }
-
-            if data_bytes > self.proto_ssbo_size {
-                check_gl_error(function!(), line!())?;
-            }
-            unsafe {
-                // Upload HWC data to SSBO
-                edgefirst_gl::gl::BindBuffer(
-                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
-                    self.proto_ssbo,
-                );
-                if data_bytes > self.proto_ssbo_size {
-                    edgefirst_gl::gl::BufferData(
-                        edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
-                        data_bytes as isize,
-                        data.as_ptr() as *const std::ffi::c_void,
-                        edgefirst_gl::gl::STREAM_DRAW,
-                    );
-                    if let Err(e) = check_gl_storage(data_bytes, function!(), line!()) {
-                        edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
-                        self.proto_ssbo_size = 0;
-                        self.proto_ssbo_counters.record_release();
-                        return Err(e);
-                    }
-                    self.proto_ssbo_size = data_bytes;
-                    self.proto_ssbo_counters.record_allocation(data_bytes);
+                protos,
+                (num_protos, height, width),
+            )?,
+            upload => {
+                let protos =
+                    ndarray::ArrayView3::<i8>::from_shape((height, width, num_protos), protos)
+                        .map_err(|e| crate::Error::InvalidShape(format!("{e}")))?;
+                if upload == ProtoUpload::I8Compute {
+                    self.upload_proto_compute_int8(texture_target, protos)?;
                 } else {
-                    edgefirst_gl::gl::BufferSubData(
-                        edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
-                        0,
-                        data_bytes as isize,
-                        data.as_ptr() as *const std::ffi::c_void,
-                    );
-                }
-                self.proto_ssbo_counters.record_use();
-                edgefirst_gl::gl::BindBufferBase(
-                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
-                    0,
-                    self.proto_ssbo,
-                );
-
-                // Bind texture as image for compute write (R32I)
-                edgefirst_gl::gl::BindImageTexture(
-                    0,
-                    self.proto_texture.id,
-                    0,
-                    edgefirst_gl::gl::TRUE,
-                    0,
-                    edgefirst_gl::gl::WRITE_ONLY,
-                    edgefirst_gl::gl::R32I,
-                );
-
-                // Dispatch compute
-                edgefirst_gl::gl::UseProgram(compute_program);
-                let (loc_w, loc_h, loc_np) = self.proto_compute_locs;
-                edgefirst_gl::gl::Uniform1i(loc_w, width as i32);
-                edgefirst_gl::gl::Uniform1i(loc_h, height as i32);
-                edgefirst_gl::gl::Uniform1i(loc_np, num_protos as i32);
-
-                let groups_x = width.div_ceil(16) as u32;
-                let groups_y = height.div_ceil(16) as u32;
-                edgefirst_gl::gl::DispatchCompute(groups_x, groups_y, 1);
-                edgefirst_gl::gl::MemoryBarrier(
-                    edgefirst_gl::gl::TEXTURE_FETCH_BARRIER_BIT
-                        | edgefirst_gl::gl::SHADER_IMAGE_ACCESS_BARRIER_BIT,
-                );
-
-                // Unbind SSBO and log any GL errors from compute dispatch
-                edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
-                loop {
-                    let err = edgefirst_gl::gl::GetError();
-                    if err == edgefirst_gl::gl::NO_ERROR {
-                        break;
-                    }
-                    log::debug!("GL error after compute dispatch: 0x{err:x}");
+                    self.upload_proto_repacked_int8(texture_target, protos)?;
                 }
             }
-        } else {
-            // GLES 3.0 path: CPU repack, 4 protos per RGBA8I layer.
-            let contiguous;
-            let hwc = match protos.as_slice() {
-                Some(s) => s,
-                None => {
-                    contiguous = edgefirst_tensor::alloc::try_collect(protos.iter().copied())?;
-                    &contiguous[..]
-                }
-            };
-            let (tex_data, num_layers) =
-                super::proto_dispatch::repack_rgba_layers(hwc, (height, width, num_protos))?;
+        }
+        self.draw_proto_segmentation_int8(
+            plan,
+            detect,
+            mask_coefficients,
+            quantization,
+            height,
+            width,
+            num_protos,
+            texture_target,
+            color_mode,
+        )
+    }
 
+    /// Uploads channel-first int8 protos as R8I layers (`layers`) or
+    /// repacked into RGBA8I layers.
+    fn upload_proto_planes_int8(
+        &mut self,
+        layers: bool,
+        texture_target: u32,
+        protos: &[i8],
+        (num_protos, height, width): (usize, usize, usize),
+    ) -> crate::Result<()> {
+        if height
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(num_protos))
+            != Some(protos.len())
+        {
+            return Err(crate::Error::InvalidShape(format!(
+                "protos hold {} values, expected [{num_protos}, {height}, {width}]",
+                protos.len()
+            )));
+        }
+        if layers {
+            self.upload_proto_texture(
+                texture_target,
+                edgefirst_gl::gl::R8I,
+                width,
+                height,
+                num_protos,
+                edgefirst_gl::gl::RED_INTEGER,
+                edgefirst_gl::gl::BYTE,
+                edgefirst_gl::gl::NEAREST,
+                protos,
+            )?;
+        } else {
+            let (tex_data, num_layers) = super::proto_dispatch::repack_planes_rgba_layers(
+                protos,
+                (num_protos, height, width),
+            )?;
             self.upload_proto_texture(
                 texture_target,
                 edgefirst_gl::gl::RGBA8I,
@@ -10935,18 +10880,157 @@ impl GLProcessorST {
                 &tex_data,
             )?;
         }
+        Ok(())
+    }
 
-        self.draw_proto_segmentation_int8(
-            plan,
-            detect,
-            mask_coefficients,
-            quantization,
-            height,
-            width,
-            num_protos,
+    /// Uploads HWC int8 protos to the SSBO and transposes them into the R32I
+    /// proto texture with the compute program.
+    fn upload_proto_compute_int8(
+        &mut self,
+        texture_target: u32,
+        protos: ndarray::ArrayView3<'_, i8>,
+    ) -> crate::Result<()> {
+        let (height, width, num_protos) = protos.dim();
+        let compute_program = self.proto_repack_compute_program.ok_or_else(|| {
+            crate::Error::InvalidShape(
+                "plan selected I8Compute without a compiled compute program".into(),
+            )
+        })?;
+        // GLES 3.1 compute shader path: uploads the HWC data to an SSBO and
+        // transposes it on the GPU. A non-contiguous proto array is copied
+        // first.
+        let mut data = match protos.as_slice() {
+            Some(s) => std::borrow::Cow::Borrowed(s),
+            None => std::borrow::Cow::Owned(edgefirst_tensor::alloc::try_collect(
+                protos.iter().copied(),
+            )?),
+        };
+        // Pads a copy to a 4-byte boundary for SSBO int[] alignment.
+        if data.len() % 4 != 0 {
+            let mut owned = data.into_owned();
+            let padded = owned.len().next_multiple_of(4);
+            edgefirst_tensor::alloc::try_resize(&mut owned, padded, 0)?;
+            data = std::borrow::Cow::Owned(owned);
+        }
+        let data_bytes = data.len();
+
+        // Allocates the proto texture as R32I.
+        if self.ensure_proto_texture(
             texture_target,
-            color_mode,
-        )
+            edgefirst_gl::gl::R32I,
+            width,
+            height,
+            num_protos,
+        )? {
+            Self::set_proto_tex_params(texture_target, edgefirst_gl::gl::NEAREST);
+        }
+
+        if data_bytes > self.proto_ssbo_size {
+            check_gl_error(function!(), line!())?;
+        }
+        unsafe {
+            // Upload HWC data to SSBO
+            edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, self.proto_ssbo);
+            if data_bytes > self.proto_ssbo_size {
+                edgefirst_gl::gl::BufferData(
+                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
+                    data_bytes as isize,
+                    data.as_ptr() as *const std::ffi::c_void,
+                    edgefirst_gl::gl::STREAM_DRAW,
+                );
+                if let Err(e) = check_gl_storage(data_bytes, function!(), line!()) {
+                    edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
+                    self.proto_ssbo_size = 0;
+                    self.proto_ssbo_counters.record_release();
+                    return Err(e);
+                }
+                self.proto_ssbo_size = data_bytes;
+                self.proto_ssbo_counters.record_allocation(data_bytes);
+            } else {
+                edgefirst_gl::gl::BufferSubData(
+                    edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
+                    0,
+                    data_bytes as isize,
+                    data.as_ptr() as *const std::ffi::c_void,
+                );
+            }
+            self.proto_ssbo_counters.record_use();
+            edgefirst_gl::gl::BindBufferBase(
+                edgefirst_gl::gl::SHADER_STORAGE_BUFFER,
+                0,
+                self.proto_ssbo,
+            );
+
+            // Bind texture as image for compute write (R32I)
+            edgefirst_gl::gl::BindImageTexture(
+                0,
+                self.proto_texture.id,
+                0,
+                edgefirst_gl::gl::TRUE,
+                0,
+                edgefirst_gl::gl::WRITE_ONLY,
+                edgefirst_gl::gl::R32I,
+            );
+
+            // Dispatch compute
+            edgefirst_gl::gl::UseProgram(compute_program);
+            let (loc_w, loc_h, loc_np) = self.proto_compute_locs;
+            edgefirst_gl::gl::Uniform1i(loc_w, width as i32);
+            edgefirst_gl::gl::Uniform1i(loc_h, height as i32);
+            edgefirst_gl::gl::Uniform1i(loc_np, num_protos as i32);
+
+            let groups_x = width.div_ceil(16) as u32;
+            let groups_y = height.div_ceil(16) as u32;
+            edgefirst_gl::gl::DispatchCompute(groups_x, groups_y, 1);
+            edgefirst_gl::gl::MemoryBarrier(
+                edgefirst_gl::gl::TEXTURE_FETCH_BARRIER_BIT
+                    | edgefirst_gl::gl::SHADER_IMAGE_ACCESS_BARRIER_BIT,
+            );
+
+            // Unbind SSBO and log any GL errors from compute dispatch
+            edgefirst_gl::gl::BindBuffer(edgefirst_gl::gl::SHADER_STORAGE_BUFFER, 0);
+            loop {
+                let err = edgefirst_gl::gl::GetError();
+                if err == edgefirst_gl::gl::NO_ERROR {
+                    break;
+                }
+                log::debug!("GL error after compute dispatch: 0x{err:x}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Uploads HWC int8 protos repacked on the CPU into RGBA8I layers.
+    fn upload_proto_repacked_int8(
+        &mut self,
+        texture_target: u32,
+        protos: ndarray::ArrayView3<'_, i8>,
+    ) -> crate::Result<()> {
+        let (height, width, num_protos) = protos.dim();
+        // GLES 3.0 path: CPU repack, 4 protos per RGBA8I layer.
+        let contiguous;
+        let hwc = match protos.as_slice() {
+            Some(s) => s,
+            None => {
+                contiguous = edgefirst_tensor::alloc::try_collect(protos.iter().copied())?;
+                &contiguous[..]
+            }
+        };
+        let (tex_data, num_layers) =
+            super::proto_dispatch::repack_rgba_layers(hwc, (height, width, num_protos))?;
+
+        self.upload_proto_texture(
+            texture_target,
+            edgefirst_gl::gl::RGBA8I,
+            width,
+            height,
+            num_layers,
+            edgefirst_gl::gl::RGBA_INTEGER,
+            edgefirst_gl::gl::BYTE,
+            edgefirst_gl::gl::NEAREST,
+            &tex_data,
+        )?;
+        Ok(())
     }
 
     /// Renders the detections from the int8 proto texture per
@@ -12256,6 +12340,32 @@ mod tests {
             false,
             false
         ));
+    }
+
+    /// Checks that a source window is a view only when it keeps the pitch.
+    #[test]
+    fn a_source_window_keeps_the_source_pitch() {
+        let src = edgefirst_tensor::Tensor::<u8>::image(
+            64,
+            64,
+            edgefirst_tensor::PixelFormat::Grey,
+            Some(edgefirst_tensor::TensorMemory::Mem),
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+        .unwrap();
+        let rows = super::pitch_keeping_view(&src, crate::Rect::new(8, 8, 16, 16)).unwrap();
+        assert_eq!(rows.effective_row_stride(), src.effective_row_stride());
+        assert!(super::pitch_keeping_view(&src, crate::Rect::new(8, 8, 3, 1)).is_none());
+    }
+
+    /// Checks the int8 proto mode each renderer family starts with.
+    #[test]
+    fn int8_mode_defaults_to_two_pass_on_v3d_powervr_and_mali() {
+        use super::Int8InterpolationMode::{Bilinear, TwoPass};
+        assert_eq!(super::default_int8_mode(true, false, false), TwoPass);
+        assert_eq!(super::default_int8_mode(false, true, false), TwoPass);
+        assert_eq!(super::default_int8_mode(false, false, true), TwoPass);
+        assert_eq!(super::default_int8_mode(false, false, false), Bilinear);
     }
 
     /// Checks that a YUYV resample stages an upscale everywhere and, on

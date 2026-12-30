@@ -8,7 +8,7 @@
 //! have a `uint32_t` parameter and reject an out-of-range value with `EINVAL`.
 
 use edgefirst_image::{
-    ColorMode, ComputeBackend, FitMode, Flip, Interpolation, LetterboxPlacement,
+    ColorMode, ComputeBackend, ConvertMode, FitMode, Flip, Interpolation, LetterboxPlacement,
     NormalizationPreset, PadSpace, Rotation,
 };
 
@@ -47,6 +47,18 @@ pub enum EfColorMode {
     Instance = 1,
     /// By track ID.
     Track = 2,
+}
+
+/// How a convert trades accuracy for speed, for
+/// `ef_image_processor_set_convert_mode`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfConvertMode {
+    /// Every backend takes its most accurate route.
+    Accurate = 0,
+    /// A backend may take a faster route within a few 8-bit levels of the
+    /// accurate one.
+    Fast = 1,
 }
 
 /// The backend `ef_image_processor_new_with_backend` forces.
@@ -91,6 +103,9 @@ const _: () = {
     assert!(EfColorMode::Class as u32 == ColorMode::Class.code());
     assert!(EfColorMode::Instance as u32 == ColorMode::Instance.code());
     assert!(EfColorMode::Track as u32 == ColorMode::Track.code());
+
+    assert!(EfConvertMode::Accurate as u32 == ConvertMode::Accurate.code());
+    assert!(EfConvertMode::Fast as u32 == ConvertMode::Fast.code());
 
     assert!(EfFit::Stretch as u32 == FitMode::Stretch.code());
     assert!(EfFit::Letterbox as u32 == FitMode::Letterbox.code());
@@ -154,6 +169,11 @@ mod tests {
                 .map(|&v| (enumerator("EF_COLOR_MODE", v), v.code())),
         );
         out.extend(
+            ConvertMode::all()
+                .iter()
+                .map(|&v| (enumerator("EF_CONVERT_MODE", v), v.code())),
+        );
+        out.extend(
             FitMode::all()
                 .iter()
                 .map(|&v| (enumerator("EF_FIT", v), v.code())),
@@ -191,6 +211,11 @@ mod tests {
         assert_eq!(Rotation::all().len(), 4, "add the EfRotation enumerator");
         assert_eq!(Flip::all().len(), 3, "add the EfFlip enumerator");
         assert_eq!(ColorMode::all().len(), 3, "add the EfColorMode enumerator");
+        assert_eq!(
+            ConvertMode::all().len(),
+            2,
+            "add the EfConvertMode enumerator"
+        );
         assert_eq!(FitMode::all().len(), 2, "add the EfFit enumerator");
         assert_eq!(
             ComputeBackend::all().len(),
@@ -240,6 +265,7 @@ mod tests {
             "ef_rotation",
             "ef_flip",
             "ef_color_mode",
+            "ef_convert_mode",
             "ef_fit",
             "ef_compute_backend",
             "ef_letterbox_placement",
@@ -280,6 +306,7 @@ mod tests {
         assert_eq!(Rotation::from_code(4), None);
         assert_eq!(Flip::from_code(3), None);
         assert_eq!(ColorMode::from_code(3), None);
+        assert_eq!(ConvertMode::from_code(2), None);
         assert_eq!(FitMode::from_code(2), None);
         assert_eq!(ComputeBackend::from_code(4), None);
         assert_eq!(LetterboxPlacement::from_code(2), None);

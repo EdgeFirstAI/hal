@@ -1098,10 +1098,26 @@ class ImageProcessor:
             mode: Interpolation mode.
         """
 
+    def set_convert_mode(self, mode: str | int) -> None:
+        """Sets how convert() trades accuracy for speed.
+
+        Accepts "accurate" (the default) or "fast", or the integer code 0 or
+        1. Under "fast" a backend may take a faster route whose result stays
+        within a few 8-bit levels of the accurate one: with the OpenGL backend
+        on a Vivante GPU, a zero-copy YUYV source that is BT.601 limited range
+        is drawn through the driver's YUV sampler when the convert downscales
+        under bilinear interpolation. Every other convert is unchanged. The
+        EDGEFIRST_CONVERT_MODE environment variable overrides it.
+
+        Args:
+            mode: Convert mode.
+        """
+
     def set_int8_interpolation(self, mode: str) -> None:
         """Sets the interpolation mode for int8 proto textures.
 
-        Accepts "nearest", "bilinear", or "twopass". Default is "bilinear".
+        Accepts "nearest", "bilinear", or "twopass". The default is "twopass"
+        on Broadcom V3D, PowerVR and Mali GPUs and "bilinear" on every other.
         Only affects rendering of quantized (int8) proto segmentation masks.
         A no-op where no OpenGL backend is available.
 

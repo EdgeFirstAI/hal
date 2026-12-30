@@ -5719,6 +5719,50 @@ mod gl_tests {
         dst
     }
 
+    /// Protos with no texels are refused, and the worker draws the next
+    /// protos.
+    #[test]
+    fn protos_with_no_texels_are_an_error_and_leave_the_worker_usable() {
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let (boxes, proto_i8) = decode_yolov8_proto_fixture();
+        let mut gl = GLProcessorThreaded::new(None).unwrap();
+        for (shape, layout) in [
+            ([0usize, 160, 32], ProtoLayout::Nhwc),
+            ([160, 0, 32], ProtoLayout::Nhwc),
+            ([32, 0, 160], ProtoLayout::Nchw),
+        ] {
+            let empty = ProtoData {
+                mask_coefficients: Tensor::<f32>::from_slice(
+                    &vec![0.0; boxes.len() * 32],
+                    &[boxes.len(), 32],
+                )
+                .unwrap()
+                .into(),
+                protos: Tensor::<i8>::from_slice(&[], &shape).unwrap().into(),
+                layout,
+            };
+            let mut dst = TensorDyn::from(
+                edgefirst_tensor::Tensor::<u8>::image(
+                    640,
+                    640,
+                    PixelFormat::Rgba,
+                    None,
+                    edgefirst_tensor::CpuAccess::ReadWrite,
+                )
+                .unwrap(),
+            );
+            let got = gl.draw_proto_masks(&mut dst, &boxes, &empty, Default::default());
+            assert!(
+                matches!(got, Err(crate::Error::InvalidShape(_))),
+                "{shape:?} {layout:?}: {got:?}"
+            );
+        }
+        render_proto_to_rgba(&mut gl, &boxes, &proto_i8);
+    }
+
     /// The F32 and F16 proto renders agree with the int8 fused reference.
     #[test]
     fn proto_float_dtypes_match_int8_reference() {
@@ -5868,8 +5912,9 @@ mod gl_tests {
     }
 
     /// Prints, for each int8 proto interpolation mode, how many pixels it
-    /// paints differently from the CPU draw of the same protos as `f32`, and
-    /// how many pixels the bilinear and two-pass modes paint differently.
+    /// paints differently from the CPU draw of the same protos as `f32`, how
+    /// many pixels the bilinear and two-pass modes paint differently, and
+    /// each mode's median draw time.
     #[test]
     #[ignore = "prints a comparison; run with --ignored --nocapture"]
     fn proto_int8_modes_against_the_cpu_float_draw() {
@@ -5906,15 +5951,25 @@ mod gl_tests {
         let mut gl = GLProcessorThreaded::new(None).unwrap();
         let mut render = |mode| {
             gl.set_int8_interpolation_mode(mode).unwrap();
-            painted(&render_proto_to_rgba(&mut gl, &boxes, &proto_i8))
+            let image = render_proto_to_rgba(&mut gl, &boxes, &proto_i8);
+            let mut times: Vec<std::time::Duration> = (0..25)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    render_proto_to_rgba(&mut gl, &boxes, &proto_i8);
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            (painted(&image), times[times.len() / 2].as_micros())
         };
-        let bilinear = render(Int8InterpolationMode::Bilinear);
-        let two_pass = render(Int8InterpolationMode::TwoPass);
-        let nearest = render(Int8InterpolationMode::Nearest);
+        let (bilinear, bilinear_us) = render(Int8InterpolationMode::Bilinear);
+        let (two_pass, two_pass_us) = render(Int8InterpolationMode::TwoPass);
+        let (nearest, nearest_us) = render(Int8InterpolationMode::Nearest);
         let differ = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(x, y)| x != y).count();
         println!(
             "proto-modes: pixels={} painted_reference={} bilinear_vs_reference={} \
-             two_pass_vs_reference={} nearest_vs_reference={} bilinear_vs_two_pass={}",
+             two_pass_vs_reference={} nearest_vs_reference={} bilinear_vs_two_pass={} \
+             bilinear_us={bilinear_us} two_pass_us={two_pass_us} nearest_us={nearest_us}",
             reference.len(),
             reference.iter().filter(|&&p| p).count(),
             differ(&bilinear, &reference),
@@ -10051,20 +10106,24 @@ mod gl_tests {
         });
     }
 
-    /// Prints how far a bilinear downscale of a camera YUYV frame is from the
-    /// CPU convert.
+    /// Under `ConvertMode::Fast`, a bilinear downscale of a BT.601
+    /// limited-range YUYV frame stays within 6 levels of the CPU convert, and
+    /// a BT.709 one and an unscaled one write what the accurate mode writes.
     #[test]
     #[cfg(target_os = "linux")]
-    #[ignore = "prints a comparison; run with --ignored --nocapture"]
-    fn yuyv_filters_against_the_cpu_convert() {
+    fn fast_convert_mode_stays_within_six_levels_of_the_cpu() {
         use crate::CPUProcessor;
-        let Some(mut worker) = nv_test_processor() else {
+        use edgefirst_tensor::{ColorEncoding, ColorRange, Colorimetry};
+        if !is_opengl_available() {
             crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
             return;
-        };
-        let Some(src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
+        }
+        let Some(mut src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
             return;
         };
+        let mut accurate = GLProcessorThreaded::new(None).unwrap();
+        let mut fast = GLProcessorThreaded::new(None).unwrap();
+        fast.set_convert_mode(crate::ConvertMode::Fast).unwrap();
         let image = |(w, h): (usize, usize)| {
             TensorDyn::image(
                 w,
@@ -10076,29 +10135,161 @@ mod gl_tests {
             )
             .unwrap()
         };
-        for size in [(1280, 720), (640, 360), (480, 270)] {
-            let mut want = image(size);
+        let tag = |encoding| Colorimetry {
+            space: None,
+            transfer: None,
+            encoding: Some(encoding),
+            range: Some(ColorRange::Limited),
+        };
+        for (encoding, size) in [
+            (ColorEncoding::Bt601, (1280, 720)),
+            (ColorEncoding::Bt601, (640, 360)),
+            (ColorEncoding::Bt601, (1920, 1080)),
+            (ColorEncoding::Bt709, (1280, 720)),
+        ] {
+            src.set_colorimetry(Some(tag(encoding)));
+            let (mut want, mut a, mut b) = (image(size), image(size), image(size));
             CPUProcessor::new().convert(&src, &mut want, None).unwrap();
-            let want = tight_image_bytes(&want);
-            {
-                let mut got = image(size);
-                worker.convert(&src, &mut got, None).unwrap();
-                let got = tight_image_bytes(&got);
-                let diffs: Vec<u8> = got
-                    .chunks_exact(4)
-                    .zip(want.chunks_exact(4))
-                    .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
-                    .collect();
-                let sum: u64 = diffs.iter().map(|&d| u64::from(d)).sum();
+            accurate.convert(&src, &mut a, None).unwrap();
+            fast.convert(&src, &mut b, None).unwrap();
+            let (want, a, b) = (
+                tight_image_bytes(&want),
+                tight_image_bytes(&a),
+                tight_image_bytes(&b),
+            );
+            let max = b
+                .chunks_exact(4)
+                .zip(want.chunks_exact(4))
+                .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max <= 6,
+                "{encoding:?} {}x{}: fast is {max} levels from the CPU",
+                size.0,
+                size.1
+            );
+            if encoding != ColorEncoding::Bt601 || size == (1920, 1080) {
+                assert!(
+                    a == b,
+                    "{encoding:?} {}x{}: fast differs from accurate",
+                    size.0,
+                    size.1
+                );
+            }
+        }
+    }
+
+    /// Prints, for a camera YUYV frame under each colorimetry tag and at
+    /// several destination sizes, how far the default GL route and the
+    /// external-sampler route are from the CPU convert and from each other,
+    /// and each route's median convert time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "prints a comparison; run with --ignored --nocapture"]
+    fn yuyv_routes_against_the_cpu_convert() {
+        use crate::CPUProcessor;
+        use edgefirst_tensor::{ColorEncoding, ColorRange, Colorimetry};
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let Some(mut src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
+            return;
+        };
+        let mut exact = GLProcessorThreaded::new(None).unwrap();
+        let mut sampler = GLProcessorThreaded::with_env(
+            None,
+            None,
+            gl_env(|e| e.nv_convert_path = Some("sampler".into())),
+        )
+        .unwrap();
+        let mut fast = GLProcessorThreaded::new(None).unwrap();
+        fast.set_convert_mode(crate::ConvertMode::Fast).unwrap();
+        let image = |(w, h): (usize, usize), memory| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(memory),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let stats = |got: &[u8], want: &[u8]| {
+            let diffs: Vec<u8> = got
+                .chunks_exact(4)
+                .zip(want.chunks_exact(4))
+                .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
+                .collect();
+            let sum: u64 = diffs.iter().map(|&d| u64::from(d)).sum();
+            format!(
+                "max={} mean={:.3} over2={:.4}% over3={:.4}% over6={:.4}%",
+                diffs.iter().max().copied().unwrap_or(0),
+                sum as f64 / diffs.len() as f64,
+                100.0 * diffs.iter().filter(|&&d| d > 2).count() as f64 / diffs.len() as f64,
+                100.0 * diffs.iter().filter(|&&d| d > 3).count() as f64 / diffs.len() as f64,
+                100.0 * diffs.iter().filter(|&&d| d > 6).count() as f64 / diffs.len() as f64,
+            )
+        };
+        let timed = |gl: &mut GLProcessorThreaded, src: &TensorDyn, dst: &mut TensorDyn| {
+            let mut times: Vec<std::time::Duration> = (0..25)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    gl.convert(src, dst, None).unwrap();
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2].as_micros()
+        };
+        let tags = [
+            ("untagged", None),
+            (
+                "bt601-limited",
+                Some((ColorEncoding::Bt601, ColorRange::Limited)),
+            ),
+            ("bt601-full", Some((ColorEncoding::Bt601, ColorRange::Full))),
+            (
+                "bt709-limited",
+                Some((ColorEncoding::Bt709, ColorRange::Limited)),
+            ),
+            ("bt709-full", Some((ColorEncoding::Bt709, ColorRange::Full))),
+        ];
+        for (tag, cm) in tags {
+            src.set_colorimetry(cm.map(|(encoding, range)| Colorimetry {
+                space: None,
+                transfer: None,
+                encoding: Some(encoding),
+                range: Some(range),
+            }));
+            for size in [(1920, 1080), (1280, 720), (640, 360), (480, 270)] {
+                let mut want = image(size, TensorMemory::Mem);
+                CPUProcessor::new().convert(&src, &mut want, None).unwrap();
+                let want = tight_image_bytes(&want);
+                let mut a = image(size, TensorMemory::DmaBuf);
+                let mut b = image(size, TensorMemory::DmaBuf);
+                let mut c = image(size, TensorMemory::DmaBuf);
+                let (ta, tb, tc) = (
+                    timed(&mut exact, &src, &mut a),
+                    timed(&mut sampler, &src, &mut b),
+                    timed(&mut fast, &src, &mut c),
+                );
+                let (a, b, c) = (
+                    tight_image_bytes(&a),
+                    tight_image_bytes(&b),
+                    tight_image_bytes(&c),
+                );
                 println!(
-                    "yuyv-filter: {}x{} max={} mean={:.4} over1={} over3={} of {}",
+                    "yuyv-route: {tag} {}x{} default {ta}us vs-cpu[{}] | sampler {tb}us vs-cpu[{}] vs-default[{}] | fast {tc}us vs-cpu[{}] vs-default[{}]",
                     size.0,
                     size.1,
-                    diffs.iter().max().copied().unwrap_or(0),
-                    sum as f64 / diffs.len() as f64,
-                    diffs.iter().filter(|&&d| d > 1).count(),
-                    diffs.iter().filter(|&&d| d > 3).count(),
-                    diffs.len(),
+                    stats(&a, &want),
+                    stats(&b, &want),
+                    stats(&b, &a),
+                    stats(&c, &want),
+                    stats(&c, &a),
                 );
             }
         }

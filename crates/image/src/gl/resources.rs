@@ -435,8 +435,12 @@ impl TexturePool {
     /// [`pool_choice`]. Returns whether the caller must allocate the
     /// selected texture's storage and report it with [`Self::stored`].
     pub(super) fn select(&mut self, want: PoolSpec) -> bool {
-        let parked: Vec<PoolSpec> = self.parked.iter().map(|p| p.spec).collect();
-        match pool_choice(want, self.spec, &parked) {
+        let mut parked = [PoolSpec::default(); Self::LIMIT];
+        let count = self.parked.len().min(Self::LIMIT);
+        for (slot, held) in parked.iter_mut().zip(&self.parked) {
+            *slot = held.spec;
+        }
+        match pool_choice(want, self.spec, &parked[..count]) {
             PoolChoice::Keep => false,
             PoolChoice::Select(index) => {
                 self.swap_in(index);

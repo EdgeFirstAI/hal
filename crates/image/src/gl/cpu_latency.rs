@@ -124,11 +124,20 @@ fn available() -> bool {
 }
 
 /// Whether waits for GPU completion poll instead of sleeping:
-/// `EDGEFIRST_GL_SPIN_WAIT` (`on` or `off`), otherwise when `qos` is set,
-/// the request is enabled and it cannot be held.
+/// `EDGEFIRST_GL_SPIN_WAIT` (`on` or `off`), otherwise on Linux when `qos`
+/// is set, the request is enabled and it cannot be held.
 pub(super) fn spin_wait(qos: bool) -> bool {
-    let default = qos && enabled(qos) && !available();
+    let default = spin_default(cfg!(target_os = "linux"), qos, || {
+        enabled(qos) && !available()
+    });
     parse(std::env::var(SPIN_ENV).ok().as_deref(), default)
+}
+
+/// Whether waits poll when `EDGEFIRST_GL_SPIN_WAIT` does not say: on Linux
+/// (`linux`) with `qos` set, when `request_unheld` reports that the request
+/// is enabled and cannot be held.
+fn spin_default(linux: bool, qos: bool, request_unheld: impl FnOnce() -> bool) -> bool {
+    linux && qos && request_unheld()
 }
 
 /// Whether GL operations hold the request: `EDGEFIRST_GL_CPU_LATENCY`
@@ -148,6 +157,14 @@ fn parse(value: Option<&str>, default: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_poll_by_default_only_on_linux_with_an_unheld_request() {
+        assert!(spin_default(true, true, || true));
+        assert!(!spin_default(true, true, || false));
+        assert!(!spin_default(true, false, || true));
+        assert!(!spin_default(false, true, || true));
+    }
 
     fn values(bytes: &[u8]) -> Vec<i32> {
         bytes

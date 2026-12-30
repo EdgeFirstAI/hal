@@ -158,6 +158,33 @@ pub(super) fn plan_proto(
     Ok(plan)
 }
 
+/// The `(height, width, channels)` of a rank-3 proto tensor of `shape` in
+/// `layout`.
+///
+/// # Errors
+///
+/// `InvalidShape` when `shape` is not rank 3 or its height or width is zero.
+pub(super) fn proto_dims(
+    shape: &[usize],
+    layout: ProtoLayout,
+) -> crate::Result<(usize, usize, usize)> {
+    let &[a, b, c] = shape else {
+        return Err(crate::Error::InvalidShape(format!(
+            "protos tensor must be rank-3, got {shape:?}"
+        )));
+    };
+    let (height, width, channels) = match layout {
+        ProtoLayout::Nhwc => (a, b, c),
+        ProtoLayout::Nchw => (b, c, a),
+    };
+    if height == 0 || width == 0 {
+        return Err(crate::Error::InvalidShape(format!(
+            "protos tensor has no texels, got {shape:?}"
+        )));
+    }
+    Ok((height, width, channels))
+}
+
 /// HWC → layer-first repack: one proto per texture layer
 /// (`out[k][y][x] = in[y][x][k]`).
 ///
@@ -199,7 +226,7 @@ pub(super) fn repack_rgba_layers<T: Copy + Default>(
     let layer_len = elements(&[texels, 4])?;
     let mut out =
         edgefirst_tensor::alloc::try_vec_filled(elements(&[layer_len, num_layers])?, T::default())?;
-    if num_protos == 0 {
+    if num_protos == 0 || texels == 0 {
         return Ok((out, num_layers));
     }
     for (layer, plane) in out.chunks_exact_mut(layer_len).enumerate() {
@@ -486,6 +513,42 @@ mod tests {
             assert!(
                 matches!(err, crate::Error::InvalidShape(ref m) if m.contains("not supported")),
                 "{dtype:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repack_rgba_layers_of_no_texels_is_empty() {
+        for dims in [(0, 160, 32), (160, 0, 32), (0, 0, 5)] {
+            let (out, layers) = repack_rgba_layers::<i8>(&[], dims).unwrap();
+            assert!(out.is_empty(), "{dims:?}");
+            assert_eq!(layers, dims.2.div_ceil(4), "{dims:?}");
+        }
+        for dims in [(32, 0, 160), (32, 160, 0), (5, 0, 0)] {
+            let (out, layers) = repack_planes_rgba_layers::<i8>(&[], dims).unwrap();
+            assert!(out.is_empty(), "{dims:?}");
+            assert_eq!(layers, dims.0.div_ceil(4), "{dims:?}");
+        }
+    }
+
+    #[test]
+    fn proto_dims_reads_each_layout_and_rejects_an_empty_plane() {
+        use edgefirst_tensor::ProtoLayout::{Nchw, Nhwc};
+        assert_eq!(proto_dims(&[160, 120, 32], Nhwc).unwrap(), (160, 120, 32));
+        assert_eq!(proto_dims(&[32, 160, 120], Nchw).unwrap(), (160, 120, 32));
+        for (shape, layout) in [
+            (&[0usize, 160, 32][..], Nhwc),
+            (&[160, 0, 32], Nhwc),
+            (&[32, 0, 160], Nchw),
+            (&[32, 160, 0], Nchw),
+            (&[160, 160], Nhwc),
+        ] {
+            assert!(
+                matches!(
+                    proto_dims(shape, layout),
+                    Err(crate::Error::InvalidShape(_))
+                ),
+                "{shape:?} {layout:?}"
             );
         }
     }

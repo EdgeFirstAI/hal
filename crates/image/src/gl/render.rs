@@ -150,7 +150,8 @@ pub(super) struct DstImport {
 /// The zero-copy import of `dst` as a `dst_fmt` destination.
 ///
 /// On Linux, a `view()`/`batch()` destination that spans whole rows of its
-/// parent imports those rows alone, from its own plane offset. Any other
+/// parent, keeps the parent's row pitch and starts at a 64-byte aligned
+/// offset imports those rows alone, from its own plane offset. Any other
 /// `view()`/`batch()` destination imports its root parent from the parent's
 /// own byte offset, with the view as its band. A whole tensor imports itself
 /// from its plane offset. On Linux, an import that would
@@ -164,7 +165,7 @@ where
 {
     let plane_offset = dst.plane_offset().unwrap_or(0);
     let placed = match dst.view_origin() {
-        Some(vo) if rows_import_alone(dst, &vo) => DstImport {
+        Some(vo) if rows_import_alone(dst, &vo, plane_offset) => DstImport {
             offset: plane_offset,
             band: None,
         },
@@ -193,14 +194,19 @@ where
     }
 }
 
-/// Whether a view destination at `vo` imports its own rows instead of its
-/// parent: on Linux, when it starts at the parent's first column and is as
-/// wide as the parent.
-fn rows_import_alone<T>(dst: &Tensor<T>, vo: &ViewOrigin) -> bool
+/// Whether a view destination at `vo`, whose first row is at byte
+/// `plane_offset`, imports its own rows instead of its parent: on Linux,
+/// when it starts at the parent's first column, is as wide as the parent,
+/// keeps the parent's row pitch and starts at a 64-byte aligned offset.
+fn rows_import_alone<T>(dst: &Tensor<T>, vo: &ViewOrigin, plane_offset: usize) -> bool
 where
     T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
 {
-    cfg!(target_os = "linux") && vo.x == 0 && dst.width() == Some(vo.parent_width)
+    cfg!(target_os = "linux")
+        && vo.x == 0
+        && dst.width() == Some(vo.parent_width)
+        && dst.effective_row_stride() == Some(vo.parent_row_stride)
+        && plane_offset.is_multiple_of(64)
 }
 
 /// `placed` moved to the base [`super::dma_import::resolve_dst_base`] gives
@@ -579,6 +585,38 @@ mod tests {
         let got = dst_import(&narrower, PixelFormat::Rgba);
         assert_eq!(got.offset, 0);
         assert_eq!(got.band, narrower.view_origin());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_view_that_loses_the_parent_pitch_imports_its_parent() {
+        let vo = ViewOrigin {
+            parent_width: 65,
+            parent_height: 8,
+            parent_row_stride: 128,
+            x: 0,
+            y: 4,
+        };
+        let row = image(65, 1, PixelFormat::Grey);
+        assert_eq!(row.effective_row_stride(), Some(65));
+        assert!(!rows_import_alone(&row, &vo, 4 * 128));
+
+        let mut rows = image(65, 2, PixelFormat::Grey);
+        rows.set_row_stride_unchecked(128);
+        assert!(rows_import_alone(&rows, &vo, 4 * 128));
+        assert!(!rows_import_alone(&rows, &vo, 4 * 128 + 8));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_view_at_an_unaligned_offset_imports_its_parent() {
+        let parent = image(30, 8, PixelFormat::Rgba);
+        assert_eq!(parent.effective_row_stride(), Some(120));
+        let rows = parent.view(Region::new(0, 1, 30, 4)).expect("view");
+        assert_eq!(rows.plane_offset(), Some(120));
+        let got = dst_import(&rows, PixelFormat::Rgba);
+        assert_eq!(got.offset, 0);
+        assert_eq!(got.band, rows.view_origin());
     }
 
     #[cfg(target_os = "linux")]
