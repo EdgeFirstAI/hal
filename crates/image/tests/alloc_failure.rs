@@ -271,11 +271,17 @@ fn resizer_regrowth_after_a_warm_up_reports_allocation_failure() {
         .convert(&src, &mut dst, Some(full))
         .expect("warm-up");
     let offset = ConvertOptions::new().source(Some(Region::new(1, 1, 1919, 1079)));
+    let before = allocations(&processor);
     let refused = {
         let _armed = fail_allocations_from(THRESHOLD);
         processor.convert(&src, &mut dst, Some(offset))
     };
-    assert_allocation_failed(refused, "offset crop after the full frame");
+    // A convert that grows no buffer succeeds.
+    if refused.is_ok() {
+        assert_eq!(allocations(&processor), before);
+    } else {
+        assert_allocation_failed(refused, "offset crop after the full frame");
+    }
     processor
         .convert(&src, &mut dst, Some(offset))
         .expect("disarmed offset crop");

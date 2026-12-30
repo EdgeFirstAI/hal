@@ -337,6 +337,97 @@ type Nv12Encoder = fn(
     yuv::YuvConversionMode,
 ) -> std::result::Result<(), yuv::YuvError>;
 
+/// Pixels at and above which a row-independent conversion runs in bands across the thread pool.
+const PARALLEL_CONVERT_PIXELS: usize = 1 << 17;
+
+/// Pixels in one band of a conversion that runs in bands.
+const BAND_PIXELS: usize = 1 << 14;
+
+/// Runs `f(first_row, rows, band)` over bands of whole multiples of `unit` rows of `dst`, in parallel for a large image, and returns the first error.
+fn for_each_band<E: Send>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    (width, height): (usize, usize),
+    unit: usize,
+    f: impl Fn(usize, usize, &mut [u8]) -> std::result::Result<(), E> + Sync,
+) -> std::result::Result<(), E> {
+    let threads = rayon::current_num_threads();
+    let rows = BAND_PIXELS
+        .div_ceil(width.max(1))
+        .next_multiple_of(unit.max(1));
+    if threads < 2
+        || dst_stride == 0
+        || rows >= height
+        || width.saturating_mul(height) < PARALLEL_CONVERT_PIXELS
+    {
+        return f(0, height, dst);
+    }
+    dst.par_chunks_mut(rows * dst_stride)
+        .enumerate()
+        .try_for_each(|(band, out)| {
+            let first = band * rows;
+            if first >= height {
+                return Ok(());
+            }
+            f(first, rows.min(height - first), out)
+        })
+}
+
+/// Runs `f(first_row, rows, luma, chroma)` over bands of an even count of rows of a 4:2:0 destination, in parallel for a large image when `parallel` is set, and returns the first error.
+fn for_each_nv12_band<E: Send>(
+    (luma, luma_stride): (&mut [u8], usize),
+    (chroma, chroma_stride): (&mut [u8], usize),
+    (width, height): (usize, usize),
+    parallel: bool,
+    f: impl Fn(usize, usize, &mut [u8], &mut [u8]) -> std::result::Result<(), E> + Sync,
+) -> std::result::Result<(), E> {
+    let rows = BAND_PIXELS.div_ceil(width.max(1)).next_multiple_of(2);
+    if !parallel
+        || rayon::current_num_threads() < 2
+        || luma_stride == 0
+        || chroma_stride == 0
+        || rows >= height
+        || width.saturating_mul(height) < PARALLEL_CONVERT_PIXELS
+    {
+        return f(0, height, luma, chroma);
+    }
+    luma.par_chunks_mut(rows * luma_stride)
+        .zip(chroma.par_chunks_mut(rows / 2 * chroma_stride))
+        .enumerate()
+        .try_for_each(|(band, (luma, chroma))| {
+            let first = band * rows;
+            if first >= height {
+                return Ok(());
+            }
+            f(first, rows.min(height - first), luma, chroma)
+        })
+}
+
+/// `pixel` with its first and third bytes exchanged.
+#[inline(always)]
+fn swap_first_and_third(pixel: [u8; 4]) -> [u8; 4] {
+    let v = u32::from_ne_bytes(pixel);
+    ((v & 0xFF00_FF00) | (v.rotate_left(16) & 0x00FF_00FF)).to_ne_bytes()
+}
+
+/// Rows `first..first + rows` of `plane` at `stride` bytes per row, cut short at its end.
+fn band_of(plane: &[u8], stride: usize, first: usize, rows: usize) -> &[u8] {
+    let Some(start) = first.checked_mul(stride).filter(|&at| at <= plane.len()) else {
+        return &[];
+    };
+    let end = (first + rows).saturating_mul(stride).min(plane.len());
+    &plane[start..end]
+}
+
+/// A packed 4:2:2 to RGB or RGBA kernel of the `yuv` crate.
+type Packed422Kernel = fn(
+    &yuv::YuvPackedImage<u8>,
+    &mut [u8],
+    u32,
+    yuv::YuvRange,
+    yuv::YuvStandardMatrix,
+) -> std::result::Result<(), yuv::YuvError>;
+
 impl CPUProcessor {
     /// Shared decode for every semi-planar (NV12/NV16/NV24) → packed
     /// conversion: wraps the resolved planes/strides in a `YuvBiPlanarImage`
@@ -351,29 +442,81 @@ impl CPUProcessor {
         height: usize,
         y_stride: usize,
         uv_stride: usize,
+        luma_rows_per_chroma_row: usize,
         dst: &mut Tensor<u8>,
         decode: F,
     ) -> Result<()>
     where
-        F: FnOnce(
-            &yuv::YuvBiPlanarImage<u8>,
-            &mut [u8],
-            u32,
-        ) -> std::result::Result<(), yuv::YuvError>,
+        F: Fn(&yuv::YuvBiPlanarImage<u8>, &mut [u8], u32) -> std::result::Result<(), yuv::YuvError>
+            + Sync,
     {
-        let src = yuv::YuvBiPlanarImage {
-            y_plane,
-            y_stride: y_stride as u32,
-            uv_plane,
-            uv_stride: uv_stride as u32,
-            width: width as u32,
-            height: height as u32,
-        };
-        let dst_stride = super::tensor_row_stride(dst) as u32;
-        Ok(decode(
-            &src,
-            dst.map_for_write()?.as_mut_slice(),
+        let dst_stride = super::tensor_row_stride(dst);
+        let mut map = dst.map_for_write()?;
+        Ok(for_each_band(
+            map.as_mut_slice(),
             dst_stride,
+            (width, height),
+            luma_rows_per_chroma_row,
+            |first, rows, out| {
+                let whole = rows == height;
+                let src = yuv::YuvBiPlanarImage {
+                    y_plane: if whole {
+                        y_plane
+                    } else {
+                        band_of(y_plane, y_stride, first, rows)
+                    },
+                    y_stride: y_stride as u32,
+                    uv_plane: if whole {
+                        uv_plane
+                    } else {
+                        band_of(
+                            uv_plane,
+                            uv_stride,
+                            first / luma_rows_per_chroma_row,
+                            rows.div_ceil(luma_rows_per_chroma_row),
+                        )
+                    },
+                    uv_stride: uv_stride as u32,
+                    width: width as u32,
+                    height: rows as u32,
+                };
+                decode(&src, out, dst_stride as u32)
+            },
+        )?)
+    }
+
+    /// Decodes a packed 4:2:2 source into `dst` with `kernel`.
+    fn packed422_decode(
+        src: &Tensor<u8>,
+        dst: &mut Tensor<u8>,
+        cp: ColorParams,
+        kernel: Packed422Kernel,
+    ) -> Result<()> {
+        let src_w = src.width().unwrap();
+        let src_h = src.height().unwrap();
+        let src_rs = super::tensor_row_stride(src);
+        let src_map = src.map_read()?;
+        let packed = src_map.as_slice();
+        let dst_rs = super::tensor_row_stride(dst);
+        let mut map = dst.map_for_write()?;
+        Ok(for_each_band(
+            map.as_mut_slice(),
+            dst_rs,
+            (src_w, src_h),
+            1,
+            |first, rows, out| {
+                let band = yuv::YuvPackedImage::<u8> {
+                    yuy: if rows == src_h {
+                        packed
+                    } else {
+                        band_of(packed, src_rs, first, rows)
+                    },
+                    yuy_stride: src_rs as u32,
+                    width: src_w as u32,
+                    height: rows as u32,
+                };
+                kernel(&band, out, dst_rs as u32, cp.range, cp.matrix)
+            },
         )?)
     }
 
@@ -384,17 +527,14 @@ impl CPUProcessor {
     /// two planes share one stride.
     fn convert_nv12<F>(src: &Tensor<u8>, dst: &mut Tensor<u8>, decode: F) -> Result<()>
     where
-        F: FnOnce(
-            &yuv::YuvBiPlanarImage<u8>,
-            &mut [u8],
-            u32,
-        ) -> std::result::Result<(), yuv::YuvError>,
+        F: Fn(&yuv::YuvBiPlanarImage<u8>, &mut [u8], u32) -> std::result::Result<(), yuv::YuvError>
+            + Sync,
     {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
         Self::with_nv12_src(src, |y_plane, y_stride, uv_plane, uv_stride| {
             Self::semi_planar_decode(
-                y_plane, uv_plane, src_w, src_h, y_stride, uv_stride, dst, decode,
+                y_plane, uv_plane, src_w, src_h, y_stride, uv_stride, 2, dst, decode,
             )
         })
     }
@@ -539,24 +679,7 @@ impl CPUProcessor {
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
-        let src_w = src.width().unwrap();
-        let src_h = src.height().unwrap();
-        let src_rs = super::tensor_row_stride(src);
-        let src = yuv::YuvPackedImage::<u8> {
-            yuy: &src.map_read()?,
-            yuy_stride: src_rs as u32,
-            width: src_w as u32,
-            height: src_h as u32,
-        };
-
-        let dst_rs = super::tensor_row_stride(dst);
-        Ok(yuv::yuyv422_to_rgb(
-            &src,
-            dst.map_for_write()?.as_mut_slice(),
-            dst_rs as u32,
-            cp.range,
-            cp.matrix,
-        )?)
+        Self::packed422_decode(src, dst, cp, yuv::yuyv422_to_rgb)
     }
 
     pub(super) fn convert_yuyv_to_rgba(
@@ -564,23 +687,7 @@ impl CPUProcessor {
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
-        let src_w = src.width().unwrap();
-        let src_h = src.height().unwrap();
-        let src_rs = super::tensor_row_stride(src);
-        let src = yuv::YuvPackedImage::<u8> {
-            yuy: &src.map_read()?,
-            yuy_stride: src_rs as u32,
-            width: src_w as u32,
-            height: src_h as u32,
-        };
-
-        Ok(yuv::yuyv422_to_rgba(
-            &src,
-            dst.map_for_write()?.as_mut_slice(),
-            super::tensor_row_stride(dst) as u32,
-            cp.range,
-            cp.matrix,
-        )?)
+        Self::packed422_decode(src, dst, cp, yuv::yuyv422_to_rgba)
     }
 
     pub(super) fn convert_yuyv_to_8bps(
@@ -729,16 +836,27 @@ impl CPUProcessor {
         super::guard_plane(src_bytes.len(), src_stride, h, w * 2, "packed 4:2:2 src")?;
 
         Self::with_nv12_dst(dst, |luma, luma_stride, chroma, chroma_stride| {
-            for r in 0..h / 2 {
-                let top = &src_bytes[2 * r * src_stride..][..w * 2];
-                let bottom = &src_bytes[(2 * r + 1) * src_stride..][..w * 2];
-                let (upper, lower) = luma.split_at_mut((2 * r + 1) * luma_stride);
-                let y_top = &mut upper[2 * r * luma_stride..][..w];
-                let y_bottom = &mut lower[..w];
-                let uv = &mut chroma[r * chroma_stride..][..w];
-                super::simd::packed422_rows_to_nv12(top, bottom, y_top, y_bottom, uv, w, order);
-            }
-            Ok(())
+            for_each_nv12_band(
+                (luma, luma_stride),
+                (chroma, chroma_stride),
+                (w, h),
+                !super::cores_differ(),
+                |first, rows, luma, chroma| {
+                    for r in 0..rows / 2 {
+                        let at = first + 2 * r;
+                        let top = &src_bytes[at * src_stride..][..w * 2];
+                        let bottom = &src_bytes[(at + 1) * src_stride..][..w * 2];
+                        let (upper, lower) = luma.split_at_mut((2 * r + 1) * luma_stride);
+                        let y_top = &mut upper[2 * r * luma_stride..][..w];
+                        let y_bottom = &mut lower[..w];
+                        let uv = &mut chroma[r * chroma_stride..][..w];
+                        super::simd::packed422_rows_to_nv12(
+                            top, bottom, y_top, y_bottom, uv, w, order,
+                        );
+                    }
+                    Ok(())
+                },
+            )
         })
     }
 
@@ -747,24 +865,7 @@ impl CPUProcessor {
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
-        let src_w = src.width().unwrap();
-        let src_h = src.height().unwrap();
-        let src_rs = super::tensor_row_stride(src);
-        let src = yuv::YuvPackedImage::<u8> {
-            yuy: &src.map_read()?,
-            yuy_stride: src_rs as u32,
-            width: src_w as u32,
-            height: src_h as u32,
-        };
-
-        let dst_rs = super::tensor_row_stride(dst);
-        Ok(yuv::vyuy422_to_rgb(
-            &src,
-            dst.map_for_write()?.as_mut_slice(),
-            dst_rs as u32,
-            cp.range,
-            cp.matrix,
-        )?)
+        Self::packed422_decode(src, dst, cp, yuv::vyuy422_to_rgb)
     }
 
     pub(super) fn convert_vyuy_to_rgba(
@@ -772,23 +873,7 @@ impl CPUProcessor {
         dst: &mut Tensor<u8>,
         cp: ColorParams,
     ) -> Result<()> {
-        let src_w = src.width().unwrap();
-        let src_h = src.height().unwrap();
-        let src_rs = super::tensor_row_stride(src);
-        let src = yuv::YuvPackedImage::<u8> {
-            yuy: &src.map_read()?,
-            yuy_stride: src_rs as u32,
-            width: src_w as u32,
-            height: src_h as u32,
-        };
-
-        Ok(yuv::vyuy422_to_rgba(
-            &src,
-            dst.map_for_write()?.as_mut_slice(),
-            super::tensor_row_stride(dst) as u32,
-            cp.range,
-            cp.matrix,
-        )?)
+        Self::packed422_decode(src, dst, cp, yuv::vyuy422_to_rgba)
     }
 
     pub(super) fn convert_vyuy_to_8bps(
@@ -1045,18 +1130,34 @@ impl CPUProcessor {
         let dst_h = dst.height().unwrap();
         let dst_rs = super::tensor_row_stride(dst);
         let src_rs = super::tensor_row_stride(src);
-        let mut dst = yuv::YuvGrayImageMut::<u8> {
-            y_plane: yuv::BufferStoreMut::Borrowed(&mut dst.map_for_write()?),
-            y_stride: dst_rs as u32,
-            width: dst_w as u32,
-            height: dst_h as u32,
-        };
-        Ok(yuv::rgba_to_yuv400(
-            &mut dst,
-            src.map_read()?.as_slice(),
-            src_rs as u32,
-            yuv::YuvRange::Full,
-            yuv::YuvStandardMatrix::Bt601,
+        let src_map = src.map_read()?;
+        let rgba = src_map.as_slice();
+        let mut map = dst.map_for_write()?;
+        Ok(for_each_band(
+            map.as_mut_slice(),
+            dst_rs,
+            (dst_w, dst_h),
+            1,
+            |first, rows, out| {
+                let mut grey = yuv::YuvGrayImageMut::<u8> {
+                    y_plane: yuv::BufferStoreMut::Borrowed(out),
+                    y_stride: dst_rs as u32,
+                    width: dst_w as u32,
+                    height: rows as u32,
+                };
+                let rgba = if rows == dst_h {
+                    rgba
+                } else {
+                    band_of(rgba, src_rs, first, rows)
+                };
+                yuv::rgba_to_yuv400(
+                    &mut grey,
+                    rgba,
+                    src_rs as u32,
+                    yuv::YuvRange::Full,
+                    yuv::YuvStandardMatrix::Bt601,
+                )
+            },
         )?)
     }
 
@@ -1315,22 +1416,36 @@ impl CPUProcessor {
         let h = dst.height().unwrap() as u32;
         let src_stride = super::tensor_row_stride(src) as u32;
         let src_map = src.map_read()?;
+        let packed = src_map.as_slice();
         Self::with_nv12_dst(dst, |luma, luma_stride, chroma, chroma_stride| {
-            let mut image = yuv::YuvBiPlanarImageMut::<u8> {
-                y_plane: yuv::BufferStoreMut::Borrowed(luma),
-                y_stride: luma_stride as u32,
-                uv_plane: yuv::BufferStoreMut::Borrowed(chroma),
-                uv_stride: chroma_stride as u32,
-                width: w,
-                height: h,
-            };
-            Ok(encode(
-                &mut image,
-                src_map.as_slice(),
-                src_stride,
-                cp.range,
-                cp.matrix,
-                yuv_mode(),
+            Ok(for_each_nv12_band(
+                (luma, luma_stride),
+                (chroma, chroma_stride),
+                (w as usize, h as usize),
+                true,
+                |first, rows, luma, chroma| {
+                    let mut image = yuv::YuvBiPlanarImageMut::<u8> {
+                        y_plane: yuv::BufferStoreMut::Borrowed(luma),
+                        y_stride: luma_stride as u32,
+                        uv_plane: yuv::BufferStoreMut::Borrowed(chroma),
+                        uv_stride: chroma_stride as u32,
+                        width: w,
+                        height: rows as u32,
+                    };
+                    let packed = if rows == h as usize {
+                        packed
+                    } else {
+                        band_of(packed, src_stride as usize, first, rows)
+                    };
+                    encode(
+                        &mut image,
+                        packed,
+                        src_stride,
+                        cp.range,
+                        cp.matrix,
+                        yuv_mode(),
+                    )
+                },
             )?)
         })
     }
@@ -1442,7 +1557,7 @@ impl CPUProcessor {
     pub(super) fn swizzle_bgra_to_rgba(src: &Tensor<u8>, dst: &mut Tensor<u8>) -> Result<()> {
         Self::for_each_row(src, dst, "swizzle bgra to rgba", |s, d| {
             for (s, d) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0) {
-                *d = [s[2], s[1], s[0], s[3]];
+                *d = swap_first_and_third(*s);
             }
         })
     }
@@ -1457,7 +1572,7 @@ impl CPUProcessor {
         super::guard_plane(buf.len(), stride, rows, row_bytes, "swizzle dst")?;
         for row in buf.chunks_mut(stride).take(rows) {
             for chunk in row[..row_bytes].as_chunks_mut::<4>().0 {
-                chunk.swap(0, 2);
+                *chunk = swap_first_and_third(*chunk);
             }
         }
         Ok(())
@@ -1468,11 +1583,8 @@ impl CPUProcessor {
     /// pitch as luma; both planes use the buffer's row stride.
     fn convert_nv16<F>(src: &Tensor<u8>, dst: &mut Tensor<u8>, decode: F) -> Result<()>
     where
-        F: FnOnce(
-            &yuv::YuvBiPlanarImage<u8>,
-            &mut [u8],
-            u32,
-        ) -> std::result::Result<(), yuv::YuvError>,
+        F: Fn(&yuv::YuvBiPlanarImage<u8>, &mut [u8], u32) -> std::result::Result<(), yuv::YuvError>
+            + Sync,
     {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
@@ -1489,6 +1601,7 @@ impl CPUProcessor {
                 src_h,
                 stride,
                 stride,
+                1,
                 dst,
                 decode,
             )
@@ -1500,7 +1613,9 @@ impl CPUProcessor {
                 src_h,
                 src.format().expect("semi-planar source has a pixel format"),
             )?;
-            Self::semi_planar_decode(y_plane, uv_plane, src_w, src_h, stride, stride, dst, decode)
+            Self::semi_planar_decode(
+                y_plane, uv_plane, src_w, src_h, stride, stride, 1, dst, decode,
+            )
         }
     }
 
@@ -1531,11 +1646,8 @@ impl CPUProcessor {
     /// sources (separate Y / CbCr buffers) are handled as well.
     fn convert_nv24<F>(src: &Tensor<u8>, dst: &mut Tensor<u8>, decode: F) -> Result<()>
     where
-        F: FnOnce(
-            &yuv::YuvBiPlanarImage<u8>,
-            &mut [u8],
-            u32,
-        ) -> std::result::Result<(), yuv::YuvError>,
+        F: Fn(&yuv::YuvBiPlanarImage<u8>, &mut [u8], u32) -> std::result::Result<(), yuv::YuvError>
+            + Sync,
     {
         let src_w = src.width().unwrap();
         let src_h = src.height().unwrap();
@@ -1553,6 +1665,7 @@ impl CPUProcessor {
                 src_h,
                 stride,
                 uv_stride,
+                1,
                 dst,
                 decode,
             )
@@ -1565,7 +1678,7 @@ impl CPUProcessor {
                 src.format().expect("semi-planar source has a pixel format"),
             )?;
             Self::semi_planar_decode(
-                y_plane, uv_plane, src_w, src_h, stride, uv_stride, dst, decode,
+                y_plane, uv_plane, src_w, src_h, stride, uv_stride, 1, dst, decode,
             )
         }
     }

@@ -20,6 +20,35 @@ mod resize;
 mod simd;
 mod tests;
 
+/// Whether the slowest CPU of this machine has under four fifths of the capacity, or of the top frequency, of the fastest.
+fn cores_differ() -> bool {
+    static DIFFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIFFER.get_or_init(|| {
+        let spread = |leaf: &str| {
+            let (mut low, mut high) = (u64::MAX, 0u64);
+            for cpu in 0..1024 {
+                let path = format!("/sys/devices/system/cpu/cpu{cpu}/{leaf}");
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    break;
+                };
+                if let Ok(value) = text.trim().parse::<u64>() {
+                    low = low.min(value);
+                    high = high.max(value);
+                }
+            }
+            low.saturating_mul(5) < high.saturating_mul(4)
+        };
+        cfg!(any(target_os = "linux", target_os = "android"))
+            && (spread("cpu_capacity") || spread("cpufreq/cpuinfo_max_freq"))
+    })
+}
+
+/// Logits below this have a sigmoid below one half in `f32`.
+const SIGMOID_BELOW_HALF: f32 = -1.0e-6;
+
+/// Box pixels above which the fused proto mask draw runs its rows in parallel.
+const PARALLEL_MASK_PIXELS: usize = 4096;
+
 /// Resolved colorimetry parameters for a format conversion, computed once at
 /// the dispatch site (`convert_impl`) from the appropriate tensor:
 /// - YUV→RGB conversions use the **source** tensor's colorimetry.
@@ -71,6 +100,10 @@ pub struct CPUProcessor {
     resizer: fast_image_resize::Resizer,
     resizer_counters: BufferCounters,
     resizer_envelope: resize::ResizeEnvelope,
+    /// Vertically resampled rows of a resize on CPUs of unequal capacity.
+    resize_rows: Vec<u8>,
+    /// Whether two-axis bilinear resizes take the path that cuts large ones into bands for CPUs of unequal capacity.
+    uneven_cores: bool,
     options: fast_image_resize::ResizeOptions,
     colors: [[u8; 4]; 20],
     /// Bounding-box outline thickness in pixels; never 0.
@@ -138,6 +171,8 @@ impl CPUProcessor {
             resizer: fast_image_resize::Resizer::new(),
             resizer_counters,
             resizer_envelope: resize::ResizeEnvelope::default(),
+            resize_rows: Vec::new(),
+            uneven_cores: cores_differ(),
             options,
             colors: crate::DEFAULT_COLORS_U8,
             box_line_width: crate::DEFAULT_BOX_LINE_WIDTH as usize,
@@ -207,6 +242,7 @@ impl CPUProcessor {
     pub fn release_buffers(&mut self) {
         self.resizer = fast_image_resize::Resizer::new();
         self.resizer_envelope.reset();
+        self.resize_rows = Vec::new();
         self.resizer_counters.record_release();
         self.widen_scratch.release();
         self.resize_destride_scratch.release();
@@ -759,10 +795,7 @@ impl CPUProcessor {
                 Self::convert_vyuy_to_rgba(src, dst, cp)?;
                 Self::swizzle_rb_4chan(dst)
             }
-            (Rgba, Bgra) => {
-                Self::copy_image(src, dst)?;
-                Self::swizzle_rb_4chan(dst)
-            }
+            (Rgba, Bgra) => Self::swizzle_bgra_to_rgba(src, dst),
             (Rgb, Bgra) => {
                 Self::convert_rgb_to_rgba(src, dst)?;
                 Self::swizzle_rb_4chan(dst)
@@ -2028,7 +2061,7 @@ impl CPUProcessor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_proto_masks_inner<P: Copy>(
+    fn draw_proto_masks_inner<P: Copy + Sync>(
         &self,
         dst_slice: &mut [u8],
         dst_w: usize,
@@ -2046,8 +2079,10 @@ impl CPUProcessor {
         letterbox_xy: (f32, f32, f32, f32),
         color_mode: crate::ColorMode,
         acc_scale: f32,
-        load_f32: impl Fn(&P, f32) -> f32 + Copy,
+        load_f32: impl Fn(&P, f32) -> f32 + Copy + Sync,
     ) {
+        use rayon::prelude::*;
+
         let (lx0, lx_range, ly0, ly_range) = letterbox_xy;
         // Proto `p` at `(y, x)` is at `(y * proto_w + x) * pixel + p * proto`.
         let (pixel, proto) = match layout {
@@ -2055,8 +2090,19 @@ impl CPUProcessor {
             edgefirst_tensor::ProtoLayout::Nchw => (1, proto_h * proto_w),
         };
         let stride_y = proto_w * pixel;
-        for (idx, det) in detect.iter().enumerate() {
-            let coeff = &coeff_all_f32[idx * num_protos..(idx + 1) * num_protos];
+        let contiguous = proto == 1;
+        if dst_rs == 0 || protos.len() < proto_h * proto_w * num_protos {
+            return;
+        }
+
+        struct Span<'a> {
+            coeff: &'a [f32],
+            color: [u8; 4],
+            alpha: u16,
+            x: (usize, usize),
+            y: (usize, usize),
+        }
+        let span = |idx: usize, det: &DetectBox| {
             let color_index = color_mode.index(idx, det.label);
             let color = self.colors[color_index % self.colors.len()];
             let alpha = if opacity == 1.0 {
@@ -2064,24 +2110,39 @@ impl CPUProcessor {
             } else {
                 (color[3] as f32 * opacity).round() as u16
             };
+            Span {
+                coeff: &coeff_all_f32[idx * num_protos..(idx + 1) * num_protos],
+                color,
+                alpha,
+                x: (
+                    (dst_w as f32 * det.bbox.xmin).round() as usize,
+                    ((dst_w as f32 * det.bbox.xmax).round() as usize).min(dst_w),
+                ),
+                y: (
+                    (dst_h as f32 * det.bbox.ymin).round() as usize,
+                    ((dst_h as f32 * det.bbox.ymax).round() as usize).min(dst_h),
+                ),
+            }
+        };
+        let spans = || detect.iter().enumerate().map(|(idx, det)| span(idx, det));
 
-            let start_x = (dst_w as f32 * det.bbox.xmin).round() as usize;
-            let start_y = (dst_h as f32 * det.bbox.ymin).round() as usize;
-            let end_x = ((dst_w as f32 * det.bbox.xmax).round() as usize).min(dst_w);
-            let end_y = ((dst_h as f32 * det.bbox.ymax).round() as usize).min(dst_h);
-
-            for y in start_y..end_y {
-                for x in start_x..end_x {
+        let draw_row = |y: usize, row: &mut [u8]| {
+            let py = (ly0 + (y as f32 / dst_h as f32) * ly_range) * proto_h as f32 - 0.5;
+            let y0 = (py.floor() as isize).clamp(0, proto_h as isize - 1) as usize;
+            let y1 = (y0 + 1).min(proto_h - 1);
+            let fy = py - py.floor();
+            for span in spans() {
+                if y < span.y.0 || y >= span.y.1 {
+                    continue;
+                }
+                let coeff = span.coeff;
+                for x in span.x.0..span.x.1 {
                     let px = (lx0 + (x as f32 / dst_w as f32) * lx_range) * proto_w as f32 - 0.5;
-                    let py = (ly0 + (y as f32 / dst_h as f32) * ly_range) * proto_h as f32 - 0.5;
 
                     // Bilinear interpolation with per-load widening.
                     let x0 = (px.floor() as isize).clamp(0, proto_w as isize - 1) as usize;
-                    let y0 = (py.floor() as isize).clamp(0, proto_h as isize - 1) as usize;
                     let x1 = (x0 + 1).min(proto_w - 1);
-                    let y1 = (y0 + 1).min(proto_h - 1);
                     let fx = px - px.floor();
-                    let fy = py - py.floor();
                     let w00 = (1.0 - fx) * (1.0 - fy);
                     let w10 = fx * (1.0 - fy);
                     let w01 = (1.0 - fx) * fy;
@@ -2091,33 +2152,78 @@ impl CPUProcessor {
                     let b01 = y1 * stride_y + x0 * pixel;
                     let b11 = y1 * stride_y + x1 * pixel;
                     let mut acc = 0.0_f32;
-                    for p in 0..num_protos {
-                        let v00 = load_f32(&protos[b00 + p * proto], 0.0);
-                        let v10 = load_f32(&protos[b10 + p * proto], 0.0);
-                        let v01 = load_f32(&protos[b01 + p * proto], 0.0);
-                        let v11 = load_f32(&protos[b11 + p * proto], 0.0);
-                        let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                        acc += coeff[p] * val;
+                    if contiguous {
+                        let (Some(s00), Some(s10), Some(s01), Some(s11)) = (
+                            protos.get(b00..b00 + num_protos),
+                            protos.get(b10..b10 + num_protos),
+                            protos.get(b01..b01 + num_protos),
+                            protos.get(b11..b11 + num_protos),
+                        ) else {
+                            continue;
+                        };
+                        let taps = s00.iter().zip(s10).zip(s01.iter().zip(s11));
+                        for (&c, ((p00, p10), (p01, p11))) in coeff.iter().zip(taps) {
+                            let v00 = load_f32(p00, 0.0);
+                            let v10 = load_f32(p10, 0.0);
+                            let v01 = load_f32(p01, 0.0);
+                            let v11 = load_f32(p11, 0.0);
+                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
+                            acc += c * val;
+                        }
+                    } else {
+                        for p in 0..num_protos {
+                            let v00 = load_f32(&protos[b00 + p * proto], 0.0);
+                            let v10 = load_f32(&protos[b10 + p * proto], 0.0);
+                            let v01 = load_f32(&protos[b01 + p * proto], 0.0);
+                            let v11 = load_f32(&protos[b11 + p * proto], 0.0);
+                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
+                            acc += coeff[p] * val;
+                        }
                     }
+                    // `acc_scale == 0.0` means no scaling (f32/f16); a non-zero
+                    // scale is applied once (i8 with per-tensor quant).
                     let final_acc = if acc_scale == 0.0 {
                         acc
                     } else {
                         acc_scale * acc
                     };
-                    // `acc_scale == 0.0` means no scaling (f32/f16); a non-zero
-                    // scale is applied once (i8 with per-tensor quant).
-                    let mask = 1.0 / (1.0 + (-final_acc).exp());
-                    if mask < 0.5 {
+                    if final_acc < SIGMOID_BELOW_HALF {
                         continue;
                     }
-                    let dst_index = y * dst_rs + x * channels;
+                    // A negative or NaN logit is drawn when its rounded sigmoid is not below one half.
+                    let unsettled = final_acc < 0.0 || final_acc.is_nan();
+                    if unsettled && 1.0 / (1.0 + (-final_acc).exp()) < 0.5 {
+                        continue;
+                    }
+                    let dst_index = x * channels;
                     for c in 0..3 {
-                        dst_slice[dst_index + c] = ((color[c] as u16 * alpha
-                            + dst_slice[dst_index + c] as u16 * (255 - alpha))
+                        row[dst_index + c] = ((span.color[c] as u16 * span.alpha
+                            + row[dst_index + c] as u16 * (255 - span.alpha))
                             / 255) as u8;
                     }
                 }
             }
+        };
+
+        let first = spans().map(|s| s.y.0).min().unwrap_or(0).min(dst_h);
+        let last = spans().map(|s| s.y.1).max().unwrap_or(0).min(dst_h);
+        let pixels: usize = spans()
+            .map(|s| s.x.1.saturating_sub(s.x.0) * s.y.1.saturating_sub(s.y.0))
+            .sum();
+        if pixels < PARALLEL_MASK_PIXELS || rayon::current_num_threads() < 2 {
+            dst_slice
+                .chunks_mut(dst_rs)
+                .enumerate()
+                .take(last)
+                .skip(first)
+                .for_each(|(y, row)| draw_row(y, row));
+        } else {
+            dst_slice
+                .par_chunks_mut(dst_rs)
+                .enumerate()
+                .take(last)
+                .skip(first)
+                .for_each(|(y, row)| draw_row(y, row));
         }
     }
 }

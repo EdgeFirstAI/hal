@@ -54,6 +54,8 @@ where
     /// Which heap the memory came from, as far as this crate knows: CMA,
     /// the system heap, or `Unknown` for an imported fd.
     pub(crate) contiguity: crate::Contiguity,
+    /// The host mapping of the whole buffer, made by the first CPU map and kept until drop.
+    mapping: std::sync::OnceLock<std::sync::Arc<crate::pin::MmapOwner>>,
 }
 
 unsafe impl<T> Send for DmaTensor<T> where T: Num + Clone + fmt::Debug + Send + Sync {}
@@ -397,6 +399,7 @@ where
             mmap_offset: 0,
             is_imported: false,
             contiguity,
+            mapping: std::sync::OnceLock::new(),
         })
     }
 
@@ -444,6 +447,7 @@ where
             #[cfg(target_os = "linux")]
             is_imported: true,
             contiguity: crate::Contiguity::Unknown,
+            mapping: std::sync::OnceLock::new(),
         })
     }
 
@@ -663,6 +667,7 @@ where
             mmap_offset: 0,
             is_imported: false,
             contiguity,
+            mapping: std::sync::OnceLock::new(),
         })
     }
 
@@ -717,6 +722,7 @@ where
             #[cfg(target_os = "linux")]
             is_imported: self.is_imported,
             contiguity: self.contiguity,
+            mapping: std::sync::OnceLock::new(),
         })
     }
 }
@@ -781,16 +787,11 @@ where
         ))
     }
 
-    /// Map for CPU access: pin the address and open the coherency window.
-    /// Issues `DMA_BUF_SYNC_START` now and the matching `DMA_BUF_SYNC_END` when
-    /// the returned pin's keepalive drops.
-    pub(crate) fn scoped_pin<'a>(
-        &self,
-        access: crate::CpuAccess,
-    ) -> crate::Result<crate::pin::HostPin<'a>>
-    where
-        T: 'a,
-    {
+    /// The host mapping of the whole buffer: mapped on the first call and shared by every later one.
+    fn host_mapping(&self) -> crate::Result<std::sync::Arc<crate::pin::MmapOwner>> {
+        if let Some(mapping) = self.mapping.get() {
+            return Ok(mapping.clone());
+        }
         let mmap_size = self.buf_size;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
@@ -806,6 +807,21 @@ where
         };
         let base = std::ptr::NonNull::new(ptr.as_ptr()).ok_or(Error::InvalidSize(mmap_size))?;
         let mapping = std::sync::Arc::new(crate::pin::MmapOwner::new(base, mmap_size));
+        Ok(self.mapping.get_or_init(|| mapping).clone())
+    }
+
+    /// Map for CPU access: pin the address and open the coherency window.
+    /// Issues `DMA_BUF_SYNC_START` now and the matching `DMA_BUF_SYNC_END` when
+    /// the returned pin's keepalive drops.
+    pub(crate) fn scoped_pin<'a>(
+        &self,
+        access: crate::CpuAccess,
+    ) -> crate::Result<crate::pin::HostPin<'a>>
+    where
+        T: 'a,
+    {
+        let mmap_size = self.buf_size;
+        let mapping = self.host_mapping()?;
 
         let fd = self.fd.try_clone()?;
         crate::dmabuf::sync_access(&fd, true, access).map_err(Error::NixError)?;
@@ -1140,6 +1156,20 @@ mod tests {
         let bytes = unsafe { pin.as_slice() };
         assert_eq!(bytes[0], 16);
         assert_eq!(bytes[300 - 16], (300 % 251) as u8);
+    }
+
+    /// Every CPU map of one tensor shares the mapping its first map made; a clone makes its own.
+    #[test]
+    fn the_host_mapping_is_made_once_per_tensor() {
+        let t = DmaTensor::<u8>::from_fd(memfd(8192, |i| i as u8), &[8192], None).unwrap();
+        let first = t.host_mapping().unwrap();
+        let second = t.host_mapping().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(unsafe { *first.base().add(5000) }, (5000usize % 256) as u8);
+        let clone = t.try_clone().unwrap();
+        let other = clone.host_mapping().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
+        assert_ne!(first.base(), other.base());
     }
 
     /// A map over a fd that is not a dma-buf fails on the START sync.

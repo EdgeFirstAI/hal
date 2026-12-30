@@ -7252,9 +7252,15 @@ mod cpu_tests {
                         dst: (dw, dh),
                         pixel: format.channels(),
                     };
+                    let rows = cpu.resize_rows.capacity();
+                    let expected = if rows > 0 {
+                        rows
+                    } else {
+                        intermediate_bytes(span, algorithm).unwrap()
+                    };
                     assert_eq!(
                     held,
-                    intermediate_bytes(span, algorithm).unwrap(),
+                    expected,
                     "{mode:?} {format} {cw}x{ch} at ({left}, {top}) of {src_w}x{src_h} to {dw}x{dh}"
                 );
                     checked += usize::from(held > 0);
@@ -7333,5 +7339,299 @@ mod cpu_tests {
 
         let want = render(&mut CPUProcessor::new());
         assert!(render(&mut reused) == want);
+    }
+
+    /// Runs `f` on a pool of one thread.
+    fn on_one_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(f)
+    }
+
+    /// Deterministic bytes that differ between neighbouring positions.
+    fn noise(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+            .collect()
+    }
+
+    /// Every flip and rotation copies the pixels a strided array assignment does, for every pixel size, into tight and padded rows, in small and large images.
+    #[test]
+    fn flip_rotate_matches_the_array_assignment() {
+        use ndarray::{ArrayView3, Axis};
+
+        for (w, h) in [(7usize, 5usize), (1, 9), (9, 1), (517, 389)] {
+            for c in 1..=5usize {
+                for rotation in [
+                    Rotation::None,
+                    Rotation::Clockwise90,
+                    Rotation::Rotate180,
+                    Rotation::CounterClockwise90,
+                ] {
+                    for flip in [Flip::None, Flip::Horizontal, Flip::Vertical] {
+                        let turned = matches!(
+                            rotation,
+                            Rotation::Clockwise90 | Rotation::CounterClockwise90
+                        );
+                        let (sh, sw) = if turned { (w, h) } else { (h, w) };
+                        let src = noise(sh * sw * c);
+                        let mut view = ArrayView3::from_shape((sh, sw, c), &src).unwrap();
+                        match flip {
+                            Flip::None => {}
+                            Flip::Vertical => view.invert_axis(Axis(0)),
+                            Flip::Horizontal => view.invert_axis(Axis(1)),
+                        }
+                        match rotation {
+                            Rotation::None => {}
+                            Rotation::Clockwise90 => {
+                                view.swap_axes(0, 1);
+                                view.invert_axis(Axis(1));
+                            }
+                            Rotation::Rotate180 => {
+                                view.invert_axis(Axis(0));
+                                view.invert_axis(Axis(1));
+                            }
+                            Rotation::CounterClockwise90 => {
+                                view.swap_axes(0, 1);
+                                view.invert_axis(Axis(0));
+                            }
+                        }
+                        let want: Vec<u8> = view.iter().copied().collect();
+                        for pad in [0usize, 3] {
+                            let stride = w * c + pad;
+                            let mut dst = vec![0xA5u8; stride * h];
+                            CPUProcessor::flip_rotate_ndarray_pf(
+                                &src, &mut dst, w, h, c, stride, rotation, flip,
+                            )
+                            .unwrap();
+                            let what = format!("{w}x{h}x{c} {rotation:?} {flip:?} pad {pad}");
+                            for (y, row) in dst.chunks_exact(stride).enumerate() {
+                                assert!(
+                                    row[..w * c] == want[y * w * c..(y + 1) * w * c],
+                                    "{what}: row {y} differs"
+                                );
+                                assert!(
+                                    row[w * c..].iter().all(|&b| b == 0xA5),
+                                    "{what}: row {y} padding was written"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A conversion large enough to run in bands writes the bytes it writes on one thread.
+    #[test]
+    fn banded_conversions_match_one_thread() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        let convert = |src: &TensorDyn, w: usize, h: usize, fmt: PixelFormat| {
+            let mut dst = TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .ok()?;
+            CPUProcessor::new().convert(src, &mut dst, None).ok()?;
+            Some(dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec())
+        };
+        let mut compared = 0;
+        for (w, h) in [(642usize, 362usize), (640, 361)] {
+            for src_fmt in [
+                PixelFormat::Nv12,
+                PixelFormat::Nv16,
+                PixelFormat::Nv24,
+                PixelFormat::Yuyv,
+                PixelFormat::Vyuy,
+                PixelFormat::Rgb,
+                PixelFormat::Rgba,
+            ] {
+                let Ok(src) = TensorDyn::image(
+                    w,
+                    h,
+                    src_fmt,
+                    DType::U8,
+                    Some(TensorMemory::Mem),
+                    CpuAccess::ReadWrite,
+                ) else {
+                    continue;
+                };
+                {
+                    let t = src.as_u8().unwrap();
+                    let mut map = t.map().unwrap();
+                    let bytes = noise(map.as_slice().len());
+                    map.as_mut_slice().copy_from_slice(&bytes);
+                }
+                for dst_fmt in [
+                    PixelFormat::Rgb,
+                    PixelFormat::Rgba,
+                    PixelFormat::Nv12,
+                    PixelFormat::Grey,
+                ] {
+                    if dst_fmt == src_fmt || !CPUProcessor::support_conversion_pf(src_fmt, dst_fmt)
+                    {
+                        continue;
+                    }
+                    let Some(banded) = convert(&src, w, h, dst_fmt) else {
+                        continue;
+                    };
+                    let single = on_one_thread(|| convert(&src, w, h, dst_fmt));
+                    let single = single.expect("the conversion succeeds on one thread");
+                    assert!(
+                        banded == single,
+                        "{src_fmt} to {dst_fmt} at {w}x{h}: bands differ from one thread"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared >= 30, "only {compared} conversions were compared");
+    }
+
+    /// The fused proto mask draw writes the same pixels across the thread pool as on one thread.
+    #[test]
+    fn parallel_proto_mask_draw_matches_one_thread() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        let (proto_h, proto_w, num_protos) = (40usize, 40usize, 8usize);
+        let values: Vec<f32> = noise(proto_h * proto_w * num_protos)
+            .into_iter()
+            .map(|b| (b as f32 - 127.5) / 32.0)
+            .collect();
+        let coefficients: Vec<Vec<f32>> = (0..3)
+            .map(|d| {
+                (0..num_protos)
+                    .map(|p| ((d * 5 + p * 3) % 7) as f32 - 3.0)
+                    .collect()
+            })
+            .collect();
+        let detect = [
+            make_detect_box(0.05, 0.1, 0.7, 0.8),
+            make_detect_box(0.3, 0.2, 0.95, 0.9),
+            make_detect_box(0.0, 0.0, 1.0, 1.0),
+        ];
+        let draw = || {
+            let proto = make_proto_data_with_values(
+                proto_h,
+                proto_w,
+                num_protos,
+                values.clone(),
+                coefficients.clone(),
+            );
+            let mut dst = TensorDyn::image(
+                320,
+                320,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap();
+            dst.as_u8().unwrap().map().unwrap().as_mut_slice().fill(40);
+            CPUProcessor::new()
+                .draw_proto_masks(&mut dst, &detect, &proto, Default::default())
+                .unwrap();
+            dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec()
+        };
+        let pooled = draw();
+        let single = on_one_thread(draw);
+        assert!(pooled == single, "pooled draw differs from one thread");
+        assert!(pooled.iter().any(|&b| b != 40), "nothing was drawn");
+    }
+
+    /// A two-axis bilinear resize on the path for CPUs of unequal capacity writes the bytes the resampler writes, for stretched, letterboxed, cropped, rotated and flipped converts of every pixel size, large and small.
+    #[test]
+    fn resizes_for_unequal_cores_match_the_resampler() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        let image = |w: usize, h: usize, fmt: PixelFormat| {
+            TensorDyn::image(
+                w,
+                h,
+                fmt,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let convert = |src: &TensorDyn,
+                       (w, h): (usize, usize),
+                       fmt: PixelFormat,
+                       options: crate::ConvertOptions,
+                       uneven_cores: bool| {
+            let mut dst = image(w, h, fmt);
+            dst.as_u8().unwrap().map().unwrap().as_mut_slice().fill(7);
+            let mut cpu = CPUProcessor::new();
+            cpu.uneven_cores = uneven_cores;
+            cpu.convert(src, &mut dst, Some(options)).unwrap();
+            let bytes = dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec();
+            (bytes, cpu.resize_rows.capacity() > 0)
+        };
+        let letterbox = Crop::letterbox([114, 114, 114, 255]);
+        let mut compared = 0;
+        let mut in_bands = 0;
+        for fmt in [PixelFormat::Grey, PixelFormat::Rgb, PixelFormat::Rgba] {
+            for (sw, sh) in [(1920usize, 1080usize), (797, 451), (322, 243)] {
+                let src = image(sw, sh, fmt);
+                {
+                    let t = src.as_u8().unwrap();
+                    let mut map = t.map().unwrap();
+                    let bytes = noise(map.as_slice().len());
+                    map.as_mut_slice().copy_from_slice(&bytes);
+                }
+                let rows = Region::new(0, sh / 7, sw, sh - sh / 3);
+                let cases = [
+                    ((640usize, 640usize), crate::ConvertOptions::new()),
+                    ((640, 640), crate::ConvertOptions::new().crop(letterbox)),
+                    ((608, 352), crate::ConvertOptions::new()),
+                    ((1280, 720), crate::ConvertOptions::new()),
+                    ((2000, 1100), crate::ConvertOptions::new()),
+                    ((97, 61), crate::ConvertOptions::new()),
+                    (
+                        (200, 120),
+                        crate::ConvertOptions::new().source(Some(Region::new(
+                            sw / 3,
+                            sh / 4,
+                            sw / 5,
+                            sh / 2,
+                        ))),
+                    ),
+                    ((513, 301), crate::ConvertOptions::new().source(Some(rows))),
+                    (
+                        (640, 480),
+                        crate::ConvertOptions::new()
+                            .crop(letterbox)
+                            .rotation(Rotation::Clockwise90),
+                    ),
+                    (
+                        (480, 640),
+                        crate::ConvertOptions::new()
+                            .rotation(Rotation::Rotate180)
+                            .flip(Flip::Horizontal),
+                    ),
+                ];
+                for (size, options) in cases {
+                    let (banded, ran_in_bands) = convert(&src, size, fmt, options, true);
+                    let (single, single_in_bands) = convert(&src, size, fmt, options, false);
+                    assert!(!single_in_bands);
+                    in_bands += usize::from(ran_in_bands);
+                    assert!(
+                        banded == single,
+                        "{fmt} {sw}x{sh} to {size:?}: differs from the resampler"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 90);
+        assert!(in_bands >= 80, "only {in_bands} resizes took the path");
     }
 }

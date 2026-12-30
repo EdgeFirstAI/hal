@@ -1546,7 +1546,7 @@ A GL allocation that fails with `GL_OUT_OF_MEMORY` when a texture or buffer grow
 
 Each site below carries an `// ABORT:` comment at the call.
 
-- `src/cpu/resize.rs`, `fast_image_resize::Resizer::resize` in `resize_flip_rotate_pf` and `resize_into_padded_dst` (4 calls): the resampler's coefficient tables, reserved ahead only when they exceed every earlier reservation, and its per-chunk allocations end the process when they fail.
+- `src/cpu/resize.rs`, `fast_image_resize::Resizer::resize` in `Resampler::run` and `Resampler::in_bands` (2 calls): the resampler's coefficient tables, reserved ahead only when they exceed every earlier reservation, and its per-chunk allocations end the process when they fail.
 
 ## Process-Shutdown Resource Cleanup
 
