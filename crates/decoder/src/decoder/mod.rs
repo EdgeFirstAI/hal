@@ -1455,6 +1455,13 @@ impl Decoder {
         self.decode_proto_impl(outputs, output_boxes, self.multi_label)
     }
 
+    /// Frees the prototype buffers the decoder holds for later
+    /// [`decode_proto`](Self::decode_proto) calls. A [`ProtoData`] already
+    /// returned keeps its tensor, and the next decode allocates again.
+    pub fn release_buffers(&mut self) {
+        self.proto_store.release();
+    }
+
     /// [`Self::decode_proto`] with an explicit multi-label setting.
     fn decode_proto_impl(
         &self,

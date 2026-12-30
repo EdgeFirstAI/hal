@@ -2162,7 +2162,11 @@ pub(crate) fn quant_protos_tensor<
     if std::any::TypeId::of::<PROTO>() != std::any::TypeId::of::<i8>() {
         let scale = quant_protos.scale;
         let zp = quant_protos.zero_point as f32;
-        let protos_tensor = Tensor::<f32>::new(&[h, w, k], Some(TensorMemory::Mem), None)?;
+        let protos_tensor = if copy {
+            Tensor::<f32>::new(&[h, w, k], Some(TensorMemory::Mem), None)?
+        } else {
+            crate::recycle::tensor_zeroed::<f32>(&[h, w, k])?
+        };
         if copy {
             let mut m = protos_tensor.map()?;
             let dst = m.as_mut_slice();
@@ -2201,16 +2205,17 @@ pub(crate) fn quant_protos_tensor<
             Some(tensor) => tensor,
             None => Tensor::<i8>::from_slice(src, proto_shape)?,
         }
-    } else {
+    } else if copy {
         let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)?;
-        if copy {
-            let mut m = protos_tensor.map()?;
-            for (d, s) in m.as_mut_slice().iter_mut().zip(protos.iter()) {
-                let v_i8: i8 = s.as_();
-                *d = v_i8;
-            }
+        let mut m = protos_tensor.map()?;
+        for (d, s) in m.as_mut_slice().iter_mut().zip(protos.iter()) {
+            let v_i8: i8 = s.as_();
+            *d = v_i8;
         }
+        drop(m);
         protos_tensor
+    } else {
+        crate::recycle::tensor_zeroed::<i8>(proto_shape)?
     };
     let tensor_quant =
         edgefirst_tensor::Quantization::per_tensor(quant_protos.scale, quant_protos.zero_point);

@@ -56,31 +56,83 @@ impl TensorRecycler {
     /// [`Error::InvalidShape`](crate::Error::InvalidShape) if `values.len()` is not `shape`'s
     /// element count, [`Error::InvalidSize`](crate::Error::InvalidSize) if `shape` is empty,
     /// and [`Error::AllocationFailed`](crate::Error::AllocationFailed) when a buffer cannot be
-    /// allocated.
+    /// allocated; the held buffers are then unchanged.
     pub fn tensor_from_slice<T: Element + Copy>(
         &self,
         values: &[T],
         shape: &[usize],
     ) -> Result<Tensor<T>> {
         #[cfg(not(edgefirst_tensor_dynamic))]
-        if let Some(tensor) = self.lend(values, shape)? {
-            return Ok(tensor);
+        if shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(values.len()) {
+            // SAFETY: the buffer holds `values.len()` elements and does not overlap `values`.
+            let fill = |ptr: *mut T| unsafe {
+                std::ptr::copy_nonoverlapping(values.as_ptr(), ptr, values.len());
+            };
+            if let Some(tensor) = self.lend(values.len(), shape, fill)? {
+                return Ok(tensor);
+            }
         }
         Tensor::<T>::from_slice(values, shape)
     }
 
-    /// [`Self::tensor_from_slice`] in a lent buffer; `None` for an empty `values`, a `shape`
-    /// of another element count or an element the buffers cannot align.
+    /// A host-memory tensor of `shape` with every element zero, in a held buffer when one is
+    /// large enough.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSize`](crate::Error::InvalidSize) if `shape` is empty, and
+    /// [`Error::AllocationFailed`](crate::Error::AllocationFailed) when a buffer cannot be
+    /// allocated; the held buffers are then unchanged.
+    pub fn tensor_zeroed<T: Element>(&self, shape: &[usize]) -> Result<Tensor<T>> {
+        #[cfg(not(edgefirst_tensor_dynamic))]
+        if let Some(len) = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) {
+            // SAFETY: the buffer holds `len` elements, and all-zero bytes are every element
+            // type's zero.
+            let fill = |ptr: *mut T| unsafe { std::ptr::write_bytes(ptr, 0, len) };
+            if let Some(tensor) = self.lend(len, shape, fill)? {
+                return Ok(tensor);
+            }
+        }
+        Tensor::<T>::new(shape, Some(crate::TensorMemory::Mem), None)
+    }
+
+    /// A tensor of `shape`'s `len` elements in a lent buffer that `fill` initializes; `None`
+    /// for no elements, an empty `shape` or an element the buffers cannot align.
     #[cfg(not(edgefirst_tensor_dynamic))]
-    fn lend<T: Element + Copy>(&self, values: &[T], shape: &[usize]) -> Result<Option<Tensor<T>>> {
-        let bytes = std::mem::size_of_val(values);
-        let fits = std::mem::align_of::<T>() <= std::mem::align_of::<u64>()
-            && shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(values.len());
-        if bytes == 0 || !fits {
+    fn lend<T: Element>(
+        &self,
+        len: usize,
+        shape: &[usize],
+        fill: impl FnOnce(*mut T),
+    ) -> Result<Option<Tensor<T>>> {
+        let Some(bytes) = len.checked_mul(std::mem::size_of::<T>()) else {
+            return Err(crate::Error::AllocationFailed { bytes: usize::MAX });
+        };
+        if bytes == 0 || shape.is_empty() || std::mem::align_of::<T>() > std::mem::align_of::<u64>()
+        {
             return Ok(None);
         }
+        let mut buffer = self.kept.buffer(bytes)?;
+        let ptr = buffer.as_mut_ptr().cast::<T>();
+        fill(ptr);
+        let lease = Lease {
+            words: buffer,
+            kept: Arc::downgrade(&self.kept),
+        };
+        // SAFETY: `ptr` is valid for `len` initialized elements until `lease`, which owns the
+        // buffer, is dropped with the tensor's backing.
+        let tensor = unsafe { Tensor::<T>::from_foreign(ptr, shape, Some(Box::new(lease)), None) }?;
+        Ok(Some(tensor))
+    }
+}
+
+#[cfg(not(edgefirst_tensor_dynamic))]
+impl Kept {
+    /// An empty buffer with room for `bytes` bytes, a held one when it is large enough. A held
+    /// buffer that cannot grow stays held.
+    fn buffer(&self, bytes: usize) -> Result<Vec<u64>> {
         let words = bytes.div_ceil(std::mem::size_of::<u64>());
-        let mut buffer = match self.kept.free.lock() {
+        let mut buffer = match self.free.lock() {
             Ok(mut free) => match free.iter().position(|b| b.capacity() >= words) {
                 Some(at) => free.swap_remove(at),
                 None => free.pop().unwrap_or_default(),
@@ -88,21 +140,23 @@ impl TensorRecycler {
             Err(_) => Vec::new(),
         };
         buffer.clear();
-        buffer
-            .try_reserve_exact(words)
-            .map_err(|_| crate::Error::AllocationFailed { bytes })?;
-        let ptr = buffer.as_mut_ptr().cast::<T>();
-        // SAFETY: the buffer holds at least `bytes` bytes, aligned for `T`, and does not
-        // overlap `values`.
-        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), ptr, values.len()) };
-        let lease = Lease {
-            words: buffer,
-            kept: Arc::downgrade(&self.kept),
-        };
-        // SAFETY: `ptr` is valid for `values.len()` initialized elements until `lease`, which
-        // owns the buffer, is dropped with the tensor's backing.
-        let tensor = unsafe { Tensor::<T>::from_foreign(ptr, shape, Some(Box::new(lease)), None) }?;
-        Ok(Some(tensor))
+        if buffer.try_reserve_exact(words).is_err() {
+            self.hold(buffer);
+            return Err(crate::Error::AllocationFailed { bytes });
+        }
+        Ok(buffer)
+    }
+
+    /// Holds `buffer` when it has storage and fewer than [`KEPT_BUFFERS`] are held.
+    fn hold(&self, buffer: Vec<u64>) {
+        if buffer.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut free) = self.free.lock() {
+            if free.len() < KEPT_BUFFERS && free.try_reserve(1).is_ok() {
+                free.push(buffer);
+            }
+        }
     }
 }
 
@@ -116,14 +170,8 @@ struct Lease {
 #[cfg(not(edgefirst_tensor_dynamic))]
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(kept) = self.kept.upgrade() else {
-            return;
-        };
-        let Ok(mut free) = kept.free.lock() else {
-            return;
-        };
-        if free.len() < KEPT_BUFFERS && free.try_reserve(1).is_ok() {
-            free.push(std::mem::take(&mut self.words));
+        if let Some(kept) = self.kept.upgrade() {
+            kept.hold(std::mem::take(&mut self.words));
         }
     }
 }
@@ -173,6 +221,37 @@ mod tests {
         assert_eq!(recycler.clone().kept_buffers(), KEPT_BUFFERS);
         recycler.release();
         assert_eq!(recycler.kept_buffers(), 0);
+    }
+
+    #[test]
+    fn a_buffer_that_cannot_grow_stays_held() {
+        let recycler = TensorRecycler::new();
+        drop(recycler.tensor_from_slice(&[5u8; 4096], &[4096]).unwrap());
+        assert_eq!(recycler.kept_buffers(), 1);
+        let refused = recycler.kept.buffer(usize::MAX - 7);
+        assert!(matches!(
+            refused,
+            Err(crate::Error::AllocationFailed { bytes }) if bytes == usize::MAX - 7
+        ));
+        assert_eq!(recycler.kept_buffers(), 1);
+        let tensor = recycler.tensor_from_slice(&[6u8; 4096], &[4096]).unwrap();
+        assert_eq!(recycler.kept_buffers(), 0);
+        assert!(tensor.map().unwrap().as_slice().iter().all(|&v| v == 6));
+    }
+
+    #[test]
+    fn a_zeroed_tensor_clears_the_buffer_it_is_lent() {
+        let recycler = TensorRecycler::new();
+        let first = recycler.tensor_from_slice(&[0x55u8; 96], &[96]).unwrap();
+        let held = address(&first);
+        drop(first);
+        let zeroed = recycler.tensor_zeroed::<f32>(&[2, 3, 4]).unwrap();
+        assert_eq!(address(&zeroed), held);
+        assert_eq!(zeroed.shape(), &[2, 3, 4]);
+        assert!(zeroed.map().unwrap().as_slice().iter().all(|&v| v == 0.0));
+        let empty = recycler.tensor_zeroed::<i8>(&[0, 4]).unwrap();
+        assert_eq!(empty.shape(), &[0, 4]);
+        assert!(recycler.tensor_zeroed::<i8>(&[]).is_err());
     }
 
     #[test]

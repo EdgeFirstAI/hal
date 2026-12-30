@@ -41,6 +41,18 @@ pub(crate) fn tensor_from_slice<T: Element + Copy>(
     recycler.tensor_from_slice(values, shape).map(Some)
 }
 
+/// A host-memory tensor of `shape` with every element zero, from the calling thread's recycler
+/// when it has one.
+///
+/// # Errors
+/// The errors of [`TensorRecycler::tensor_zeroed`].
+pub(crate) fn tensor_zeroed<T: Element>(shape: &[usize]) -> edgefirst_tensor::Result<Tensor<T>> {
+    match CURRENT.with(|current| current.borrow().clone()) {
+        Some(recycler) => recycler.tensor_zeroed(shape),
+        None => Tensor::<T>::new(shape, Some(edgefirst_tensor::TensorMemory::Mem), None),
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
