@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenGL imports of a re-tagged YUV buffer (`edgefirst-image`).** A zero-copy YUV source whose colorimetry changes between converts is imported again with its new matrix and range, where the earlier import was reused.
 - **Tracked decoding of merged outputs (`edgefirst-decoder`).** `decode_tracked` and `decode_proto_tracked` decode a schema whose physical children are merged, such as ARA-2 `boxes_xy` and `boxes_wh` children, the way `decode` does. They read the children as the logical tensors and failed with `InvalidConfig` or `InvalidShape`.
 - **Tracked masks on the per-scale and merge-program paths (`edgefirst-decoder`).** `decode_tracked` and `decode_proto_tracked` keep each segmentation mask, and each row of `ProtoData` mask coefficients, with its own box. The boxes with a live track come first, each with its mask, followed by the boxes of tracks this frame did not update, which have none, as on the other tracked paths. Masks were left in decode order while boxes were replaced by the tracker's active tracks.
 - **ModelPack outputs with a `padding` axis in merged schemas (`edgefirst-decoder`).** In a schema whose physical children are merged, ModelPack outputs keep their `padding` axes, as schema lowering does, so ModelPack `boxes` such as `[1, N, 1, 4]` are found. Decoding failed with `InvalidShape`.

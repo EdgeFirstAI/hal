@@ -103,6 +103,12 @@ pub(super) struct BufferImportKey {
     pub(super) row_stride: usize,
     pub(super) format: PixelFormat,
     pub(super) packed_surface: Option<PackedSurface>,
+    /// The matrix and range a YUV source import declares; `None` for any
+    /// other import.
+    pub(super) yuv_hints: Option<(
+        Option<edgefirst_tensor::ColorEncoding>,
+        Option<edgefirst_tensor::ColorRange>,
+    )>,
 }
 
 /// Format and size of the surface a packed destination import covers.
@@ -150,6 +156,10 @@ impl BufferImportKey {
             row_stride,
             format,
             packed_surface: None,
+            yuv_hints: (!for_dst && format.is_yuv()).then(|| {
+                let cm = crate::colorimetry::resolve_colorimetry(img.colorimetry(), img.height());
+                (cm.encoding, cm.range)
+            }),
         }
     }
 
@@ -403,7 +413,49 @@ mod tests {
             row_stride,
             format,
             packed_surface: None,
+            yuv_hints: None,
         }
+    }
+
+    #[test]
+    fn a_yuv_source_key_carries_its_matrix_and_range() {
+        use edgefirst_tensor::{
+            ColorEncoding, ColorRange, Colorimetry, CpuAccess, Tensor, TensorMemory,
+        };
+        let image = |format| {
+            Tensor::<u8>::image(
+                64,
+                64,
+                format,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let tag = |encoding, range| Colorimetry {
+            space: None,
+            transfer: None,
+            encoding: Some(encoding),
+            range: Some(range),
+        };
+        let mut yuyv = image(PixelFormat::Yuyv);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt601, ColorRange::Limited)));
+        let bt601 = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt709, ColorRange::Limited)));
+        let bt709 = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt709, ColorRange::Full)));
+        let full = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        assert_ne!(bt601, bt709);
+        assert_ne!(bt709, full);
+
+        let mut rgba = image(PixelFormat::Rgba);
+        let plain = BufferImportKey::from_tensor(&rgba, PixelFormat::Rgba, false);
+        rgba.set_colorimetry(Some(tag(ColorEncoding::Bt601, ColorRange::Limited)));
+        assert_eq!(
+            plain,
+            BufferImportKey::from_tensor(&rgba, PixelFormat::Rgba, false)
+        );
+        assert_eq!(plain.yuv_hints, None);
     }
 
     #[test]
