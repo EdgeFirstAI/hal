@@ -83,9 +83,9 @@ pub struct ConvertStats {
 /// the chroma plane's byte offset in its buffer.
 ///
 /// A destination is keyed on the geometry and offset of the import
-/// `dst_import` resolves: every sibling `view()`/`batch()` sub-region of one
-/// buffer shares a single key. A source is keyed by its own geometry and
-/// `plane_offset`.
+/// `dst_import` resolves: sibling `view()`/`batch()` sub-regions that import
+/// their parent share a single key, and one that imports its own rows has
+/// its own. A source is keyed by its own geometry and `plane_offset`.
 ///
 /// `width` / `height` / `row_stride` / `format` are the geometry the import
 /// was made with (the import's, for a destination with a band).
@@ -598,6 +598,13 @@ mod tests {
             ka.plane_offset, 0,
             "a dst view contributes no offset to the key"
         );
+        // Views of whole rows import those rows and key apart on Linux.
+        let top = parent.view(Region::new(0, 0, 64, 32)).unwrap();
+        let bottom = parent.view(Region::new(0, 32, 64, 32)).unwrap();
+        let kt = BufferImportKey::from_tensor(&top, PixelFormat::Rgba, true);
+        let kb = BufferImportKey::from_tensor(&bottom, PixelFormat::Rgba, true);
+        assert_eq!(kt != kb, cfg!(target_os = "linux"));
+        assert_eq!(kb.height == 32, cfg!(target_os = "linux"));
         assert_eq!((ka.width, ka.height), (64, 64), "keyed on parent geometry");
 
         // Sources (`for_dst = false`) key on their own region.

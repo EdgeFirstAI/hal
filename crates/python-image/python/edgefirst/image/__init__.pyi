@@ -453,13 +453,13 @@ class ImageProcessor:
     them.
 
     The OpenGL backend renders a packed RGB destination through an
-    intermediate texture held at the largest width and height of the packed
-    RGB destinations converted so far. A convert whose destination is smaller
-    than that texture on either axis can take slightly longer than one into a
-    texture of its own size. A processor that converts to a single
-    destination size, such as a model's input size, keeps the texture at that
-    size. After converts to other sizes, :meth:`release_buffers` followed by
-    one convert sizes the texture to the new destination.
+    intermediate texture. It keeps up to four of them, each allocated at the
+    size of a destination, and a convert takes the smallest one that holds
+    its destination with at most twice the destination's texels. A processor
+    that converts to more destination sizes than that shares a larger texture
+    among the rest, and a convert into a shared texture can take longer than
+    one into a texture of its own size. :meth:`release_buffers` frees them
+    all.
     """
 
     def __init__(
@@ -749,11 +749,11 @@ class ImageProcessor:
         On Windows the destination's ``gpu_completion()`` reflects this
         convert afterwards.
 
-        Intermediate buffers are kept between calls and only grow (see
-        :class:`ImageProcessor`). With the OpenGL backend, a packed RGB
-        destination smaller on either axis than the largest packed RGB
-        destination converted since :meth:`release_buffers` can take
-        slightly longer to convert.
+        Intermediate buffers are kept between calls (see
+        :class:`ImageProcessor`). With the OpenGL backend, a processor that
+        has converted to more than four packed RGB destination sizes since
+        :meth:`release_buffers` can take longer to convert a destination
+        that shares a larger intermediate texture.
 
         Raises:
             PermissionError: If a tensor's declared CPU access does not cover

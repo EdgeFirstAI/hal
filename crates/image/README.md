@@ -159,6 +159,7 @@ Conversion behaviour:
 - `EDGEFIRST_NV_CONVERT_PATH` — `auto` (default), `sampler`, or `shader`. Pins the NV12 GPU conversion path for A/B measurement. Vivante refuses `sampler` and uses the shader. On Vivante the GL backend declines a multiplane NV12 or NV16 source (separate luma and chroma planes), whatever this is set to; the conversion falls through to the next backend.
 - `EDGEFIRST_GL_SERIALIZE` — `full` or `lifecycle`. Overrides the per-driver GL serialization policy.
 - `EDGEFIRST_GL_CPU_LATENCY` — `on` or `off`. Whether GL operations hold a CPU wake-latency request on `/dev/cpu_dma_latency` (Linux) while they run; on by default for Adreno. The device must be writable by the process. See [Qualcomm Adreno on Linux](https://github.com/EdgeFirstAI/hal/blob/main/README.md#qualcomm-adreno-on-linux) for granting access without root.
+- `EDGEFIRST_GL_SPIN_WAIT` — `on` or `off`. Whether the GL worker and the calling thread poll for a GPU operation's completion for up to 4 ms before they sleep; on by default for Adreno when the wake-latency request is enabled and the device cannot be written.
 - `EDGEFIRST_PROTO_COMPUTE` — Set to `1` to enable the experimental GLES 3.1 compute shader path for proto repack. Requires GLES 3.1 hardware.
 
 ## Segmentation Mask Rendering

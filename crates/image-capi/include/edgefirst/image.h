@@ -714,13 +714,11 @@ int ef_convert_options_content_region(const ef_convert_options *o,
  * `src` and `dst` may come from any EdgeFirst library. `options` may be
  * `NULL` for the defaults.
  *
- * The processor keeps the intermediate buffers its converts need, each
- * grown to the largest width and height requested of it and then reused;
- * `ef_image_processor_release_buffers` frees them. With the OpenGL backend,
- * a packed RGB destination smaller on either axis than the largest packed
- * RGB destination converted since that release can take slightly longer to
- * convert; a processor that converts to a single destination size does
- * not incur it.
+ * The processor keeps the intermediate buffers its converts need and
+ * reuses them; `ef_image_processor_release_buffers` frees them. With the
+ * OpenGL backend, a processor that has converted to more than four packed
+ * RGB destination sizes since that release can take longer to convert a
+ * destination that shares a larger intermediate texture.
  *
  * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
  * options that cannot apply to `dst` (such as a normalization on an

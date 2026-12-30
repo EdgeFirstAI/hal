@@ -12,6 +12,10 @@ const HELD_US: i32 = 0;
 const RELEASED_US: i32 = 2_000_000_000;
 /// Environment override: `on` or `off`.
 const ENV: &str = "EDGEFIRST_GL_CPU_LATENCY";
+/// Environment override of [`spin_wait`]: `on` or `off`.
+const SPIN_ENV: &str = "EDGEFIRST_GL_SPIN_WAIT";
+/// How long a polling wait polls before it blocks.
+pub(super) const SPIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
 /// Path of the kernel's CPU latency request device.
 #[cfg(target_os = "linux")]
@@ -19,8 +23,8 @@ const PATH: &str = "/dev/cpu_dma_latency";
 /// What running without the request costs, and how to restore it.
 const WITHOUT_REQUEST: &str =
     "GPU operations run with extra latency while idle CPU cores wake to relay \
-     each completion; grant this process write access to /dev/cpu_dma_latency for optimal \
-     performance (HAL README: Qualcomm Adreno on Linux)";
+     each completion unless waits poll; grant this process write access to \
+     /dev/cpu_dma_latency (HAL README: Qualcomm Adreno on Linux)";
 
 /// A reference-counted latency request written to `sink`: the held value
 /// when the first holder arrives, the released value when the last leaves.
@@ -108,6 +112,23 @@ impl Drop for CpuLatencyHold {
             }
         }
     }
+}
+
+/// Whether the request can be held, opening the device on first use.
+fn available() -> bool {
+    let mut device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*device, Device::Unopened) {
+        *device = open();
+    }
+    matches!(*device, Device::Open(_))
+}
+
+/// Whether waits for GPU completion poll instead of sleeping:
+/// `EDGEFIRST_GL_SPIN_WAIT` (`on` or `off`), otherwise when `qos` is set,
+/// the request is enabled and it cannot be held.
+pub(super) fn spin_wait(qos: bool) -> bool {
+    let default = qos && enabled(qos) && !available();
+    parse(std::env::var(SPIN_ENV).ok().as_deref(), default)
 }
 
 /// Whether GL operations hold the request: `EDGEFIRST_GL_CPU_LATENCY`

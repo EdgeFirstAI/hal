@@ -22,7 +22,8 @@ type PlatformImport = <Platform as GlPlatform>::Import;
 /// The `Copy` import handle (`egl::Image` / `egl::Surface`).
 type PlatformHandle = <Platform as GlPlatform>::ImportHandle;
 use super::resources::{
-    texture_bytes, Buffer, FrameBuffer, GlProgram, LazyProgram, Texture, UploadSource,
+    texture_bytes, Buffer, FrameBuffer, GlProgram, LazyProgram, PoolSpec, Texture, TexturePool,
+    UploadSource,
 };
 use super::shaders::{
     check_gl_error, check_gl_storage, generate_color_shader, generate_float_nhwc_packed_shader,
@@ -35,9 +36,12 @@ use super::shaders::{
     generate_packed_rgba8_shader_2d, generate_planar_rgb_f16_packed_shader,
     generate_planar_rgb_int8_shader, generate_planar_rgb_int8_shader_2d,
     generate_planar_rgb_shader, generate_planar_rgb_shader_2d, generate_proto_dequant_shader_int8,
-    generate_proto_repack_compute_shader, generate_proto_segmentation_shader,
-    generate_proto_segmentation_shader_f32, generate_proto_segmentation_shader_int8_bilinear,
+    generate_proto_dequant_shader_int8_packed, generate_proto_repack_compute_shader,
+    generate_proto_segmentation_shader, generate_proto_segmentation_shader_f32,
+    generate_proto_segmentation_shader_int8_bilinear,
     generate_proto_segmentation_shader_int8_nearest,
+    generate_proto_segmentation_shader_int8_packed_bilinear,
+    generate_proto_segmentation_shader_int8_packed_nearest,
     generate_rgb_r8_to_rgba_bilinear_int8_shader_2d, generate_rgb_r8_to_rgba_bilinear_shader_2d,
     generate_rgb_r8_to_rgba_hw_bilinear_int8_shader_2d,
     generate_rgb_r8_to_rgba_hw_bilinear_shader_2d, generate_rgb_r8_to_rgba_int8_shader_2d,
@@ -640,6 +644,15 @@ fn nv_colorimetry(
 /// [`NvSampling::HardwareYuv`].
 const Y2Y_MAX_SOURCE_PER_OUTPUT_PIXEL: usize = 10;
 
+/// Whether a bilinear resample of a zero-copy YUYV region of `src_pixels`
+/// into `dst_pixels` converts the region unscaled into the staging image
+/// first: an upscale on every GPU, and on Vivante also a downscale into more
+/// than a third of the region's pixels.
+fn stages_yuyv_resample(vivante: bool, dst_pixels: usize, src_pixels: usize) -> bool {
+    dst_pixels > src_pixels
+        || (vivante && dst_pixels < src_pixels && dst_pixels.saturating_mul(3) > src_pixels)
+}
+
 /// Whether a bilinear resize of a `src_pixels` source into `dst_pixels`
 /// output pixels takes [`NvSampling::HardwareYuv`]: at most
 /// [`Y2Y_MAX_SOURCE_PER_OUTPUT_PIXEL`] source pixels per output pixel.
@@ -870,6 +883,9 @@ pub struct GLProcessorST {
     proto_segmentation_int8_nearest_program: LazyProgram,
     proto_segmentation_int8_bilinear_program: LazyProgram,
     proto_dequant_int8_program: LazyProgram,
+    proto_segmentation_int8_packed_nearest_program: LazyProgram,
+    proto_segmentation_int8_packed_bilinear_program: LazyProgram,
+    proto_dequant_int8_packed_program: LazyProgram,
     proto_segmentation_f32_program: LazyProgram,
     color_program: LazyProgram,
     /// Bounding-box outline thickness in destination pixels; never 0.
@@ -1005,15 +1021,12 @@ pub struct GLProcessorST {
     /// Enabled by `EDGEFIRST_OPENGL_RENDERSURFACE=1`; defaults to `false`
     /// (texture path).
     pub(super) use_renderbuffer: bool,
-    /// Intermediate RGBA texture of the two-pass converts: pass 1 renders
-    /// the source into its bottom-left `packed_rgb_intermediate_written`
-    /// texels, pass 2 reads them.
-    packed_rgb_intermediate_tex: Texture,
+    /// Intermediate RGBA textures of the two-pass converts: pass 1 renders
+    /// the source into the selected one's bottom-left
+    /// `packed_rgb_intermediate_written` texels, pass 2 reads them.
+    packed_rgb_intermediates: TexturePool,
     /// FBO for pass 1 of packed RGB conversion (renders to intermediate texture).
     packed_rgb_fbo: FrameBuffer,
-    /// Allocated size of the intermediate texture, as large in each axis as
-    /// the largest pass 1 so far; `(0, 0)` when it holds no storage.
-    packed_rgb_intermediate_size: (usize, usize),
     /// The size the latest pass 1 rendered into the intermediate texture.
     packed_rgb_intermediate_written: (usize, usize),
     packed_rgb_intermediate_counters: BufferCounters,
@@ -1208,6 +1221,11 @@ pub struct GLProcessorST {
     /// duration of a single [`convert_deferred`](Self::convert_deferred) and
     /// reset on every exit; `false` between calls.
     pub(super) defer_finish: bool,
+    /// Whether a wait for GPU completion polls before it blocks.
+    spin_wait: bool,
+    /// Whether a cropped zero-copy source is imported as its crop alone:
+    /// Broadcom V3D.
+    imports_src_windows: bool,
     /// `true` when GL work was issued without its terminal GPU wait and a
     /// [`flush`](Self::flush) is owed: a deferred convert, successful or
     /// failed after a draw that skipped its wait. Cleared by the flush (see
@@ -2470,8 +2488,7 @@ impl GLProcessorST {
     /// Must run on the GL worker thread that owns the context.
     pub(super) fn flush_pending(&mut self) {
         if self.pending_flush {
-            // SAFETY: called on the context-owning GL worker thread.
-            unsafe { float::finish_via_fence() };
+            self.terminal_wait(float::finish_via_fence);
             self.pending_flush = false;
         }
         if self.pending_submit {
@@ -2537,6 +2554,21 @@ impl GLProcessorST {
         self.flush_pending();
     }
 
+    /// Complete every GL command issued so far through `wait`, polling first
+    /// when `spin_wait` is set.
+    ///
+    /// `wait` must be safe to call on the GL worker thread.
+    fn terminal_wait(&self, wait: unsafe fn()) {
+        // SAFETY: called on the context-owning GL worker thread.
+        unsafe {
+            if self.spin_wait {
+                float::finish_polling(wait);
+            } else {
+                wait();
+            }
+        }
+    }
+
     /// Run the terminal GPU wait `wait` unless a deferred convert holds it
     /// for the batch's sync; `force` runs it regardless. A skipped wait sets
     /// `pending_flush`; a wait that runs completes every command issued and
@@ -2549,8 +2581,7 @@ impl GLProcessorST {
             return;
         }
         let start = Instant::now();
-        // SAFETY: called on the context-owning GL worker thread.
-        unsafe { wait() };
+        self.terminal_wait(wait);
         self.pending_flush = false;
         log::debug!("terminal GPU wait takes {:?}", start.elapsed());
         #[cfg(test)]
@@ -2607,6 +2638,7 @@ impl GLProcessorST {
             &gl_string(edgefirst_gl::gl::VENDOR)?.unwrap_or_default(),
             &renderer_name,
         );
+        let imports_src_windows = renderer_name.contains("V3D");
 
         // Rejects software renderers (llvmpipe, softpipe, swrast, D3D11
         // WARP) unless `EDGEFIRST_ALLOW_SOFTWARE_GL=1`.
@@ -2667,6 +2699,17 @@ impl GLProcessorST {
             &draw_uniforms,
         );
         let proto_dequant_int8_program = LazyProgram::plain(generate_proto_dequant_shader_int8());
+        // Int8 proto shaders (RGBA8I, 4 protos per layer)
+        let proto_segmentation_int8_packed_nearest_program = draw_program(
+            generate_proto_segmentation_shader_int8_packed_nearest(),
+            &draw_uniforms,
+        );
+        let proto_segmentation_int8_packed_bilinear_program = draw_program(
+            generate_proto_segmentation_shader_int8_packed_bilinear(),
+            &draw_uniforms,
+        );
+        let proto_dequant_int8_packed_program =
+            LazyProgram::plain(generate_proto_dequant_shader_int8_packed());
         // F32 proto shader (R32F, 1 proto per layer, 32 layers)
         let proto_segmentation_f32_program =
             draw_program(generate_proto_segmentation_shader_f32(), &draw_uniforms);
@@ -2847,6 +2890,9 @@ impl GLProcessorST {
             proto_segmentation_int8_nearest_program,
             proto_segmentation_int8_bilinear_program,
             proto_dequant_int8_program,
+            proto_segmentation_int8_packed_nearest_program,
+            proto_segmentation_int8_packed_bilinear_program,
+            proto_dequant_int8_packed_program,
             proto_segmentation_f32_program,
             has_float_linear,
             has_bgra,
@@ -2907,9 +2953,8 @@ impl GLProcessorST {
             use_renderbuffer: std::env::var("EDGEFIRST_OPENGL_RENDERSURFACE")
                 .map(|v| v == "1")
                 .unwrap_or(false),
-            packed_rgb_intermediate_tex: Texture::new(),
+            packed_rgb_intermediates: TexturePool::new(),
             packed_rgb_fbo: FrameBuffer::new(),
-            packed_rgb_intermediate_size: (0, 0),
             packed_rgb_intermediate_written: (0, 0),
             packed_rgb_intermediate_counters: BufferCounters::new(
                 "packed_rgb_intermediate",
@@ -2993,6 +3038,9 @@ impl GLProcessorST {
             interpolation: crate::Interpolation::default(),
             nv_hw_filter: std::env::var("EDGEFIRST_GL_NO_NV_HW_FILTER").map_or(true, |v| v != "1"),
             defer_finish: false,
+            // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
+            spin_wait: super::cpu_latency::spin_wait(is_adreno),
+            imports_src_windows,
             pending_flush: false,
             pending_submit: false,
             pending_recorded: None,
@@ -3247,17 +3295,21 @@ impl GLProcessorST {
     /// Usage of every internal buffer and texture this processor holds,
     /// attributed to backend `"opengl"`: one entry per buffer.
     ///
-    /// The YUYV staging image, the intermediate texture and the render
-    /// targets of Mem, PBO and float destinations grow to the largest width
-    /// and the largest height a convert has requested of them, and are reused
-    /// for any request within both; a render target whose format changes is
-    /// reallocated at the requested size. Source upload, proto and mask
-    /// textures are reallocated when their dimensions change and reused
-    /// otherwise; on Adreno the NV source textures are recreated for every
-    /// upload. To
+    /// The YUYV staging image and the render targets of Mem, PBO and float
+    /// destinations grow to the largest width and the largest height a
+    /// convert has requested of them, and are reused for any request within
+    /// both; a render target whose format changes is reallocated at the
+    /// requested size. `packed_rgb_intermediate` counts up to
+    /// [`TexturePool::LIMIT`] intermediate textures, each allocated at the
+    /// size of a destination and reused for a destination it holds within
+    /// [`TexturePool::SLACK`] times the destination's texels. Source upload,
+    /// proto and mask textures are reallocated when their dimensions change
+    /// and reused otherwise; on Adreno the NV source textures are recreated
+    /// for every upload. To
     /// pre-allocate, the caller warms each convert path up with converts that
-    /// together cover its largest width and its largest height; later
-    /// converts within those sizes then allocate nothing.
+    /// together cover its largest width and its largest height, and each
+    /// route through the intermediate texture at each of its destination
+    /// sizes; later converts within those sizes then allocate nothing.
     pub(crate) fn buffer_stats(&self) -> Vec<BufferStats> {
         const BACKEND: &str = "opengl";
         let entries = [
@@ -3303,8 +3355,7 @@ impl GLProcessorST {
         self.nv_uv_texture.recreate();
         self.mm21_luma_texture.recreate();
         self.mm21_chroma_texture.recreate();
-        self.packed_rgb_intermediate_tex = Texture::new();
-        self.packed_rgb_intermediate_size = (0, 0);
+        self.packed_rgb_intermediates.clear();
         self.packed_rgb_intermediate_written = (0, 0);
         self.packed_rgb_intermediate_counters.record_release();
         self.readback_scratch.release();
@@ -3441,7 +3492,8 @@ impl GLProcessorST {
             crate::Region::new(r.left, r.top, r.width, r.height)
         });
         let (cw, ch) = crop.dst_rect.map_or((dw, dh), |r| (r.width, r.height));
-        Ok((cw * ch > region.width * region.height).then_some(region))
+        let staged = stages_yuyv_resample(self.is_vivante, cw * ch, region.width * region.height);
+        Ok(staged.then_some(region))
     }
 
     /// Converts `region` of a YUYV source unscaled into a view at the origin
@@ -3932,7 +3984,56 @@ impl GLProcessorST {
             self.gl_context.transfer_backend,
         );
 
+        let window = self.src_window(src, src_fmt, crop);
+        let (src, crop) = match &window {
+            Some((view, crop)) => (view, *crop),
+            None => (src, crop),
+        };
         self.convert_via_engine(dst, dst_fmt, src, src_fmt, is_int8, rotation, flip, crop)
+    }
+
+    /// A view of the source crop of a zero-copy `Rgba` or `Grey` DMA-BUF
+    /// source with the crop rebased onto it, on a GPU whose imports cost time
+    /// in proportion to their size, when the crop covers at most half of the
+    /// source. `None` for any other convert.
+    fn src_window(
+        &self,
+        src: &Tensor<u8>,
+        src_fmt: PixelFormat,
+        crop: ResolvedCrop,
+    ) -> Option<(Tensor<u8>, ResolvedCrop)> {
+        if !self.imports_src_windows
+            || !self.gl_context.transfer_backend.is_dma()
+            || src.memory() != TensorMemory::DmaBuf
+            || !matches!(src_fmt, PixelFormat::Rgba | PixelFormat::Grey)
+            || src.view_origin().is_some()
+        {
+            return None;
+        }
+        let rect = crop.src_rect?;
+        let (width, height) = (src.width()?, src.height()?);
+        let texels = rect.width.checked_mul(rect.height)?;
+        if texels == 0 || texels.checked_mul(2)? > width.checked_mul(height)? {
+            return None;
+        }
+        let view = src
+            .view(crate::Region::new(
+                rect.left,
+                rect.top,
+                rect.width,
+                rect.height,
+            ))
+            .ok()?;
+        let rebased = ResolvedCrop {
+            src_rect: Some(crate::Rect {
+                left: 0,
+                top: 0,
+                width: rect.width,
+                height: rect.height,
+            }),
+            ..crop
+        };
+        Some((view, rebased))
     }
 
     /// Whether a software rasterizer faults rendering the zero-copy import of
@@ -4400,7 +4501,7 @@ impl GLProcessorST {
             |gl| gl.render_segmentation(detect, segmentation, color_mode),
         )?;
 
-        edgefirst_gl::finish();
+        self.terminal_wait(edgefirst_gl::finish);
         if dst_band.is_none() {
             let format = match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
@@ -4516,7 +4617,7 @@ impl GLProcessorST {
             |gl| gl.render_proto_segmentation(detect, proto_data, color_mode),
         )?;
 
-        edgefirst_gl::finish();
+        self.terminal_wait(edgefirst_gl::finish);
         if dst_band.is_none() {
             let format = match dst_fmt {
                 PixelFormat::Rgb => edgefirst_gl::gl::RGB,
@@ -5295,6 +5396,7 @@ impl GLProcessorST {
             &mut self.yuyv_pairs_bilinear_int8_program_2d,
             &mut set.yuyv_pairs_bilinear_2d,
         );
+
         swap(
             &mut self.packed_rgba8_int8_program_2d,
             &mut set.packed_rgba8_2d,
@@ -6841,13 +6943,16 @@ impl GLProcessorST {
             &self.packed_rgba8_program_2d
         }
         .program()?;
-        program.load_uniform_1f(c"src_dx", 1.0 / self.packed_rgb_intermediate_size.0 as f32)?;
+        program.load_uniform_1f(
+            c"src_dx",
+            1.0 / self.packed_rgb_intermediates.spec().width as f32,
+        )?;
         unsafe {
             edgefirst_gl::gl::UseProgram(program.id);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE1);
             edgefirst_gl::gl::BindTexture(
                 edgefirst_gl::gl::TEXTURE_2D,
-                self.packed_rgb_intermediate_tex.id,
+                self.packed_rgb_intermediates.id(),
             );
             super::core::set_tex_filter(edgefirst_gl::gl::TEXTURE_2D, edgefirst_gl::gl::NEAREST);
         }
@@ -6871,7 +6976,7 @@ impl GLProcessorST {
     /// Two-pass `ConvertPlan::TwoPassNvPlanar` render: any source format
     /// into a planar destination, via a packed intermediate.
     ///
-    /// **Pass 1:** src→RGBA into `packed_rgb_intermediate_tex` via
+    /// **Pass 1:** src→RGBA into the selected intermediate texture via
     /// `convert_to()` (resize/crop/rotation/flip, no int8 bias).
     ///
     /// **Pass 2:** RGBA→PlanarRgb from the intermediate into whatever
@@ -6967,7 +7072,7 @@ impl GLProcessorST {
     /// Two-pass `ConvertPlan::TwoPassGrey` render: an RGB-family source into a
     /// Grey destination.
     ///
-    /// **Pass 1:** src→RGBA into `packed_rgb_intermediate_tex` via
+    /// **Pass 1:** src→RGBA into the selected intermediate texture via
     /// `convert_to()` (resize, crop, letterbox, rotation, flip; no int8 bias).
     ///
     /// **Pass 2:** the intermediate's BT.601 luma, 1:1, into whatever
@@ -7289,6 +7394,7 @@ impl GLProcessorST {
             "yuyv_pairs_bilinear_int8_2d",
             self.yuyv_pairs_bilinear_int8_program_2d.is_built(),
         );
+
         note("packed_rgba8_2d", self.packed_rgba8_program_2d.is_built());
         note(
             "packed_rgba8_int8_2d",
@@ -7338,6 +7444,20 @@ impl GLProcessorST {
             "proto_dequant_int8",
             self.proto_dequant_int8_program.is_built(),
         );
+        note(
+            "proto_int8_packed_nearest",
+            self.proto_segmentation_int8_packed_nearest_program
+                .is_built(),
+        );
+        note(
+            "proto_int8_packed_bilinear",
+            self.proto_segmentation_int8_packed_bilinear_program
+                .is_built(),
+        );
+        note(
+            "proto_dequant_int8_packed",
+            self.proto_dequant_int8_packed_program.is_built(),
+        );
         note("proto_f32", self.proto_segmentation_f32_program.is_built());
         note("color", self.color_program.is_built());
         built
@@ -7364,7 +7484,7 @@ impl GLProcessorST {
     }
 
     /// Passes 2 and 3 of [`Self::convert_to_nv12`]: fill, then luma and
-    /// chroma from `packed_rgb_intermediate_tex` into `planes`. `band` is the
+    /// chroma from the selected intermediate texture into `planes`. `band` is the
     /// placement and `fill` the encoded `[Y, U, V]` of its fill colour. Leaves
     /// `SCISSOR_TEST` enabled when `band` is set.
     fn draw_nv12_planes(
@@ -7486,7 +7606,7 @@ impl GLProcessorST {
 
     /// Pass 3 of [`Self::convert_to_nv12`] into the attached RG8 chroma
     /// target of `cw`x`ch` texels: fill, then one (U, V) texel per 2x2 block
-    /// of `packed_rgb_intermediate_tex`. Leaves `SCISSOR_TEST` enabled when
+    /// of the selected intermediate texture. Leaves `SCISSOR_TEST` enabled when
     /// `band` is set.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn draw_nv12_chroma_rg(
@@ -7571,7 +7691,7 @@ impl GLProcessorST {
         check_gl_error(function!(), line!())
     }
 
-    /// Bind `packed_rgb_intermediate_tex` to texture unit 0 with `NEAREST`
+    /// Bind the selected intermediate texture to texture unit 0 with `NEAREST`
     /// filtering and edge clamping.
     fn bind_intermediate(&self) {
         // SAFETY: on the GL thread.
@@ -7579,7 +7699,7 @@ impl GLProcessorST {
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
             edgefirst_gl::gl::BindTexture(
                 edgefirst_gl::gl::TEXTURE_2D,
-                self.packed_rgb_intermediate_tex.id,
+                self.packed_rgb_intermediates.id(),
             );
             super::core::set_tex_filter_clamp(
                 edgefirst_gl::gl::TEXTURE_2D,
@@ -7588,7 +7708,7 @@ impl GLProcessorST {
         }
     }
 
-    /// Render `src` into `packed_rgb_intermediate_tex` at `dst_w`×`dst_h`
+    /// Render `src` into the selected intermediate texture at `dst_w`×`dst_h`
     /// through [`Self::convert_to_dims`] with `dst_fmt` as the logical
     /// destination format, un-biased and with the finish deferred. The
     /// `defer_finish` flag is restored before an error propagates.
@@ -7619,7 +7739,7 @@ impl GLProcessorST {
                 edgefirst_gl::gl::FRAMEBUFFER,
                 edgefirst_gl::gl::COLOR_ATTACHMENT0,
                 edgefirst_gl::gl::TEXTURE_2D,
-                self.packed_rgb_intermediate_tex.id,
+                self.packed_rgb_intermediates.id(),
                 0,
             );
             check_gl_error(function!(), line!())?;
@@ -7644,24 +7764,32 @@ impl GLProcessorST {
         rendered
     }
 
-    /// Grows `packed_rgb_intermediate_tex` to at least `width`x`height`, each
-    /// axis to the largest size requested so far, and records `width`x`height`
-    /// as the region pass 1 writes.
+    /// Selects the intermediate texture pass 1 renders `width`x`height` into,
+    /// per [`pool_choice`](super::resources::pool_choice), allocating its
+    /// storage when it has none of that use, and records that size as the
+    /// region pass 1 writes.
     ///
     /// # Errors
     ///
-    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`; the
-    /// texture then holds no storage.
+    /// `AllocationFailed` when the driver reports `GL_OUT_OF_MEMORY`; no
+    /// intermediate texture then holds storage.
     fn ensure_packed_rgb_intermediate(&mut self, width: usize, height: usize) -> crate::Result<()> {
-        let (held_w, held_h) = self.packed_rgb_intermediate_size;
-        if width > held_w || height > held_h {
-            let (w, h) = (held_w.max(width), held_h.max(height));
-            let bytes = texture_bytes(w, h, 1, edgefirst_gl::gl::RGBA8)?;
+        let want = PoolSpec {
+            width,
+            height,
+            format: (
+                edgefirst_gl::gl::RGBA as i32,
+                edgefirst_gl::gl::RGBA,
+                edgefirst_gl::gl::UNSIGNED_BYTE,
+            ),
+        };
+        if self.packed_rgb_intermediates.select(want) {
+            let bytes = texture_bytes(width, height, 1, edgefirst_gl::gl::RGBA8)?;
             check_gl_error(function!(), line!())?;
             unsafe {
                 edgefirst_gl::gl::BindTexture(
                     edgefirst_gl::gl::TEXTURE_2D,
-                    self.packed_rgb_intermediate_tex.id,
+                    self.packed_rgb_intermediates.id(),
                 );
                 super::core::set_tex_filter(
                     edgefirst_gl::gl::TEXTURE_2D,
@@ -7670,12 +7798,12 @@ impl GLProcessorST {
                 edgefirst_gl::gl::TexImage2D(
                     edgefirst_gl::gl::TEXTURE_2D,
                     0,
-                    edgefirst_gl::gl::RGBA as i32,
-                    w as i32,
-                    h as i32,
+                    want.format.0,
+                    width as i32,
+                    height as i32,
                     0,
-                    edgefirst_gl::gl::RGBA,
-                    edgefirst_gl::gl::UNSIGNED_BYTE,
+                    want.format.1,
+                    want.format.2,
                     std::ptr::null(),
                 );
             }
@@ -7686,14 +7814,13 @@ impl GLProcessorST {
                 false => stored,
             };
             if let Err(e) = stored {
-                self.packed_rgb_intermediate_tex = Texture::new();
-                self.packed_rgb_intermediate_size = (0, 0);
+                self.packed_rgb_intermediates.clear();
                 self.packed_rgb_intermediate_counters.record_release();
                 return Err(e);
             }
-            self.packed_rgb_intermediate_size = (w, h);
+            let held = self.packed_rgb_intermediates.stored(want, bytes);
             self.packed_rgb_intermediate_counters
-                .record_allocation(bytes);
+                .record_allocation(held);
         }
         self.packed_rgb_intermediate_counters.record_use();
         self.packed_rgb_intermediate_written = (width, height);
@@ -7701,24 +7828,24 @@ impl GLProcessorST {
     }
 
     /// The far corner of the region pass 1 wrote into
-    /// `packed_rgb_intermediate_tex`, in its texture coordinates.
+    /// the selected intermediate texture, in its texture coordinates.
     fn intermediate_extent(&self) -> (f32, f32) {
         let (w, h) = self.packed_rgb_intermediate_written;
-        let (held_w, held_h) = self.packed_rgb_intermediate_size;
-        (w as f32 / held_w as f32, h as f32 / held_h as f32)
+        let held = self.packed_rgb_intermediates.spec();
+        (w as f32 / held.width as f32, h as f32 / held.height as f32)
     }
 
-    /// Where the region pass 1 wrote sits on `packed_rgb_intermediate_tex`.
+    /// Where the region pass 1 wrote sits on the selected intermediate texture.
     fn intermediate_map(&self) -> super::render::ImportMap {
-        let (held_w, held_h) = self.packed_rgb_intermediate_size;
+        let held = self.packed_rgb_intermediates.spec();
         super::render::ImportMap {
-            extent: Some((held_w as u32, held_h as u32)),
+            extent: Some((held.width as u32, held.height as u32)),
             origin: (0, 0),
         }
     }
 
     /// [`Self::draw_fullscreen_quad`] sampling the region pass 1 wrote into
-    /// `packed_rgb_intermediate_tex`.
+    /// the selected intermediate texture.
     fn draw_intermediate_quad(&self) -> Result<(), crate::Error> {
         self.draw_quad_over(self.intermediate_extent())
     }
@@ -8018,7 +8145,7 @@ impl GLProcessorST {
 
     /// Draw the intermediate RGBA texture to planar RGB output.
     ///
-    /// Sources from `packed_rgb_intermediate_tex` (a `TEXTURE_2D`), without
+    /// Sources from the selected intermediate texture (a `TEXTURE_2D`), without
     /// rotation or flip.
     fn draw_intermediate_to_rgb_planar(
         &self,
@@ -8042,7 +8169,7 @@ impl GLProcessorST {
             .program()?;
             edgefirst_gl::gl::UseProgram(program.id);
             edgefirst_gl::gl::ActiveTexture(edgefirst_gl::gl::TEXTURE0);
-            edgefirst_gl::gl::BindTexture(texture_target, self.packed_rgb_intermediate_tex.id);
+            edgefirst_gl::gl::BindTexture(texture_target, self.packed_rgb_intermediates.id());
             // NEAREST: a 1:1 copy of pass 1's output.
             super::core::set_tex_filter_clamp(texture_target, edgefirst_gl::gl::NEAREST);
 
@@ -10333,6 +10460,7 @@ impl GLProcessorST {
             proto_data.layout,
             self.proto_repack_compute_program.is_some(),
             self.has_float_linear,
+            !(self.is_vivante || self.is_powervr),
             self.int8_interpolation_mode,
         )?;
 
@@ -10615,8 +10743,9 @@ impl GLProcessorST {
         texture_target: u32,
         color_mode: crate::ColorMode,
     ) -> crate::Result<()> {
-        // The GL texture is layer-first CHW (one proto per layer).
-        if plan.upload == super::proto_dispatch::ProtoUpload::I8Layers {
+        // Channel-first protos, as R8I layers or repacked into RGBA8I layers.
+        let layers = plan.upload == super::proto_dispatch::ProtoUpload::I8Layers;
+        if layers || plan.upload == super::proto_dispatch::ProtoUpload::I8LayersRepack {
             if height
                 .checked_mul(width)
                 .and_then(|n| n.checked_mul(num_protos))
@@ -10627,17 +10756,35 @@ impl GLProcessorST {
                     protos.len()
                 )));
             }
-            self.upload_proto_texture(
-                texture_target,
-                edgefirst_gl::gl::R8I,
-                width,
-                height,
-                num_protos,
-                edgefirst_gl::gl::RED_INTEGER,
-                edgefirst_gl::gl::BYTE,
-                edgefirst_gl::gl::NEAREST,
-                protos,
-            )?;
+            if layers {
+                self.upload_proto_texture(
+                    texture_target,
+                    edgefirst_gl::gl::R8I,
+                    width,
+                    height,
+                    num_protos,
+                    edgefirst_gl::gl::RED_INTEGER,
+                    edgefirst_gl::gl::BYTE,
+                    edgefirst_gl::gl::NEAREST,
+                    protos,
+                )?;
+            } else {
+                let (tex_data, num_layers) = super::proto_dispatch::repack_planes_rgba_layers(
+                    protos,
+                    (num_protos, height, width),
+                )?;
+                self.upload_proto_texture(
+                    texture_target,
+                    edgefirst_gl::gl::RGBA8I,
+                    width,
+                    height,
+                    num_layers,
+                    edgefirst_gl::gl::RGBA_INTEGER,
+                    edgefirst_gl::gl::BYTE,
+                    edgefirst_gl::gl::NEAREST,
+                    &tex_data,
+                )?;
+            }
             return self.draw_proto_segmentation_int8(
                 plan,
                 detect,
@@ -10764,16 +10911,25 @@ impl GLProcessorST {
                 }
             }
         } else {
-            // GLES 3.0 path: CPU repack
-            let tex_data = super::proto_dispatch::repack_layers(protos)?;
+            // GLES 3.0 path: CPU repack, 4 protos per RGBA8I layer.
+            let contiguous;
+            let hwc = match protos.as_slice() {
+                Some(s) => s,
+                None => {
+                    contiguous = edgefirst_tensor::alloc::try_collect(protos.iter().copied())?;
+                    &contiguous[..]
+                }
+            };
+            let (tex_data, num_layers) =
+                super::proto_dispatch::repack_rgba_layers(hwc, (height, width, num_protos))?;
 
             self.upload_proto_texture(
                 texture_target,
-                edgefirst_gl::gl::R8I,
+                edgefirst_gl::gl::RGBA8I,
                 width,
                 height,
-                num_protos,
-                edgefirst_gl::gl::RED_INTEGER,
+                num_layers,
+                edgefirst_gl::gl::RGBA_INTEGER,
                 edgefirst_gl::gl::BYTE,
                 edgefirst_gl::gl::NEAREST,
                 &tex_data,
@@ -10811,17 +10967,27 @@ impl GLProcessorST {
         let (proto_scale, proto_zp) = quantization;
         let proto_scaled_zp = -(proto_zp as f32) * proto_scale;
 
+        let packed = plan.upload.packs_int8();
         match plan.program {
             super::proto_dispatch::ProtoProgram::Int8Nearest
             | super::proto_dispatch::ProtoProgram::Int8Bilinear => {
-                let program = if plan.program == super::proto_dispatch::ProtoProgram::Int8Nearest {
-                    &self.proto_segmentation_int8_nearest_program
-                } else {
-                    &self.proto_segmentation_int8_bilinear_program
+                let nearest = plan.program == super::proto_dispatch::ProtoProgram::Int8Nearest;
+                let program = match (packed, nearest) {
+                    (false, true) => &self.proto_segmentation_int8_nearest_program,
+                    (false, false) => &self.proto_segmentation_int8_bilinear_program,
+                    (true, true) => &self.proto_segmentation_int8_packed_nearest_program,
+                    (true, false) => &self.proto_segmentation_int8_packed_bilinear_program,
                 }
                 .program()?;
                 edgefirst_gl::use_program(program.id);
-                program.load_uniform_1i(c"num_protos", num_protos as i32)?;
+                match plan.count_uniform {
+                    super::proto_dispatch::CountUniform::NumProtos => {
+                        program.load_uniform_1i(c"num_protos", num_protos as i32)?
+                    }
+                    super::proto_dispatch::CountUniform::NumLayers => {
+                        program.load_uniform_1i(c"num_layers", num_protos.div_ceil(4) as i32)?
+                    }
+                }
                 program.load_uniform_1f(c"proto_scale", proto_scale)?;
                 program.load_uniform_1f(c"proto_scaled_zp", proto_scaled_zp)?;
                 self.render_proto_detection_quads(
@@ -10840,6 +11006,7 @@ impl GLProcessorST {
                     height,
                     width,
                     num_protos,
+                    packed,
                     texture_target,
                     color_mode,
                 )?;
@@ -10855,7 +11022,8 @@ impl GLProcessorST {
     }
 
     /// Two-pass int8 path: dequant int8→RGBA16F FBO, then render with the
-    /// f16 shader using GL_LINEAR.
+    /// f16 shader using GL_LINEAR. `packed` is whether the int8 proto
+    /// texture holds 4 protos per layer.
     #[allow(clippy::too_many_arguments)]
     fn render_proto_int8_two_pass(
         &mut self,
@@ -10865,6 +11033,7 @@ impl GLProcessorST {
         height: usize,
         width: usize,
         num_protos: usize,
+        packed: bool,
         texture_target: u32,
         color_mode: crate::ColorMode,
     ) -> crate::Result<()> {
@@ -10901,7 +11070,12 @@ impl GLProcessorST {
         let (proto_scale, proto_zp) = quantization;
         let proto_scaled_zp = -(proto_zp as f32) * proto_scale;
 
-        let dequant_program = self.proto_dequant_int8_program.program()?;
+        let dequant_program = if packed {
+            &self.proto_dequant_int8_packed_program
+        } else {
+            &self.proto_dequant_int8_program
+        }
+        .program()?;
         edgefirst_gl::use_program(dequant_program.id);
         dequant_program.load_uniform_1f(c"proto_scale", proto_scale)?;
         dequant_program.load_uniform_1f(c"proto_scaled_zp", proto_scaled_zp)?;
@@ -10923,7 +11097,14 @@ impl GLProcessorST {
                 );
                 edgefirst_gl::gl::Viewport(0, 0, width as i32, height as i32);
             }
-            dequant_program.load_uniform_1i(c"base_layer", (layer * 4) as i32)?;
+            if packed {
+                let live: [f32; 4] =
+                    std::array::from_fn(|c| if layer * 4 + c < num_protos { 1.0 } else { 0.0 });
+                dequant_program.load_uniform_1i(c"layer", layer as i32)?;
+                dequant_program.load_uniform_4fv(c"live", &[live])?;
+            } else {
+                dequant_program.load_uniform_1i(c"base_layer", (layer * 4) as i32)?;
+            }
             self.draw_fullscreen_quad()?;
         }
 
@@ -11315,6 +11496,8 @@ impl GLProcessorST {
             &self.proto_segmentation_program,
             &self.proto_segmentation_int8_nearest_program,
             &self.proto_segmentation_int8_bilinear_program,
+            &self.proto_segmentation_int8_packed_nearest_program,
+            &self.proto_segmentation_int8_packed_bilinear_program,
             &self.proto_segmentation_f32_program,
         ]
         .into_iter()
@@ -11421,6 +11604,13 @@ impl GLProcessorST {
         self.nv12_policy = policy;
     }
 
+    /// The GL names of the held intermediate textures with storage, the
+    /// selected one first.
+    #[cfg(test)]
+    pub(super) fn intermediate_texture_ids(&self) -> Vec<u32> {
+        self.packed_rgb_intermediates.ids()
+    }
+
     /// The number of destination imports in the import cache.
     #[cfg(test)]
     pub(super) fn dst_imports_cached(&self) -> usize {
@@ -11516,7 +11706,7 @@ impl GLProcessorST {
         let src_rect_uv = super::render::scale_uv_rect_to_import(src_rect_uv, written, map);
         let src_extent = super::render::sample_clamp_rect(written, map);
         self.render_float_to_zero_copy_tail(
-            self.packed_rgb_intermediate_tex.id,
+            self.packed_rgb_intermediates.id(),
             src_rect_uv,
             src_extent,
             dst_rect_px,
@@ -11646,6 +11836,7 @@ impl GLProcessorST {
             has_bgra: self.has_bgra,
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
             cpu_latency_qos: self.is_adreno,
+            spin_wait: self.spin_wait,
             recreates_uploaded_nv_textures: self.recreates_uploaded_nv_textures(),
             // known-issue: https://github.com/EdgeFirstAI/hal/issues/386
             defers_fence_fd_close: self.is_powervr,
@@ -12065,6 +12256,22 @@ mod tests {
             false,
             false
         ));
+    }
+
+    /// Checks that a YUYV resample stages an upscale everywhere and, on
+    /// Vivante, a downscale into more than a third of the source's pixels.
+    #[test]
+    fn yuyv_resample_stages_upscales_and_mild_vivante_downscales() {
+        let src = 1920 * 1080;
+        for vivante in [false, true] {
+            assert!(super::stages_yuyv_resample(vivante, src + 1, src));
+            assert!(!super::stages_yuyv_resample(vivante, 640 * 360, src));
+        }
+        assert!(!super::stages_yuyv_resample(false, src, src));
+        assert!(!super::stages_yuyv_resample(true, src, src));
+        assert!(!super::stages_yuyv_resample(false, 1280 * 720, src));
+        assert!(super::stages_yuyv_resample(true, 1280 * 720, src));
+        assert!(!super::stages_yuyv_resample(true, src / 3, src));
     }
 
     /// Checks that `y2y_pays_off` holds below ten source pixels per output pixel.

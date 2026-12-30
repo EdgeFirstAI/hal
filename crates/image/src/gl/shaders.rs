@@ -635,6 +635,141 @@ void main() {
 "
 }
 
+/// Int8 proto shader over packed layers, nearest texel.
+///
+/// Layout: `GL_RGBA8I` texture with 4 protos per layer, a tail layer padded
+/// with zeros. Mask coefficients packed as `vec4[8]`, one `vec4` per layer.
+pub(super) fn generate_proto_segmentation_shader_int8_packed_nearest() -> &'static str {
+    "\
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp isampler2DArray;
+
+uniform isampler2DArray proto_tex;  // RGBA = 4 protos per layer
+uniform vec4 mask_coeff[8];         // 32 coefficients packed as 8 vec4s
+uniform vec4 colors[20];
+uniform int class_index;
+uniform int num_layers;
+uniform float proto_scale;
+uniform float proto_scaled_zp;      // -zero_point * scale
+uniform float opacity;
+
+in vec2 tc;
+out vec4 color;
+
+void main() {
+    ivec3 tex_size = textureSize(proto_tex, 0);
+    int ix = clamp(int(tc.x * float(tex_size.x)), 0, tex_size.x - 1);
+    int iy = clamp(int(tc.y * float(tex_size.y)), 0, tex_size.y - 1);
+
+    float acc = 0.0;
+    for (int i = 0; i < num_layers; i++) {
+        vec4 raw = vec4(texelFetch(proto_tex, ivec3(ix, iy, i), 0));
+        vec4 val = raw * proto_scale + proto_scaled_zp;
+        vec4 m = mask_coeff[i];
+        acc += m.x * val.x;
+        acc += m.y * val.y;
+        acc += m.z * val.z;
+        acc += m.w * val.w;
+    }
+    float mask = 1.0 / (1.0 + exp(-acc));
+    if (mask < 0.5) discard;
+    vec4 c = colors[class_index % 20];
+    color = vec4(c.rgb, c.a * opacity);
+}
+"
+}
+
+/// Int8 proto shader over packed layers, shader-computed bilinear weights
+/// over the 4 neighbouring texels.
+///
+/// Layout as [`generate_proto_segmentation_shader_int8_packed_nearest`].
+pub(super) fn generate_proto_segmentation_shader_int8_packed_bilinear() -> &'static str {
+    "\
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp isampler2DArray;
+
+uniform isampler2DArray proto_tex;  // RGBA = 4 protos per layer
+uniform vec4 mask_coeff[8];         // 32 coefficients packed as 8 vec4s
+uniform vec4 colors[20];
+uniform int class_index;
+uniform int num_layers;
+uniform float proto_scale;
+uniform float proto_scaled_zp;      // -zero_point * scale
+uniform float opacity;
+
+in vec2 tc;
+out vec4 color;
+
+void main() {
+    ivec3 tex_size = textureSize(proto_tex, 0);
+    vec2 pos = tc * vec2(tex_size.xy) - 0.5;
+    vec2 f = fract(pos);
+    ivec2 p0 = ivec2(floor(pos));
+    ivec2 p1 = p0 + 1;
+    p0 = clamp(p0, ivec2(0), tex_size.xy - 1);
+    p1 = clamp(p1, ivec2(0), tex_size.xy - 1);
+
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    float acc = 0.0;
+    for (int i = 0; i < num_layers; i++) {
+        vec4 r00 = vec4(texelFetch(proto_tex, ivec3(p0.x, p0.y, i), 0));
+        vec4 r10 = vec4(texelFetch(proto_tex, ivec3(p1.x, p0.y, i), 0));
+        vec4 r01 = vec4(texelFetch(proto_tex, ivec3(p0.x, p1.y, i), 0));
+        vec4 r11 = vec4(texelFetch(proto_tex, ivec3(p1.x, p1.y, i), 0));
+        vec4 interp = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+        vec4 val = interp * proto_scale + proto_scaled_zp;
+        vec4 m = mask_coeff[i];
+        acc += m.x * val.x;
+        acc += m.y * val.y;
+        acc += m.z * val.z;
+        acc += m.w * val.w;
+    }
+    float mask = 1.0 / (1.0 + exp(-acc));
+    if (mask < 0.5) discard;
+    vec4 c = colors[class_index % 20];
+    color = vec4(c.rgb, c.a * opacity);
+}
+"
+}
+
+/// Int8 dequantization pass shader over packed layers (pass 1 of the
+/// two-pass path): writes layer `layer` of a `GL_RGBA8I` texture,
+/// dequantized, to a `GL_RGBA16F` render target. `live` is 1.0 for each
+/// channel that holds a proto and 0.0 for a padded one.
+pub(super) fn generate_proto_dequant_shader_int8_packed() -> &'static str {
+    "\
+#version 300 es
+precision highp float;
+precision highp int;
+precision highp isampler2DArray;
+
+uniform isampler2DArray proto_tex;  // RGBA = 4 protos per layer
+uniform float proto_scale;
+uniform float proto_scaled_zp;      // -zero_point * scale
+uniform int layer;
+uniform vec4 live;
+
+in vec2 tc;
+out vec4 color;
+
+void main() {
+    ivec3 tex_size = textureSize(proto_tex, 0);
+    int ix = clamp(int(tc.x * float(tex_size.x)), 0, tex_size.x - 1);
+    int iy = clamp(int(tc.y * float(tex_size.y)), 0, tex_size.y - 1);
+    vec4 raw = vec4(texelFetch(proto_tex, ivec3(ix, iy, layer), 0));
+    color = (raw * proto_scale + proto_scaled_zp) * live;
+}
+"
+}
+
 /// F32 proto shader — direct R32F texture with hardware bilinear filtering.
 ///
 /// Same structure as int8 bilinear shader but uses `texture()` for hardware
@@ -1130,6 +1265,18 @@ mod tc_precision {
             (
                 "generate_proto_dequant_shader_int8",
                 super::generate_proto_dequant_shader_int8(),
+            ),
+            (
+                "generate_proto_segmentation_shader_int8_packed_nearest",
+                super::generate_proto_segmentation_shader_int8_packed_nearest(),
+            ),
+            (
+                "generate_proto_segmentation_shader_int8_packed_bilinear",
+                super::generate_proto_segmentation_shader_int8_packed_bilinear(),
+            ),
+            (
+                "generate_proto_dequant_shader_int8_packed",
+                super::generate_proto_dequant_shader_int8_packed(),
             ),
             (
                 "generate_proto_segmentation_shader_f32",

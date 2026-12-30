@@ -5867,6 +5867,63 @@ mod gl_tests {
         );
     }
 
+    /// Prints, for each int8 proto interpolation mode, how many pixels it
+    /// paints differently from the CPU draw of the same protos as `f32`, and
+    /// how many pixels the bilinear and two-pass modes paint differently.
+    #[test]
+    #[ignore = "prints a comparison; run with --ignored --nocapture"]
+    fn proto_int8_modes_against_the_cpu_float_draw() {
+        use crate::Int8InterpolationMode;
+
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        let (boxes, proto_i8) = decode_yolov8_proto_fixture();
+        let (proto_f32, _) = proto_fixture_as_float(&proto_i8, boxes.len());
+        let painted = |img: &TensorDyn| -> Vec<bool> {
+            let map = img.as_u8().unwrap().map().unwrap();
+            map.as_slice()
+                .chunks_exact(4)
+                .map(|px| px.iter().any(|&v| v != 0))
+                .collect()
+        };
+        let mut reference = TensorDyn::from(
+            edgefirst_tensor::Tensor::<u8>::image(
+                640,
+                640,
+                PixelFormat::Rgba,
+                None,
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap(),
+        );
+        crate::CPUProcessor::new()
+            .draw_proto_masks(&mut reference, &boxes, &proto_f32, Default::default())
+            .unwrap();
+        let reference = painted(&reference);
+
+        let mut gl = GLProcessorThreaded::new(None).unwrap();
+        let mut render = |mode| {
+            gl.set_int8_interpolation_mode(mode).unwrap();
+            painted(&render_proto_to_rgba(&mut gl, &boxes, &proto_i8))
+        };
+        let bilinear = render(Int8InterpolationMode::Bilinear);
+        let two_pass = render(Int8InterpolationMode::TwoPass);
+        let nearest = render(Int8InterpolationMode::Nearest);
+        let differ = |a: &[bool], b: &[bool]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        println!(
+            "proto-modes: pixels={} painted_reference={} bilinear_vs_reference={} \
+             two_pass_vs_reference={} nearest_vs_reference={} bilinear_vs_two_pass={}",
+            reference.len(),
+            reference.iter().filter(|&&p| p).count(),
+            differ(&bilinear, &reference),
+            differ(&two_pass, &reference),
+            differ(&nearest, &reference),
+            differ(&bilinear, &two_pass),
+        );
+    }
+
     /// Proto uploads across dims and format changes on one processor match a fresh processor's.
     #[test]
     fn proto_dims_and_format_churn_uploads_correctly() {
@@ -9994,6 +10051,59 @@ mod gl_tests {
         });
     }
 
+    /// Prints how far a bilinear downscale of a camera YUYV frame is from the
+    /// CPU convert.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "prints a comparison; run with --ignored --nocapture"]
+    fn yuyv_filters_against_the_cpu_convert() {
+        use crate::CPUProcessor;
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        let Some(src) = gl_camera_1080p(PixelFormat::Yuyv, TensorMemory::DmaBuf) else {
+            return;
+        };
+        let image = |(w, h): (usize, usize)| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        for size in [(1280, 720), (640, 360), (480, 270)] {
+            let mut want = image(size);
+            CPUProcessor::new().convert(&src, &mut want, None).unwrap();
+            let want = tight_image_bytes(&want);
+            {
+                let mut got = image(size);
+                worker.convert(&src, &mut got, None).unwrap();
+                let got = tight_image_bytes(&got);
+                let diffs: Vec<u8> = got
+                    .chunks_exact(4)
+                    .zip(want.chunks_exact(4))
+                    .flat_map(|(g, w)| (0..3).map(move |c| g[c].abs_diff(w[c])))
+                    .collect();
+                let sum: u64 = diffs.iter().map(|&d| u64::from(d)).sum();
+                println!(
+                    "yuyv-filter: {}x{} max={} mean={:.4} over1={} over3={} of {}",
+                    size.0,
+                    size.1,
+                    diffs.iter().max().copied().unwrap_or(0),
+                    sum as f64 / diffs.len() as f64,
+                    diffs.iter().filter(|&&d| d > 1).count(),
+                    diffs.iter().filter(|&&d| d > 3).count(),
+                    diffs.len(),
+                );
+            }
+        }
+    }
+
     /// `img`'s bytes without row padding.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn tight_image_bytes(img: &TensorDyn) -> Vec<u8> {
@@ -10203,12 +10313,16 @@ mod gl_tests {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     type GrownCase<'a> = (&'a TensorDyn, PixelFormat, DType, TensorMemory);
 
-    /// For each case, a convert into 640x480 after a 1920x1080 convert, which
+    /// For each case, a convert into `small` after a 1920x1080 convert, which
     /// leaves `buffer` larger than the request, writes the same bytes as the
     /// same convert on a fresh processor. Cases that GL declines or that do
     /// not use `buffer` are skipped. Returns how many cases ran.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    fn assert_grown_buffer_matches_exact(buffer: &str, cases: Vec<GrownCase<'_>>) -> usize {
+    fn assert_grown_buffer_matches_exact(
+        buffer: &str,
+        small: (usize, usize),
+        cases: Vec<GrownCase<'_>>,
+    ) -> usize {
         let (Some(mut grown), Some(mut exact)) = (nv_test_processor(), nv_test_processor()) else {
             crate::test_support::report_skip(&format!("{buffer} - OpenGL not available"));
             return 0;
@@ -10245,8 +10359,8 @@ mod gl_tests {
             };
             let (Some(mut big), Some(mut small), Some(mut reference)) = (
                 image(&grown, 1920, 1080),
-                image(&grown, 640, 480),
-                image(&exact, 640, 480),
+                image(&grown, small.0, small.1),
+                image(&exact, small.0, small.1),
             ) else {
                 continue;
             };
@@ -10316,8 +10430,138 @@ mod gl_tests {
                     .map(|(fmt, dtype)| (nv12, fmt, dtype, TensorMemory::DmaBuf)),
             );
         }
-        let covered = assert_grown_buffer_matches_exact("packed_rgb_intermediate", cases);
+        let covered =
+            assert_grown_buffer_matches_exact("packed_rgb_intermediate", (1600, 900), cases);
         assert!(covered > 0, "no case read the intermediate texture");
+    }
+
+    /// Packed `Rgb` destinations of four sizes each get an intermediate
+    /// texture of their own size, converts into them again allocate nothing,
+    /// and a fifth size reuses a held texture and writes what a fresh
+    /// processor writes.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_intermediate_keeps_a_texture_per_destination_size() {
+        let (Some(mut worker), Some(mut fresh)) = (nv_test_processor(), nv_test_processor()) else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !is_gpu_image_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        const NAME: &str = "packed_rgb_intermediate";
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let image = |(w, h): (usize, usize)| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let allocations = |worker: &GLProcessorThreaded| {
+            gl_allocations(worker)
+                .into_iter()
+                .find(|(name, _)| *name == NAME)
+                .map(|(_, n)| n)
+                .unwrap()
+        };
+        let options = crate::ConvertOptions::new().letterbox([114, 114, 114, 255]);
+        let sizes = [(640, 640), (1920, 1080), (320, 320), (1280, 720)];
+        let mut held = 0;
+        for (n, size) in sizes.into_iter().enumerate() {
+            worker
+                .convert(&src, &mut image(size), Some(options))
+                .unwrap();
+            held += size.0 * size.1 * 4;
+            assert_eq!(allocations(&worker), n as u64 + 1, "{size:?}");
+            assert_eq!(gl_buffer(&worker, NAME).0, held, "{size:?}");
+        }
+        for size in sizes.into_iter().chain(sizes) {
+            worker
+                .convert(&src, &mut image(size), Some(options))
+                .unwrap();
+        }
+        assert_eq!(allocations(&worker), 4, "a repeated size allocated");
+
+        let (mut shared, mut reference) = (image((160, 120)), image((160, 120)));
+        worker.convert(&src, &mut shared, Some(options)).unwrap();
+        fresh.convert(&src, &mut reference, Some(options)).unwrap();
+        assert_eq!(allocations(&worker), 4, "a fifth size allocated");
+        assert_eq!(gl_buffer(&worker, NAME).0, held);
+        assert!(
+            tight_image_bytes(&shared) == tight_image_bytes(&reference),
+            "a shared intermediate texture changes the output"
+        );
+
+        let (mut large, mut reference) = (image((2560, 1440)), image((2560, 1440)));
+        worker.convert(&src, &mut large, Some(options)).unwrap();
+        fresh.convert(&src, &mut reference, Some(options)).unwrap();
+        assert_eq!(allocations(&worker), 5, "the largest size did not allocate");
+        assert!(
+            tight_image_bytes(&large) == tight_image_bytes(&reference),
+            "a replaced intermediate texture changes the output"
+        );
+    }
+
+    /// `release_buffers` deletes every held intermediate texture, the selected
+    /// one and the others, and the next convert allocates one again.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn gl_release_buffers_frees_every_intermediate_texture() {
+        let Some(mut worker) = nv_test_processor() else {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        };
+        if !is_gpu_image_buffer_available() {
+            crate::test_support::report_skip(&format!(
+                "{} - no zero-copy GPU buffers",
+                function!()
+            ));
+            return;
+        }
+        const NAME: &str = "packed_rgb_intermediate";
+        let src = gl_camera_1080p(PixelFormat::Rgba, TensorMemory::Mem).unwrap();
+        let image = |(w, h): (usize, usize)| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgb,
+                DType::U8,
+                Some(TensorMemory::DmaBuf),
+                edgefirst_tensor::CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        for size in [(640, 640), (1920, 1080), (320, 320)] {
+            worker.convert(&src, &mut image(size), None).unwrap();
+        }
+        let is_texture = |ids: &[u32]| -> Vec<bool> {
+            ids.iter()
+                .map(|&id| unsafe { edgefirst_gl::gl::IsTexture(id) } == edgefirst_gl::gl::TRUE)
+                .collect()
+        };
+        let held = worker.with_st(|gl| gl.intermediate_texture_ids());
+        assert_eq!(held.len(), 3);
+        assert_eq!(worker.with_st(|_| is_texture(&held)), [true; 3]);
+
+        worker.release_buffers().unwrap();
+        assert_eq!(gl_buffer(&worker, NAME).0, 0);
+        assert!(worker
+            .with_st(|gl| gl.intermediate_texture_ids())
+            .is_empty());
+        assert_eq!(worker.with_st(|_| is_texture(&held)), [false; 3]);
+
+        worker.convert(&src, &mut image((640, 640)), None).unwrap();
+        assert_eq!(gl_buffer(&worker, NAME).0, 640 * 640 * 4);
+        assert_eq!(worker.with_st(|gl| gl.intermediate_texture_ids()).len(), 1);
     }
 
     /// The render target of Mem destinations writes the same bytes when it is
@@ -10338,7 +10582,7 @@ mod gl_tests {
             (&host, PixelFormat::Grey, DType::U8, TensorMemory::Mem),
             (&host, PixelFormat::PlanarRgb, DType::U8, TensorMemory::Mem),
         ];
-        let covered = assert_grown_buffer_matches_exact("render_texture", cases);
+        let covered = assert_grown_buffer_matches_exact("render_texture", (640, 480), cases);
         assert!(covered > 0, "no case rendered into the render target");
     }
 
@@ -10358,7 +10602,7 @@ mod gl_tests {
             (&host, PixelFormat::PlanarRgb, DType::F16, TensorMemory::Pbo),
             (&host, PixelFormat::PlanarRgb, DType::F32, TensorMemory::Pbo),
         ];
-        if assert_grown_buffer_matches_exact("float_render_texture", cases) == 0 {
+        if assert_grown_buffer_matches_exact("float_render_texture", (640, 480), cases) == 0 {
             crate::test_support::report_skip(&format!(
                 "{} - no float PBO destination renders on this GPU",
                 function!()

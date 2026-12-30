@@ -394,7 +394,7 @@ A `Grey` source is an R8 import, which an external sampler returns as (l, 0, 0, 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/306 -->
 **Destinations** at an unaligned base differ by driver. Mali-G310 on i.MX 95 and V3D render them correctly, and Vivante refuses them with an error (`eglCreateImage` returns `EGL_BAD_ACCESS` at offset 2080 while 2048 renders). Adreno renders them to the wrong place. Mali-G57 on the Genio 700 accepts the import, then faults the GPU job on the first draw into it at any offset that is not a multiple of 64 (every offset from 4 to 60 past a boundary, for `Rgba` and `Grey` alike): `glGetError` reports `GL_OUT_OF_MEMORY` (0x505), the kernel logs a job fault and sometimes resets the GPU, and the GL context returns 0x505 for every later call, whatever it draws into.
 
-So a destination import starts at a 64-byte boundary wherever it can, on every driver. `render::dst_import` resolves where an import starts and the band the destination fills in it: a `view()`/`batch()` imports its root parent, from the parent's own byte offset, with the view as its band; a whole tensor imports from its plane offset. On Linux an unaligned start then moves down to the aligned base below it (`dma_import::resolve_dst_base`), the import widens by the difference, and the destination becomes a band starting that many pixels in, the same placement a view gets. The band reaches every consumer through the one resolution: the import attributes, the import cache key, the band `glViewport` and the scissor that limits letterbox clears to the band, so nothing outside the destination's bytes is drawn. The overlay setup (`setup_draw_renderbuffer_dma`) sets the same band viewport and scissors the overlay's clear to it. It covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose planes import as one R8 surface and share the shift. A planar import's width must be a multiple of 16 pixels, so it widens further to the next multiple when the rounded row fits the pitch and its last row stays inside the buffer, and keeps its own offset otherwise. It needs room in the pitch for the widened row and byte elements; a tight pitch, a packed `Rgb`, NV12 or float destination keeps its own offset. On Mali-G57 (`UNALIGNED_DST_MISRENDERS`, the list another Mali joins once it is measured to fault) and Adreno such a destination is not imported (`rejected_dst_plane`): `convert_via_engine` lowers it to the mapped-texture readback, an NV12 destination returns `NotSupported` naming the unaligned plane before a render plan is chosen, and the import functions refuse it as well, so the zero-copy float route declines it to the CPU. The same applies to an NV12 destination whose separately imported chroma tensor starts at an unaligned offset; a contiguous NV12 destination imports its luma and chroma rows as one surface, so only its own offset counts. On other GPUs the import is attempted at its own offset. Turning off the workaround for #306 or for #311 turns the destination rebase off as well, so each issue's probe imports its destinations at their own offsets.
+So a destination import starts at a 64-byte boundary wherever it can, on every driver. `render::dst_import` resolves where an import starts and the band the destination fills in it: on Linux a `view()`/`batch()` of whole rows of its parent imports those rows alone, from its own plane offset, so its render target is the size of the tile; any other `view()`/`batch()` imports its root parent, from the parent's own byte offset, with the view as its band; a whole tensor imports from its plane offset. On Linux an unaligned start then moves down to the aligned base below it (`dma_import::resolve_dst_base`), the import widens by the difference, and the destination becomes a band starting that many pixels in, the same placement a view gets. The band reaches every consumer through the one resolution: the import attributes, the import cache key, the band `glViewport` and the scissor that limits letterbox clears to the band, so nothing outside the destination's bytes is drawn. The overlay setup (`setup_draw_renderbuffer_dma`) sets the same band viewport and scissors the overlay's clear to it. It covers `Rgba`, `Bgra` and `Grey`, and `PlanarRgb` and `PlanarRgba`, whose planes import as one R8 surface and share the shift. A planar import's width must be a multiple of 16 pixels, so it widens further to the next multiple when the rounded row fits the pitch and its last row stays inside the buffer, and keeps its own offset otherwise. It needs room in the pitch for the widened row and byte elements; a tight pitch, a packed `Rgb`, NV12 or float destination keeps its own offset. On Mali-G57 (`UNALIGNED_DST_MISRENDERS`, the list another Mali joins once it is measured to fault) and Adreno such a destination is not imported (`rejected_dst_plane`): `convert_via_engine` lowers it to the mapped-texture readback, an NV12 destination returns `NotSupported` naming the unaligned plane before a render plan is chosen, and the import functions refuse it as well, so the zero-copy float route declines it to the CPU. The same applies to an NV12 destination whose separately imported chroma tensor starts at an unaligned offset; a contiguous NV12 destination imports its luma and chroma rows as one surface, so only its own offset counts. On other GPUs the import is attempted at its own offset. Turning off the workaround for #306 or for #311 turns the destination rebase off as well, so each issue's probe imports its destinations at their own offsets.
 
 **A reported failure needs no prediction.** The destination arms fall back the way the source arms do: `bind_dst` lowers to the mapped-texture path — render to a texture, read back through `map()` at the destination's offset and pitch — when the zero-copy setup fails, whatever the driver and whatever its reason, warning once per buffer and counting the decline in `ConvertStats::dst_import_fallbacks`. The guard covers the whole setup, not just `eglCreateImage`: attaching the image to the texture and the FBO can fail after the import succeeded, and nothing has been written to the destination yet either way. A GL error from the draw itself, after the import and its attachment succeeded, gets the same treatment one level up: `convert_via_engine` drops the import, counts the fallback, remembers the import so it is not drawn into again while the tensor it was refused for is alive (`cache::RefusedImports`, which holds each tensor's `BufferIdentity::weak` guard and drops the entries of tensors that are gone), and runs the convert again through the mapped-texture readback. An NV12 destination renders only into a zero-copy import, so a failed draw into one drops and remembers its plane imports and returns `NotSupported` for the CPU, and so does a failed draw into a zero-copy float destination (`render_float_dst`). Every destination import consults that list before its cache lookup, so a later convert, float convert or `draw_decoded_masks`/`draw_proto_masks` on the same buffer takes its own fallback instead of importing it again. Only the render into the attached destination counts: an attachment that fell back to the readback, a source that failed to open, and an intermediate pass rendered before the destination is attached, report their own errors. A GL error pending before the first write into the destination is reported as such, after the draw restores the state it set, such as the external texture's swizzle. That recovers a driver that reports the error and keeps its context. It cannot recover a GPU fault that loses the context, which is why the Mali-G57 destinations above are predicted rather than tried. The rebase costs nothing, so it runs on every driver; the decline costs a copy, so it runs only on the GPUs measured to need it.
 
@@ -704,7 +704,8 @@ and YUV→YUV encode with the destination's own resolved colorimetry:
   rescales under bilinear interpolation, converts the four pixels around the
   sample point, each with its own pair's chroma, and blends them in RGB with
   every tap clamped to the crop. A convert that resamples a zero-copy YUYV
-  DMA-BUF into more destination pixels than its source region holds first
+  DMA-BUF into more destination pixels than its source region holds, or on
+  Vivante into fewer and more than a third of them, first
   converts the region unscaled into a view at the origin of an RGBA DMA-BUF
   staging image the processor keeps, then resamples that rectangle of the
   staging image as an `Rgba` source. The staging image grows to the widest and
@@ -749,7 +750,7 @@ Alpha maps to `x / 255` for float destinations and stays the raw byte for intege
 
   `Hardware` interpolates chroma on its own grid, centred on the luma pixels each sample covers (JPEG siting). `Shader` and the CPU backend instead replicate each chroma sample across its luma pixels before blending. The two agree closely on natural content and part on chroma that changes every one or two samples.
 - **GL packed RGB sources** read through the R8 view take the same three samplings with their own programs (see *Linux packed RGB source → GPU*); the hardware-assisted one blends rows in the texture unit and columns in the shader.
-- **GL YUYV pairs** are sampled `NEAREST`. A draw that rescales under `Bilinear` takes the bilinear pair program, which converts the four pixels around the sample point and blends them in RGB, as NV `Shader` does; every other draw reads one pair per output pixel. A zero-copy YUYV DMA-BUF resampled into more pixels than its source region holds is converted unscaled into an RGBA staging image first, and the staging image is resampled through `LINEAR`.
+- **GL YUYV pairs** are sampled `NEAREST`. A draw that rescales under `Bilinear` takes the bilinear pair program, which converts the four pixels around the sample point and blends them in RGB, as NV `Shader` does; every other draw reads one pair per output pixel. A zero-copy YUYV DMA-BUF resampled into more pixels than its source region holds, or on Vivante into fewer than it holds and more than a third of them (`stages_yuyv_resample`), is converted unscaled into an RGBA staging image first, and the staging image is resampled through `LINEAR`.
 - **G2D** scales with a fixed hardware filter. Under `Nearest` it declines converts that resize, so GL or the CPU backend runs them.
 - **CPU** uses `fast_image_resize`: `Nearest`, or `Interpolation(Bilinear)` for `Bilinear`. Its kernel keeps two taps per axis at every scale, so it matches `INTER_LINEAR` and the GL paths on downscale as well as upscale (the adaptive `Convolution(Bilinear)` would anti-alias below 1×, as PIL does).
 
@@ -1041,11 +1042,14 @@ jpeg/png ─► source ─► convert ─► (batch tile n) ─► invoke ─►
 - **Convert into a tile.** A batch is assembled by calling `convert(src,
   dst.batch(n), …)` (or `dst.view(region)`) once per source image, or — for one
   import + one sync — `convert_deferred(src, dst.batch(n), …)` in a loop then a
-  single `flush()`. A `view`/`batch` sub-view resolves its **parent**
-  (`view_origin` = parent dims + the tile's origin), so the GL backend keys the
-  destination EGLImage on the **parent** identity+geometry: every sibling tile
-  shares **one** import and is a `glViewport`/`glScissor` band into it (the tile
-  offset is render state, never a cache key). `convert_deferred` defers the
+  single `flush()`. On Linux a `view`/`batch` sub-view that spans whole rows
+  of its parent is imported on its own, at its own plane offset and size, so
+  each tile renders into a target of its own size and its import is cached
+  under the tile's geometry. Any other sub-view resolves its **parent**
+  (`view_origin` = parent dims + the tile's origin): the GL backend keys the
+  destination EGLImage on the **parent** identity+geometry, sibling tiles
+  share **one** import, and each is a `glViewport`/`glScissor` band into it.
+  `convert_deferred` defers the
   per-tile `glFinish`; `flush` issues one `finish_via_fence`. `N` is the leading
   dimension prepended to the base layout (packed `[N,H,W,C]` or planar
   `[N,C,H,W]`), so a tile is element *n*, contiguous in memory either way (a
@@ -1163,9 +1167,14 @@ inverts exactly the rectangle the tile convert paints, for either placement.
 tile passes its crop as `ConvertOptions::source(region)` — sampling the whole-frame
 tensor through texture coordinates — and **never** as `src.view(region)`. A
 viewed source would mint one EGLImage import per tile and turn `N` tiles into
-`N` imports. The destination side is the mirror image: sibling row-bands of
-one parent buffer, selected by `glViewport`/`glScissor`, sharing the parent's
-single import (see [Batched preprocessing](#batched-preprocessing-building-a-batch-via-convert)).
+`N` imports. On V3D, which converts the whole of an imported source to its
+texture layout for every draw, the GL backend makes that view itself for an
+`Rgba` or `Grey` source whose crop covers at most half of it
+(`GLProcessorST::src_window`), and the import cache keys each window by its
+own offset and size. A destination tile that spans whole rows of its parent
+is imported on its own on Linux; other sibling tiles share the parent's
+import and are selected by `glViewport`/`glScissor` (see
+[Batched preprocessing](#batched-preprocessing-building-a-batch-via-convert)).
 `tile_into` therefore costs roughly one GPU sync for the whole frame rather
 than one per tile.
 
@@ -1222,10 +1231,11 @@ separately. The full key (`EglCacheKey`) is the tensor's **`BufferIdentity.id`**
 (plus `chroma_id` for multi-plane sources) **and the imported geometry**
 (`width`, `height`, `row_stride`, `format`) — the geometry distinguishes a
 pooled buffer reused at a new size via `configure_image`. A `view()`/`batch()`
-destination keys on its **parent**: it contributes the parent's geometry and
-`plane_offset = 0`, so every sibling tile collapses to the parent's single
-cached EGLImage and is selected with `glViewport`/`glScissor`, **not** by
-importing a new offset-keyed EGLImage (see [Batched preprocessing](#batched-preprocessing-building-a-batch-via-convert)).
+destination that imports its parent keys on the **parent**: it contributes
+the parent's geometry and `plane_offset = 0`, so sibling tiles collapse to
+the parent's single cached EGLImage and are selected with
+`glViewport`/`glScissor`; one of whole rows on Linux keys on its own offset
+and size, as its own EGLImage (see [Batched preprocessing](#batched-preprocessing-building-a-batch-via-convert)).
 A non-zero `plane_offset` participates in the key only for a genuine
 offset-distinct *import* — a foreign DMA-BUF whose data starts past the fd
 origin, or a multi-plane chroma plane — never as a batch-tiling mechanism.
@@ -1341,11 +1351,11 @@ Proto formats each path accepts:
 
 | Protos | Coefficients | Hybrid (CPU materialize) | Fused OpenGL | Fused CPU |
 |--------|--------------|--------------------------|--------------|-----------|
-| `i8` NHWC | `i8`, `i16` | NEON exact integer kernels | CPU repack, `R8I` | Scalar |
-| `i8` NHWC | `f32`, `f16` | NEON f32 kernel | CPU repack, `R8I` | Scalar |
-| `i8` NCHW | `i8` | NEON exact integer kernel on the planes | Direct `R8I` upload | Scalar |
-| `i8` NCHW | `f32`, `f16` | NEON f32 kernel on the planes, a scalar loop off aarch64; transposed to NHWC first with per-channel quantization | Direct `R8I` upload | Scalar |
-| `i8` NCHW | `i16` | Channel-major scalar loop | Direct `R8I` upload | Scalar |
+| `i8` NHWC | `i8`, `i16` | NEON exact integer kernels | CPU repack, `RGBA8I` | Scalar |
+| `i8` NHWC | `f32`, `f16` | NEON f32 kernel | CPU repack, `RGBA8I` | Scalar |
+| `i8` NCHW | `i8` | NEON exact integer kernel on the planes | CPU repack, `RGBA8I`; direct `R8I` upload for the two-pass mode except on Vivante and PowerVR | Scalar |
+| `i8` NCHW | `f32`, `f16` | NEON f32 kernel on the planes, a scalar loop off aarch64; transposed to NHWC first with per-channel quantization | CPU repack, `RGBA8I`; direct `R8I` upload for the two-pass mode except on Vivante and PowerVR | Scalar |
+| `i8` NCHW | `i16` | Channel-major scalar loop | CPU repack, `RGBA8I`; direct `R8I` upload for the two-pass mode except on Vivante and PowerVR | Scalar |
 | `f32`, `f16` NHWC | `f32`, `f16` | NEON f32 kernel | Repack to `R32F` or `RGBA16F` | Scalar |
 | `f32`, `f16` NCHW | any | `NotSupported` | `NotSupported` | Scalar |
 
@@ -1437,9 +1447,10 @@ change (`ensure_proto_texture`).
 
 | Plan (upload / program) | Proto storage | Interpolation | Notes |
 |---------|---------------|---------------|-------|
-| `I8CpuRepack` / int8-nearest | `R8I` quantized | Nearest `texelFetch` | |
-| `I8CpuRepack` / int8-bilinear | `R8I` quantized | Manual 4-tap bilinear | Default int8 mode. |
-| `I8Layers` / (any int8 program) | `R8I` quantized | As selected | Channel-first (`ProtoLayout::Nchw`) int8 protos, uploaded as they are with no repack, with or without `EDGEFIRST_PROTO_COMPUTE`. Channel-first float protos return `NotSupported`. |
+| `I8CpuRepack` / int8-nearest | `RGBA8I` quantized (4 protos/layer) | Nearest `texelFetch` | One fetch per layer. |
+| `I8CpuRepack` / int8-bilinear | `RGBA8I` quantized (4 protos/layer) | Manual 4-tap bilinear | Default int8 mode. Four fetches per layer. |
+| `I8Layers` / int8-two-pass | `R8I` quantized | Hardware `GL_LINEAR` after the dequant pass | Channel-first (`ProtoLayout::Nchw`) int8 protos, uploaded as they are with no repack, with or without `EDGEFIRST_PROTO_COMPUTE`, except on Vivante and PowerVR. Channel-first float protos return `NotSupported`. |
+| `I8LayersRepack` / (any int8 program) | `RGBA8I` quantized (4 protos/layer) | As selected | Channel-first int8 protos, repacked on the CPU: the nearest and bilinear modes everywhere, the two-pass mode on Vivante and PowerVR. |
 | `I8Compute` / (any int8 program) | `R8I` data via SSBO → `R32I` | As selected | GLES 3.1 compute HWC→CHW repack; opt-in via `EDGEFIRST_PROTO_COMPUTE=1`. |
 | `I8…` / int8-two-pass | dequant render → `RGBA16F` | Hardware `GL_LINEAR` | Dequant pass into a persistent, dims-gated FBO texture; tail layer zero-guarded for `num_protos % 4 != 0`. |
 | `F32R32f` / f32 | `R32F` float | Hardware `GL_LINEAR` | Requires `GL_OES_texture_float_linear`. |
@@ -1502,7 +1513,7 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 
 `ImageProcessor` keeps the intermediate buffers its convert and draw paths need between calls, under the contract in [the tensor crate's retained buffers](https://github.com/EdgeFirstAI/hal/blob/main/crates/tensor/ARCHITECTURE.md#retained-buffers): a buffer grows to the largest width and the largest height a path has requested of it and is reused for any request within both. The exceptions are in the OpenGL table: render targets are reallocated at the requested size when the format changes, and source upload, prototype and segmentation textures are reallocated when their dimensions change. No other buffer is freed inside a convert. `buffer_stats()` lists every buffer the processor holds, the CPU backend's entries first and then the OpenGL backend's; G2D keeps none, and a backend that was not created lists nothing. `release_buffers()` frees them on every backend, releases the others when one fails, and returns the first error; the counts are kept, and the next convert allocates what it needs again. In C they are `ef_image_processor_buffer_stats` and `ef_image_processor_release_buffers`, and in Python `ImageProcessor.buffer_stats()` and `release_buffers()`.
 
-**Warm-up.** To allocate up front, run each convert path the application uses at its largest destination size with the full `W`×`H` frame, the crop (1, 1, `W`−1, `H`−1), a near-full strict sub-region crop such as (8, 8, `W`−16, `H`−16), a full-width band such as (0, 8, `W`, `H`−16) and a full-height column such as (8, 0, `W`−16, `H`), and once with a destination the size of the source; for a 1920×1080 frame the crops are (1, 1, 1919, 1079), (8, 8, 1904, 1064), (0, 8, 1920, 1064) and (8, 0, 1904, 1080). Later converts of that frame size and smaller crops grow none of the buffers below and reserve nothing; the CPU resampler still builds its coefficient tables on each call.
+**Warm-up.** To allocate up front, run each convert path the application uses at its largest destination size with the full `W`×`H` frame, the crop (1, 1, `W`−1, `H`−1), a near-full strict sub-region crop such as (8, 8, `W`−16, `H`−16), a full-width band such as (0, 8, `W`, `H`−16) and a full-height column such as (8, 0, `W`−16, `H`), and once with a destination the size of the source; for a 1920×1080 frame the crops are (1, 1, 1919, 1079), (8, 8, 1904, 1064), (0, 8, 1920, 1064) and (8, 0, 1904, 1080). A route through the OpenGL intermediate textures is also run once at each further destination size the application uses. Later converts of that frame size and smaller crops grow none of the buffers below and reserve nothing; the CPU resampler still builds its coefficient tables on each call.
 
 **CPU backend (`"cpu"`).** Every entry is `Heap` memory unless noted.
 
@@ -1529,7 +1540,7 @@ The resampler allocates its intermediate image and coefficient tables itself, wi
 | Name | Holds | Growth |
 |---|---|---|
 | `yuyv_stage` | The RGBA image a magnified YUYV DMA-BUF region is converted into before it is resampled | Largest width and height |
-| `packed_rgb_intermediate` | The intermediate texture of the two-pass packed RGB routes | Largest width and height |
+| `packed_rgb_intermediate` | The intermediate textures of the two-pass packed RGB routes | Up to four textures, each allocated at a destination's size; a destination reuses the smallest that holds it with at most twice its texels, and with four held the smallest that holds it, or replaces the least recently used. `release_buffers()` deletes them all |
 | `render_texture` | The render target of a destination in host memory or a PBO | Largest width and height per format; reallocated at the requested size when the format changes |
 | `float_render_texture` | The render target of a float destination | As `render_texture` |
 | `readback_scratch` | The RGBA staging buffer of an indirect readback | Largest size |
@@ -1760,7 +1771,8 @@ On Adreno with the Linux KGSL driver, a GL operation's completion reaches the ca
 |---|---|
 | Default | On for Adreno (`PlatformCaps::cpu_latency_qos`), off for every other renderer |
 | Override | `EDGEFIRST_GL_CPU_LATENCY=on` or `off`, read when the processor is created |
-| Without write access to the device | One info log naming the overhead and the device; operations run without the request |
+| Without write access to the device | One info log naming the device; operations run without the request, and on Adreno the worker's terminal waits (`float::finish_polling`) and the caller's wait for the reply (`threaded::recv_reply`) poll for up to `cpu_latency::SPIN_BUDGET` before they sleep (`PlatformCaps::spin_wait`) |
+| Polling override | `EDGEFIRST_GL_SPIN_WAIT=on` or `off`, read when the processor is created |
 
 Measurements and the udev setup for running without root are in the [README](https://github.com/EdgeFirstAI/hal/blob/main/README.md#qualcomm-adreno-on-linux).
 

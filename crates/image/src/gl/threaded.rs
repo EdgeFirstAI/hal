@@ -1223,6 +1223,25 @@ impl GLProcessorThreaded {
     }
 }
 
+/// Waits for a worker's reply. With `spin`, polls without sleeping for up to
+/// [`SPIN_BUDGET`](super::cpu_latency::SPIN_BUDGET) before it blocks.
+fn recv_reply<T>(
+    mut recv: tokio::sync::oneshot::Receiver<T>,
+    spin: bool,
+) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+    if spin {
+        let start = std::time::Instant::now();
+        while start.elapsed() < super::cpu_latency::SPIN_BUDGET {
+            match recv.try_recv() {
+                Ok(reply) => return Ok(reply),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+    }
+    recv.blocking_recv()
+}
+
 impl ImageProcessorTrait for GLProcessorThreaded {
     fn convert(
         &mut self,
@@ -1250,7 +1269,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })??;
         crate::colorimetry::tag_yuv_destination(dst);
@@ -1283,7 +1302,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1296,7 +1315,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
             .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
             .blocking_send(GLProcessorMessage::Flush(err_send))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1336,7 +1355,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1376,7 +1395,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1495,7 +1514,7 @@ impl GLProcessorThreaded {
                 send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        recv.blocking_recv().map_err(|_| {
+        recv_reply(recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1649,7 +1668,7 @@ impl GLProcessorThreaded {
                 send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        let fence = recv.blocking_recv().map_err(|_| {
+        let fence = recv_reply(recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })??;
         crate::colorimetry::tag_yuv_destination(dst);
@@ -1673,14 +1692,16 @@ impl GLProcessorThreaded {
     /// attributed to backend `"opengl"`: one entry per buffer, including
     /// released ones with `bytes` 0.
     ///
-    /// The YUYV staging image, the intermediate texture and the render
-    /// targets of Mem, PBO and float destinations grow to the largest width
-    /// and the largest height a convert has requested of them, and are reused
-    /// for any request within both; a render target whose format changes is
-    /// reallocated at the requested size. Source upload, proto and mask
-    /// textures are reallocated when their dimensions change and reused
-    /// otherwise; on Adreno the NV source textures are recreated for every
-    /// upload.
+    /// The YUYV staging image and the render targets of Mem, PBO and float
+    /// destinations grow to the largest width and the largest height a
+    /// convert has requested of them, and are reused for any request within
+    /// both; a render target whose format changes is reallocated at the
+    /// requested size. `packed_rgb_intermediate` counts up to four
+    /// intermediate textures, each allocated at the size of a destination and
+    /// reused for a destination it holds within twice the destination's
+    /// texels. Source upload, proto and mask textures are reallocated when
+    /// their dimensions change and reused otherwise; on Adreno the NV source
+    /// textures are recreated for every upload.
     ///
     /// To pre-allocate, the caller warms each convert path up with converts
     /// of the largest frame, of a crop offset one pixel from the frame origin

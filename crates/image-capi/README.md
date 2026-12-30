@@ -67,7 +67,7 @@ if (ef_image_processor_convert(p, src, dst, NULL) != 0) {
 
 ## Buffer statistics
 
-A processor keeps intermediate buffers between converts. `ef_image_processor_buffer_stats` reports each one as an `ef_buffer_stats`, declared in `edgefirst/tensor.h`: its backend and name, its `ef_buffer_memory` kind, the bytes it holds, and its allocation and use counts. Call it with `NULL` and a capacity of 0 to learn the count; it fails with `ENOSPC` and sets the count. `ef_image_processor_release_buffers` frees them all and keeps the counts; the next convert allocates what it needs again. With the OpenGL backend, a packed RGB destination smaller on either axis than the largest packed RGB destination converted since the last release can take slightly longer to convert; a processor that converts to one destination size, such as a model's input size, does not incur this.
+A processor keeps intermediate buffers between converts. `ef_image_processor_buffer_stats` reports each one as an `ef_buffer_stats`, declared in `edgefirst/tensor.h`: its backend and name, its `ef_buffer_memory` kind, the bytes it holds, and its allocation and use counts. Call it with `NULL` and a capacity of 0 to learn the count; it fails with `ENOSPC` and sets the count. `ef_image_processor_release_buffers` frees them all and keeps the counts; the next convert allocates what it needs again. With the OpenGL backend, a processor that has converted to more than four packed RGB destination sizes since the last release can take longer to convert a destination that shares a larger intermediate texture.
 
 ```c
 size_t n = 0;

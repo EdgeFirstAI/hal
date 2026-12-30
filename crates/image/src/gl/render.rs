@@ -149,9 +149,11 @@ pub(super) struct DstImport {
 
 /// The zero-copy import of `dst` as a `dst_fmt` destination.
 ///
-/// A `view()`/`batch()` destination imports its root parent from the
-/// parent's own byte offset, with the view as its band. A whole tensor
-/// imports itself from its plane offset. On Linux, an import that would
+/// On Linux, a `view()`/`batch()` destination that spans whole rows of its
+/// parent imports those rows alone, from its own plane offset. Any other
+/// `view()`/`batch()` destination imports its root parent from the parent's
+/// own byte offset, with the view as its band. A whole tensor imports itself
+/// from its plane offset. On Linux, an import that would
 /// start at a byte offset that is not 64-byte aligned starts at the aligned
 /// offset below it instead, widened by the difference, with the destination
 /// as its band, wherever [`super::dma_import::resolve_dst_base`] can move it
@@ -162,6 +164,10 @@ where
 {
     let plane_offset = dst.plane_offset().unwrap_or(0);
     let placed = match dst.view_origin() {
+        Some(vo) if rows_import_alone(dst, &vo) => DstImport {
+            offset: plane_offset,
+            band: None,
+        },
         Some(vo) => {
             let bpp = dst_fmt.channels() * std::mem::size_of::<T>();
             let within =
@@ -185,6 +191,16 @@ where
     {
         placed
     }
+}
+
+/// Whether a view destination at `vo` imports its own rows instead of its
+/// parent: on Linux, when it starts at the parent's first column and is as
+/// wide as the parent.
+fn rows_import_alone<T>(dst: &Tensor<T>, vo: &ViewOrigin) -> bool
+where
+    T: num_traits::Num + Clone + std::fmt::Debug + Send + Sync + edgefirst_tensor::Element,
+{
+    cfg!(target_os = "linux") && vo.x == 0 && dst.width() == Some(vo.parent_width)
 }
 
 /// `placed` moved to the base [`super::dma_import::resolve_dst_base`] gives
@@ -545,6 +561,24 @@ mod tests {
         let got = dst_import(&view, PixelFormat::Rgba);
         assert_eq!(got.offset, 4096, "the import starts where the parent does");
         assert_eq!(got.band, view.view_origin());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_view_of_whole_rows_imports_those_rows_alone() {
+        let parent = image(64, 64, PixelFormat::Rgba);
+        let rows = parent.view(Region::new(0, 32, 64, 16)).expect("view");
+        assert_eq!(
+            dst_import(&rows, PixelFormat::Rgba),
+            DstImport {
+                offset: 32 * 256,
+                band: None
+            }
+        );
+        let narrower = parent.view(Region::new(0, 32, 48, 16)).expect("view");
+        let got = dst_import(&narrower, PixelFormat::Rgba);
+        assert_eq!(got.offset, 0);
+        assert_eq!(got.band, narrower.view_origin());
     }
 
     #[cfg(target_os = "linux")]

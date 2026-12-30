@@ -1110,7 +1110,8 @@ Measured on the IQ-9075, forced GL, DMA-BUF buffers:
 | Cores in deep idle at 30 fps | 96% | 95% |
 
 - The request is on by default for Adreno on Linux and off for every other GPU. `EDGEFIRST_GL_CPU_LATENCY=off` turns it off; `on` turns it on for another GPU.
-- The process needs write access to `/dev/cpu_dma_latency`, which is root-only on a stock install. Without it the HAL logs once, at info level, that GPU operations run with extra latency and that write access to `/dev/cpu_dma_latency` is needed for optimal performance. It then runs without the request.
+- The process needs write access to `/dev/cpu_dma_latency`, which is root-only on a stock install. Without it the HAL logs once, at info level, and runs without the request.
+- Without the request, on Adreno, the GL worker and the calling thread each poll for an operation's completion for up to 4 ms before they sleep, so the completion needs no wake-up. A thread that polls keeps its core busy for the length of the GPU operation, and the worker's own wake-up at the start of an operation still pays a core's idle exit latency when operations are milliseconds apart, so the request remains the faster configuration for a paced pipeline. `EDGEFIRST_GL_SPIN_WAIT=off` turns the polling off, and `on` turns it on for any GPU, with or without the request.
 
 ### Granting access without root
 
@@ -1578,6 +1579,7 @@ and the sibling `*-capi` READMEs.
 | `EDGEFIRST_INTERPOLATION` | `nearest` or `bilinear` (default). How `convert()` resamples when it resizes, on every backend. Bilinear uses half-pixel centres and two taps per axis on the CPU and GL backends, matching OpenCV `INTER_LINEAR`; G2D scales with its fixed hardware filter and declines resizing converts under `nearest`. Nearest is faster and less accurate on resized inputs. Takes precedence over `ImageProcessorConfig::interpolation` |
 | `EDGEFIRST_GL_SERIALIZE` | `full` or `lifecycle` — pin the GL command serialization policy instead of using the per-driver default (see [Rule 5](#rule-5--one-imageprocessor-per-pipeline)) |
 | `EDGEFIRST_GL_CPU_LATENCY` | `on` or `off` — whether GL operations hold a CPU wake-latency request on `/dev/cpu_dma_latency` (Linux) while they run; on by default for Adreno. The process needs write access to the device (see [Qualcomm Adreno on Linux](#qualcomm-adreno-on-linux)) |
+| `EDGEFIRST_GL_SPIN_WAIT` | `on` or `off` — whether the GL worker and the calling thread poll for a GPU operation's completion for up to 4 ms before they sleep; on by default for Adreno when the wake-latency request is enabled and `/dev/cpu_dma_latency` cannot be written |
 | `EDGEFIRST_ENABLE_NVJPEG` | `1` opts into the nvJPEG GPU JPEG decoder on CUDA hosts (off by default so it never silently contends with the inference engine) |
 | `EDGEFIRST_EGL_CACHE_CAPACITY` | Override the per-cache EGLImage capacity (default 16) for high-cardinality varied-geometry streams |
 | `EDGEFIRST_ALLOW_SOFTWARE_GL` | `1` opts in to running the GL backend on a software renderer (otherwise rejected); for CI / headless bring-up |
