@@ -7252,9 +7252,9 @@ mod cpu_tests {
                         dst: (dw, dh),
                         pixel: format.channels(),
                     };
-                    let rows = cpu.resize_rows.capacity();
+                    let rows = cpu.resize_rows.stats("cpu").bytes;
                     let expected = if rows > 0 {
-                        rows
+                        0
                     } else {
                         intermediate_bytes(span, algorithm).unwrap()
                     };
@@ -7263,7 +7263,7 @@ mod cpu_tests {
                     expected,
                     "{mode:?} {format} {cw}x{ch} at ({left}, {top}) of {src_w}x{src_h} to {dw}x{dh}"
                 );
-                    checked += usize::from(held > 0);
+                    checked += usize::from(held > 0 || rows > 0);
                 }
             }
         }
@@ -7357,80 +7357,93 @@ mod cpu_tests {
             .collect()
     }
 
+    /// The `w` x `h` image of `c`-byte pixels a strided array assignment makes of `src` flipped then rotated.
+    fn flipped_and_rotated(
+        src: &[u8],
+        (w, h, c): (usize, usize, usize),
+        rotation: Rotation,
+        flip: Flip,
+    ) -> Vec<u8> {
+        use ndarray::{ArrayView3, Axis};
+        let turned = matches!(
+            rotation,
+            Rotation::Clockwise90 | Rotation::CounterClockwise90
+        );
+        let (sh, sw) = if turned { (w, h) } else { (h, w) };
+        let mut view = ArrayView3::from_shape((sh, sw, c), src).unwrap();
+        match flip {
+            Flip::None => {}
+            Flip::Vertical => view.invert_axis(Axis(0)),
+            Flip::Horizontal => view.invert_axis(Axis(1)),
+        }
+        match rotation {
+            Rotation::None => {}
+            Rotation::Clockwise90 => {
+                view.swap_axes(0, 1);
+                view.invert_axis(Axis(1));
+            }
+            Rotation::Rotate180 => {
+                view.invert_axis(Axis(0));
+                view.invert_axis(Axis(1));
+            }
+            Rotation::CounterClockwise90 => {
+                view.swap_axes(0, 1);
+                view.invert_axis(Axis(0));
+            }
+        }
+        view.iter().copied().collect()
+    }
+
+    /// Checks one flip and rotation into tight and padded rows against the array assignment.
+    fn check_flip_rotate((w, h, c): (usize, usize, usize), rotation: Rotation, flip: Flip) {
+        let src = noise(w * h * c);
+        let want = flipped_and_rotated(&src, (w, h, c), rotation, flip);
+        for pad in [0usize, 3] {
+            let stride = w * c + pad;
+            let mut dst = vec![0xA5u8; stride * h];
+            CPUProcessor::flip_rotate_ndarray_pf(&src, &mut dst, w, h, c, stride, rotation, flip)
+                .unwrap();
+            let what = format!("{w}x{h}x{c} {rotation:?} {flip:?} pad {pad}");
+            for (y, row) in dst.chunks_exact(stride).enumerate() {
+                assert!(
+                    row[..w * c] == want[y * w * c..(y + 1) * w * c],
+                    "{what}: row {y} differs"
+                );
+                assert!(
+                    row[w * c..].iter().all(|&b| b == 0xA5),
+                    "{what}: row {y} padding was written"
+                );
+            }
+        }
+    }
+
     /// Every flip and rotation copies the pixels a strided array assignment does, for every pixel size, into tight and padded rows, in small and large images.
     #[test]
     fn flip_rotate_matches_the_array_assignment() {
-        use ndarray::{ArrayView3, Axis};
-
+        let rotations = [
+            Rotation::None,
+            Rotation::Clockwise90,
+            Rotation::Rotate180,
+            Rotation::CounterClockwise90,
+        ];
         for (w, h) in [(7usize, 5usize), (1, 9), (9, 1), (517, 389)] {
             for c in 1..=5usize {
-                for rotation in [
-                    Rotation::None,
-                    Rotation::Clockwise90,
-                    Rotation::Rotate180,
-                    Rotation::CounterClockwise90,
-                ] {
+                for rotation in rotations {
                     for flip in [Flip::None, Flip::Horizontal, Flip::Vertical] {
-                        let turned = matches!(
-                            rotation,
-                            Rotation::Clockwise90 | Rotation::CounterClockwise90
-                        );
-                        let (sh, sw) = if turned { (w, h) } else { (h, w) };
-                        let src = noise(sh * sw * c);
-                        let mut view = ArrayView3::from_shape((sh, sw, c), &src).unwrap();
-                        match flip {
-                            Flip::None => {}
-                            Flip::Vertical => view.invert_axis(Axis(0)),
-                            Flip::Horizontal => view.invert_axis(Axis(1)),
-                        }
-                        match rotation {
-                            Rotation::None => {}
-                            Rotation::Clockwise90 => {
-                                view.swap_axes(0, 1);
-                                view.invert_axis(Axis(1));
-                            }
-                            Rotation::Rotate180 => {
-                                view.invert_axis(Axis(0));
-                                view.invert_axis(Axis(1));
-                            }
-                            Rotation::CounterClockwise90 => {
-                                view.swap_axes(0, 1);
-                                view.invert_axis(Axis(0));
-                            }
-                        }
-                        let want: Vec<u8> = view.iter().copied().collect();
-                        for pad in [0usize, 3] {
-                            let stride = w * c + pad;
-                            let mut dst = vec![0xA5u8; stride * h];
-                            CPUProcessor::flip_rotate_ndarray_pf(
-                                &src, &mut dst, w, h, c, stride, rotation, flip,
-                            )
-                            .unwrap();
-                            let what = format!("{w}x{h}x{c} {rotation:?} {flip:?} pad {pad}");
-                            for (y, row) in dst.chunks_exact(stride).enumerate() {
-                                assert!(
-                                    row[..w * c] == want[y * w * c..(y + 1) * w * c],
-                                    "{what}: row {y} differs"
-                                );
-                                assert!(
-                                    row[w * c..].iter().all(|&b| b == 0xA5),
-                                    "{what}: row {y} padding was written"
-                                );
-                            }
-                        }
+                        check_flip_rotate((w, h, c), rotation, flip);
                     }
                 }
             }
         }
     }
 
-    /// A conversion large enough to run in bands writes the bytes it writes on one thread.
+    /// A conversion large enough to run in bands writes the bytes it writes on one thread. Only an NV12 destination of odd height, which cannot be made, is left out.
     #[test]
     fn banded_conversions_match_one_thread() {
         use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
 
-        let convert = |src: &TensorDyn, w: usize, h: usize, fmt: PixelFormat| {
-            let mut dst = TensorDyn::image(
+        let image = |w: usize, h: usize, fmt: PixelFormat| {
+            TensorDyn::image(
                 w,
                 h,
                 fmt,
@@ -7438,52 +7451,47 @@ mod cpu_tests {
                 Some(TensorMemory::Mem),
                 CpuAccess::ReadWrite,
             )
-            .ok()?;
-            CPUProcessor::new().convert(src, &mut dst, None).ok()?;
-            Some(dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec())
         };
+        let convert = |src: &TensorDyn, w: usize, h: usize, fmt: PixelFormat| {
+            let mut dst = image(w, h, fmt).expect("destination");
+            CPUProcessor::new()
+                .convert(src, &mut dst, None)
+                .unwrap_or_else(|e| panic!("{:?} to {fmt} at {w}x{h}: {e}", src.format()));
+            dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec()
+        };
+        let sources = [
+            PixelFormat::Nv12,
+            PixelFormat::Nv16,
+            PixelFormat::Nv24,
+            PixelFormat::Yuyv,
+            PixelFormat::Vyuy,
+            PixelFormat::Rgb,
+            PixelFormat::Rgba,
+        ];
+        let destinations = [
+            PixelFormat::Rgb,
+            PixelFormat::Rgba,
+            PixelFormat::Nv12,
+            PixelFormat::Grey,
+        ];
         let mut compared = 0;
         for (w, h) in [(642usize, 362usize), (640, 361)] {
-            for src_fmt in [
-                PixelFormat::Nv12,
-                PixelFormat::Nv16,
-                PixelFormat::Nv24,
-                PixelFormat::Yuyv,
-                PixelFormat::Vyuy,
-                PixelFormat::Rgb,
-                PixelFormat::Rgba,
-            ] {
-                let Ok(src) = TensorDyn::image(
-                    w,
-                    h,
-                    src_fmt,
-                    DType::U8,
-                    Some(TensorMemory::Mem),
-                    CpuAccess::ReadWrite,
-                ) else {
-                    continue;
-                };
+            for src_fmt in sources {
+                let src = image(w, h, src_fmt).expect("source");
                 {
                     let t = src.as_u8().unwrap();
                     let mut map = t.map().unwrap();
                     let bytes = noise(map.as_slice().len());
                     map.as_mut_slice().copy_from_slice(&bytes);
                 }
-                for dst_fmt in [
-                    PixelFormat::Rgb,
-                    PixelFormat::Rgba,
-                    PixelFormat::Nv12,
-                    PixelFormat::Grey,
-                ] {
-                    if dst_fmt == src_fmt || !CPUProcessor::support_conversion_pf(src_fmt, dst_fmt)
-                    {
-                        continue;
-                    }
-                    let Some(banded) = convert(&src, w, h, dst_fmt) else {
-                        continue;
-                    };
+                let pairs = destinations.iter().filter(|&&dst_fmt| {
+                    dst_fmt != src_fmt
+                        && CPUProcessor::support_conversion_pf(src_fmt, dst_fmt)
+                        && !(dst_fmt == PixelFormat::Nv12 && h % 2 == 1)
+                });
+                for &dst_fmt in pairs {
+                    let banded = convert(&src, w, h, dst_fmt);
                     let single = on_one_thread(|| convert(&src, w, h, dst_fmt));
-                    let single = single.expect("the conversion succeeds on one thread");
                     assert!(
                         banded == single,
                         "{src_fmt} to {dst_fmt} at {w}x{h}: bands differ from one thread"
@@ -7573,7 +7581,7 @@ mod cpu_tests {
             cpu.uneven_cores = uneven_cores;
             cpu.convert(src, &mut dst, Some(options)).unwrap();
             let bytes = dst.as_u8().unwrap().map_read().unwrap().as_slice().to_vec();
-            (bytes, cpu.resize_rows.capacity() > 0)
+            (bytes, cpu.resize_rows.stats("cpu").bytes)
         };
         let letterbox = Crop::letterbox([114, 114, 114, 255]);
         let mut compared = 0;
@@ -7595,6 +7603,15 @@ mod cpu_tests {
                     ((1280, 720), crate::ConvertOptions::new()),
                     ((2000, 1100), crate::ConvertOptions::new()),
                     ((97, 61), crate::ConvertOptions::new()),
+                    (
+                        (640, 640),
+                        crate::ConvertOptions::new().source(Some(Region::new(
+                            sw / 7,
+                            sh / 9,
+                            sw / 3,
+                            sh / 2,
+                        ))),
+                    ),
                     (
                         (200, 120),
                         crate::ConvertOptions::new().source(Some(Region::new(
@@ -7621,8 +7638,8 @@ mod cpu_tests {
                 for (size, options) in cases {
                     let (banded, ran_in_bands) = convert(&src, size, fmt, options, true);
                     let (single, single_in_bands) = convert(&src, size, fmt, options, false);
-                    assert!(!single_in_bands);
-                    in_bands += usize::from(ran_in_bands);
+                    assert_eq!(single_in_bands, 0);
+                    in_bands += usize::from(ran_in_bands > 0);
                     assert!(
                         banded == single,
                         "{fmt} {sw}x{sh} to {size:?}: differs from the resampler"
@@ -7631,7 +7648,36 @@ mod cpu_tests {
                 }
             }
         }
-        assert_eq!(compared, 90);
-        assert!(in_bands >= 80, "only {in_bands} resizes took the path");
+        assert_eq!(compared, 99);
+        assert!(in_bands >= 88, "only {in_bands} resizes took the path");
+    }
+
+    /// The intermediate rows of a resize on the path for CPUs of unequal capacity hold the columns the crop samples, not the source width.
+    #[test]
+    fn the_resize_rows_hold_the_sampled_columns() {
+        use edgefirst_tensor::{CpuAccess, DType, PixelFormat, TensorDyn, TensorMemory};
+
+        let image = |w: usize, h: usize| {
+            TensorDyn::image(
+                w,
+                h,
+                PixelFormat::Rgba,
+                DType::U8,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let src = image(1920, 1080);
+        let mut dst = image(640, 640);
+        let mut cpu = CPUProcessor::new();
+        cpu.uneven_cores = true;
+        let narrow = crate::ConvertOptions::new().source(Some(Region::new(700, 100, 128, 600)));
+        cpu.convert(&src, &mut dst, Some(narrow)).unwrap();
+        let held = cpu.resize_rows.stats("cpu").bytes;
+        assert!(held >= 128 * 640 * 4, "{held} bytes");
+        assert!(held <= (128 + 4) * 640 * 4, "{held} bytes");
+        cpu.convert(&src, &mut dst, None).unwrap();
+        assert_eq!(cpu.resize_rows.stats("cpu").bytes, 1920 * 640 * 4);
     }
 }

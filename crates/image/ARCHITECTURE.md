@@ -1237,7 +1237,7 @@ A BGRA destination of any other source is the RGBA conversion above followed by 
 
 - **Vertical pass.** `bilinear_tap` and `bilinear_span` compute the resampler's tap positions, weights and fixed-point precision for the crop, and `blend_rows` applies them: each intermediate row is the weighted sum of two or three source rows, rounded and clamped as the resampler does. Rows are computed in bands of `ceil(16384 / source width)` rows.
 - **Horizontal pass.** The intermediate rows are cut into four row groups, each a multiple of four times the thread count in rows, and each group is one `fast_image_resize` call that resamples the horizontal axis only. The resampler cuts a group into up to one part for each thread, and the pool's threads take the parts as they become free.
-- **Intermediate.** The vertical pass writes into `resize_rows`, an image of the source width and the output height held by the processor. It writes only the columns the horizontal taps read. The buffer is reported with the resampler's own buffers under `resizer`.
+- **Intermediate.** The vertical pass writes into `resize_rows`, a retained buffer of output-height rows that hold only the source columns the horizontal taps read: the crop's columns and the taps at its edges. The horizontal pass reads the rows as an image of that width with the crop moved to its left edge. `narrowed_taps_match` checks that the resampler's fixed-point horizontal taps over those columns alone are the taps over the whole source width; for a crop where they differ the rows hold the whole source width and the crop keeps its place.
 - **Small resizes.** An output under 65536 pixels runs both passes on the calling thread with a single resampler call.
 
 The path writes the bytes `fast_image_resize` writes for the same resize; `resizes_for_unequal_cores_match_the_resampler` compares the two over stretched, letterboxed, cropped, rotated and flipped converts of every pixel size. Nearest-neighbour resizes, resizes of one axis, and every resize on a machine with equal cores are a single `fast_image_resize` call, which the resampler threads itself.
@@ -1545,7 +1545,8 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 
 | Name | Holds |
 |---|---|
-| `resizer` | `fast_image_resize`'s retained intermediate image and coefficient tables, and on a machine with unequal cores the intermediate rows of a two-axis bilinear resize. `bytes` is the retained intermediates. |
+| `resizer` | `fast_image_resize`'s retained intermediate image and coefficient tables. `bytes` is the retained intermediate. |
+| `resize_rows` | The vertically resampled rows of a two-axis bilinear resize on a machine with unequal cores |
 | `widen_scratch` | The `u8` image in the destination's format and size for the `u8` to float widen path |
 | `resize_destride_scratch` | A tight copy of a padded resize source |
 | `resize_dst_destride_scratch` | The tight resize output for a padded destination, copied out at the destination's stride |
@@ -1561,7 +1562,7 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 
 The resampler allocates its intermediate image and coefficient tables itself, with the infallible allocator. Before a resize whose intermediate image exceeds the retained one, the CPU backend reserves and frees that much memory and returns `AllocationFailed` when the reservation is refused, before the resampler runs. For bilinear interpolation the intermediate image's size is computed as follows, verified against `fast_image_resize` 6.1.0 and 6.2.0: the source columns from the first output pixel's first non-zero tap to the last output pixel's last, by the destination region's height, by the pixel size, plus one pixel. Nearest-neighbour resizes have none. A unit test compares that size with the resampler's retained bytes over random geometries. The reservation is the larger of the intermediate image and twice the retained one, plus the per-output-pixel tables of each resampled axis. A resize whose intermediate image fits the retained one reserves only coefficient tables larger than every earlier reservation, so crops of any position within the warmed-up sizes, such as tiles or a moving region of interest, reserve nothing.
 
-On a machine with unequal cores a two-axis bilinear resize does not use the resampler's intermediate image. Its intermediate is source width × output height × pixel size bytes, allocated by the CPU backend with a fallible exact reservation that returns `AllocationFailed` when it is refused. The size does not depend on the crop, so a resize to an output height the buffer already covers allocates nothing for any crop of the same source.
+On a machine with unequal cores a two-axis bilinear resize does not use the resampler's intermediate image. Its intermediate is `resize_rows`, of sampled columns × output height × pixel size bytes, where the sampled columns are the crop width plus the taps at its edges, or the source width for a crop whose narrowed taps differ. It grows in place by a fallible exact reservation; a refused growth returns `AllocationFailed` and leaves the buffer and its contents as they were.
 
 **OpenGL backend (`"opengl"`).** Every entry is `GpuTexture` memory except `readback_scratch` (`Heap`) and `yuyv_stage`, whose memory is that of its image.
 

@@ -20,6 +20,154 @@ mod resize;
 mod simd;
 mod tests;
 
+/// One detection of a fused proto mask draw: its coefficients, colour, alpha and box in destination pixels.
+struct MaskSpan<'a> {
+    coeff: &'a [f32],
+    color: [u8; 4],
+    alpha: u16,
+    x: (usize, usize),
+    y: (usize, usize),
+}
+
+/// The layout of a proto tensor: proto `p` at `(y, x)` is at `(y * width + x) * pixel + p * proto`.
+#[derive(Debug, Clone, Copy)]
+struct ProtoGrid {
+    height: usize,
+    width: usize,
+    count: usize,
+    pixel: usize,
+    proto: usize,
+}
+
+/// The two proto rows one destination row samples: their indices and the weight of the second.
+#[derive(Debug, Clone, Copy)]
+struct ProtoRows {
+    y0: usize,
+    y1: usize,
+    fy: f32,
+}
+
+/// The four protos positions one destination pixel samples, as offsets of proto 0, and their weights.
+#[derive(Debug, Clone, Copy)]
+struct ProtoTaps {
+    base: [usize; 4],
+    weight: [f32; 4],
+}
+
+impl ProtoGrid {
+    fn new(
+        layout: edgefirst_tensor::ProtoLayout,
+        height: usize,
+        width: usize,
+        count: usize,
+    ) -> Self {
+        let (pixel, proto) = match layout {
+            edgefirst_tensor::ProtoLayout::Nhwc => (count, 1),
+            edgefirst_tensor::ProtoLayout::Nchw => (1, height * width),
+        };
+        ProtoGrid {
+            height,
+            width,
+            count,
+            pixel,
+            proto,
+        }
+    }
+
+    /// The proto rows around the proto-space row coordinate `py`.
+    #[inline(always)]
+    fn rows(&self, py: f32) -> ProtoRows {
+        let y0 = (py.floor() as isize).clamp(0, self.height as isize - 1) as usize;
+        ProtoRows {
+            y0,
+            y1: (y0 + 1).min(self.height - 1),
+            fy: py - py.floor(),
+        }
+    }
+
+    /// The bilinear taps of the proto-space column coordinate `px` on `rows`.
+    #[inline(always)]
+    fn taps(&self, px: f32, rows: ProtoRows) -> ProtoTaps {
+        let x0 = (px.floor() as isize).clamp(0, self.width as isize - 1) as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let fx = px - px.floor();
+        let fy = rows.fy;
+        let stride_y = self.width * self.pixel;
+        ProtoTaps {
+            base: [
+                rows.y0 * stride_y + x0 * self.pixel,
+                rows.y0 * stride_y + x1 * self.pixel,
+                rows.y1 * stride_y + x0 * self.pixel,
+                rows.y1 * stride_y + x1 * self.pixel,
+            ],
+            weight: [
+                (1.0 - fx) * (1.0 - fy),
+                fx * (1.0 - fy),
+                (1.0 - fx) * fy,
+                fx * fy,
+            ],
+        }
+    }
+
+    /// The dot product of `coeff` with the protos interpolated at `taps`, or `None` when contiguous protos end before a tap.
+    #[inline(always)]
+    fn logit<P: Copy>(
+        &self,
+        protos: &[P],
+        taps: &ProtoTaps,
+        coeff: &[f32],
+        load_f32: impl Fn(&P, f32) -> f32 + Copy,
+    ) -> Option<f32> {
+        let [b00, b10, b01, b11] = taps.base;
+        let [w00, w10, w01, w11] = taps.weight;
+        let mut acc = 0.0_f32;
+        if self.proto == 1 {
+            let s00 = protos.get(b00..b00 + self.count)?;
+            let s10 = protos.get(b10..b10 + self.count)?;
+            let s01 = protos.get(b01..b01 + self.count)?;
+            let s11 = protos.get(b11..b11 + self.count)?;
+            let values = s00.iter().zip(s10).zip(s01.iter().zip(s11));
+            for (&c, ((p00, p10), (p01, p11))) in coeff.iter().zip(values) {
+                let v00 = load_f32(p00, 0.0);
+                let v10 = load_f32(p10, 0.0);
+                let v01 = load_f32(p01, 0.0);
+                let v11 = load_f32(p11, 0.0);
+                let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
+                acc += c * val;
+            }
+        } else {
+            for p in 0..self.count {
+                let v00 = load_f32(&protos[b00 + p * self.proto], 0.0);
+                let v10 = load_f32(&protos[b10 + p * self.proto], 0.0);
+                let v01 = load_f32(&protos[b01 + p * self.proto], 0.0);
+                let v11 = load_f32(&protos[b11 + p * self.proto], 0.0);
+                let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
+                acc += coeff[p] * val;
+            }
+        }
+        Some(acc)
+    }
+}
+
+/// Whether the `f32` sigmoid of `logit` is not below one half.
+#[inline(always)]
+fn sigmoid_reaches_half(logit: f32) -> bool {
+    if logit < SIGMOID_BELOW_HALF {
+        return false;
+    }
+    // A negative or NaN logit is decided by its rounded sigmoid.
+    let unsettled = logit < 0.0 || logit.is_nan();
+    !(unsettled && 1.0 / (1.0 + (-logit).exp()) < 0.5)
+}
+
+/// Blends `color` at `alpha` over the first three bytes of `pixel`.
+#[inline(always)]
+fn blend_mask_pixel(pixel: &mut [u8], color: [u8; 4], alpha: u16) {
+    for c in 0..3 {
+        pixel[c] = ((color[c] as u16 * alpha + pixel[c] as u16 * (255 - alpha)) / 255) as u8;
+    }
+}
+
 /// Whether the slowest CPU of this machine has under four fifths of the capacity, or of the top frequency, of the fastest.
 fn cores_differ() -> bool {
     static DIFFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -101,7 +249,7 @@ pub struct CPUProcessor {
     resizer_counters: BufferCounters,
     resizer_envelope: resize::ResizeEnvelope,
     /// Vertically resampled rows of a resize on CPUs of unequal capacity.
-    resize_rows: Vec<u8>,
+    resize_rows: ScratchVec<u8>,
     /// Whether two-axis bilinear resizes take the path that cuts large ones into bands for CPUs of unequal capacity.
     uneven_cores: bool,
     options: fast_image_resize::ResizeOptions,
@@ -171,7 +319,7 @@ impl CPUProcessor {
             resizer: fast_image_resize::Resizer::new(),
             resizer_counters,
             resizer_envelope: resize::ResizeEnvelope::default(),
-            resize_rows: Vec::new(),
+            resize_rows: ScratchVec::new("resize_rows"),
             uneven_cores: cores_differ(),
             options,
             colors: crate::DEFAULT_COLORS_U8,
@@ -217,6 +365,7 @@ impl CPUProcessor {
         )]
         let stats = vec![
             self.resizer_counters.stats(BACKEND),
+            self.resize_rows.stats(BACKEND),
             self.widen_scratch.stats(BACKEND),
             self.resize_destride_scratch.stats(BACKEND),
             self.resize_dst_destride_scratch.stats(BACKEND),
@@ -242,7 +391,7 @@ impl CPUProcessor {
     pub fn release_buffers(&mut self) {
         self.resizer = fast_image_resize::Resizer::new();
         self.resizer_envelope.reset();
-        self.resize_rows = Vec::new();
+        self.resize_rows.release();
         self.resizer_counters.record_release();
         self.widen_scratch.release();
         self.resize_destride_scratch.release();
@@ -2084,24 +2233,11 @@ impl CPUProcessor {
         use rayon::prelude::*;
 
         let (lx0, lx_range, ly0, ly_range) = letterbox_xy;
-        // Proto `p` at `(y, x)` is at `(y * proto_w + x) * pixel + p * proto`.
-        let (pixel, proto) = match layout {
-            edgefirst_tensor::ProtoLayout::Nhwc => (num_protos, 1),
-            edgefirst_tensor::ProtoLayout::Nchw => (1, proto_h * proto_w),
-        };
-        let stride_y = proto_w * pixel;
-        let contiguous = proto == 1;
+        let grid = ProtoGrid::new(layout, proto_h, proto_w, num_protos);
         if dst_rs == 0 || protos.len() < proto_h * proto_w * num_protos {
             return;
         }
 
-        struct Span<'a> {
-            coeff: &'a [f32],
-            color: [u8; 4],
-            alpha: u16,
-            x: (usize, usize),
-            y: (usize, usize),
-        }
         let span = |idx: usize, det: &DetectBox| {
             let color_index = color_mode.index(idx, det.label);
             let color = self.colors[color_index % self.colors.len()];
@@ -2110,7 +2246,7 @@ impl CPUProcessor {
             } else {
                 (color[3] as f32 * opacity).round() as u16
             };
-            Span {
+            MaskSpan {
                 coeff: &coeff_all_f32[idx * num_protos..(idx + 1) * num_protos],
                 color,
                 alpha,
@@ -2128,58 +2264,14 @@ impl CPUProcessor {
 
         let draw_row = |y: usize, row: &mut [u8]| {
             let py = (ly0 + (y as f32 / dst_h as f32) * ly_range) * proto_h as f32 - 0.5;
-            let y0 = (py.floor() as isize).clamp(0, proto_h as isize - 1) as usize;
-            let y1 = (y0 + 1).min(proto_h - 1);
-            let fy = py - py.floor();
-            for span in spans() {
-                if y < span.y.0 || y >= span.y.1 {
-                    continue;
-                }
-                let coeff = span.coeff;
+            let down = grid.rows(py);
+            for span in spans().filter(|s| y >= s.y.0 && y < s.y.1) {
                 for x in span.x.0..span.x.1 {
                     let px = (lx0 + (x as f32 / dst_w as f32) * lx_range) * proto_w as f32 - 0.5;
-
-                    // Bilinear interpolation with per-load widening.
-                    let x0 = (px.floor() as isize).clamp(0, proto_w as isize - 1) as usize;
-                    let x1 = (x0 + 1).min(proto_w - 1);
-                    let fx = px - px.floor();
-                    let w00 = (1.0 - fx) * (1.0 - fy);
-                    let w10 = fx * (1.0 - fy);
-                    let w01 = (1.0 - fx) * fy;
-                    let w11 = fx * fy;
-                    let b00 = y0 * stride_y + x0 * pixel;
-                    let b10 = y0 * stride_y + x1 * pixel;
-                    let b01 = y1 * stride_y + x0 * pixel;
-                    let b11 = y1 * stride_y + x1 * pixel;
-                    let mut acc = 0.0_f32;
-                    if contiguous {
-                        let (Some(s00), Some(s10), Some(s01), Some(s11)) = (
-                            protos.get(b00..b00 + num_protos),
-                            protos.get(b10..b10 + num_protos),
-                            protos.get(b01..b01 + num_protos),
-                            protos.get(b11..b11 + num_protos),
-                        ) else {
-                            continue;
-                        };
-                        let taps = s00.iter().zip(s10).zip(s01.iter().zip(s11));
-                        for (&c, ((p00, p10), (p01, p11))) in coeff.iter().zip(taps) {
-                            let v00 = load_f32(p00, 0.0);
-                            let v10 = load_f32(p10, 0.0);
-                            let v01 = load_f32(p01, 0.0);
-                            let v11 = load_f32(p11, 0.0);
-                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                            acc += c * val;
-                        }
-                    } else {
-                        for p in 0..num_protos {
-                            let v00 = load_f32(&protos[b00 + p * proto], 0.0);
-                            let v10 = load_f32(&protos[b10 + p * proto], 0.0);
-                            let v01 = load_f32(&protos[b01 + p * proto], 0.0);
-                            let v11 = load_f32(&protos[b11 + p * proto], 0.0);
-                            let val = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-                            acc += coeff[p] * val;
-                        }
-                    }
+                    let taps = grid.taps(px, down);
+                    let Some(acc) = grid.logit(protos, &taps, span.coeff, load_f32) else {
+                        continue;
+                    };
                     // `acc_scale == 0.0` means no scaling (f32/f16); a non-zero
                     // scale is applied once (i8 with per-tensor quant).
                     let final_acc = if acc_scale == 0.0 {
@@ -2187,19 +2279,8 @@ impl CPUProcessor {
                     } else {
                         acc_scale * acc
                     };
-                    if final_acc < SIGMOID_BELOW_HALF {
-                        continue;
-                    }
-                    // A negative or NaN logit is drawn when its rounded sigmoid is not below one half.
-                    let unsettled = final_acc < 0.0 || final_acc.is_nan();
-                    if unsettled && 1.0 / (1.0 + (-final_acc).exp()) < 0.5 {
-                        continue;
-                    }
-                    let dst_index = x * channels;
-                    for c in 0..3 {
-                        row[dst_index + c] = ((span.color[c] as u16 * span.alpha
-                            + row[dst_index + c] as u16 * (255 - span.alpha))
-                            / 255) as u8;
+                    if sigmoid_reaches_half(final_acc) {
+                        blend_mask_pixel(&mut row[x * channels..], span.color, span.alpha);
                     }
                 }
             }

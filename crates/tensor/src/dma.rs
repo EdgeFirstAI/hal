@@ -56,6 +56,8 @@ where
     pub(crate) contiguity: crate::Contiguity,
     /// The host mapping of the whole buffer, made by the first CPU map and kept until drop.
     mapping: std::sync::OnceLock<std::sync::Arc<crate::pin::MmapOwner>>,
+    /// Set while a live map uses the kept mapping.
+    mapping_in_use: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 unsafe impl<T> Send for DmaTensor<T> where T: Num + Clone + fmt::Debug + Send + Sync {}
@@ -400,6 +402,7 @@ where
             is_imported: false,
             contiguity,
             mapping: std::sync::OnceLock::new(),
+            mapping_in_use: Default::default(),
         })
     }
 
@@ -448,6 +451,7 @@ where
             is_imported: true,
             contiguity: crate::Contiguity::Unknown,
             mapping: std::sync::OnceLock::new(),
+            mapping_in_use: Default::default(),
         })
     }
 
@@ -572,7 +576,28 @@ where
 pub(crate) struct DmaSyncBracket {
     fd: std::os::fd::OwnedFd,
     access: crate::CpuAccess,
+    _lease: Option<MappingLease>,
     _mapping: std::sync::Arc<crate::pin::MmapOwner>,
+}
+
+/// Sole use of a tensor's kept mapping, given up on drop.
+#[derive(Debug)]
+struct MappingLease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl MappingLease {
+    /// Takes the lease, or `None` while another holds it.
+    fn take(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| MappingLease(flag.clone()))
+    }
+}
+
+impl Drop for MappingLease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Drop for DmaSyncBracket {
@@ -668,6 +693,7 @@ where
             is_imported: false,
             contiguity,
             mapping: std::sync::OnceLock::new(),
+            mapping_in_use: Default::default(),
         })
     }
 
@@ -723,6 +749,7 @@ where
             is_imported: self.is_imported,
             contiguity: self.contiguity,
             mapping: std::sync::OnceLock::new(),
+            mapping_in_use: Default::default(),
         })
     }
 }
@@ -787,11 +814,8 @@ where
         ))
     }
 
-    /// The host mapping of the whole buffer: mapped on the first call and shared by every later one.
-    fn host_mapping(&self) -> crate::Result<std::sync::Arc<crate::pin::MmapOwner>> {
-        if let Some(mapping) = self.mapping.get() {
-            return Ok(mapping.clone());
-        }
+    /// A new host mapping of the whole buffer.
+    fn new_mapping(&self) -> crate::Result<std::sync::Arc<crate::pin::MmapOwner>> {
         let mmap_size = self.buf_size;
         // known-issue: https://github.com/EdgeFirstAI/hal/issues/308
         let _mapping_guard = crate::pin::cpu_mapping_shared();
@@ -806,8 +830,28 @@ where
             )?
         };
         let base = std::ptr::NonNull::new(ptr.as_ptr()).ok_or(Error::InvalidSize(mmap_size))?;
-        let mapping = std::sync::Arc::new(crate::pin::MmapOwner::new(base, mmap_size));
+        Ok(std::sync::Arc::new(crate::pin::MmapOwner::new(
+            base, mmap_size,
+        )))
+    }
+
+    /// The kept host mapping of the whole buffer: mapped on the first call and shared by every later one.
+    fn host_mapping(&self) -> crate::Result<std::sync::Arc<crate::pin::MmapOwner>> {
+        if let Some(mapping) = self.mapping.get() {
+            return Ok(mapping.clone());
+        }
+        let mapping = self.new_mapping()?;
         Ok(self.mapping.get_or_init(|| mapping).clone())
+    }
+
+    /// The mapping one CPU map reads and writes through: the kept mapping with its lease when no live map holds it, and a mapping of its own otherwise.
+    fn leased_mapping(
+        &self,
+    ) -> crate::Result<(std::sync::Arc<crate::pin::MmapOwner>, Option<MappingLease>)> {
+        match MappingLease::take(&self.mapping_in_use) {
+            Some(lease) => Ok((self.host_mapping()?, Some(lease))),
+            None => Ok((self.new_mapping()?, None)),
+        }
     }
 
     /// Map for CPU access: pin the address and open the coherency window.
@@ -821,7 +865,7 @@ where
         T: 'a,
     {
         let mmap_size = self.buf_size;
-        let mapping = self.host_mapping()?;
+        let (mapping, lease) = self.leased_mapping()?;
 
         let fd = self.fd.try_clone()?;
         crate::dmabuf::sync_access(&fd, true, access).map_err(Error::NixError)?;
@@ -831,6 +875,7 @@ where
         let keepalive = std::sync::Arc::new(DmaSyncBracket {
             fd,
             access,
+            _lease: lease,
             _mapping: mapping,
         });
         Ok(crate::pin::HostPin::new(keepalive, data, len))
@@ -1158,7 +1203,7 @@ mod tests {
         assert_eq!(bytes[300 - 16], (300 % 251) as u8);
     }
 
-    /// Every CPU map of one tensor shares the mapping its first map made; a clone makes its own.
+    /// The kept mapping is made once for a tensor; a clone makes its own.
     #[test]
     fn the_host_mapping_is_made_once_per_tensor() {
         let t = DmaTensor::<u8>::from_fd(memfd(8192, |i| i as u8), &[8192], None).unwrap();
@@ -1170,6 +1215,61 @@ mod tests {
         let other = clone.host_mapping().unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first, &other));
         assert_ne!(first.base(), other.base());
+    }
+
+    /// One live map holds the kept mapping; a map made while it lives gets a mapping of its own at another address, and the kept mapping is handed out again once the first is dropped.
+    #[test]
+    fn overlapping_maps_never_share_an_address() {
+        let t = DmaTensor::<u8>::from_fd(memfd(8192, |i| i as u8), &[8192], None).unwrap();
+        let (kept, lease) = t.leased_mapping().unwrap();
+        assert!(lease.is_some());
+        let (own, no_lease) = t.leased_mapping().unwrap();
+        assert!(no_lease.is_none());
+        assert_ne!(kept.base(), own.base());
+        let (third, none) = t.leased_mapping().unwrap();
+        assert!(none.is_none());
+        assert_ne!(third.base(), kept.base());
+        assert_ne!(third.base(), own.base());
+        assert_eq!(unsafe { *own.base().add(300) }, (300usize % 256) as u8);
+        drop(lease);
+        let (again, lease) = t.leased_mapping().unwrap();
+        assert!(lease.is_some());
+        assert!(std::sync::Arc::ptr_eq(&kept, &again));
+    }
+
+    /// A map that fails gives the kept mapping back.
+    #[test]
+    fn a_failed_map_releases_the_kept_mapping() {
+        let t = DmaTensor::<u8>::from_fd(memfd(4096, |_| 0), &[4096], None).unwrap();
+        assert!(t.map_with(CpuAccess::Read).is_err());
+        let (_, lease) = t.leased_mapping().unwrap();
+        assert!(lease.is_some());
+    }
+
+    /// On a DMA heap, maps taken one after another share an address and two live maps do not; a write through either is read through the other.
+    #[test]
+    #[cfg(not(miri))]
+    fn live_maps_of_a_dma_buffer_have_distinct_addresses() {
+        const NAME: &str = "live_maps_of_a_dma_buffer_have_distinct_addresses";
+        if !crate::test_support::dma_or_skip(NAME) {
+            return;
+        }
+        let t = DmaTensor::<u8>::new(&[4096], None).expect("dma tensor");
+        let first = {
+            let mut map = t.map_with(CpuAccess::ReadWrite).expect("map");
+            map.as_mut_slice()[7] = 41;
+            map.as_slice().as_ptr()
+        };
+        let mut one = t.map_with(CpuAccess::ReadWrite).expect("map");
+        assert_eq!(one.as_slice().as_ptr(), first);
+        let two = t.map_with(CpuAccess::Read).expect("map while mapped");
+        assert_ne!(two.as_slice().as_ptr(), first);
+        one.as_mut_slice()[7] = 42;
+        drop(one);
+        assert_eq!(two.as_slice()[7], 42);
+        drop(two);
+        let three = t.map_with(CpuAccess::Read).expect("map");
+        assert_eq!(three.as_slice().as_ptr(), first);
     }
 
     /// A map over a fd that is not a dma-buf fails on the START sync.
