@@ -243,3 +243,32 @@ fn a_frame_without_detections_gets_zeroed_f32_prototypes_for_dequantized_types()
         assert_eq!(address(&second.protos), held);
     }
 }
+
+/// A float frame without detections gets a copy of its prototypes, in a reused buffer.
+fn check_float_frame_without_detections(kind: Kind) {
+    let decoder = decoder(kind, false);
+    let inputs = [5, 6].map(|seed| protos(kind, false, seed));
+    let (boxes, first) = decode(&decoder, &head(kind, true), &inputs[0]);
+    assert_eq!(boxes.len(), 1, "{kind:?}");
+    let held = address(&first.protos);
+    drop(first);
+
+    let (boxes, empty) = decode(&decoder, &head(kind, false), &inputs[1]);
+    assert!(boxes.is_empty(), "{kind:?}");
+    assert_eq!(empty.protos.shape(), &[SIDE, SIDE, NM], "{kind:?}");
+    assert_eq!(empty.mask_coefficients.shape(), &[0, NM], "{kind:?}");
+    assert_eq!(bytes(&empty.protos), bytes(&inputs[1]), "{kind:?}");
+    if recycles() {
+        assert_eq!(address(&empty.protos), held, "{kind:?}");
+    }
+}
+
+#[test]
+fn an_f32_frame_without_detections_gets_its_prototypes_in_a_reused_buffer() {
+    check_float_frame_without_detections(Kind::F32);
+}
+
+#[test]
+fn an_f16_frame_without_detections_gets_its_prototypes_in_a_reused_buffer() {
+    check_float_frame_without_detections(Kind::F16);
+}

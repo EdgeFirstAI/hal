@@ -146,7 +146,11 @@ impl Kept {
         buffer
             .try_reserve_exact(words)
             .map_err(|_| crate::Error::AllocationFailed { bytes })?;
-        if let Some(slot) = slots.iter_mut().find(|b| b.capacity() > 0) {
+        let smallest = slots
+            .iter_mut()
+            .filter(|b| b.capacity() > 0)
+            .min_by_key(|b| b.capacity());
+        if let Some(slot) = smallest {
             *slot = Vec::new();
         }
         Ok(buffer)
@@ -247,6 +251,30 @@ mod tests {
         assert_eq!(recycler.kept_buffers(), KEPT_BUFFERS);
         let again = recycler.tensor_from_slice(&[8u8; 4096], &[4096]).unwrap();
         assert_eq!(address(&again), held[0]);
+    }
+
+    #[test]
+    fn a_larger_request_replaces_the_smallest_held_buffer() {
+        for large_first in [true, false] {
+            let recycler = TensorRecycler::new();
+            let large = recycler.tensor_from_slice(&[1u8; 4096], &[4096]).unwrap();
+            let small = recycler.tensor_from_slice(&[2u8; 64], &[64]).unwrap();
+            let kept = address(&large);
+            if large_first {
+                drop(large);
+                drop(small);
+            } else {
+                drop(small);
+                drop(large);
+            }
+            assert_eq!(recycler.kept_buffers(), KEPT_BUFFERS);
+            let larger = recycler.tensor_from_slice(&[3u8; 8192], &[8192]).unwrap();
+            assert_eq!(recycler.kept_buffers(), 1, "large first {large_first}");
+            let again = recycler.tensor_from_slice(&[4u8; 4096], &[4096]).unwrap();
+            assert_eq!(address(&again), kept, "large first {large_first}");
+            assert_eq!(recycler.kept_buffers(), 0);
+            assert!(larger.map().unwrap().as_slice().iter().all(|&v| v == 3));
+        }
     }
 
     #[test]
