@@ -1211,6 +1211,39 @@ Byte-exactness across this whole path is frozen by the per-architecture
 golden fixtures in `tests/crop_golden.rs` — see
 [`TESTING.md`](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/TESTING.md#golden-fixtures-for-cropped-convert).
 
+### CPU backend threading
+
+The CPU backend runs its parallel work on rayon's global pool. Every parallel path cuts the destination into row bands that the pool's threads take as they become free, so a faster core takes more bands than a slower one. A band is a whole number of rows, each band writes its own rows only, and the bytes written are the same for any band size and any thread count, including one.
+
+**Format conversions.** `for_each_band` and `for_each_nv12_band` in `cpu/convert.rs` cut a conversion whose rows are independent into bands of `ceil(16384 / width)` rows, rounded up to an even count for a 4:2:0 plane, and call the conversion kernel once for each band. An image under 131072 pixels, a pool of one thread, and an image no taller than one band are a single call on the calling thread.
+
+| Conversion | Runs |
+|---|---|
+| NV12, NV16, NV24 → RGB, RGBA | In bands |
+| YUYV, VYUY → RGB, RGBA | In bands |
+| RGB, RGBA → NV12 | In bands |
+| RGBA → GREY | In bands |
+| YUYV, VYUY → NV12 | In bands on a machine with equal cores; a single call on one with unequal cores |
+| RGB ↔ RGBA | A single call |
+| RGBA ↔ BGRA | A single pass on the calling thread that exchanges the first and third byte of each pixel |
+| Same-format copy | A row copy on the calling thread |
+| Every other pair | A single call |
+
+A BGRA destination of any other source is the RGBA conversion above followed by the in-place byte exchange on the calling thread.
+
+**Unequal cores.** `cores_differ` reads `/sys/devices/system/cpu/cpu<N>/cpu_capacity` for every CPU, and `cpufreq/cpuinfo_max_freq` in the same directories, once for the process. The cores are unequal when the lowest value of either file is under four fifths of the highest. A machine that exposes neither file, and every system other than Linux and Android, has equal cores. A `CPUProcessor` takes the answer when it is created.
+
+**Bilinear resize on unequal cores.** `fast_image_resize` cuts each pass of a resize into as many equal parts as the pool has threads. On a machine with unequal cores `Resampler::in_bands` in `cpu/resize.rs` runs every bilinear resize that resamples both axes in its place, in the resampler's own order, vertical then horizontal:
+
+- **Vertical pass.** `bilinear_tap` and `bilinear_span` compute the resampler's tap positions, weights and fixed-point precision for the crop, and `blend_rows` applies them: each intermediate row is the weighted sum of two or three source rows, rounded and clamped as the resampler does. Rows are computed in bands of `ceil(16384 / source width)` rows.
+- **Horizontal pass.** The intermediate rows are cut into four row groups, each a multiple of four times the thread count in rows, and each group is one `fast_image_resize` call that resamples the horizontal axis only. The resampler cuts a group into up to one part for each thread, and the pool's threads take the parts as they become free.
+- **Intermediate.** The vertical pass writes into `resize_rows`, an image of the source width and the output height held by the processor. It writes only the columns the horizontal taps read. The buffer is reported with the resampler's own buffers under `resizer`.
+- **Small resizes.** An output under 65536 pixels runs both passes on the calling thread with a single resampler call.
+
+The path writes the bytes `fast_image_resize` writes for the same resize; `resizes_for_unequal_cores_match_the_resampler` compares the two over stretched, letterboxed, cropped, rotated and flipped converts of every pixel size. Nearest-neighbour resizes, resizes of one axis, and every resize on a machine with equal cores are a single `fast_image_resize` call, which the resampler threads itself.
+
+**Flip and rotation.** `flip_rotate_ndarray_pf` reduces a flip and a rotation to one mapping, `PixelWalk`: destination pixel `(y, x)` is source pixel `origin + y * row_step + x * col_step`, counted in pixels of the tight source. A row whose column step is 1 is copied whole, a row whose column step is -1 is copied pixel by pixel in reverse, and a quarter turn fills eight destination rows together so that each read takes eight adjacent source pixels. An image of 131072 pixels or more runs its rows, or its eight-row tiles, across the pool.
+
 ### EGL image cache
 
 The OpenGL backend maintains three independent LRU caches of EGLImages —
@@ -1416,6 +1449,10 @@ This is mathematically equivalent to Ultralytics' `retina_masks=True`
 26 matched detections on COCO val2017 confirms **0.993 mean mask IoU**
 between the two methods.
 
+### CPU implementation
+
+`CPUProcessor::draw_proto_masks` evaluates the fused algorithm for one destination row at a time. A row applies every detection whose box covers it, in detection order, so overlapping boxes blend in the same order on every row. When the boxes cover 4096 pixels or more in total the rows run across rayon's global pool; below that they run on the calling thread. Channel-last protos are read as four contiguous slices of one value per proto, and channel-first protos one value at a time at the plane stride. A pixel is drawn when its logit is zero or above and skipped when it is below -1e-6; the sigmoid is evaluated only for a logit between the two and for NaN, where its rounded value decides.
+
 ### GPU implementation (OpenGL)
 
 Draw path (`draw_proto_masks`) — sigmoid shaders with alpha blending:
@@ -1508,7 +1545,7 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 
 | Name | Holds |
 |---|---|
-| `resizer` | `fast_image_resize`'s retained intermediate image and coefficient tables. `bytes` is the retained intermediate. |
+| `resizer` | `fast_image_resize`'s retained intermediate image and coefficient tables, and on a machine with unequal cores the intermediate rows of a two-axis bilinear resize. `bytes` is the retained intermediates. |
 | `widen_scratch` | The `u8` image in the destination's format and size for the `u8` to float widen path |
 | `resize_destride_scratch` | A tight copy of a padded resize source |
 | `resize_dst_destride_scratch` | The tight resize output for a padded destination, copied out at the destination's stride |
@@ -1523,6 +1560,8 @@ On aarch64 the CPU materialize kernels take their dot products from `edgefirst_k
 | `packed_yuv_rgb` | The RGB intermediate of a packed YUV source converted to a planar destination |
 
 The resampler allocates its intermediate image and coefficient tables itself, with the infallible allocator. Before a resize whose intermediate image exceeds the retained one, the CPU backend reserves and frees that much memory and returns `AllocationFailed` when the reservation is refused, before the resampler runs. For bilinear interpolation the intermediate image's size is computed as follows, verified against `fast_image_resize` 6.1.0 and 6.2.0: the source columns from the first output pixel's first non-zero tap to the last output pixel's last, by the destination region's height, by the pixel size, plus one pixel. Nearest-neighbour resizes have none. A unit test compares that size with the resampler's retained bytes over random geometries. The reservation is the larger of the intermediate image and twice the retained one, plus the per-output-pixel tables of each resampled axis. A resize whose intermediate image fits the retained one reserves only coefficient tables larger than every earlier reservation, so crops of any position within the warmed-up sizes, such as tiles or a moving region of interest, reserve nothing.
+
+On a machine with unequal cores a two-axis bilinear resize does not use the resampler's intermediate image. Its intermediate is source width × output height × pixel size bytes, allocated by the CPU backend with a fallible exact reservation that returns `AllocationFailed` when it is refused. The size does not depend on the crop, so a resize to an output height the buffer already covers allocates nothing for any crop of the same source.
 
 **OpenGL backend (`"opengl"`).** Every entry is `GpuTexture` memory except `readback_scratch` (`Heap`) and `yuyv_stage`, whose memory is that of its image.
 

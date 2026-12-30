@@ -186,12 +186,14 @@ Each backend provides its own map type implementing `TensorMapTrait<T>`:
 
 | Tensor | Map | Mechanism |
 |--------|-----|-----------|
-| `DmaTensor<T>` | `DmaMap<T>` | `mmap` + `DMA_BUF_IOCTL_SYNC` for cache coherency |
+| `DmaTensor<T>` | `DmaMap<T>` | One `mmap` held by the tensor + `DMA_BUF_IOCTL_SYNC` around each map for cache coherency |
 | `IoSurfaceTensor<T>` | `IoSurfaceMap<T>` | `IOSurfaceLock`/`Unlock`; `CpuAccess::Read` takes `kIOSurfaceLockReadOnly` and skips the unlock flush |
 | `AHardwareBufferTensor<T>` | `AHardwareBufferMap<T>` | `AHardwareBuffer_lock` replaying the allocation's CPU usage values, masked to the requested direction |
 | `ShmTensor<T>` | `ShmMap<T>` | `mmap`/`munmap` on the POSIX shared memory fd |
 | `MemTensor<T>` | `MemMap<T>` | Direct raw pointer into `Vec<T>` (no syscall) |
 | `PboTensor<T>` | `PboMap<T>` | GL thread `glMapBufferRange` / `glUnmapBuffer` via channel |
+
+**The DMA-BUF mapping is kept.** A `DmaTensor` maps its whole buffer on the first CPU map (`DmaTensor::host_mapping`) and holds that mapping until the tensor is dropped. Every map of the tensor shares it, so only the first map takes the page faults of a new mapping. Each map still issues `DMA_BUF_SYNC_START` when it is created and the matching `DMA_BUF_SYNC_END` when it is dropped, in the direction of its `CpuAccess`. A tensor made by `try_clone` and a view each make their own mapping on their first map. The mapping is created under the shared side of the CPU mapping guard. `Tensor::pin_host` makes a separate mapping with no sync bracket.
 
 `TensorMap<T>` implements `Deref<Target=[T]>` and `DerefMut`. With the
 `ndarray` feature enabled, `TensorMapTrait` also provides `view()` /
