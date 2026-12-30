@@ -32,8 +32,14 @@ fn jaccard(a: [f32; 4], b: [f32; 4], iou: f32) -> bool {
     intersection > iou * union
 }
 
-/// The decoder's scalar greedy loop over `dead` flags.
-fn greedy(boxes: &[[f32; 4]], labels: Option<&[u32]>, iou: f32, cap: usize, dead: &mut [bool]) {
+/// The decoder's scalar greedy loop over `dead` flags; returns the last box it kept.
+fn greedy(
+    boxes: &[[f32; 4]],
+    labels: Option<&[u32]>,
+    iou: f32,
+    cap: usize,
+    dead: &mut [bool],
+) -> usize {
     let mut survivors = 0;
     for i in 0..boxes.len() {
         if dead[i] {
@@ -50,9 +56,18 @@ fn greedy(boxes: &[[f32; 4]], labels: Option<&[u32]>, iou: f32, cap: usize, dead
         }
         survivors += 1;
         if survivors >= cap {
-            break;
+            return i;
         }
     }
+    boxes.len()
+}
+
+/// `want` with the flags of `before` after box `last`: the kernels leave those boxes alone.
+fn up_to(mut want: Vec<bool>, before: &[bool], last: usize) -> Vec<bool> {
+    for (w, &b) in want.iter_mut().zip(before).skip(last.saturating_add(1)) {
+        *w = b;
+    }
+    want
 }
 
 /// Coordinates with specials: NaN (quiet, signalling, negative), infinities, signed zeros.
@@ -101,17 +116,18 @@ fn kernel(
     labels: Option<&[u32]>,
     iou: f32,
     cap: usize,
+    rest: bool,
     pre_dead: &[bool],
 ) -> Vec<bool> {
     let n = boxes.len();
     let np = n.next_multiple_of(LANES);
-    let mut coords = vec![vec![0f32; np]; 4];
+    let mut coords: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; np]);
     for (k, b) in boxes.iter().enumerate() {
         for c in 0..4 {
             coords[c][k] = b[c];
         }
     }
-    let labels = labels.map(|l| {
+    let mut labels = labels.map(|l| {
         let mut v = l.to_vec();
         v.resize(np, 0);
         v
@@ -119,14 +135,9 @@ fn kernel(
     let mut dead: Vec<u32> = (0..np)
         .map(|k| if k >= n || pre_dead[k] { !0 } else { 0 })
         .collect();
-    let c = [
-        &coords[0][..],
-        &coords[1][..],
-        &coords[2][..],
-        &coords[3][..],
-    ];
+    let c = coords.each_mut().map(Vec::as_mut_slice);
     // SAFETY: NEON is part of the aarch64 baseline.
-    assert!(unsafe { nms_greedy_neon(c, labels.as_deref(), iou, cap, &mut dead) });
+    assert!(unsafe { nms_greedy_neon(c, labels.as_deref_mut(), iou, cap, rest, &mut dead) });
     dead[..n].iter().map(|&d| d != 0).collect()
 }
 
@@ -149,12 +160,15 @@ fn greedy_matches_the_scalar_loop() {
                     for class_aware in [false, true] {
                         let l = class_aware.then_some(labels.as_slice());
                         let mut want = pre_dead.clone();
-                        greedy(&b, l, iou, cap, &mut want);
-                        let got = kernel(&b, l, iou, cap, &pre_dead);
-                        assert_eq!(
-                            got, want,
+                        let last = greedy(&b, l, iou, cap, &mut want);
+                        let what = format!(
                             "n {n} specials {specials} iou {iou} cap {cap} class_aware {class_aware}"
                         );
+                        let got = kernel(&b, l, iou, cap, true, &pre_dead);
+                        assert_eq!(got, want, "every box, {what}");
+                        let want = up_to(want, &pre_dead, last);
+                        let got = kernel(&b, l, iou, cap, false, &pre_dead);
+                        assert_eq!(got, want, "{what}");
                         cases += 1;
                     }
                 }
@@ -169,41 +183,34 @@ fn greedy_matches_the_scalar_loop() {
 fn identical_boxes_leave_one_per_class() {
     let b = vec![[0.1f32, 0.1, 0.5, 0.5]; 11];
     let labels: Vec<u32> = (0..11).map(|k| (k % 2) as u32).collect();
-    let got = kernel(&b, Some(&labels), 0.5, usize::MAX, &[false; 11]);
+    let got = kernel(&b, Some(&labels), 0.5, usize::MAX, false, &[false; 11]);
     let want: Vec<bool> = (0..11).map(|k| k > 1).collect();
     assert_eq!(got, want);
-    let got = kernel(&b, None, 0.5, usize::MAX, &[false; 11]);
+    let got = kernel(&b, None, 0.5, usize::MAX, false, &[false; 11]);
     assert_eq!(got, (0..11).map(|k| k > 0).collect::<Vec<_>>());
 }
 
 /// Invalid lengths return `false` and leave `dead` untouched.
 #[test]
 fn invalid_arguments_write_nothing() {
-    let x = [0.0f32; 8];
-    let x7 = [0.0f32; 7];
-    let one = [1.0f32; 8];
-    let labels = [0u32; 4];
-    for (coords, labels, len, valid) in [
-        ([&x[..], &x[..], &one[..], &one[..]], None, 8, true),
-        ([&x7[..], &x7[..], &x7[..], &x7[..]], None, 7, false),
-        ([&x[..], &x7[..], &one[..], &one[..]], None, 8, false),
-        (
-            [&x[..], &x[..], &one[..], &one[..]],
-            Some(&labels[..]),
-            8,
-            false,
-        ),
+    for (lens, labels, len, valid) in [
+        ([8, 8, 8, 8], None, 8, true),
+        ([7, 7, 7, 7], None, 7, false),
+        ([8, 7, 8, 8], None, 8, false),
+        ([8, 8, 8, 8], Some(4), 8, false),
+        ([4, 4, 4, 4], None, 3, false),
     ] {
+        let mut coords = lens.map(|l| vec![1.0f32; l]);
+        let mut labels = labels.map(|l| vec![0u32; l]);
         let mut dead = vec![7u32; len];
+        let c = coords.each_mut().map(Vec::as_mut_slice);
         // SAFETY: NEON is part of the aarch64 baseline.
-        let ok = unsafe { nms_greedy_neon(coords, labels, 0.5, usize::MAX, &mut dead) };
+        let ok =
+            unsafe { nms_greedy_neon(c, labels.as_deref_mut(), 0.5, usize::MAX, true, &mut dead) };
         assert_eq!(ok, valid, "len {len}");
         assert!(dead.iter().all(|&d| d == 7));
+        assert!(coords.iter().flatten().all(|&v| v == 1.0));
     }
-    let mut dead = [0u32; 4];
-    // SAFETY: NEON is part of the aarch64 baseline.
-    let ok = unsafe { nms_greedy_neon([&x[..4]; 4], None, 0.5, 1, &mut dead[..3]) };
-    assert!(!ok);
 }
 
 /// `jaccard4_neon` equals the scalar test for both argument orders.
@@ -264,24 +271,18 @@ fn jaccard_f16(a: [f16; 4], b: [f16; 4], iou: f16) -> bool {
 fn kernel_fp16(boxes: &[[f16; 4]], iou: f16, cap: usize, pre_dead: &[bool]) -> Vec<bool> {
     let n = boxes.len();
     let np = n.next_multiple_of(LANES_FP16);
-    let mut fields = vec![vec![f16::ZERO; np]; 4];
+    let mut fields: [Vec<f16>; 4] = std::array::from_fn(|_| vec![f16::ZERO; np]);
     for (k, b) in boxes.iter().enumerate() {
         for c in 0..4 {
             fields[c][k] = b[c];
         }
     }
-    let mut scratch = vec![f16::ZERO; 3 * np];
     let mut dead: Vec<u16> = (0..np)
         .map(|k| if k >= n || pre_dead[k] { !0 } else { 0 })
         .collect();
-    let c = [
-        &fields[0][..],
-        &fields[1][..],
-        &fields[2][..],
-        &fields[3][..],
-    ];
+    let c = fields.each_mut().map(Vec::as_mut_slice);
     // SAFETY: the callers checked FEAT_FP16.
-    assert!(unsafe { nms_greedy_neon_fp16(c, &mut scratch, iou, cap, &mut dead) });
+    assert!(unsafe { nms_greedy_neon_fp16(c, iou, cap, &mut dead) });
     dead[..n].iter().map(|&d| d != 0).collect()
 }
 
@@ -311,6 +312,7 @@ fn fp16_greedy_matches_the_rounded_scalar_loop() {
                 for cap in [usize::MAX, 0, 1, 10] {
                     let mut want = pre_dead.clone();
                     let mut survivors = 0;
+                    let mut last = n;
                     for i in 0..n {
                         if want[i] {
                             continue;
@@ -320,9 +322,11 @@ fn fp16_greedy_matches_the_rounded_scalar_loop() {
                         }
                         survivors += 1;
                         if survivors >= cap {
+                            last = i;
                             break;
                         }
                     }
+                    let want = up_to(want, &pre_dead, last);
                     let got = kernel_fp16(&b, iou, cap, &pre_dead);
                     assert_eq!(got, want, "n {n} specials {specials} iou {iou} cap {cap}");
                     cases += 1;
@@ -350,7 +354,7 @@ fn fp16_agrees_with_f32_away_from_the_threshold() {
             b.push([x + shift, y + shift, x + 8.0 + shift, y + 8.0 + shift]);
         }
     }
-    let f32_dead = kernel(&b, None, 0.5, usize::MAX, &vec![false; b.len()]);
+    let f32_dead = kernel(&b, None, 0.5, usize::MAX, false, &vec![false; b.len()]);
     let b16: Vec<[f16; 4]> = b.iter().map(|&b| centre_size(b, 1.0)).collect();
     let fp16_dead = kernel_fp16(&b16, h(0.5), usize::MAX, &vec![false; b.len()]);
     assert_eq!(fp16_dead, f32_dead);
@@ -387,23 +391,21 @@ fn fp16_invalid_arguments_write_nothing() {
         crate::test_support::report_skip("fp16_invalid_arguments_write_nothing needs FEAT_FP16");
         return;
     }
-    let x = [f16::ZERO; 16];
-    for (lens, scratch_len, dead_len, valid) in [
-        ([16, 16, 16, 16], 48, 16, true),
-        ([12, 12, 12, 12], 36, 12, false),
-        ([16, 8, 16, 16], 48, 16, false),
-        ([16, 16, 16, 16], 16, 16, false),
-        ([8, 8, 8, 8], 24, 16, false),
+    for (lens, dead_len, valid) in [
+        ([16, 16, 16, 16], 16, true),
+        ([12, 12, 12, 12], 12, false),
+        ([16, 8, 16, 16], 16, false),
+        ([8, 8, 8, 8], 16, false),
     ] {
-        let mut scratch = vec![f16::ONE; scratch_len];
+        let mut fields = lens.map(|l| vec![f16::ONE; l]);
         let mut dead = vec![7u16; dead_len];
-        let c = lens.map(|l| &x[..l]);
+        let c = fields.each_mut().map(Vec::as_mut_slice);
         // SAFETY: FEAT_FP16 was checked above.
-        let ok = unsafe { nms_greedy_neon_fp16(c, &mut scratch, h(0.5), usize::MAX, &mut dead) };
-        assert_eq!(ok, valid, "{lens:?} {scratch_len} {dead_len}");
+        let ok = unsafe { nms_greedy_neon_fp16(c, h(0.5), usize::MAX, &mut dead) };
+        assert_eq!(ok, valid, "{lens:?} {dead_len}");
         if !valid {
             assert!(dead.iter().all(|&d| d == 7));
-            assert!(scratch.iter().all(|&a| a == f16::ONE));
+            assert!(fields.iter().flatten().all(|&a| a == f16::ONE));
         }
     }
 }

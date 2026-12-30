@@ -10,7 +10,8 @@
 //! `FDIV`, so it equals the scalar function on every input, NaN and infinities included.
 //! Dequantize is `x · scale + bias` (two roundings, as the decoder's generic dequantize) and the
 //! box and score arithmetic is the decoder's scalar code, so every output equals the scalar
-//! decode bit for bit. Rows are converted a stack block at a time and then decoded from it.
+//! decode bit for bit. Rows are converted a stack block at a time and then decoded from it;
+//! 8-bit inputs of [`TABLE_MIN_VALUES`] values or more read their sigmoids from a table of all 256.
 
 #![cfg(target_arch = "aarch64")]
 
@@ -100,6 +101,85 @@ fn sigmoid_block<S: LoadF32>(src: &[S], dst: &mut [f32], dq: impl Fn(F32x16) -> 
     });
 }
 
+/// Fills `dst` with `fast_sigmoid` of the dequantized `src`.
+#[inline(always)]
+fn sigmoids<S: LoadF32>(src: &[S], dst: &mut [f32], dequant: Option<(f32, Option<f32>)>) {
+    match dequant {
+        None => sigmoid_block(src, dst, |v| v),
+        Some((scale, None)) => {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            let s = unsafe { vdupq_n_f32(scale) };
+            sigmoid_block(src, dst, |v| v.map(|x| unsafe { vmulq_f32(x, s) }));
+        }
+        Some((scale, Some(bias))) => {
+            // SAFETY: NEON is part of the aarch64 baseline.
+            let (s, b) = unsafe { (vdupq_n_f32(scale), vdupq_n_f32(bias)) };
+            sigmoid_block(src, dst, |v| {
+                v.map(|x| unsafe { vaddq_f32(vmulq_f32(x, s), b) })
+            });
+        }
+    }
+}
+
+/// Values from which an 8-bit input is decoded through a table of its 256 sigmoids.
+const TABLE_MIN_VALUES: usize = 2048;
+
+/// An 8-bit input and its bit pattern.
+trait Byte: LoadF32 {
+    fn from_bits(bits: u8) -> Self;
+    fn to_bits(self) -> u8;
+}
+
+impl Byte for u8 {
+    #[inline(always)]
+    fn from_bits(bits: u8) -> Self {
+        bits
+    }
+    #[inline(always)]
+    fn to_bits(self) -> u8 {
+        self
+    }
+}
+
+impl Byte for i8 {
+    #[inline(always)]
+    fn from_bits(bits: u8) -> Self {
+        bits as i8
+    }
+    #[inline(always)]
+    fn to_bits(self) -> u8 {
+        self as u8
+    }
+}
+
+/// [`sigmoids`] of every value of `S`, indexed by bit pattern.
+fn sigmoid_table<S: Byte>(dequant: Option<(f32, Option<f32>)>) -> [f32; 256] {
+    let values: [S; 256] = std::array::from_fn(|bits| S::from_bits(bits as u8));
+    let mut table = [0f32; 256];
+    sigmoids(&values, &mut table, dequant);
+    table
+}
+
+/// [`split_rows`] of an 8-bit input, through [`sigmoid_table`] from [`TABLE_MIN_VALUES`] values.
+#[inline(always)]
+fn split_rows_bytes<S: Byte>(
+    src: &[S],
+    dequant: Option<(f32, Option<f32>)>,
+    grid: &SplitGrid<'_>,
+    boxes: &mut [MaybeUninit<f32>],
+    scores: &mut [MaybeUninit<f32>],
+) -> bool {
+    if src.len() < TABLE_MIN_VALUES {
+        return split_rows(src, grid, boxes, scores, |s, d| sigmoids(s, d, dequant));
+    }
+    let table = sigmoid_table::<S>(dequant);
+    split_rows(src, grid, boxes, scores, |s, d| {
+        for (o, &v) in d.iter_mut().zip(s) {
+            *o = table[usize::from(v.to_bits())];
+        }
+    })
+}
+
 /// The row count of `src` when every length and the grid fit.
 fn checked_rows<S>(src: &[S], grid: &SplitGrid<'_>, boxes: usize, scores: usize) -> Option<usize> {
     let nc = grid.classes;
@@ -119,13 +199,15 @@ fn checked_rows<S>(src: &[S], grid: &SplitGrid<'_>, boxes: usize, scores: usize)
     fits.then_some(rows)
 }
 
+/// The split decode of whole rows `src`, `sigmoid` filling a block with the sigmoids of its
+/// dequantized values.
 #[inline(always)]
 fn split_rows<S: LoadF32>(
     src: &[S],
-    dequant: Option<(f32, Option<f32>)>,
     grid: &SplitGrid<'_>,
     boxes: &mut [MaybeUninit<f32>],
     scores: &mut [MaybeUninit<f32>],
+    sigmoid: impl Fn(&[S], &mut [f32]),
 ) -> bool {
     if checked_rows(src, grid, boxes.len(), scores.len()).is_none() {
         return false;
@@ -147,21 +229,7 @@ fn split_rows<S: LoadF32>(
         let Some(sig) = sig.get_mut(..src.len()) else {
             return false;
         };
-        match dequant {
-            None => sigmoid_block(src, sig, |v| v),
-            Some((scale, None)) => {
-                // SAFETY: NEON is part of the aarch64 baseline.
-                let s = unsafe { vdupq_n_f32(scale) };
-                sigmoid_block(src, sig, |v| v.map(|x| unsafe { vmulq_f32(x, s) }));
-            }
-            Some((scale, Some(bias))) => {
-                // SAFETY: NEON is part of the aarch64 baseline.
-                let (s, b) = unsafe { (vdupq_n_f32(scale), vdupq_n_f32(bias)) };
-                sigmoid_block(src, sig, |v| {
-                    v.map(|x| unsafe { vaddq_f32(vmulq_f32(x, s), b) })
-                });
-            }
-        }
+        sigmoid(src, sig);
         let rows = sig
             .chunks_exact(row)
             .zip(boxes.chunks_exact_mut(4))
@@ -217,12 +285,30 @@ macro_rules! split_in {
                 boxes: &mut [MaybeUninit<f32>],
                 scores: &mut [MaybeUninit<f32>],
             ) -> bool {
-                split_rows(src, dequant, grid, boxes, scores)
+                split_rows(src, grid, boxes, scores, |s, d| sigmoids(s, d, dequant))
             }
         }
     )*};
 }
-split_in!(i8, u8, i16, u16, f32, f16);
+split_in!(i16, u16, f32, f16);
+
+macro_rules! split_in_bytes {
+    ($($t:ty),*) => {$(
+        impl SplitIn for $t {
+            #[inline]
+            fn modelpack_split_rows_neon(
+                src: &[Self],
+                dequant: Option<(f32, Option<f32>)>,
+                grid: &SplitGrid<'_>,
+                boxes: &mut [MaybeUninit<f32>],
+                scores: &mut [MaybeUninit<f32>],
+            ) -> bool {
+                split_rows_bytes(src, dequant, grid, boxes, scores)
+            }
+        }
+    )*};
+}
+split_in_bytes!(i8, u8);
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

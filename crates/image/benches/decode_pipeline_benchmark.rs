@@ -64,15 +64,30 @@ fn bench_decode_strided(suite: &mut BenchSuite) {
     // An oversized tensor, for a strided decode.
     let max_w = TEST_IMAGES.iter().map(|i| i.width).max().unwrap();
     let max_h = TEST_IMAGES.iter().map(|i| i.height).max().unwrap();
-    let mut input = TensorDyn::image(
-        max_w,
-        max_h,
-        PixelFormat::Nv12,
-        DType::U8,
-        None,
-        edgefirst_tensor::CpuAccess::ReadWrite,
-    )
-    .unwrap();
+    // A DMA-BUF destination where a hardware JPEG decoder can write it, host memory otherwise.
+    let image = |memory| {
+        TensorDyn::image(
+            max_w,
+            max_h,
+            PixelFormat::Nv12,
+            DType::U8,
+            memory,
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+    };
+    let dma = edgefirst_tensor::TensorMemory::DmaBuf;
+    let hardware = edgefirst_codec::capabilities().is_ok_and(|found| {
+        found.iter().any(|c| {
+            c.hardware
+                && c.codec == edgefirst_codec::Codec::Jpeg
+                && c.direction == edgefirst_codec::Direction::Decode
+        })
+    });
+    let mut input = (hardware && dma.is_available())
+        .then(|| image(Some(dma)).ok())
+        .flatten()
+        .unwrap_or_else(|| image(None).unwrap());
+    println!("  destination memory: {:?}", input.memory());
     let stride = input.effective_row_stride().unwrap_or(0);
 
     for img in TEST_IMAGES {

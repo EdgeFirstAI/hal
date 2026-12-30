@@ -59,8 +59,8 @@ fn every_neon_tier_runs_a_kernel_for_each_score_type() {
             want,
             "ge {what}"
         );
-        let row = row_argmax_kernel(isa, &cols[0]).map(|(i, t)| (t, i));
-        let want_row = (want != Ran::Scalar).then_some((want, 36));
+        let row = row_argmax_at_least_kernel(isa, &cols[0], v).map(|(i, t)| (t, i));
+        let want_row = (want != Ran::Scalar).then_some((want, Some(36)));
         assert_eq!(row, want_row, "row {what}");
     }
     for (name, isa) in tiers() {

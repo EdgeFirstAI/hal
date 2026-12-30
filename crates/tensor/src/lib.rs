@@ -89,6 +89,7 @@ mod pbo;
 pub mod pin;
 mod preprocess;
 pub mod protocol;
+mod recycle;
 pub mod scratch;
 #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
 mod shm;
@@ -171,6 +172,7 @@ pub use protocol::{
     dtype as tensor_dtype, dtype_to_dtype, format as tensor_format, format_from_code,
     kind as tensor_kind, SendPtr, TensorDesc, ABI_VERSION,
 };
+pub use recycle::TensorRecycler;
 pub use scratch::{BufferMemory, BufferStats};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -2690,12 +2692,16 @@ where
                 expected.map_or_else(|| "overflows usize".to_owned(), |n| n.to_string()),
             )));
         }
-        let t = Self::new(shape, Some(TensorMemory::Mem), None)?;
-        {
-            let mut m = t.map()?;
-            m.as_mut_slice().copy_from_slice(values);
-        }
-        Ok(t)
+        let _span = tracing::trace_span!(
+            "tensor.alloc",
+            ?shape,
+            memory = ?Some(TensorMemory::Mem),
+            dtype = std::any::type_name::<T>(),
+        )
+        .entered();
+        MemTensor::<T>::from_slice(values, shape, None)
+            .map(TensorStorage::Mem)
+            .map(Self::wrap)
     }
 
     /// Wrap externally-owned memory as a tensor without copying. The tensor

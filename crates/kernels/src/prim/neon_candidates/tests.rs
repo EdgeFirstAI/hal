@@ -107,7 +107,7 @@ const CLASSES: [usize; 6] = [1, 2, 3, 17, 80, 91];
 
 /// Every column, row and threshold-position case of one kernel set against the scalar fold.
 macro_rules! check_kernels {
-    ($t:ty, $lanes:ty, $column:path, $row:path, $ge:path) => {{
+    ($t:ty, $lanes:ty, $column:path, $row:path, $row_at_least:path, $ge:path) => {{
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut cases = 0usize;
         for narrow in [true, false] {
@@ -145,6 +145,19 @@ macro_rules! check_kernels {
                         ),
                     }
 
+                    // SAFETY: as above.
+                    let at_least = unsafe { $row_at_least(&row, threshold) };
+                    let passing = r.map(|(s, i)| {
+                        (s.partial_cmp(&threshold) != Some(std::cmp::Ordering::Less))
+                            .then_some((s.bits(), i))
+                    });
+                    assert_eq!(
+                        at_least.map(|found| found.map(|(s, i)| (s.bits(), i))),
+                        passing,
+                        "row at least, len {}",
+                        row.len()
+                    );
+
                     let mut hits = Vec::new();
                     // SAFETY: as above.
                     unsafe { $ge(&row, threshold, |i| hits.push(i)) };
@@ -166,6 +179,7 @@ fn i8_kernels_match_the_scalar_fold() {
         I8,
         column_argmax_i8_neon,
         row_argmax_i8_neon,
+        row_argmax_at_least_i8_neon,
         ge_indices_i8_neon
     );
 }
@@ -177,6 +191,7 @@ fn u8_kernels_match_the_scalar_fold() {
         U8,
         column_argmax_u8_neon,
         row_argmax_u8_neon,
+        row_argmax_at_least_u8_neon,
         ge_indices_u8_neon
     );
 }
@@ -188,6 +203,7 @@ fn i16_kernels_match_the_scalar_fold() {
         I16,
         column_argmax_i16_neon,
         row_argmax_i16_neon,
+        row_argmax_at_least_i16_neon,
         ge_indices_i16_neon
     );
 }
@@ -199,6 +215,7 @@ fn u16_kernels_match_the_scalar_fold() {
         U16,
         column_argmax_u16_neon,
         row_argmax_u16_neon,
+        row_argmax_at_least_u16_neon,
         ge_indices_u16_neon
     );
 }
@@ -210,6 +227,7 @@ fn f32_kernels_match_the_scalar_fold() {
         F32,
         column_argmax_f32_neon,
         row_argmax_f32_neon,
+        row_argmax_at_least_f32_neon,
         ge_indices_f32_neon
     );
 }
@@ -221,6 +239,7 @@ fn f16_kernels_match_the_scalar_fold() {
         F16Widened,
         column_argmax_f16_neon,
         row_argmax_f16_neon,
+        row_argmax_at_least_f16_neon,
         ge_indices_f16_neon
     );
 }
@@ -236,6 +255,7 @@ fn f16_fp16_kernels_match_the_scalar_fold() {
         F16Native,
         column_argmax_f16_neon_fp16,
         row_argmax_f16_neon_fp16,
+        row_argmax_at_least_f16_neon_fp16,
         ge_indices_f16_neon_fp16
     );
 }

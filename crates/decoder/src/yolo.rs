@@ -2190,31 +2190,28 @@ pub(crate) fn quant_protos_tensor<
         (&[h, w, k][..], ProtoLayout::Nhwc)
     };
 
-    let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)?;
-    if copy {
-        let mut m = protos_tensor.map()?;
-        let dst = m.as_mut_slice();
-        // SAFETY: `PROTO` is `i8` (checked by `TypeId` above) and a
-        // standard-layout view is contiguous over `protos.len()` elements.
-        if protos.is_standard_layout() {
-            let src: &[i8] =
-                unsafe { std::slice::from_raw_parts(protos.as_ptr() as *const i8, protos.len()) };
-            dst.copy_from_slice(src);
-        } else if protos.ndim() == 3 && protos.strides() == [w as isize, 1, (h * w) as isize] {
-            // NCHW physical layout: sequential copy without a transpose.
-            let total = h * w * k;
-            // SAFETY: `protos.as_ptr()` points to `total` contiguous `i8`
-            // elements.
-            let src: &[i8] =
-                unsafe { std::slice::from_raw_parts(protos.as_ptr() as *const i8, total) };
-            dst.copy_from_slice(src);
-        } else {
-            for (d, s) in dst.iter_mut().zip(protos.iter()) {
+    let contiguous = protos.is_standard_layout()
+        || (protos.ndim() == 3 && protos.strides() == [w as isize, 1, (h * w) as isize]);
+    let protos_tensor = if copy && contiguous {
+        // SAFETY: `PROTO` is `i8` (checked by `TypeId` above) and the view covers
+        // `protos.len()` contiguous elements in its physical layout.
+        let src: &[i8] =
+            unsafe { std::slice::from_raw_parts(protos.as_ptr() as *const i8, protos.len()) };
+        match crate::recycle::tensor_from_slice(src, proto_shape)? {
+            Some(tensor) => tensor,
+            None => Tensor::<i8>::from_slice(src, proto_shape)?,
+        }
+    } else {
+        let protos_tensor = Tensor::<i8>::new(proto_shape, Some(TensorMemory::Mem), None)?;
+        if copy {
+            let mut m = protos_tensor.map()?;
+            for (d, s) in m.as_mut_slice().iter_mut().zip(protos.iter()) {
                 let v_i8: i8 = s.as_();
                 *d = v_i8;
             }
         }
-    }
+        protos_tensor
+    };
     let tensor_quant =
         edgefirst_tensor::Quantization::per_tensor(quant_protos.scale, quant_protos.zero_point);
     let protos_tensor = protos_tensor.with_quantization(tensor_quant)?;
@@ -2253,6 +2250,12 @@ impl FloatProtoElem for f32 {
     fn arrayview3_into_tensor_dyn(
         view: ArrayView3<'_, f32>,
     ) -> edgefirst_tensor::Result<edgefirst_tensor::TensorDyn> {
+        if let Some(values) = view.as_slice() {
+            let (h, w, c) = view.dim();
+            if let Some(tensor) = crate::recycle::tensor_from_slice(values, &[h, w, c])? {
+                return Ok(tensor.into());
+            }
+        }
         edgefirst_tensor::Tensor::<f32>::from_arrayview3(view).map(Into::into)
     }
 }
@@ -2267,6 +2270,12 @@ impl FloatProtoElem for half::f16 {
     fn arrayview3_into_tensor_dyn(
         view: ArrayView3<'_, half::f16>,
     ) -> edgefirst_tensor::Result<edgefirst_tensor::TensorDyn> {
+        if let Some(values) = view.as_slice() {
+            let (h, w, c) = view.dim();
+            if let Some(tensor) = crate::recycle::tensor_from_slice(values, &[h, w, c])? {
+                return Ok(tensor.into());
+            }
+        }
         edgefirst_tensor::Tensor::<half::f16>::from_arrayview3(view).map(Into::into)
     }
 }

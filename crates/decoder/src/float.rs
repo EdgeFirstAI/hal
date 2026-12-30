@@ -18,31 +18,22 @@
 
 use crate::neon_dispatch::{
     column_argmax, column_hits, ge_indices_kernel, jaccard4_kernel, keep_unflagged, nms_dead,
-    nms_isa, row_arg_max, score_columns, sort_by_score_desc, widen, Isa, Ran, PAR_MIN_ROW_SCORES,
-    PAR_MIN_SCORES, ROWS_PER_TASK,
+    nms_isa, row_arg_max_at_least, score_columns, sort_by_score_desc, widen, Isa, Ran,
+    PAR_MIN_ROW_SCORES, PAR_MIN_SCORES, ROWS_PER_TASK,
 };
 use crate::{alloc, BBoxTypeTrait, BoundingBox, DecoderResult, DetectBox};
 use ndarray::{ArrayView1, ArrayView2};
 use num_traits::{AsPrimitive, Float};
 
-/// Score elements from which a row-major filter runs on the rayon pool on `isa`.
-fn par_min_scores(isa: Isa) -> usize {
-    if isa.is_scalar() {
-        PAR_MIN_SCORES
-    } else {
-        PAR_MIN_ROW_SCORES
-    }
-}
-
 /// `f` over every `(index, score row)`, keeping the `Some`s in row order, on the rayon pool
 /// when the score array is large.
-fn filter_map_rows<SCORE, T, F>(isa: Isa, scores: ArrayView2<SCORE>, f: F) -> DecoderResult<Vec<T>>
+fn filter_map_rows<SCORE, T, F>(scores: ArrayView2<SCORE>, f: F) -> DecoderResult<Vec<T>>
 where
     SCORE: Sync,
     T: Send,
     F: Fn(usize, ArrayView1<SCORE>) -> Option<T> + Sync + Send,
 {
-    filter_rows(isa, scores, scores, |i, score, _, out| {
+    filter_rows(scores, scores, |i, score, _, out| {
         if let Some(t) = f(i, score) {
             alloc::try_push(out, t)?;
         }
@@ -53,7 +44,6 @@ where
 /// `f` over every `(index, score row, box row)`, appending its candidates to one list in row
 /// order, on the rayon pool when the score array is large.
 fn filter_rows<BOX, SCORE, T, F>(
-    isa: Isa,
     boxes: ArrayView2<BOX>,
     scores: ArrayView2<SCORE>,
     f: F,
@@ -73,12 +63,15 @@ where
         }
         Ok(())
     };
-    if n * nc < par_min_scores(isa) {
+    if n * nc < PAR_MIN_SCORES {
         let mut out = Vec::new();
         rows(0..n, &mut out)?;
         Ok(out)
     } else {
-        alloc::par_ranges(n, ROWS_PER_TASK, rows)
+        let piece = n
+            .div_ceil(4 * rayon::current_num_threads().max(1))
+            .max(ROWS_PER_TASK);
+        alloc::par_ranges(n, piece, rows)
     }
 }
 
@@ -175,11 +168,8 @@ pub(crate) fn argmax_candidates<
                 .filter_map(|(i, c)| scores.get((i, c)).map(|&s| detect(i, s, c))),
         );
     }
-    filter_map_rows(isa, scores, |i, score| {
-        let (score_, label) = row_arg_max(isa, score);
-        if score_ < threshold {
-            return None;
-        }
+    filter_map_rows(scores, |i, score| {
+        let (score_, label) = row_arg_max_at_least(isa, score, threshold)?;
         Some(detect(i, score_, label))
     })
 }
@@ -329,47 +319,41 @@ pub(crate) fn multilabel_candidates<
             }
         }
     }
-    filter_rows(
-        isa,
-        boxes,
-        scores,
-        |anchor_idx, score_row, bbox_row, out| {
-            // The bbox is computed once, for the first class that passes.
-            let mut bbox: Option<BoundingBox> = None;
-            let mut failed = Ok(());
-            let mut emit = |label: usize| {
-                if let Some(&score) = score_row.get(label) {
-                    let bbox =
-                        *bbox.get_or_insert_with(|| B::ndarray_to_xyxy_float(bbox_row).into());
-                    if failed.is_ok() {
-                        failed = alloc::try_push(
-                            out,
-                            (
-                                DetectBox {
-                                    label,
-                                    score: score.as_(),
-                                    bbox,
-                                },
-                                anchor_idx,
-                            ),
-                        );
-                    }
-                }
-            };
-            let ran = score_row.as_slice().map_or(Ran::Scalar, |r| {
-                ge_indices_kernel(isa, r, threshold, &mut emit)
-            });
-            if ran == Ran::Scalar {
-                for (label, &score) in score_row.iter().enumerate() {
-                    if score >= threshold {
-                        emit(label);
-                    }
+    filter_rows(boxes, scores, |anchor_idx, score_row, bbox_row, out| {
+        // The bbox is computed once, for the first class that passes.
+        let mut bbox: Option<BoundingBox> = None;
+        let mut failed = Ok(());
+        let mut emit = |label: usize| {
+            if let Some(&score) = score_row.get(label) {
+                let bbox = *bbox.get_or_insert_with(|| B::ndarray_to_xyxy_float(bbox_row).into());
+                if failed.is_ok() {
+                    failed = alloc::try_push(
+                        out,
+                        (
+                            DetectBox {
+                                label,
+                                score: score.as_(),
+                                bbox,
+                            },
+                            anchor_idx,
+                        ),
+                    );
                 }
             }
-            failed?;
-            Ok(())
-        },
-    )
+        };
+        let ran = score_row.as_slice().map_or(Ran::Scalar, |r| {
+            ge_indices_kernel(isa, r, threshold, &mut emit)
+        });
+        if ran == Ran::Scalar {
+            for (label, &score) in score_row.iter().enumerate() {
+                if score >= threshold {
+                    emit(label);
+                }
+            }
+        }
+        failed?;
+        Ok(())
+    })
 }
 
 /// [`postprocess_boxes_multilabel_index_float`] without anchor indices.

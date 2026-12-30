@@ -81,6 +81,8 @@ pub struct Decoder {
     /// with per-scale children. The `Mutex` guards the per-frame buffers,
     /// which the `&self` decode calls mutate.
     pub(crate) per_scale: Option<std::sync::Mutex<crate::per_scale::PerScaleDecoder>>,
+    /// Buffers of dropped prototype tensors, reused by later decodes.
+    pub(crate) proto_store: edgefirst_tensor::TensorRecycler,
     /// Semantic segmentation output: a `decoder: semantic` output, or the
     /// segmentation output of a ModelPack model.
     pub(crate) semantic: Option<crate::semantic::SemanticConfig>,
@@ -142,6 +144,7 @@ impl Clone for Decoder {
             binding: self.binding.clone(),
             merged_order: self.merged_order.clone(),
             per_scale: None,
+            proto_store: Default::default(),
             semantic: self.semantic.clone(),
         }
     }
@@ -1459,6 +1462,7 @@ impl Decoder {
         output_boxes: &mut Vec<DetectBox>,
         multi_label: bool,
     ) -> Result<Option<ProtoData>, DecoderError> {
+        let _store = crate::recycle::enter(&self.proto_store);
         let path = self.decode_path_label();
         let _span = tracing::trace_span!(
             "decoder.decode_proto",

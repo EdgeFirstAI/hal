@@ -295,6 +295,35 @@ fn check_int_score_sort<S: num_traits::PrimInt + Send + std::fmt::Debug>(seed: u
     }
 }
 
+/// `sort_by_int_score_desc` of scores within a narrow window of `S` is the stable descending
+/// sort.
+fn check_narrow_int_score_sort<S: num_traits::PrimInt + Send + std::fmt::Debug>(seed: u64) {
+    let mut rng = Rng(seed);
+    let base = S::max_value() - S::from(40).unwrap_or_else(S::one);
+    for n in [SMALL_NMS_BOXES + 1, 300, 4099] {
+        let mut boxes: Vec<(S, usize)> = (0..n)
+            .map(|k| {
+                let step = S::from(rng.next() % 37).unwrap_or_else(S::zero);
+                (base + step, k)
+            })
+            .collect();
+        let mut want = boxes.clone();
+        want.sort_by(|a, b| b.0.cmp(&a.0));
+        sort_by_int_score_desc(&mut boxes, |b| b.0).unwrap();
+        assert_eq!(boxes, want, "{} n {n}", std::any::type_name::<S>());
+    }
+}
+
+#[test]
+fn int_score_sort_of_a_narrow_window_is_the_stable_descending_sort() {
+    check_narrow_int_score_sort::<i8>(0x0bad_cafe);
+    check_narrow_int_score_sort::<u8>(0x1bad_cafe);
+    check_narrow_int_score_sort::<i16>(0x2bad_cafe);
+    check_narrow_int_score_sort::<u32>(0x3bad_cafe);
+    check_narrow_int_score_sort::<i64>(0x4bad_cafe);
+    check_narrow_int_score_sort::<u64>(0x5bad_cafe);
+}
+
 #[test]
 fn int_score_sort_is_the_stable_descending_sort() {
     check_int_score_sort::<i8>(0x1234_5678);

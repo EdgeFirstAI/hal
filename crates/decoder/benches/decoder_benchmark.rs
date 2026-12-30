@@ -390,9 +390,8 @@ fn bench_f32_decode_boxes(suite: &mut BenchSuite) {
     let mut buf = vec![0.0; 84 * 8400];
     dequantize_cpu_chunked(&out, quant, &mut buf);
 
+    let out = ndarray::Array2::from_shape_vec((84, 8400), buf).unwrap();
     let result = run_bench("decoder/f32/decode_boxes", WARMUP, ITERATIONS, || {
-        let out = buf.clone();
-        let out = ndarray::Array2::from_shape_vec((84, 8400), out).unwrap();
         let boxes_tensor = out.slice(s![..4, ..,]).reversed_axes();
         let scores_tensor = out.slice(s![4..(80 + 4), ..,]).reversed_axes();
         let boxes =
