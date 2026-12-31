@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-31
+
 ### Added
 
 - **Channel-first int8 protos on OpenGL (`edgefirst-image`).** `draw_proto_masks` on the OpenGL backend draws `ProtoData` whose int8 protos are `ProtoLayout::Nchw`, as the decoder returns them for a model with channel-first int8 protos such as an RKNN one. In the two-pass mode on GPUs other than Vivante and PowerVR the protos are uploaded as they are, one per texture layer; in the nearest and bilinear modes, and in the two-pass mode on Vivante and PowerVR, they are repacked four per texture layer. It returned `NotSupported` before, and still does for channel-first float protos.
