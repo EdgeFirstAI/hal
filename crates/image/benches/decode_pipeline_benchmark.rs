@@ -17,7 +17,7 @@ mod common;
 
 use common::{run_bench, BenchSuite};
 
-use edgefirst_codec::{ImageDecoder, ImageLoad};
+use edgefirst_codec::{Engine, ImageDecoder, ImageLoad};
 use edgefirst_image::{Crop, ImageProcessor, ImageProcessorTrait};
 use edgefirst_tensor::{DType, PixelFormat, TensorDyn};
 
@@ -52,6 +52,30 @@ fn load_image_data(filename: &str) -> Vec<u8> {
     edgefirst_bench::testdata::read(filename)
 }
 
+/// Selects the engine the NV12 cells decode with and returns it: V4L2 when this platform has
+/// the decoder and it decodes every test image into `input`, the CPU otherwise.
+fn nv12_engine(decoder: &mut ImageDecoder, input: &mut TensorDyn) -> Engine {
+    let listed = edgefirst_codec::capabilities().is_ok_and(|found| {
+        found.iter().any(|c| {
+            c.engine == Engine::V4l2
+                && c.codec == edgefirst_codec::Codec::Jpeg
+                && c.direction == edgefirst_codec::Direction::Decode
+                && c.formats.contains(&PixelFormat::Nv12)
+        })
+    });
+    decoder.set_engine(Engine::V4l2);
+    let decodes = listed
+        && TEST_IMAGES.iter().all(|img| {
+            input
+                .load_image(decoder, &load_image_data(img.filename))
+                .is_ok()
+        });
+    if !decodes {
+        decoder.set_engine(Engine::Cpu);
+    }
+    decoder.engine()
+}
+
 /// Benchmark: JPEG decode into strided tensor (decode only).
 ///
 /// Colour JPEGs decode to their native NV12 layout; the decoder configures
@@ -64,15 +88,35 @@ fn bench_decode_strided(suite: &mut BenchSuite) {
     // An oversized tensor, for a strided decode.
     let max_w = TEST_IMAGES.iter().map(|i| i.width).max().unwrap();
     let max_h = TEST_IMAGES.iter().map(|i| i.height).max().unwrap();
-    let mut input = TensorDyn::image(
-        max_w,
-        max_h,
-        PixelFormat::Nv12,
-        DType::U8,
-        None,
-        edgefirst_tensor::CpuAccess::ReadWrite,
-    )
-    .unwrap();
+    let image = |memory| {
+        TensorDyn::image(
+            max_w,
+            max_h,
+            PixelFormat::Nv12,
+            DType::U8,
+            memory,
+            edgefirst_tensor::CpuAccess::ReadWrite,
+        )
+    };
+    // A DMA-BUF destination written by the V4L2 decoder where it decodes every test image,
+    // host memory written by the CPU decoder otherwise.
+    let dma = edgefirst_tensor::TensorMemory::DmaBuf;
+    let mut candidate = dma.is_available().then(|| image(Some(dma)).ok()).flatten();
+    let hardware = candidate
+        .as_mut()
+        .is_some_and(|input| nv12_engine(&mut decoder, input) == Engine::V4l2);
+    let mut input = match candidate {
+        Some(input) if hardware => input,
+        _ => {
+            decoder.set_engine(Engine::Cpu);
+            image(None).unwrap()
+        }
+    };
+    println!(
+        "  engine: {}, destination memory: {:?}",
+        decoder.engine(),
+        input.memory()
+    );
     let stride = input.effective_row_stride().unwrap_or(0);
 
     for img in TEST_IMAGES {
@@ -144,6 +188,18 @@ fn bench_decode_convert(
             edgefirst_tensor::CpuAccess::ReadWrite,
         )
         .expect("Failed to create output tensor");
+
+    // The fused cells decode on the CPU; the NV12 cells on one engine for every image.
+    if decode_fmt == PixelFormat::Rgb {
+        decoder.set_engine(Engine::Cpu);
+    } else {
+        nv12_engine(&mut decoder, &mut input);
+    }
+    println!(
+        "  engine: {}, input memory: {:?}",
+        decoder.engine(),
+        input.memory()
+    );
 
     for img in TEST_IMAGES {
         let data = load_image_data(img.filename);

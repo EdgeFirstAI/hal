@@ -76,6 +76,16 @@ impl<T> MemBacking<T> {
         Ok(MemBacking::Owned(cells.into_boxed_slice()))
     }
 
+    /// Build a backing holding a copy of `values`.
+    fn copied(values: &[T]) -> Result<Self>
+    where
+        T: Copy,
+    {
+        let mut cells = crate::alloc::try_vec_with_capacity::<UnsafeCell<T>>(values.len())?;
+        cells.extend(values.iter().map(|&v| UnsafeCell::new(v)));
+        Ok(MemBacking::Owned(cells.into_boxed_slice()))
+    }
+
     /// Build a zeroed backing of `n` elements, using the allocator's zeroed
     /// (calloc) path when `T` is one of HAL's primitive numeric element types
     /// (`crate::dtype_of` is `Some`). Any other `T` falls back to the
@@ -168,6 +178,39 @@ impl<T> MemTensor<T>
 where
     T: Num + Clone + fmt::Debug + Send + Sync,
 {
+    /// A tensor of `shape` holding a copy of `values`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidSize`] if `shape` is empty, [`Error::InvalidShape`] if
+    /// `values.len()` is not `shape`'s element count, and
+    /// [`Error::AllocationFailed`] when the copy cannot be allocated.
+    pub(crate) fn from_slice(values: &[T], shape: &[usize], name: Option<&str>) -> Result<Self>
+    where
+        T: Copy,
+    {
+        if shape.is_empty() {
+            return Err(Error::InvalidSize(0));
+        }
+        if crate::alloc::shape_len(shape)? != values.len() {
+            return Err(Error::InvalidShape(format!(
+                "from_slice: values.len()={} does not match shape {shape:?}",
+                values.len()
+            )));
+        }
+        let name = name.unwrap_or("mem_tensor").to_owned();
+        let shape = crate::alloc::try_to_vec(shape)?;
+        let data = Arc::new(MemBacking::copied(values)?);
+        let identity = identity_from_ptr(&data);
+        Ok(MemTensor {
+            name,
+            shape,
+            data,
+            offset: 0,
+            identity,
+        })
+    }
+
     /// Allocate `byte_capacity` bytes and set an initial logical `shape` (whose
     /// byte size must fit the capacity).
     pub(crate) fn with_capacity_bytes(

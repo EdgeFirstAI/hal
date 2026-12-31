@@ -89,6 +89,7 @@ mod alloc;
 mod decoder;
 mod instance_mask;
 mod neon_dispatch;
+mod recycle;
 pub use decoder::*;
 
 // The detection vocabulary, re-exported from edgefirst-tensor.

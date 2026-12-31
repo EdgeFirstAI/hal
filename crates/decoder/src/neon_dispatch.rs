@@ -39,7 +39,7 @@ pub(crate) use nms::{
 /// Candidate filters over fewer score elements than this run on the calling thread.
 pub(crate) const PAR_MIN_SCORES: usize = 1 << 16;
 
-/// [`PAR_MIN_SCORES`] of the row-major float candidate filters on a NEON tier.
+/// Row-major float scores below this many elements take the flat multi-label scan on a NEON tier.
 pub(crate) const PAR_MIN_ROW_SCORES: usize = 1 << 19;
 
 /// Score rows per rayon task in the row-major candidate scans.
@@ -253,42 +253,6 @@ pub(crate) fn column_argmax_kernel<T: Copy + 'static>(
     {
         let _ = (cols, threshold, keep);
         Ran::Scalar
-    }
-}
-
-/// The position of the largest score of `row` as the scalar fold picks it, with the tier that
-/// found it; `None` when the caller folds (scalar tier, other types, short rows, NaN).
-#[inline(always)]
-pub(crate) fn row_argmax_kernel<T: Copy + 'static>(isa: Isa, row: &[T]) -> Option<(usize, Ran)> {
-    if isa.is_scalar() {
-        return None;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use edgefirst_kernels::prim::neon_candidates as nc;
-        macro_rules! run {
-            ($u:ty, $kernel:path, $tier:expr) => {
-                if let Some(r) = cast::<T, $u>(row) {
-                    // SAFETY: as in `column_argmax_kernel`.
-                    return unsafe { $kernel(r) }.map(|(_, i)| (i, $tier));
-                }
-            };
-        }
-        run!(i8, nc::row_argmax_i8_neon, Ran::Neon);
-        run!(u8, nc::row_argmax_u8_neon, Ran::Neon);
-        run!(i16, nc::row_argmax_i16_neon, Ran::Neon);
-        run!(u16, nc::row_argmax_u16_neon, Ran::Neon);
-        run!(f32, nc::row_argmax_f32_neon, Ran::Neon);
-        if isa.fp16() {
-            run!(half::f16, nc::row_argmax_f16_neon_fp16, Ran::NeonFp16);
-        }
-        run!(half::f16, nc::row_argmax_f16_neon, Ran::Neon);
-        None
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = row;
-        None
     }
 }
 
@@ -562,20 +526,72 @@ pub(crate) fn column_hits<T: Copy + Send + Sync + 'static>(
     Ok(Some(hits))
 }
 
-/// [`crate::arg_max`] of a score row, on `isa` when the row is contiguous.
+/// The position of the largest score of `row` as the scalar fold picks it when that score is at
+/// or above `threshold` (`None` when it is below), with the tier that found it; `None` when the
+/// caller folds (scalar tier, other types, short rows, NaN).
 #[inline(always)]
-pub(crate) fn row_arg_max<T: PartialOrd + Copy + 'static>(
+pub(crate) fn row_argmax_at_least_kernel<T: Copy + 'static>(
+    isa: Isa,
+    row: &[T],
+    threshold: T,
+) -> Option<(Option<usize>, Ran)> {
+    if isa.is_scalar() {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use edgefirst_kernels::prim::neon_candidates as nc;
+        macro_rules! run {
+            ($u:ty, $kernel:path, $tier:expr) => {
+                if let (Some(r), Some(t)) = (cast::<T, $u>(row), cast_one::<T, $u>(threshold)) {
+                    // SAFETY: as in `column_argmax_kernel`.
+                    return unsafe { $kernel(r, t) }.map(|found| (found.map(|(_, i)| i), $tier));
+                }
+            };
+        }
+        run!(i8, nc::row_argmax_at_least_i8_neon, Ran::Neon);
+        run!(u8, nc::row_argmax_at_least_u8_neon, Ran::Neon);
+        run!(i16, nc::row_argmax_at_least_i16_neon, Ran::Neon);
+        run!(u16, nc::row_argmax_at_least_u16_neon, Ran::Neon);
+        run!(f32, nc::row_argmax_at_least_f32_neon, Ran::Neon);
+        if isa.fp16() {
+            run!(
+                half::f16,
+                nc::row_argmax_at_least_f16_neon_fp16,
+                Ran::NeonFp16
+            );
+        }
+        run!(half::f16, nc::row_argmax_at_least_f16_neon, Ran::Neon);
+        None
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (row, threshold);
+        None
+    }
+}
+
+/// [`crate::arg_max`] of a score row unless its score is below `threshold`, on `isa` when the
+/// row is contiguous.
+#[inline(always)]
+pub(crate) fn row_arg_max_at_least<T: PartialOrd + Copy + 'static>(
     isa: Isa,
     row: ArrayView1<T>,
-) -> (T, usize) {
+    threshold: T,
+) -> Option<(T, usize)> {
     if let Some(r) = row.to_slice() {
-        if let Some((i, _)) = row_argmax_kernel(isa, r) {
-            if let Some(&s) = r.get(i) {
-                return (s, i);
+        match row_argmax_at_least_kernel(isa, r, threshold) {
+            Some((None, _)) => return None,
+            Some((Some(i), _)) => {
+                if let Some(&s) = r.get(i) {
+                    return Some((s, i));
+                }
             }
+            None => {}
         }
     }
-    crate::arg_max(row)
+    let (score, label) = crate::arg_max(row);
+    (score.partial_cmp(&threshold) != Some(std::cmp::Ordering::Less)).then_some((score, label))
 }
 
 #[cfg(test)]

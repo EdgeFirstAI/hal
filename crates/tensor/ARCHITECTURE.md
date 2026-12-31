@@ -654,6 +654,8 @@ A component that keeps working buffers between calls (the image processor, the i
 
 Each buffer reports a `BufferStats`: the `backend` that owns it, its `name`, its `BufferMemory` (`Heap`, `Shm`, `DmaBuf`, `GpuTexture` or `DriverMapped`), the `bytes` it holds (0 after a release), and the `allocations` and `uses` since it was created. `BufferMemory` is `#[non_exhaustive]`. The C libraries report the same fields as `ef_buffer_stats` and `ef_buffer_memory`, declared in `tensor-abi` and emitted into `tensor.h`; `BufferMemory` maps onto `ef_buffer_memory` one to one, and a variant added later reads as `EF_BUFFER_MEMORY_OTHER`.
 
+A `TensorRecycler` holds the buffers of tensors it handed out and that were since dropped, at most two, for `tensor_from_slice` and `tensor_zeroed`: a held buffer large enough is reused, a smaller one is replaced, and one that cannot grow stays held while the call returns `AllocationFailed`. `release()` frees the held buffers; tensors already made keep theirs. The decoder holds one for its prototype tensors and frees it with `Decoder::release_buffers`. On the dynamic backend it holds nothing.
+
 ### Calls that can still end the process
 
 Each site below carries an `// ABORT:` comment at the call.

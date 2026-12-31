@@ -29,13 +29,8 @@ pub const LANES: usize = 4;
 /// Boxes per vector of the FP16 kernel.
 pub const LANES_FP16: usize = 8;
 
-/// Lanes at or after `k` in a block, for the block holding the first box after the reference.
-const FROM_LANE: [[u32; 4]; 4] = [
-    [!0, !0, !0, !0],
-    [0, !0, !0, !0],
-    [0, 0, !0, !0],
-    [0, 0, 0, !0],
-];
+/// Lanes below `k` in a block, for the block holding the last kept boxes.
+const BELOW_LANE: [[u32; 4]; 4] = [[0, 0, 0, 0], [!0, 0, 0, 0], [!0, !0, 0, 0], [!0, !0, !0, 0]];
 
 /// The reference box `i`, broadcast.
 struct Reference {
@@ -112,112 +107,124 @@ impl Reference {
     }
 }
 
-/// Greedy NMS: in index order, every box `i` not flagged in `dead` flags each later box `j` it
-/// overlaps (`jaccard(b_j, b_i, iou)`, and only boxes with its label when `labels` is given),
-/// stopping once `cap` boxes have survived. On return `dead[j] != 0` marks the boxes flagged
-/// before the call and those suppressed.
+/// Greedy NMS: in index order, each box not flagged in `dead` is flagged when it overlaps a box
+/// kept before it (`jaccard(b_j, b_i, iou)`, and only a box with its label when `labels` is
+/// given) and kept otherwise, until `cap` boxes are kept (one box for a `cap` of zero). The
+/// boxes after the last one kept keep their flags, or with `rest` are flagged when they overlap
+/// a kept box. On return `dead[j] != 0` marks the boxes flagged before the call and those
+/// suppressed.
 ///
 /// The four coordinate slices, `labels` and `dead` must share one length, a multiple of
-/// [`LANES`]; padding boxes must be flagged dead. Returns `false` and writes nothing otherwise.
+/// [`LANES`]; padding boxes must be flagged dead. The coordinates and labels are overwritten.
+/// Returns `false` and writes nothing for other lengths.
 ///
 /// # Safety
 /// The CPU must support NEON (every aarch64 CPU does).
 #[target_feature(enable = "neon")]
 pub unsafe fn nms_greedy_neon(
-    coords: [&[f32]; 4],
-    labels: Option<&[u32]>,
+    coords: [&mut [f32]; 4],
+    labels: Option<&mut [u32]>,
     iou: f32,
     cap: usize,
+    rest: bool,
     dead: &mut [u32],
 ) -> bool {
     let n = dead.len();
     if !n.is_multiple_of(LANES)
         || coords.iter().any(|c| c.len() != n)
-        || labels.is_some_and(|l| l.len() != n)
+        || labels.as_ref().is_some_and(|l| l.len() != n)
     {
         return false;
     }
-    let [xmin, ymin, xmax, ymax] = coords;
-    let mut survivors = 0usize;
-    for i in 0..n {
-        // SAFETY: `i < n`, the length of every slice.
-        let (is_dead, b, label) = unsafe {
-            (
-                *dead.get_unchecked(i) != 0,
+    let [xmin, ymin, xmax, ymax] = coords.map(<[f32]>::as_mut_ptr);
+    let labels = labels.map(<[u32]>::as_mut_ptr);
+    let d = dead.as_mut_ptr();
+    // The kept boxes are packed at the front of the coordinate arrays.
+    let mut kept = 0usize;
+    let mut full = false;
+    // SAFETY: `j < n` and `kept <= j`; every block `k..k + 4` read starts below `kept`, a
+    // multiple of four, so it ends at or below `n`.
+    unsafe {
+        for j in 0..n {
+            if *d.add(j) != 0 {
+                continue;
+            }
+            let b = [*xmin.add(j), *ymin.add(j), *xmax.add(j), *ymax.add(j)];
+            let label = labels.map(|l| *l.add(j));
+            let r = Reference::new(b, iou);
+            let load = |k: usize| {
                 [
-                    *xmin.get_unchecked(i),
-                    *ymin.get_unchecked(i),
-                    *xmax.get_unchecked(i),
-                    *ymax.get_unchecked(i),
-                ],
-                labels.map(|l| *l.get_unchecked(i)),
-            )
-        };
-        if is_dead {
-            continue;
-        }
-        let r = Reference::new(b, iou);
-        let first = (i + 1) & !(LANES - 1);
-        // SAFETY: every block `j..j + 4` lies below `n`, a multiple of four.
-        unsafe {
-            let d = dead.as_mut_ptr();
-            let load = |j: usize| {
-                [
-                    vld1q_f32(xmin.as_ptr().add(j)),
-                    vld1q_f32(ymin.as_ptr().add(j)),
-                    vld1q_f32(xmax.as_ptr().add(j)),
-                    vld1q_f32(ymax.as_ptr().add(j)),
+                    vld1q_f32(xmin.add(k)),
+                    vld1q_f32(ymin.add(k)),
+                    vld1q_f32(xmax.add(k)),
+                    vld1q_f32(ymax.add(k)),
                 ]
             };
             let same = label.map(|l| vdupq_n_u32(l));
-            let hit = |j: usize| match (labels, same) {
-                (Some(l), Some(same)) => vandq_u32(
-                    r.overlaps(load(j)),
-                    vceqq_u32(vld1q_u32(l.as_ptr().add(j)), same),
-                ),
-                _ => r.overlaps(load(j)),
+            let hit = |k: usize| match (labels, same) {
+                (Some(l), Some(same)) => {
+                    vandq_u32(r.overlaps(load(k)), vceqq_u32(vld1q_u32(l.add(k)), same))
+                }
+                _ => r.overlaps(load(k)),
             };
-            let mut j = first;
-            if j < n {
-                let keep_before = vld1q_u32(FROM_LANE[(i + 1) % LANES].as_ptr());
-                let m = vandq_u32(hit(j), keep_before);
-                vst1q_u32(d.add(j), vorrq_u32(vld1q_u32(d.add(j)), m));
-                j += LANES;
-            }
-            while j + 4 * LANES <= n {
-                let o = [j, j + LANES, j + 2 * LANES, j + 3 * LANES];
+            let mut suppressed = false;
+            let mut k = 0;
+            while k + 4 * LANES <= kept {
+                let o = [k, k + LANES, k + 2 * LANES, k + 3 * LANES];
                 let mut m = r.overlaps4(o.map(load));
                 if let (Some(l), Some(same)) = (labels, same) {
                     for (m, k) in m.iter_mut().zip(o) {
-                        *m = vandq_u32(*m, vceqq_u32(vld1q_u32(l.as_ptr().add(k)), same));
+                        *m = vandq_u32(*m, vceqq_u32(vld1q_u32(l.add(k)), same));
                     }
                 }
-                for (m, k) in m.into_iter().zip(o) {
-                    vst1q_u32(d.add(k), vorrq_u32(vld1q_u32(d.add(k)), m));
+                let any = vorrq_u32(vorrq_u32(m[0], m[1]), vorrq_u32(m[2], m[3]));
+                if vmaxvq_u32(any) != 0 {
+                    suppressed = true;
+                    break;
                 }
-                j += 4 * LANES;
+                k += 4 * LANES;
             }
-            while j < n {
-                let m = hit(j);
-                vst1q_u32(d.add(j), vorrq_u32(vld1q_u32(d.add(j)), m));
-                j += LANES;
+            while !suppressed && k + LANES <= kept {
+                suppressed = vmaxvq_u32(hit(k)) != 0;
+                k += LANES;
             }
-        }
-        survivors += 1;
-        if survivors >= cap {
-            break;
+            if !suppressed && k < kept {
+                let below = vld1q_u32(BELOW_LANE[kept - k].as_ptr());
+                suppressed = vmaxvq_u32(vandq_u32(hit(k), below)) != 0;
+            }
+            if suppressed {
+                *d.add(j) = !0;
+                continue;
+            }
+            if full {
+                continue;
+            }
+            *xmin.add(kept) = b[0];
+            *ymin.add(kept) = b[1];
+            *xmax.add(kept) = b[2];
+            *ymax.add(kept) = b[3];
+            if let (Some(l), Some(label)) = (labels, label) {
+                *l.add(kept) = label;
+            }
+            kept += 1;
+            if kept >= cap {
+                if !rest {
+                    break;
+                }
+                full = true;
+            }
         }
     }
     true
 }
 
-/// Lanes at or after `k` in a block of eight.
-const FROM_LANE_FP16: [[u16; 8]; 8] = {
+/// Lanes below `k` in a block of eight.
+const BELOW_LANE_FP16: [[u16; 8]; 8] = {
     let mut t = [[0u16; 8]; 8];
     let mut k = 0;
     while k < 8 {
-        let mut lane = k;
-        while lane < 8 {
+        let mut lane = 0;
+        while lane < k {
             t[k][lane] = !0;
             lane += 1;
         }
@@ -237,122 +244,125 @@ unsafe fn load_f16x8(p: *const f16) -> uint16x8_t {
 }
 
 /// Greedy NMS with every overlap test in FP16, eight boxes per vector, over boxes given as
-/// `[cx, cy, w, h]` (centre and size): in index order, each box `i` not flagged in `dead` flags
-/// every later box `j` with `inter > iou · (area_j + area_i − inter)`, stopping once `cap`
-/// boxes have survived. On return `dead[j] != 0` marks the boxes flagged before the call and
-/// those suppressed.
+/// `[cx, cy, w, h]` (centre and size): in index order, each box not flagged in `dead` is flagged
+/// when `inter > iou · (area_j + area_i − inter)` holds against a box kept before it and kept
+/// otherwise, stopping once `cap` boxes are kept (after the first kept box for a `cap` of
+/// zero). On return `dead[j] != 0` marks the boxes flagged before the call and, up to the last
+/// box kept, those suppressed; later boxes keep their flags.
 ///
 /// The overlap along an axis is `max(min(w_j/2 + w_i/2 − |c_j − c_i|, w_j, w_i), 0)`. Each step
 /// is rounded to f16: a pair within about 2⁻⁹ of the threshold may be decided differently than
 /// [`nms_greedy_neon`] decides it. Sizes must be at a scale where areas and their sums stay
 /// finite and normal in f16; a box with a NaN field never suppresses and is never suppressed.
 ///
-/// The box slices and `dead` must share one length `n`, a multiple of [`LANES_FP16`], and
-/// `scratch` (overwritten) must hold `3 · n` values; padding boxes must be flagged dead.
-/// Returns `false` and writes nothing otherwise.
+/// The box slices and `dead` must share one length, a multiple of [`LANES_FP16`]; padding boxes
+/// must be flagged dead. The boxes are overwritten. Returns `false` and writes nothing for
+/// other lengths.
 ///
 /// # Safety
 /// The CPU must support FEAT_FP16.
 #[target_feature(enable = "neon")]
 pub unsafe fn nms_greedy_neon_fp16(
-    boxes: [&[f16]; 4],
-    scratch: &mut [f16],
+    boxes: [&mut [f16]; 4],
     iou: f16,
     cap: usize,
     dead: &mut [u16],
 ) -> bool {
     const L: usize = LANES_FP16;
     let n = dead.len();
-    if !n.is_multiple_of(L) || boxes.iter().any(|c| c.len() != n) || scratch.len() != 3 * n {
+    if !n.is_multiple_of(L) || boxes.iter().any(|c| c.len() != n) {
         return false;
     }
-    let [cx, cy, w, h] = boxes.map(<[f16]>::as_ptr);
-    let (ex, rest) = scratch.split_at_mut(n);
-    let (ey, area) = rest.split_at_mut(n);
-    let (ex, ey, area) = (ex.as_mut_ptr(), ey.as_mut_ptr(), area.as_mut_ptr());
+    let [cx, cy, w, h] = boxes.map(<[f16]>::as_mut_ptr);
     let d = dead.as_mut_ptr();
-    // SAFETY: every block `j..j + 8` lies below `n`, a multiple of eight and the length of
-    // every array; the caller guarantees FEAT_FP16.
+    // The kept boxes are packed at the front of the box arrays.
+    let mut kept = 0usize;
+    // SAFETY: `j < n` and `kept <= j`; every block `k..k + 8` read starts below `kept`, a
+    // multiple of eight, so it ends at or below `n`; the caller guarantees FEAT_FP16.
     unsafe {
         let half = vdupq_n_u16(f16::from_f32_const(0.5).to_bits());
-        let mut j = 0;
-        while j < n {
-            let (bw, bh) = (load_f16x8(w.add(j)), load_f16x8(h.add(j)));
-            vst1q_u16(ex.add(j).cast::<u16>(), fmul_f16x8(bw, half));
-            vst1q_u16(ey.add(j).cast::<u16>(), fmul_f16x8(bh, half));
-            vst1q_u16(area.add(j).cast::<u16>(), fmul_f16x8(bw, bh));
-            j += L;
-        }
-        let (ex, ey, area) = (ex.cast_const(), ey.cast_const(), area.cast_const());
         let zero = vdupq_n_u16(0);
         let viou = vdupq_n_u16(iou.to_bits());
-        let mut survivors = 0usize;
-        for i in 0..n {
-            if *d.add(i) != 0 {
+        for j in 0..n {
+            if *d.add(j) != 0 {
                 continue;
             }
-            let splat = |p: *const f16| vdupq_n_u16((*p.add(i)).to_bits());
-            let (rcx, rcy, rw, rh) = (splat(cx), splat(cy), splat(w), splat(h));
-            let (rex, rey, rarea) = (splat(ex), splat(ey), splat(area));
+            let b = [*cx.add(j), *cy.add(j), *w.add(j), *h.add(j)];
+            let [rcx, rcy, rw, rh] = b.map(|v| vdupq_n_u16(v.to_bits()));
+            let (rex, rey) = (fmul_f16x8(rw, half), fmul_f16x8(rh, half));
+            let rarea = fmul_f16x8(rw, rh);
             // Four blocks advance one operation at a time.
-            let hit4 = |j: usize| {
-                let o = [j, j + L, j + 2 * L, j + 3 * L];
-                let b = [0, 1, 2, 3];
+            let hit4 = |k: usize| {
+                let o = [k, k + L, k + 2 * L, k + 3 * L];
+                let i = [0, 1, 2, 3];
+                let bw = o.map(|k| load_f16x8(w.add(k)));
+                let bh = o.map(|k| load_f16x8(h.add(k)));
                 let dx = o.map(|k| fabd_f16x8(load_f16x8(cx.add(k)), rcx));
                 let dy = o.map(|k| fabd_f16x8(load_f16x8(cy.add(k)), rcy));
-                let sx = o.map(|k| fadd_f16x8(load_f16x8(ex.add(k)), rex));
-                let sy = o.map(|k| fadd_f16x8(load_f16x8(ey.add(k)), rey));
-                let px = b.map(|b| fsub_f16x8(sx[b], dx[b]));
-                let py = b.map(|b| fsub_f16x8(sy[b], dy[b]));
-                let px = b.map(|b| fmin_f16x8(px[b], load_f16x8(w.add(o[b]))));
-                let py = b.map(|b| fmin_f16x8(py[b], load_f16x8(h.add(o[b]))));
+                let ex = bw.map(|v| fmul_f16x8(v, half));
+                let ey = bh.map(|v| fmul_f16x8(v, half));
+                let sx = ex.map(|v| fadd_f16x8(v, rex));
+                let sy = ey.map(|v| fadd_f16x8(v, rey));
+                let px = i.map(|i| fsub_f16x8(sx[i], dx[i]));
+                let py = i.map(|i| fsub_f16x8(sy[i], dy[i]));
+                let px = i.map(|i| fmin_f16x8(px[i], bw[i]));
+                let py = i.map(|i| fmin_f16x8(py[i], bh[i]));
                 let px = px.map(|v| fmin_f16x8(v, rw));
                 let py = py.map(|v| fmin_f16x8(v, rh));
                 let px = px.map(|v| fmax_f16x8(v, zero));
                 let py = py.map(|v| fmax_f16x8(v, zero));
-                let sum = o.map(|k| fadd_f16x8(load_f16x8(area.add(k)), rarea));
-                let inter = b.map(|b| fmul_f16x8(px[b], py[b]));
-                let union = b.map(|b| fsub_f16x8(sum[b], inter[b]));
+                let area = i.map(|i| fmul_f16x8(bw[i], bh[i]));
+                let sum = area.map(|v| fadd_f16x8(v, rarea));
+                let inter = i.map(|i| fmul_f16x8(px[i], py[i]));
+                let union = i.map(|i| fsub_f16x8(sum[i], inter[i]));
                 let bound = union.map(|u| fmul_f16x8(viou, u));
-                b.map(|b| fcmgt_f16x8(inter[b], bound[b]))
+                i.map(|i| fcmgt_f16x8(inter[i], bound[i]))
             };
-            let hit = |j: usize| {
+            let hit = |k: usize| {
+                let (bw, bh) = (load_f16x8(w.add(k)), load_f16x8(h.add(k)));
                 let px = fsub_f16x8(
-                    fadd_f16x8(load_f16x8(ex.add(j)), rex),
-                    fabd_f16x8(load_f16x8(cx.add(j)), rcx),
+                    fadd_f16x8(fmul_f16x8(bw, half), rex),
+                    fabd_f16x8(load_f16x8(cx.add(k)), rcx),
                 );
                 let py = fsub_f16x8(
-                    fadd_f16x8(load_f16x8(ey.add(j)), rey),
-                    fabd_f16x8(load_f16x8(cy.add(j)), rcy),
+                    fadd_f16x8(fmul_f16x8(bh, half), rey),
+                    fabd_f16x8(load_f16x8(cy.add(k)), rcy),
                 );
-                let px = fmin_f16x8(fmin_f16x8(px, load_f16x8(w.add(j))), rw);
-                let py = fmin_f16x8(fmin_f16x8(py, load_f16x8(h.add(j))), rh);
+                let px = fmin_f16x8(fmin_f16x8(px, bw), rw);
+                let py = fmin_f16x8(fmin_f16x8(py, bh), rh);
                 let inter = fmul_f16x8(fmax_f16x8(px, zero), fmax_f16x8(py, zero));
-                let union = fsub_f16x8(fadd_f16x8(load_f16x8(area.add(j)), rarea), inter);
+                let union = fsub_f16x8(fadd_f16x8(fmul_f16x8(bw, bh), rarea), inter);
                 fcmgt_f16x8(inter, fmul_f16x8(viou, union))
             };
-            let flag = |j: usize, m: uint16x8_t| {
-                vst1q_u16(d.add(j), vorrq_u16(vld1q_u16(d.add(j)), m));
-            };
-            let mut j = (i + 1) & !(L - 1);
-            if j < n {
-                let after = vld1q_u16(FROM_LANE_FP16[(i + 1) % L].as_ptr());
-                flag(j, vandq_u16(hit(j), after));
-                j += L;
-            }
-            while j + 4 * L <= n {
-                let m = hit4(j);
-                for (b, m) in m.into_iter().enumerate() {
-                    flag(j + b * L, m);
+            let mut suppressed = false;
+            let mut k = 0;
+            while k + 4 * L <= kept {
+                let m = hit4(k);
+                let any = vorrq_u16(vorrq_u16(m[0], m[1]), vorrq_u16(m[2], m[3]));
+                if vmaxvq_u16(any) != 0 {
+                    suppressed = true;
+                    break;
                 }
-                j += 4 * L;
+                k += 4 * L;
             }
-            while j < n {
-                flag(j, hit(j));
-                j += L;
+            while !suppressed && k + L <= kept {
+                suppressed = vmaxvq_u16(hit(k)) != 0;
+                k += L;
             }
-            survivors += 1;
-            if survivors >= cap {
+            if !suppressed && k < kept {
+                let below = vld1q_u16(BELOW_LANE_FP16[kept - k].as_ptr());
+                suppressed = vmaxvq_u16(vandq_u16(hit(k), below)) != 0;
+            }
+            if suppressed {
+                *d.add(j) = !0;
+                continue;
+            }
+            *cx.add(kept) = b[0];
+            *cy.add(kept) = b[1];
+            *w.add(kept) = b[2];
+            *h.add(kept) = b[3];
+            kept += 1;
+            if kept >= cap {
                 break;
             }
         }

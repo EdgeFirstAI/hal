@@ -1173,6 +1173,7 @@ impl DecoderBuilder {
             merged_order,
             per_scale,
             semantic,
+            proto_store: Default::default(),
         })
     }
 

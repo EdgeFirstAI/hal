@@ -15,8 +15,8 @@
 use crate::alloc;
 use crate::float::jaccard;
 use crate::neon_dispatch::{
-    column_argmax, column_hits, ge_indices_kernel, keep_unflagged, nms_dead, nms_isa, row_arg_max,
-    score_columns, sort_by_int_score_desc, Isa, Ran, ROWS_PER_TASK,
+    column_argmax, column_hits, ge_indices_kernel, keep_unflagged, nms_dead, nms_isa,
+    row_arg_max_at_least, score_columns, sort_by_int_score_desc, Isa, Ran, ROWS_PER_TASK,
 };
 use crate::{
     BBoxTypeTrait, BoundingBox, DecoderError, DecoderResult, DetectBoxQuantized, Quantization,
@@ -157,10 +157,10 @@ fn argmax_candidates_quant_rows<
 ) -> DecoderResult<Vec<O>> {
     alloc::par_ranges(scores.dim().0, ROWS_PER_TASK, |rows, out| {
         for index in rows {
-            let (score_, label) = row_arg_max(isa, scores.row(index));
-            if score_ < threshold {
+            let Some((score_, label)) = row_arg_max_at_least(isa, scores.row(index), threshold)
+            else {
                 continue;
-            }
+            };
 
             let bbox_quant = B::ndarray_to_xyxy_dequant(boxes.row(index), quant_boxes);
 

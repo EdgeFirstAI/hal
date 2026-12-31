@@ -301,6 +301,8 @@ if let Some(proto_data) = proto_data {
 }
 ```
 
+The prototype tensor of a `ProtoData` owns its data. When it is dropped, the Rust `Decoder` keeps its buffer for a later `decode_proto` call, at most two buffers at a time; `Decoder::release_buffers()` frees them, and dropping the decoder does too. The C and Python decoders keep none.
+
 ## Model Type Variants
 
 The decoder automatically selects the appropriate model type from the

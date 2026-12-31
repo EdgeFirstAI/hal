@@ -592,6 +592,16 @@ fn column_argmax<L: Lanes>(
 /// The row argmax of [`row_argmax_i8_neon`] for any [`Lanes`].
 #[inline(always)]
 fn row_argmax<L: Lanes>(row: &[L::T]) -> Option<(L::T, usize)> {
+    row_argmax_at_least::<L>(row, None).flatten()
+}
+
+/// The row argmax of [`row_argmax_at_least_i8_neon`] for any [`Lanes`]; every row passes
+/// without a `threshold`.
+#[inline(always)]
+fn row_argmax_at_least<L: Lanes>(
+    row: &[L::T],
+    threshold: Option<L::T>,
+) -> Option<Option<(L::T, usize)>> {
     let n = row.len();
     if n < L::N {
         return None;
@@ -599,22 +609,32 @@ fn row_argmax<L: Lanes>(row: &[L::T]) -> Option<(L::T, usize)> {
     let p = row.as_ptr();
     // SAFETY: `row` holds `n >= N` scores; every load below reads `N` of them.
     let best = unsafe {
-        let mut m = L::load(p);
+        // Four maxima advance together.
+        let mut m = [L::load(p); 4];
         let mut at = L::N;
+        while at + 4 * L::N <= n {
+            for (k, m) in m.iter_mut().enumerate() {
+                *m = L::max(*m, L::load(p.add(at + k * L::N)));
+            }
+            at += 4 * L::N;
+        }
         while at + L::N <= n {
-            m = L::max(m, L::load(p.add(at)));
+            m[0] = L::max(m[0], L::load(p.add(at)));
             at += L::N;
         }
         if at < n {
-            m = L::max(m, L::load(p.add(n - L::N)));
+            m[1] = L::max(m[1], L::load(p.add(n - L::N)));
         }
-        m
+        L::max(L::max(m[0], m[1]), L::max(m[2], m[3]))
     };
     let (best, best_score) = L::reduce_max(best)?;
+    if threshold.is_some_and(|t| best_score.partial_cmp(&t) == Some(Ordering::Less)) {
+        return Some(None);
+    }
     // The trailing positions are checked in scalar first.
     for i in (n - LAST_IN_SCALAR..n).rev() {
         if let Some(&s) = row.get(i).filter(|&&s| s == best_score) {
-            return Some((s, i));
+            return Some(Some((s, i)));
         }
     }
     let width = (64 / L::N) as u32;
@@ -624,7 +644,7 @@ fn row_argmax<L: Lanes>(row: &[L::T]) -> Option<(L::T, usize)> {
         let hit = L::bits(L::eq(unsafe { L::load(p.add(at)) }, best));
         if hit != 0 {
             let i = at + ((63 - hit.leading_zeros()) / width) as usize;
-            return row.get(i).map(|&s| (s, i));
+            return row.get(i).map(|&s| Some((s, i)));
         }
         if at == 0 {
             return None;
@@ -674,7 +694,7 @@ fn ge_indices<L: Lanes>(src: &[L::T], threshold: L::T, mut hit: impl FnMut(usize
 }
 
 macro_rules! candidate_kernels {
-    ($t:ty, $lanes:ident, $column:ident, $row:ident, $ge:ident, $feature:literal) => {
+    ($t:ty, $lanes:ident, $column:ident, $row:ident, $row_at_least:ident, $ge:ident, $feature:literal) => {
         /// For each anchor `i` the class `c` with the largest `cols[c][i]` (ties to the last
         /// class, a NaN score taking over), reporting `keep(i, c)` in anchor order unless that
         /// score is below `threshold`; `false` when the columns differ in length, are empty or
@@ -703,6 +723,18 @@ macro_rules! candidate_kernels {
             row_argmax::<$lanes>(row)
         }
 
+        /// The largest score of `row` and its last position when the largest score is at or above `threshold`, and
+        /// `Some(None)` when it is below; `None` when `row` is shorter than a vector or holds
+        /// a NaN, which the caller folds.
+        ///
+        /// # Safety
+        #[doc = $feature]
+        #[inline]
+        #[target_feature(enable = "neon")]
+        pub unsafe fn $row_at_least(row: &[$t], threshold: $t) -> Option<Option<($t, usize)>> {
+            row_argmax_at_least::<$lanes>(row, Some(threshold))
+        }
+
         /// `hit(i)` for each position of `src` at or above `threshold`, in order.
         ///
         /// # Safety
@@ -720,6 +752,7 @@ candidate_kernels!(
     I8,
     column_argmax_i8_neon,
     row_argmax_i8_neon,
+    row_argmax_at_least_i8_neon,
     ge_indices_i8_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -728,6 +761,7 @@ candidate_kernels!(
     U8,
     column_argmax_u8_neon,
     row_argmax_u8_neon,
+    row_argmax_at_least_u8_neon,
     ge_indices_u8_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -736,6 +770,7 @@ candidate_kernels!(
     I16,
     column_argmax_i16_neon,
     row_argmax_i16_neon,
+    row_argmax_at_least_i16_neon,
     ge_indices_i16_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -744,6 +779,7 @@ candidate_kernels!(
     U16,
     column_argmax_u16_neon,
     row_argmax_u16_neon,
+    row_argmax_at_least_u16_neon,
     ge_indices_u16_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -752,6 +788,7 @@ candidate_kernels!(
     F32,
     column_argmax_f32_neon,
     row_argmax_f32_neon,
+    row_argmax_at_least_f32_neon,
     ge_indices_f32_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -760,6 +797,7 @@ candidate_kernels!(
     F16Widened,
     column_argmax_f16_neon,
     row_argmax_f16_neon,
+    row_argmax_at_least_f16_neon,
     ge_indices_f16_neon,
     "The CPU must support NEON (every aarch64 CPU does)."
 );
@@ -768,6 +806,7 @@ candidate_kernels!(
     F16Native,
     column_argmax_f16_neon_fp16,
     row_argmax_f16_neon_fp16,
+    row_argmax_at_least_f16_neon_fp16,
     ge_indices_f16_neon_fp16,
     "The CPU must support FEAT_FP16."
 );
