@@ -50,15 +50,59 @@ pub enum EfColorMode {
 }
 
 /// How a convert trades accuracy for speed, for
-/// `ef_image_processor_set_convert_mode`.
+/// `ef_image_processor_set_convert_mode` and
+/// `ef_image_processor_convert_mode`.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EfConvertMode {
-    /// Every backend takes its most accurate route.
+    /// A convert takes only routes the library classes as accurate.
     Accurate = 0,
-    /// A backend may take a faster route within a few 8-bit levels of the
-    /// accurate one.
+    /// A convert may also take a faster route whose output differs from the
+    /// accurate route's by at most six 8-bit levels per channel.
     Fast = 1,
+}
+
+/// How int8 proto textures are sampled when masks are drawn, for
+/// `ef_image_processor_set_int8_interpolation`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfInt8Interpolation {
+    /// The nearest texel.
+    Nearest = 0,
+    /// Four neighbouring texels with bilinear weights computed in the shader.
+    Bilinear = 1,
+    /// A dequantizing pass into a float texture, then a linearly filtered
+    /// pass.
+    TwoPass = 2,
+}
+
+impl EfInt8Interpolation {
+    /// Every mode, in code order.
+    pub fn all() -> [Self; 3] {
+        [Self::Nearest, Self::Bilinear, Self::TwoPass]
+    }
+
+    /// The mode with this code, if there is one.
+    pub fn from_code(code: u32) -> Option<Self> {
+        Self::all().into_iter().find(|&mode| mode as u32 == code)
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_os = "windows"
+))]
+impl From<EfInt8Interpolation> for edgefirst_image::Int8InterpolationMode {
+    fn from(mode: EfInt8Interpolation) -> Self {
+        match mode {
+            EfInt8Interpolation::Nearest => Self::Nearest,
+            EfInt8Interpolation::Bilinear => Self::Bilinear,
+            EfInt8Interpolation::TwoPass => Self::TwoPass,
+        }
+    }
 }
 
 /// The backend `ef_image_processor_new_with_backend` forces.
@@ -174,6 +218,11 @@ mod tests {
                 .map(|&v| (enumerator("EF_CONVERT_MODE", v), v.code())),
         );
         out.extend(
+            EfInt8Interpolation::all()
+                .iter()
+                .map(|&v| (enumerator("EF_INT8_INTERPOLATION", v), v as u32)),
+        );
+        out.extend(
             FitMode::all()
                 .iter()
                 .map(|&v| (enumerator("EF_FIT", v), v.code())),
@@ -266,6 +315,7 @@ mod tests {
             "ef_flip",
             "ef_color_mode",
             "ef_convert_mode",
+            "ef_int8_interpolation",
             "ef_fit",
             "ef_compute_backend",
             "ef_letterbox_placement",
@@ -302,11 +352,19 @@ mod tests {
     }
 
     #[test]
+    fn every_int8_interpolation_code_names_its_mode() {
+        for (code, mode) in EfInt8Interpolation::all().into_iter().enumerate() {
+            assert_eq!(EfInt8Interpolation::from_code(code as u32), Some(mode));
+        }
+    }
+
+    #[test]
     fn unknown_option_codes_decode_to_nothing() {
         assert_eq!(Rotation::from_code(4), None);
         assert_eq!(Flip::from_code(3), None);
         assert_eq!(ColorMode::from_code(3), None);
         assert_eq!(ConvertMode::from_code(2), None);
+        assert_eq!(EfInt8Interpolation::from_code(3), None);
         assert_eq!(FitMode::from_code(2), None);
         assert_eq!(ComputeBackend::from_code(4), None);
         assert_eq!(LetterboxPlacement::from_code(2), None);

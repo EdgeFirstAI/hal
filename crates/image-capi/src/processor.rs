@@ -761,9 +761,11 @@ pub(crate) fn image_errno(e: &edgefirst_image::Error) -> c_int {
 ///
 /// The processor keeps the intermediate buffers its converts need and
 /// reuses them; `ef_image_processor_release_buffers` frees them. With the
-/// OpenGL backend, a processor that has converted to more than four packed
-/// RGB destination sizes since that release can take longer to convert a
-/// destination that shares a larger intermediate texture.
+/// OpenGL backend, a processor that has converted to more than four
+/// destination sizes through its intermediate textures (packed RGB and NV12
+/// destinations, and the two-pass routes to planar, grey and float
+/// destinations) since that release can take longer to convert a destination
+/// that shares a larger intermediate texture.
 ///
 /// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
 /// options that cannot apply to `dst` (such as a normalization on an
@@ -994,15 +996,20 @@ pub unsafe extern "C" fn ef_image_processor_set_interpolation(
 
 /// Set how `ef_image_processor_convert` trades accuracy for speed.
 ///
-/// `mode` is an `EF_CONVERT_MODE_*` code: `EF_CONVERT_MODE_ACCURATE` (the
-/// default) or `EF_CONVERT_MODE_FAST`, under which a backend may take a
-/// faster route whose result stays within a few 8-bit levels of the accurate
-/// one. With the OpenGL backend on a Vivante GPU, the fast mode draws a
-/// zero-copy YUYV source that is BT.601 limited range through the driver's
-/// YUV sampler when the convert downscales under bilinear interpolation; every
-/// other convert is unchanged. The `EDGEFIRST_CONVERT_MODE` environment
-/// variable (`accurate` | `fast`), read when the processor is created,
-/// overrides it.
+/// `mode` is an `EF_CONVERT_MODE_*` code. Under `EF_CONVERT_MODE_ACCURATE`
+/// (the default) a convert takes only routes the library classes as
+/// accurate. Under `EF_CONVERT_MODE_FAST` it may also take a faster route
+/// whose output differs from the accurate route's by at most six 8-bit
+/// levels per channel. Which routes sit behind the fast mode depends on the
+/// backend and the GPU. At present there is one: the OpenGL backend on a
+/// Vivante GPU draws a zero-copy YUYV source that is BT.601 limited range
+/// through the driver's YUV sampler when the convert downscales under
+/// bilinear interpolation.
+///
+/// The `EDGEFIRST_CONVERT_MODE` environment variable (`accurate` | `fast`,
+/// in any case), read when the processor is created, takes precedence: when
+/// it names a mode, this call keeps that mode. A processor without OpenGL
+/// ignores the call.
 ///
 /// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
 /// unknown mode, `EIO` when a backend cannot apply the mode or on an
@@ -1023,6 +1030,91 @@ pub unsafe extern "C" fn ef_image_processor_set_convert_mode(
             .ok_or_else(|| invalid(&format!("{WHAT}: unknown mode {mode}")))?;
         proc.set_convert_mode(mode)
             .map_err(|e| fail_or(WHAT, &e, libc::EIO))
+    })
+}
+
+/// Get the mode `ef_image_processor_convert` runs under.
+///
+/// `*mode_out` receives an `EF_CONVERT_MODE_*` code: the mode the
+/// `EDGEFIRST_CONVERT_MODE` environment variable names, else the last one
+/// `ef_image_processor_set_convert_mode` set, else
+/// `EF_CONVERT_MODE_ACCURATE`. A processor without OpenGL reports
+/// `EF_CONVERT_MODE_ACCURATE`.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or a
+/// `NULL` `mode_out`, `EIO` on an internal error. `*mode_out` is unchanged
+/// on failure.
+///
+/// # Safety
+/// `p` must be `NULL` or a live processor; `mode_out` `NULL` or writable.
+#[no_mangle]
+pub unsafe extern "C" fn ef_image_processor_convert_mode(
+    p: *const EfImageProcessor,
+    mode_out: *mut u32,
+) -> c_int {
+    const WHAT: &str = "ef_image_processor_convert_mode";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_ref(p, WHAT) }?;
+        if mode_out.is_null() {
+            return Err(invalid(&format!("{WHAT}: mode_out is NULL")));
+        }
+        // SAFETY: the caller's contract: writable when non-null.
+        unsafe { mode_out.write(proc.convert_mode().code()) };
+        Ok(())
+    })
+}
+
+/// Set how int8 proto textures are sampled when the OpenGL backend draws
+/// quantized (int8) proto segmentation masks.
+///
+/// `mode` is an `EF_INT8_INTERPOLATION_*` code:
+/// `EF_INT8_INTERPOLATION_NEAREST`, `EF_INT8_INTERPOLATION_BILINEAR` or
+/// `EF_INT8_INTERPOLATION_TWO_PASS`. A processor starts with two-pass on
+/// Broadcom V3D, PowerVR and Mali GPUs and with bilinear on every other. A
+/// processor without OpenGL ignores the call.
+///
+/// Platforms: Linux, macOS, iOS, Android, Windows.
+///
+/// @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+/// unknown mode, `ENOTSUP` off the platforms above, `EIO` when the backend
+/// cannot apply the mode or on an internal error.
+///
+/// # Safety
+/// `p` must be `NULL` or a live processor.
+#[no_mangle]
+pub unsafe extern "C" fn ef_image_processor_set_int8_interpolation(
+    p: *mut EfImageProcessor,
+    mode: u32,
+) -> c_int {
+    const WHAT: &str = "ef_image_processor_set_int8_interpolation";
+    shield_status(|| {
+        // SAFETY: the caller's contract.
+        let proc = unsafe { processor_mut(p, WHAT) }?;
+        let mode = crate::codes::EfInt8Interpolation::from_code(mode)
+            .ok_or_else(|| invalid(&format!("{WHAT}: unknown mode {mode}")))?;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "windows"
+        ))]
+        {
+            proc.set_int8_interpolation_mode(mode.into())
+                .map_err(|e| fail_or(WHAT, &e, libc::EIO))
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "windows"
+        )))]
+        {
+            let _ = (proc, mode);
+            Err(libc::ENOTSUP)
+        }
     })
 }
 
@@ -1538,6 +1630,97 @@ mod tests {
             );
             assert_eq!(
                 outcome(ef_image_processor_set_convert_mode(std::ptr::null_mut(), 0)),
+                libc::EINVAL
+            );
+            ef_image_processor_free(p);
+        }
+    }
+
+    #[test]
+    fn a_processor_without_opengl_reports_the_accurate_convert_mode() {
+        use edgefirst_image::ConvertMode;
+        let p = ef_image_processor_new_with_backend(1);
+        assert!(!p.is_null());
+        unsafe {
+            let mut mode = u32::MAX;
+            assert_eq!(ef_image_processor_convert_mode(p, &mut mode), 0);
+            assert_eq!(mode, ConvertMode::Accurate.code());
+            assert_eq!(
+                ef_image_processor_set_convert_mode(p, ConvertMode::Fast.code()),
+                0
+            );
+            mode = u32::MAX;
+            assert_eq!(ef_image_processor_convert_mode(p, &mut mode), 0);
+            assert_eq!(mode, ConvertMode::Accurate.code());
+
+            assert_eq!(
+                outcome(ef_image_processor_convert_mode(p, std::ptr::null_mut())),
+                libc::EINVAL
+            );
+            mode = u32::MAX;
+            assert_eq!(
+                outcome(ef_image_processor_convert_mode(std::ptr::null(), &mut mode)),
+                libc::EINVAL
+            );
+            assert_eq!(mode, u32::MAX, "a refused call leaves the output unchanged");
+            ef_image_processor_free(p);
+        }
+    }
+
+    #[test]
+    fn the_convert_mode_getter_reports_the_mode_set() {
+        use edgefirst_image::ConvertMode;
+        if std::env::var_os("EDGEFIRST_CONVERT_MODE").is_some() {
+            crate::artifacts::skip("EDGEFIRST_CONVERT_MODE is set");
+            return;
+        }
+        let p = ef_image_processor_new_with_backend(3);
+        if p.is_null() {
+            crate::artifacts::skip("no OpenGL processor on this host");
+            return;
+        }
+        unsafe {
+            let mut mode = u32::MAX;
+            assert_eq!(ef_image_processor_convert_mode(p, &mut mode), 0);
+            assert_eq!(mode, ConvertMode::Accurate.code());
+            assert_eq!(
+                ef_image_processor_set_convert_mode(p, ConvertMode::Fast.code()),
+                0
+            );
+            assert_eq!(ef_image_processor_convert_mode(p, &mut mode), 0);
+            if mode == ConvertMode::Accurate.code() {
+                ef_image_processor_free(p);
+                crate::artifacts::skip("the processor has no OpenGL backend");
+                return;
+            }
+            assert_eq!(mode, ConvertMode::Fast.code());
+            assert_eq!(
+                ef_image_processor_set_convert_mode(p, ConvertMode::Accurate.code()),
+                0
+            );
+            assert_eq!(ef_image_processor_convert_mode(p, &mut mode), 0);
+            assert_eq!(mode, ConvertMode::Accurate.code());
+            ef_image_processor_free(p);
+        }
+    }
+
+    #[test]
+    fn every_int8_interpolation_code_is_accepted() {
+        let p = ef_image_processor_new_with_backend(1);
+        assert!(!p.is_null());
+        unsafe {
+            for mode in crate::codes::EfInt8Interpolation::all() {
+                assert_eq!(ef_image_processor_set_int8_interpolation(p, mode as u32), 0);
+            }
+            assert_eq!(
+                outcome(ef_image_processor_set_int8_interpolation(p, 3)),
+                libc::EINVAL
+            );
+            assert_eq!(
+                outcome(ef_image_processor_set_int8_interpolation(
+                    std::ptr::null_mut(),
+                    0
+                )),
                 libc::EINVAL
             );
             ef_image_processor_free(p);

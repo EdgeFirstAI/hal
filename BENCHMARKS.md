@@ -1,20 +1,46 @@
 # EdgeFirst HAL - Benchmarks
 
-**Version:** 3.18
-**Last Updated:** December 16, 2026
-**Status:** two capture generations coexist in this file — read the scope note below before quoting any number.
+**Version:** 3.19
+**Last Updated:** December 30, 2026
+**Status:** sections were captured on different dates and code versions; read the scope note below before quoting any number.
 
-**Current-code capture, November 3, 2026.** The following sections were collected with every case of `scripts/on-target-bench.sh`, from a fat-LTO bench bundle of the `edgefirst-kernels` branch (workspace 0.38.2):
+**Current-code capture, December 30, 2026.** The following sections were collected with every case of `scripts/on-target-bench.sh`, from fat-LTO bench bundles of the HAL development tree following 0.42.1, containing every change listed under Unreleased in [CHANGELOG.md](CHANGELOG.md) except the OpenGL re-import of a re-tagged YUV buffer, which was added after the capture, one run per board at each case's own iteration count:
 - Buffer Infrastructure (Allocation and Map/Unmap);
 - Image Preprocessing: Letterbox Pipeline;
 - Format Conversion;
 - Decoder Post-Processing;
-- Decoder NEON Tiers and `edgefirst-kernels`;
-- Mask Rendering.
+- Kernel tiers on the December 30, 2026 capture (inside Decoder NEON Tiers and `edgefirst-kernels`);
+- Mask Rendering;
+- NV12 / NV16 / NV24 Conversion Paths (latency table);
+- Decode → Letterbox Pipeline Benchmark (results table).
 
-The boards were imx8mp-frdm, imx8mp-evk, imx95-frdm, imx95-evk, rpi5-hailo, jetson-orin-nano and iq9075-evk, plus the x86-desktop host. Two extra cases were collected on the same date: a forced-G2D `pipeline_benchmark` on the i.MX boards (`pipeline-g2d.json`) and an unforced `mask_benchmark` (`mask-auto.json`). Raw per-board JSON lives in the git-ignored `benchmarks/<platform>/` working tree. The generated tables are rendered from it by `.github/scripts/generate_benchmark_tables.py`. The `mbp-m2-max` rows in those tables come from that board's committed JSON, an older capture whose GL rows predate the shared GL engine (Known Gap #17). The Memcpy Throughput table is that older mbp-m2-max capture too.
+The boards were imx8mp-frdm, imx8mp-evk, imx95-pro, imx95-evk, rpi5-hailo, jetson-orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588 and mt8390-tungsten, plus the x86-desktop host. The FRDM i.MX 95 board measured is imx95-pro; imx95-frdm is not part of this capture. Every board ran with the `performance` CPU governor on every cpufreq policy, and the x86-desktop host with `performance` under intel_pstate. The GPU devfreq governor was set to `performance` on the boards that offer it (imx95-pro, imx95-evk, rk3588-cm3588 along with its memory controller, mt8390-tungsten), and the jetson-orin-nano GPU clock is fixed (minimum and maximum both 1020 MHz). iq9075-evk offers no `performance` devfreq governor, so the capture's wrapper pinned the Adreno minimum power level to 0, the top level, for the run; the `min_pwrlevel` of 3 in that board's `system.txt` is the level restored afterwards, not the one in force. Its cases ran as the ordinary `ubuntu` user, which needs write access to `/dev/cpu_dma_latency` through the udev rule in the [README's Qualcomm Adreno section](README.md#qualcomm-adreno-on-linux). Each board's `system.txt` records the CPU and devfreq governors read at the start of the run, and the `governor_before` lines the wrapper appends record the settings restored afterwards.
 
-> **Every other section is an older capture, and each one states its own capture date.** That covers JPEG Decode, Control corpora, AWS cloud baselines, Hardware decoders, Image Codec Decode (superseded in place), EXIF Orientation Overhead, the materialize_masks Batched-GEMM tables, NumPy Interop, `bench_preproc` and `decode_pipeline_benchmark`, along with the NV12/NV16/NV24 sampler-vs-shader and Packed RGB Sources notes. Re-collect those sections before using them to argue a regression either way.
+Two further runs are not cases of the script: `EDGEFIRST_FORCE_BACKEND=g2d pipeline_benchmark` on the i.MX boards (`pipeline-g2d.json`) and `mask_benchmark` with no forced backend (`mask-auto.json`). Raw per-board JSON lives in the git-ignored `benchmarks/<platform>/` working tree. The generated tables are rendered from it by `.github/scripts/generate_benchmark_tables.py`. The `mbp-m2-max` rows in those tables come from that board's committed JSON, an older capture whose GL rows predate the shared GL engine (Known Gap #17). The Memcpy Throughput table is that older mbp-m2-max capture too.
+
+The capture ran in the default `accurate` convert mode; `ConvertMode::Fast` (`EDGEFIRST_CONVERT_MODE=fast`) is not measured in this file. Mask cells that the OpenGL backend draws from int8 protos use the per-GPU default interpolation: two-pass on Broadcom V3D, PowerVR and Mali, bilinear elsewhere. CPU cells use rayon's default worker count, one per logical core.
+
+Runs are not pinned to a core type. On rk3588-cm3588 and mt8390-tungsten, which mix big and little cores, a single-threaded cell of a few tens of microseconds can read 2–3× higher when the scheduler places the thread on a little core: a 360p tensor allocation on rk3588-cm3588 reads 21 µs on the big cores and 57 µs on the little cores. Do not compare a single such cell between releases.
+
+> **Every other section is an older capture, and each one states its own capture date.** That covers JPEG Decode, Control corpora, AWS cloud baselines, Hardware decoders, Image Codec Decode (superseded in place), EXIF Orientation Overhead, the materialize_masks Batched-GEMM tables, NumPy Interop and `bench_preproc`, along with the Packed RGB Sources notes. The branch-vs-`main` study in Decoder NEON Tiers and `edgefirst-kernels` is the November 3, 2026 capture. Re-collect those sections before using them to argue a regression either way.
+
+---
+
+## Contents
+
+| Section | Captured |
+|---------|----------|
+| [Overview](#overview) | — |
+| [Optimization Performance Reference](#optimization-performance-reference) | penalties from March 2026; other rows link to their sections |
+| [Benchmarking Strategy](#benchmarking-strategy) | NV paths December 30, 2026; packed RGB October 25, 2026 |
+| [Running Benchmarks](#running-benchmarks) | — |
+| [Target Platforms](#target-platforms) | — |
+| [JPEG Decode: EdgeFirst vs libjpeg-turbo](#jpeg-decode-edgefirst-vs-libjpeg-turbo) | August 13–15, 2026 |
+| [Benchmark Results](#benchmark-results) | December 30, 2026; older subsections state their own dates |
+| [C API Preprocessing Benchmark](#c-api-preprocessing-benchmark-bench_preproc) | March 23, 2026 |
+| [Decode → Letterbox Pipeline Benchmark](#decode--letterbox-pipeline-benchmark-decode_pipeline_benchmark) | December 30, 2026; allocation check May 17, 2026 |
+| [Known Benchmark Gaps](#known-benchmark-gaps) | — |
+| [Changelog](#changelog) | — |
 
 ---
 
@@ -22,7 +48,7 @@ The boards were imx8mp-frdm, imx8mp-evk, imx95-frdm, imx95-evk, rpi5-hailo, jets
 
 This document tracks EdgeFirst HAL performance across target platforms. It serves as a regression baseline: results are updated with each release to detect performance improvements or regressions introduced by code changes.
 
-The benchmarking strategy tests **all compute backends** (CPU, OpenGL, G2D) with **all applicable buffer strategies** (DMA-buf, PBO, Sync) on every platform, including forcing non-default buffer paths on platforms that would normally prefer a different strategy. This ensures the full fallback chain is exercised and performance characteristics are understood for every deployment scenario.
+Each platform is measured on the CPU and OpenGL backends, and on G2D where present, using the platform's default buffer strategy.
 
 ## Optimization Performance Reference
 
@@ -33,14 +59,14 @@ and the table below quantifies the cost of breaking it on each platform.
 
 | Rule (from README) | Benchmark | Cost when broken |
 |--------------------|-----------|------------------|
-| Reuse tensors across frames | [§ Tensor Reuse Impact](#tensor-reuse-impact) | i.MX 95 (Mali): **3.3×**; i.MX 8MP (Vivante): **1.7×**; x86 PBO: 1.0× |
-| Cache imported camera tensors by inode | [§ Tensor Reuse Impact](#tensor-reuse-impact) (recreate variant); see also [ARCHITECTURE.md § Appendix C][arch-appendix-c] | Equivalent to recreating the source tensor every frame: 3.5 ms penalty per `convert()` on i.MX 95; 2.2 ms on i.MX 8MP |
+| Reuse tensors across frames | [§ Tensor Reuse Impact](#tensor-reuse-impact) | i.MX 95 (Mali): **3.3×**; i.MX 8MP (Vivante): **1.7×**; x86 PBO: 1.0× (March 2026) |
+| Cache imported camera tensors by inode | [§ Tensor Reuse Impact](#tensor-reuse-impact) (recreate variant); see also [ARCHITECTURE.md § Appendix C][arch-appendix-c] | Equivalent to recreating the source tensor every frame: 3.5 ms penalty per `convert()` on i.MX 95; 2.2 ms on i.MX 8MP (March 2026) |
 | Allocate via `ImageProcessor::create_image()` | [§ Image Preprocessing: Letterbox Pipeline](#image-preprocessing-letterbox-pipeline-camera--model-input) | Forced wrong-backend transfer adds the cost of a `glTexSubImage2D` upload (≈full conversion time) on every frame |
 | Build the decoder once | [§ Decoder Post-Processing](#decoder-post-processing) | Decoder construction parses the model schema and allocates working buffers — cost depends on output schema complexity |
 | One `ImageProcessor` per pipeline thread | [image/ARCHITECTURE.md § GL Concurrency Model][gl-mutex] | Driver-dependent: on Vivante (i.MX 8MP), Adreno (Linux KGSL) and paravirtual GPUs concurrent `convert()` calls serialize through the global `GL_MUTEX` (throughput drops toward single-threaded regardless of core count); on Mali, V3D, Tegra, and real Apple GPUs they run concurrently. One processor per thread is the portable rule. |
 | Native CPU feature builds (Rule 6) | [§ materialize_masks Batched-GEMM Optimisation](#materialize_masks-batched-gemm-optimisation) | Soft-float f16 helpers (`__extendhfsf2`) are measurably slower than native `fcvt` / `vcvtph2ps` on the mask kernel hot path; the exact factor depends on vector width and CPU. Verify with `scripts/audit_f16_codegen.sh`. |
 | Pass numpy arrays straight to `from_numpy()` (Rule 7) | [§ NumPy Interop Fast-Path](#numpy-interop-fast-path) | A redundant `np.ascontiguousarray` pre-copy on every call. Sized example: `(1, 116, 8400)` f32 transposed view on rpi5-hailo runs ≈ 6.5 ms in HAL's automatic fast path vs ≈ 27 ms in the legacy element-wise loop (4× faster); pre-applying `ascontiguousarray` above HAL adds a redundant copy of the same magnitude. |
-| Use `MaskResolution::Scaled` for COCO eval (Rule 8) | [§ materialize_masks Batched-GEMM Optimisation](#materialize_masks-batched-gemm-optimisation) | Threshold-then-upsample (`Proto` followed by binary `cv2.resize`) regresses mask mAP by 0.04–0.05 absolute on YOLOv8-seg / `coco128-seg`. The `Scaled` path is also faster at N ≥ 16 because the batched GEMM amortises across detections instead of being repeated per-detection in caller code. |
+| Use `MaskResolution::Scaled` for COCO eval (Rule 8) | [§ materialize_masks Batched-GEMM Optimisation](#materialize_masks-batched-gemm-optimisation) | Threshold-then-upsample (`Proto` followed by binary `cv2.resize`) regresses mask mAP by 0.04–0.05 absolute on YOLOv8-seg / `coco128-seg`. The `Scaled` path is also faster from N ≥ 2 because the batched GEMM amortises across detections instead of being repeated per-detection in caller code. |
 
 [ARCHITECTURE.md]: ARCHITECTURE.md
 [gl-mutex]: crates/image/ARCHITECTURE.md#gl-concurrency-model-serialization-policy
@@ -48,9 +74,7 @@ and the table below quantifies the cost of breaking it on each platform.
 
 ### How to Reproduce the Numbers
 
-The empirical penalties above all come from `bench_preproc` (the C
-preprocessing benchmark). It deliberately measures three variants of the
-same pipeline:
+The tensor reuse and import-cache penalties in the table come from the March 2026 `bench_preproc` capture, whose x86 GPU (GTX 1080) is not the one in the current x86-desktop; the other rows link to their own sections. `bench_preproc` has since been removed, so those figures cannot be re-run as published. It measured three variants of the same pipeline:
 
 | Variant | What it does | Maps to README rule |
 |---------|--------------|--------------------|
@@ -96,7 +120,7 @@ Orthogonally, each compute backend operates on buffers using different memory an
 | **Heap** | `MemTensor` | N/A (CPU-only, no GPU transfer) | CPU backend, or non-Linux platforms |
 | **SHM** | `ShmTensor` | N/A (IPC sharing) | Cross-process sharing |
 
-**Backend × buffer combinations benchmarked:**
+**Backend × buffer combinations:**
 
 | Compute Backend | DMA-buf | PBO | Sync | Heap |
 |----------------|---------|-----|------|------|
@@ -104,7 +128,7 @@ Orthogonally, each compute backend operates on buffers using different memory an
 | **G2D** | Yes (required) | — | — | — |
 | **CPU** | — | — | — | Yes |
 
-Typically we benchmark DMA-buf and PBO for GPU backends. The Sync (upload/readpixels) path is only benchmarked when PBO is not supported on a platform.
+The published tables use each platform's default transfer path; DMA-buf and PBO are not compared on the same board.
 
 ### NV12 / NV16 / NV24 Conversion Paths (sampler vs shader)
 
@@ -131,14 +155,25 @@ uses the driver's *bilinear* chroma (≤55 at chroma edges on V3D & Mali);
 `ShaderR8` uses nearest/replicate and matches CPU (≤2). Vivante's sampler is
 nearest-like and also matches CPU.
 
-**Latency (NV12 720p convert, median, on-target A/B via `nv_path_benchmark`):**
+**Data collected:** December 30, 2026.
+
+**Latency (NV12 1280×720 → RGBA, median, `nv_path_benchmark` with each path forced):**
 
 | Platform | GPU | Sampler | Shader | Selected by `auto` |
 |----------|-----|---------|--------|--------------------|
-| rpi5-hailo | V3D | 2.1 ms | 2.4 ms | **Shader** (correct, ~equal speed) |
-| imx95-frdm | Mali-G310 | 1.5 ms | 2.3 ms | **Shader** (chroma correctness) |
-| imx8mp-frdm | Vivante GC7000UL | **2.5 ms** | **29.2 ms** | **Shader** |
-| jetson-orin-nano | Tegra (NVIDIA) | 2.4 ms | 2.1 ms | **Shader** (R8 upload; no DMA-buf import) |
+| imx8mp-frdm | Vivante GC7000UL | refused | 4.3 ms | **Shader** |
+| imx8mp-evk | Vivante GC7000UL | refused | 4.4 ms | **Shader** |
+| imx95-pro | Mali-G310 | 1.0 ms | 1.3 ms | **Shader** |
+| imx95-evk | Mali-G310 | 1.0 ms | 1.3 ms | **Shader** |
+| rpi5-hailo | V3D | 2.0 ms | 2.1 ms | **Shader** |
+| jetson-orin-nano | Tegra (NVIDIA) | no DMA-buf import | 583 us | **Shader** |
+| iq9075-evk | Adreno 663 | 250 us | 265 us | **Shader** |
+| sl1680-luna | PowerVR GE9920 | 1.3 ms | 1.3 ms | **Shader** |
+| rk3588-cm3588 | Mali-G610 | 499 us | 442 us | **Shader** |
+| mt8390-tungsten | Mali-G57 | 947 us | 1.1 ms | **Shader** |
+| x86-desktop | NVIDIA RTX 3090 | no DMA-buf import | 92 us | **Shader** |
+
+Vivante refuses a forced `sampler` and runs the shader, and on jetson-orin-nano and x86-desktop, which do not import DMA-buf, NV sources take the shader whatever the setting, so those cells have no sampler measurement. Where both paths run, they are within 6% of each other on rpi5-hailo, iq9075-evk and sl1680-luna, the sampler reads lower on the i.MX 95 boards and mt8390-tungsten, and the shader reads lower on rk3588-cm3588; `auto` takes the shader for its chroma correctness.
 
 **`auto` policy:** `ShaderR8` on every GPU wherever it can read the
 source; multiplane NV12 takes `ExternalSampler`
@@ -155,6 +190,8 @@ driver that still rejects falls back automatically.
 ### Packed RGB Sources (fused RGB JPEG decode → model input)
 
 A packed `Rgb` DMA-BUF source (what `ImageDecoder::set_output_format(Some(PixelFormat::Rgb))` writes) converts on the GPU on Linux. Each GPU takes the first route it supports (see `crates/image/ARCHITECTURE.md` § *Linux packed RGB source → GPU*):
+
+**Data collected:** October 25, 2026.
 
 | Platform | GPU | Route | Why |
 |----------|-----|-------|-----|
@@ -182,16 +219,7 @@ A packed `Rgb` DMA-BUF source (what `ImageDecoder::set_output_format(Some(PixelF
 
 The GPU route is the default even where the CPU is as fast or faster (V3D, whose Cortex-A76 cores run the CPU letterbox quickly): it keeps the CPU free for decode and post-processing. A buffer the GPU cannot import zero-copy converts on the CPU instead of being uploaded: on Vivante an upload of a 4K frame cost 75 ms against 16 ms on the CPU. Vivante's packed RGB *destinations* cost about 9 ms more than RGBA ones for every source format (NV12 → RGB is 14.1 ms on the GL path at 1080p), so its RGB and int8 RGB columns carry that pass rather than the source import. `EDGEFIRST_FORCE_BACKEND=cpu` selects the CPU. The R8 programs blend rows in the texture unit by default; `EDGEFIRST_GL_NO_NV_HW_FILTER=1` selects the exact 12-fetch shader blend.
 
-**Decode strategy (`decode_pipeline_benchmark`, `zidane.jpg` 1280×720 → 640×640 letterbox HWC, auto backend, median ms):**
-
-| Platform | NV12 decode + convert | fused RGB decode + convert |
-|----------|-----------------------|----------------------------|
-| imx8mpevk-08 | 8.32 + 12.76 = **23.52** | 9.91 + 16.20 = 29.10 |
-| imx95-evk | 2.97 + 2.54 = **5.89** | 9.38 + 2.52 = 14.29 |
-| rpi5-hailo | 2.11 + 1.52 = **3.65** | 2.95 + 2.19 = 5.21 |
-| iq9075-evk | 2.00 + 2.18 = **5.86** | 2.69 + 3.08 = 7.22 |
-
-With both converts on the GPU, decoding to native NV12 stays faster than the fused RGB decode on every board measured. On the i.MX 95 the NV12 decode runs on the V4L2 hardware decoder, which has no RGB output, so the fused decode falls to the CPU. On the others both decode on the CPU, and the fused decode's colour conversion costs more there than the GPU's YUV→RGB, which the NV path performs in the same draw as the resize.
+With both converts on the GPU, decoding to native NV12 is faster end to end than the fused RGB decode in every cell of the [decode pipeline results](#decode--letterbox-pipeline-benchmark-decode_pipeline_benchmark). On the i.MX 95 the NV12 decode runs on the V4L2 hardware decoder, which has no RGB output, so the fused decode runs on the CPU.
 
 ### Buffer Infrastructure Benchmarks
 
@@ -247,7 +275,7 @@ All benchmarks use the `edgefirst-bench` custom harness which:
 
 **Standard parameters:** 10 warmup iterations, 100 measured iterations (adjustable per benchmark).
 
-**Table notation:** **bold** = fastest backend for this conversion; `—` = data not collected; `N/A` = not supported by this backend.
+**Table notation:** `—` = not measured; `N/A` = not supported by this backend.
 
 > **Tip:** Use the HAL's built-in [Performance Tracing](README.md#performance-tracing)
 > to capture per-call timing in your actual pipeline. Benchmarks measure
@@ -262,7 +290,7 @@ All benchmarks use the `edgefirst-bench` custom harness which:
 
 See [README.md § Benchmarking](README.md#benchmarking) for full instructions on running benchmarks locally, cross-compiling for aarch64, and deploying to target platforms.
 
-**On the board fleet.** The `hardware-bench.yml` workflow (`workflow_dispatch`) runs every case of [`scripts/on-target-bench.sh`](scripts/on-target-bench.sh) on the boards named by runner label, one job per board entry, and summarises them together: a headline table across boards, every case in full, and a CSV of every median. Board entries join labels one runner must all carry with `+`; the default, `imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588, mt8390-tungsten`, is one board per SoC. Each board's artifact holds one `<case>.json` per case, named as the tables here expect (`pipeline-opengl.json`, `pipeline-cpu.json`, …), and `system.txt` with the CPU and GPU governors, clocks and temperatures at the time of the run. Governors are recorded, never changed. The `-opengl` cases force the GL backend, so a GL path that falls back to the CPU fails its case instead of reporting a CPU number. The same script runs by hand from a bench bundle over ssh; see the README.
+**On the board fleet.** The `hardware-bench.yml` workflow (`workflow_dispatch`) runs every case of [`scripts/on-target-bench.sh`](scripts/on-target-bench.sh) on the boards named by runner label, one job per board entry, and summarises them together: a headline table across boards, every case in full, and a CSV of every median. Board entries join labels one runner must all carry with `+`; the default, `imx8mp-evk, imx95-evk, rpi5, orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588, mt8390-tungsten`, is one board per SoC. The capture in this file also includes imx8mp-frdm, imx95-pro and x86-desktop. Each board's artifact holds one `<case>.json` per case, named as the tables here expect (`pipeline-opengl.json`, `pipeline-cpu.json`, …), and `system.txt` with the CPU and GPU governors, clocks and temperatures at the time of the run. Governors are recorded, never changed. The script prints a warning before the first case and after the last when a cpufreq policy is not on `performance`, when a GPU devfreq device that offers `performance` is on another governor, or when an Adreno GPU is not on the `performance` governor and its `min_pwrlevel` is not 0; a GPU whose minimum and maximum frequencies are equal is not reported. `system.txt` lists the reported policies and devices as `governor_warning`. It does not check memory-controller devfreq devices. Before a run whose numbers are meant for this file, set `performance`, including on the `dmc` device of rk3588-cm3588, and on Adreno set `min_pwrlevel` to 0. The `-opengl` cases force the GL backend, so a GL path that falls back to the CPU fails its case instead of reporting a CPU number. The same script runs by hand from a bench bundle over ssh; see the README.
 
 ### Benchmark Binaries
 
@@ -319,7 +347,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 4× Cortex-A53 @ 1.8 GHz (no FP16 arithmetic, no dot product) |
 | **GPU** | Vivante GC7000UL (OpenGL ES 3.1, galcore) |
 | **RAM** | 4 GB LPDDR4 (MemTotal 3.5 GiB, 960 MiB CMA) |
-| **OS** | EdgeFirst Yocto 2026.10.0~dev, NXP i.MX BSP 6.18.37-2.1.0 (Linux 6.18.37) |
+| **OS** | EdgeFirst Yocto 2026.12.0~dev, NXP i.MX BSP 6.18.54-2.2.0 (Linux 6.18.54) |
 | **G2D** | Yes (Vivante) |
 | **DMA-buf** | Yes (CMA) |
 | **Notes** | NXP evaluation board; same SoC as maivin. **NV12→planar on GL renders in two passes** (the single-pass draw hangs the GPU, see [#301](https://github.com/EdgeFirstAI/hal/issues/301)). |
@@ -333,7 +361,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 4× Cortex-A53 @ 1.8 GHz (no FP16 arithmetic, no dot product) |
 | **GPU** | Vivante GC7000UL (OpenGL ES 3.1, galcore) |
 | **RAM** | 6 GB LPDDR4 (MemTotal 5.5 GiB, 960 MiB CMA) |
-| **OS** | EdgeFirst Yocto 2026.10.0~dev, NXP i.MX BSP 6.18.37-2.1.0 (Linux 6.18.37) |
+| **OS** | EdgeFirst Yocto 2026.12.0~dev, NXP i.MX BSP 6.18.54-2.2.0 (Linux 6.18.54) |
 | **G2D** | Yes (Vivante) |
 | **DMA-buf** | Yes (CMA) |
 | **Notes** | The `imx8mp-evk` runner identity the hardware-bench workflow targets by default; same SoC and BSP as imx8mp-frdm. |
@@ -350,7 +378,21 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **OS** | EdgeFirst Yocto 2026.10.0~dev, NXP i.MX BSP 6.18.37-2.1.0 (Linux 6.18.37) |
 | **G2D** | Yes (`libg2d.so.2`, DPU backend) |
 | **DMA-buf** | Yes (CMA) |
-| **Notes** | Next-gen NXP platform; Mali GPU replaces Vivante |
+| **Notes** | Next-gen NXP platform; Mali GPU replaces Vivante. Not part of the December 30, 2026 capture, where imx95-pro takes its place in the generated tables; the OS row is the BSP of its last capture |
+
+### imx95-pro
+
+| Property | Value |
+|----------|-------|
+| **Platform ID** | `imx95-pro` |
+| **SoC** | NXP i.MX 95 (FRDM-IMX95-PRO, Ara-240 on PCIe) |
+| **CPU** | 6× Cortex-A55 @ 1.8 GHz (FP16 arithmetic and dot product) |
+| **GPU** | Mali-G310 (Arm Mali driver, `/dev/mali0`; OpenGL ES 3.1) |
+| **RAM** | 16 GB (MemTotal 15.4 GiB, 960 MiB CMA) |
+| **OS** | EdgeFirst Yocto 2026.12.0~dev, NXP i.MX BSP 6.18.54-2.2.0 (Linux 6.18.54) |
+| **G2D** | Yes (`libg2d.so.2`, DPU backend) |
+| **DMA-buf** | Yes (CMA) |
+| **Notes** | The FRDM i.MX 95 board of the December 30, 2026 capture, in place of imx95-frdm. Same SoC, GPU and BSP as imx95-evk |
 
 ### imx95-evk
 
@@ -361,7 +403,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 6× Cortex-A55 @ 1.8 GHz (FP16 arithmetic and dot product) |
 | **GPU** | Mali-G310 (Arm Mali driver, `/dev/mali0`; OpenGL ES 3.1) |
 | **RAM** | 16 GB LPDDR5 (MemTotal 15.3 GiB, 960 MiB CMA) |
-| **OS** | EdgeFirst Yocto 2026.10.0~dev, NXP i.MX BSP 6.18.37-2.1.0 (Linux 6.18.37) |
+| **OS** | EdgeFirst Yocto 2026.12.0~dev, NXP i.MX BSP 6.18.54-2.2.0 (Linux 6.18.54) |
 | **G2D** | Yes (`libg2d.so.2`, DPU backend) |
 | **DMA-buf** | Yes (CMA) |
 | **Notes** | The `imx95-evk` runner identity the hardware-bench workflow targets by default |
@@ -378,7 +420,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **OS** | Ubuntu 22.04.5 LTS, L4T R36.4.7 (Linux 5.15.148-tegra) |
 | **G2D** | No |
 | **DMA-buf** | No `/dev/dma_heap` (NVIDIA `nvmap` allocator); GL sources and destinations use the PBO path |
-| **Notes** | NVIDIA EGL does not import system-heap DMA-buf; PBO is the GL transfer path |
+| **Notes** | NVIDIA EGL does not import system-heap DMA-buf; PBO is the GL transfer path. With no `/dev/dma_heap`, the tensor tables have no Jetson DMA rows |
 
 ### rpi5-hailo
 
@@ -389,7 +431,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 4× Cortex-A76 @ 2.4 GHz (FP16 arithmetic and dot product) |
 | **GPU** | VideoCore VII (OpenGL ES 3.1 via Mesa V3D) |
 | **RAM** | 8 GB LPDDR4X (MemTotal 7.9 GiB) |
-| **OS** | Raspberry Pi OS, Debian 13 (trixie) (Linux 6.18.33+rpt-rpi-2712) |
+| **OS** | Raspberry Pi OS, Debian 13 (trixie) (Linux 6.18.50+rpt-rpi-2712) |
 | **G2D** | No |
 | **DMA-buf** | Yes (64 MB CMA; system heap when CMA is full) |
 | **Notes** | Mesa V3D driver; RGB/RGB_i8 packed GL via two-pass packing shader |
@@ -400,13 +442,13 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 |----------|-------|
 | **Platform ID** | `x86-desktop` |
 | **SoC** | — |
-| **CPU** | Intel Core i9-11900K (Rocket Lake, 8 cores / 16 threads, up to 5.3 GHz; `powersave` governor under intel_pstate) |
-| **GPU** | NVIDIA GeForce RTX 3090 (proprietary driver 580.178.04) |
+| **CPU** | Intel Core i9-11900K (Rocket Lake, 8 cores / 16 threads, up to 5.3 GHz; intel_pstate, `performance` governor for the December 30, 2026 capture) |
+| **GPU** | NVIDIA GeForce RTX 3090 (proprietary driver 580.196.07) |
 | **RAM** | 64 GB |
-| **OS** | Ubuntu 22.04.5 LTS (Linux 5.15.0-198-generic) |
+| **OS** | Ubuntu 22.04.5 LTS (Linux 5.15.0-208-generic) |
 | **G2D** | No |
 | **DMA-buf** | DMA allocation works but NVIDIA EGL cannot import — PBO path |
-| **Notes** | Development platform; PBO backend primary, DMA-buf roundtrip fails. The decoder and kernels run their portable (scalar-tier) code on x86-64 |
+| **Notes** | Development platform; PBO backend primary, DMA-buf roundtrip fails. The decoder and kernels run their portable (scalar-tier) code on x86-64. The GL backend converts YUYV and NV12 sources by upload; VYUY converts on the CPU |
 
 ### iq9075-evk
 
@@ -417,10 +459,10 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 8× Cortex-A78C @ 2.36 GHz, two 4-core clusters (FP16 arithmetic and dot product) |
 | **GPU** | Adreno 663 (KGSL) |
 | **RAM** | 36 GB (MemTotal 34.4 GiB) |
-| **OS** | Ubuntu 24.04.5 LTS (Linux 6.8.0-1084-qcom) |
+| **OS** | Ubuntu 24.04.5 LTS (Linux 6.8.0-1090-qcom) |
 | **G2D** | No |
 | **DMA-buf** | Yes (`system` heap, 164 MiB CMA) |
-| **Notes** | The `iq9075-evk` runner identity. Runs as a non-root user. Its multi-threaded decoder cells vary several-fold between runs (for example `per_scale/640x640/dense` 301–1867 µs), so single-cell comparisons on this board need many rounds |
+| **Notes** | The `iq9075-evk` runner identity. Runs as a non-root user. Its multi-threaded decoder cells vary several-fold between runs (`per_scale/640x640/dense` spanned 301–1867 µs over 21 rounds on November 3, 2026, and the single run of December 30, 2026 reads 115 µs), so single-cell comparisons on this board need many rounds |
 
 ### sl1680-luna
 
@@ -431,7 +473,7 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **CPU** | 4× Cortex-A73 @ 2.1 GHz |
 | **GPU** | PowerVR Rogue GE9920 (OpenGL ES 3.2, DDK 24.2) |
 | **RAM** | 4 GB LPDDR4, 32-bit bus (MemTotal 3.3 GiB, 500 MiB CMA) |
-| **OS** | Torizon OS 7.8.0 (Linux 6.12.11) |
+| **OS** | Common Torizon OS 7.8.0+build.7 (scarthgap) (Linux 6.12.11) |
 | **G2D** | No |
 | **DMA-buf** | Yes (`reserved` CMA heap and `system`; root-only until the udev rule in the README's Synaptics SL1680 on Torizon OS section) |
 | **Notes** | F16 and F32 destinations run on the CPU: the GPU does not import RGBA16F DMA-BUFs. NV12 destinations render on the GPU at every size except exact YUV copies. |
@@ -449,6 +491,20 @@ JSON files are collected in `benchmarks/<platform>/` and processed by `.github/s
 | **G2D** | No |
 | **DMA-buf** | Yes (`cma`, `cma-uncached` and `system` heaps; `video` group on the stock image, see the README's Rockchip RK3588 on Debian section) |
 | **Notes** | F16 DMA-BUF destinations render on the GPU; F32 destinations run on the CPU. No hardware video codec: the vendor kernel's VPU is reachable only through Rockchip's MPP, which the HAL does not use. |
+
+### mt8390-tungsten
+
+| Property | Value |
+|----------|-------|
+| **Platform ID** | `mt8390-tungsten` |
+| **SoC** | MediaTek MT8390 (Genio 700; Ezurio Tungsten700 SMARC DVK) |
+| **CPU** | 2× Cortex-A78 @ 2.2 GHz + 6× Cortex-A55 @ 2.0 GHz (FP16 arithmetic and dot product) |
+| **GPU** | Mali-G57 (Arm Mali kbase driver) |
+| **RAM** | 8 GB (MemTotal 7.7 GiB, 960 MiB CMA) |
+| **OS** | EdgeFirst Yocto 2026.12.0~rc2, Ezurio EZ BSP 5.0.107.1 (Linux 6.6.152-mtk) |
+| **G2D** | No |
+| **DMA-buf** | Yes (`linux,cma` and `system` heaps) |
+| **Notes** | Hardware JPEG and video codecs are MediaTek's V4L2 `mtk-jpeg` and `mtk-vcodec`; the video decoder writes MM21 frames |
 
 ### mbp-m2-max
 
@@ -1523,7 +1579,7 @@ cargo run --release -p edgefirst-codec --example dump_rgb420 -- in.jpg out.ppm
 > claim with no measurement behind it. To change a number, re-collect and re-run
 > the generator. Surrounding prose is hand-written and safe to edit.
 
-**Data collected:** November 3, 2026 for the Buffer Infrastructure, Image Preprocessing, Format Conversion, Decoder Post-Processing, Decoder NEON Tiers and Mask Rendering tables (see the scope note at the top of this file). Later sections carry their own capture dates.
+**Data collected:** December 30, 2026 for the Buffer Infrastructure (except Memcpy Throughput), Image Preprocessing, Format Conversion, Decoder Post-Processing and Mask Rendering tables, the kernel tier tables and the decode pipeline results. Other sections carry their own capture dates.
 
 ### Buffer Infrastructure
 
@@ -1533,33 +1589,44 @@ Measures `Tensor::new()` latency for each buffer type and resolution.
 
 | Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
 |----------|--------|---------------|-----------------|---------------|
-| imx8mp-frdm | MEM | 312 us | 703 us | 2.8 ms |
-| imx8mp-frdm | SHM | 25 us | 25 us | 25 us |
-| imx8mp-frdm | DMA | 1.6 ms | 3.0 ms | 18.8 ms |
-| imx8mp-evk | MEM | 315 us | 708 us | 2.8 ms |
-| imx8mp-evk | SHM | 25 us | 25 us | 25 us |
-| imx8mp-evk | DMA | 1.6 ms | 2.8 ms | 10.7 ms |
-| imx95-frdm | MEM | 262 us | 594 us | 2.4 ms |
-| imx95-frdm | SHM | 31 us | 31 us | 31 us |
-| imx95-frdm | DMA | 1.1 ms | 2.2 ms | 8.4 ms |
+| imx8mp-frdm | MEM | 310 us | 698 us | 2.8 ms |
+| imx8mp-frdm | SHM | 3.4 ms | 7.7 ms | 31.5 ms |
+| imx8mp-frdm | DMA | 1.7 ms | 3.1 ms | 10.5 ms |
+| imx8mp-evk | MEM | 314 us | 706 us | 2.8 ms |
+| imx8mp-evk | SHM | 3.3 ms | 7.5 ms | 30.3 ms |
+| imx8mp-evk | DMA | 1.8 ms | 2.9 ms | 10.3 ms |
+| imx95-pro | MEM | 241 us | 543 us | 2.2 ms |
+| imx95-pro | SHM | 3.4 ms | 7.5 ms | 30.6 ms |
+| imx95-pro | DMA | 1.2 ms | 2.3 ms | 8.2 ms |
 | imx95-evk | MEM | 240 us | 543 us | 2.2 ms |
-| imx95-evk | SHM | 31 us | 31 us | 31 us |
+| imx95-evk | SHM | 3.4 ms | 7.7 ms | 30.9 ms |
 | imx95-evk | DMA | 1.2 ms | 2.3 ms | 8.3 ms |
-| rpi5-hailo | MEM | 241 us | 703 us | 3.3 ms |
-| rpi5-hailo | SHM | 5.0 us | 5.0 us | 5.0 us |
-| rpi5-hailo | DMA | 676 us | 1.5 ms | 5.9 ms |
-| jetson-orin-nano | MEM | 138 us | 320 us | 1.3 ms |
-| jetson-orin-nano | SHM | 12 us | 12 us | 12 us |
-| iq9075-evk | MEM | 108 us | 227 us | 920 us |
-| iq9075-evk | SHM | 10 us | 9.0 us | 9.0 us |
-| iq9075-evk | DMA | 373 us | 873 us | 3.1 ms |
-| x86-desktop | MEM | 207 us | 242 us | 1.2 ms |
-| x86-desktop | SHM | 2.0 us | 2.0 us | 2.0 us |
+| rpi5-hailo | MEM | 209 us | 700 us | 3.3 ms |
+| rpi5-hailo | SHM | 181 us | 393 us | 1.5 ms |
+| rpi5-hailo | DMA | 671 us | 1.5 ms | 5.9 ms |
+| jetson-orin-nano | MEM | 139 us | 321 us | 1.3 ms |
+| jetson-orin-nano | SHM | 1.2 ms | 2.6 ms | 11.0 ms |
+| iq9075-evk | MEM | 89 us | 215 us | 922 us |
+| iq9075-evk | SHM | 1.3 ms | 3.0 ms | 13.0 ms |
+| iq9075-evk | DMA | 369 us | 879 us | 3.1 ms |
+| sl1680-luna | MEM | 470 us | 1.0 ms | 3.7 ms |
+| sl1680-luna | SHM | 1.3 ms | 2.9 ms | 12.2 ms |
+| sl1680-luna | DMA | 616 us | 1.1 ms | 4.0 ms |
+| rk3588-cm3588 | MEM | 103 us | 262 us | 1.2 ms |
+| rk3588-cm3588 | SHM | 773 us | 1.7 ms | 7.6 ms |
+| rk3588-cm3588 | DMA | 165 us | 338 us | 1.5 ms |
+| mt8390-tungsten | MEM | 159 us | 443 us | 2.0 ms |
+| mt8390-tungsten | SHM | 1.0 ms | 2.3 ms | 9.5 ms |
+| mt8390-tungsten | DMA | 575 us | 1.3 ms | 4.4 ms |
+| x86-desktop | MEM | 72 us | 225 us | 1.1 ms |
+| x86-desktop | SHM | 386 us | 890 us | 4.8 ms |
 | mbp-m2-max | MEM | 28 us | 65 us | 323 us |
 | mbp-m2-max | SHM | 2.0 us | 2.0 us | 2.0 us |
 | mbp-m2-max | DMA | 16 us | 16 us | 16 us |
 
-Apple Silicon DMA-row is IOSurface: allocation cost is dominated by the `IOSurfaceCreate` round-trip into the kernel, not the buffer size, so it stays at 16 µs from 720p to 4K. The Linux DMA-buf path grows with size because the kernel zeros the buffer pages on allocation: 4K is 9× the bytes of 720p and costs 6.7–11.8× as long across the Linux boards (1.6 → 10.7 ms on imx8mp-evk, 1.6 → 18.8 ms on imx8mp-frdm). macOS defers initialization to first touch.
+Apple Silicon DMA-row is IOSurface: allocation cost is dominated by the `IOSurfaceCreate` round-trip into the kernel, not the buffer size, so it stays at 16 µs from 720p to 4K. The Linux DMA-buf path grows with size because the kernel zeros the buffer pages on allocation: 4K is 9× the bytes of 720p and costs 5.8–8.9× as long across the Linux boards (1.8 → 10.3 ms on imx8mp-evk, 165 µs → 1.5 ms on rk3588-cm3588). macOS defers initialization to first touch.
+
+The Linux SHM rows grow with size as well: a shared-memory tensor reserves its pages when it is created, so a filesystem without room fails at creation and not on a later write. At 4K that reads 1.5 ms on rpi5-hailo and 30.3–31.5 ms on the i.MX boards. The mbp-m2-max SHM row is the older capture.
 
 #### Map/Unmap Latency
 
@@ -1567,22 +1634,28 @@ Measures `tensor.map()` round-trip latency.
 
 | Platform | Buffer | 720p | 1080p | 4K |
 |----------|--------|------|-------|-----|
-| imx8mp-frdm | SHM | 12 us | 13 us | 12 us |
-| imx8mp-frdm | DMA | 345 us | 764 us | 3.2 ms |
-| imx8mp-evk | SHM | 14 us | 14 us | 14 us |
-| imx8mp-evk | DMA | 347 us | 766 us | 3.0 ms |
-| imx95-frdm | SHM | 12 us | 12 us | 12 us |
-| imx95-frdm | DMA | 274 us | 622 us | 2.5 ms |
-| imx95-evk | SHM | 14 us | 14 us | 14 us |
-| imx95-evk | DMA | 276 us | 624 us | 2.5 ms |
-| rpi5-hailo | SHM | 2.0 us | 2.0 us | 3.0 us |
-| rpi5-hailo | DMA | 99 us | 219 us | 868 us |
+| imx8mp-frdm | SHM | 15 us | 14 us | 14 us |
+| imx8mp-frdm | DMA | 333 us | 750 us | 3.0 ms |
+| imx8mp-evk | SHM | 14 us | 13 us | 14 us |
+| imx8mp-evk | DMA | 333 us | 750 us | 3.0 ms |
+| imx95-pro | SHM | 13 us | 13 us | 12 us |
+| imx95-pro | DMA | 262 us | 608 us | 2.5 ms |
+| imx95-evk | SHM | 14 us | 12 us | 13 us |
+| imx95-evk | DMA | 262 us | 609 us | 2.5 ms |
+| rpi5-hailo | SHM | 2.0 us | 3.0 us | 4.0 us |
+| rpi5-hailo | DMA | 97 us | 217 us | 865 us |
 | jetson-orin-nano | SHM | 3.0 us | 3.0 us | 3.0 us |
 | iq9075-evk | SHM | 3.0 us | 3.0 us | 3.0 us |
-| iq9075-evk | DMA | 213 us | 475 us | 1.9 ms |
-| x86-desktop | SHM | 0.0 us | 0.0 us | 1.0 us |
+| iq9075-evk | DMA | 160 us | 359 us | 1.4 ms |
+| sl1680-luna | MEM | 1.0 us | 1.0 us | 1.0 us |
+| sl1680-luna | SHM | 11 us | 11 us | 11 us |
+| sl1680-luna | DMA | 4.0 us | 4.0 us | 4.0 us |
+| rk3588-cm3588 | SHM | 3.0 us | 3.0 us | 3.0 us |
+| rk3588-cm3588 | DMA | 125 us | 260 us | 1.0 ms |
+| mt8390-tungsten | SHM | 3.0 us | 3.0 us | 3.0 us |
+| mt8390-tungsten | DMA | 114 us | 255 us | 1.0 ms |
 
-SHM map is a single `fstat` + cached `mmap` of an already-open file descriptor, so it stays flat across sizes (0–14 µs). DMA-buf map grows with buffer size, from 99 µs at 720p on rpi5-hailo to 3.2 ms at 4K on imx8mp-frdm.
+SHM map is a single `fstat` + cached `mmap` of an already-open file descriptor, so it stays flat across sizes (2–15 µs across the boards). DMA-buf map grows with buffer size, from 97 µs at 720p on rpi5-hailo to 3.0 ms at 4K on the i.MX 8M Plus boards. The exception is sl1680-luna, where a DMA-buf map reads 4 µs at every size.
 
 #### Memcpy Throughput
 
@@ -1604,92 +1677,112 @@ macOS when you need a backing tensor that the GL backend can also import.**
 
 ### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
 
-**Data collected:** November 3, 2026. The data comes from `pipeline-opengl`, `pipeline-cpu` and the forced-G2D `pipeline-g2d` case, one run per board at n=100 per cell. The G2D rows are the i.MX boards only.
+**Data collected:** December 30, 2026. The data comes from `pipeline-opengl`, `pipeline-cpu` and the forced-G2D `pipeline-g2d` case, one run per board at n=100 per cell. The G2D rows are the i.MX boards only.
+
+On the i.MX 8M Plus, G2D is the faster backend for a YUYV→RGBA letterbox at 1080p and 4K (3.1–3.3 ms against 8.4–8.5 ms on GL at 1080p, 4.5–4.9 ms against 8.1–8.4 ms at 4K), and GL is faster for NV12 (3.4–3.8 ms against 4.2–4.4 ms at 1080p). On the i.MX 95, GL is faster than G2D for both sources: a 1080p YUYV→RGBA letterbox reads 1.1 ms on GL and 3.4 ms on G2D. At 1080p the CPU (7.0–7.1 ms) is also faster than GL for YUYV→RGBA on the i.MX 8M Plus boards.
 
 **1080p → 640×640:**
 
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPS | NV12→RGBA | VYUY→RGBA |
 |----------|---------|--------|-----------|----------|-----------|-----------|-----------|
-| imx8mp-frdm | G2D | DMA | 3.6 ms | 4.6 ms | — | 4.7 ms | — |
-| imx8mp-frdm | GL | DMA | 2.6 ms | 11.1 ms | — | 4.5 ms | — |
-| imx8mp-frdm | CPU | Heap | 14.1 ms | 14.9 ms | — | 18.8 ms | 14.0 ms |
-| imx8mp-evk | G2D | DMA | 3.9 ms | 5.1 ms | — | 4.8 ms | — |
-| imx8mp-evk | GL | DMA | 2.8 ms | 11.7 ms | — | 4.5 ms | — |
-| imx8mp-evk | CPU | Heap | 13.9 ms | 14.9 ms | — | 19.0 ms | 13.6 ms |
-| imx95-frdm | G2D | DMA | 3.8 ms | 4.3 ms | — | 3.7 ms | — |
-| imx95-frdm | GL | DMA | 1.2 ms | 2.6 ms | — | 1.6 ms | — |
-| imx95-frdm | CPU | Heap | 10.9 ms | 11.6 ms | — | 15.1 ms | 11.4 ms |
-| imx95-evk | G2D | DMA | 3.9 ms | 4.3 ms | — | 3.7 ms | — |
-| imx95-evk | GL | DMA | 1.2 ms | 2.6 ms | — | 1.5 ms | — |
-| imx95-evk | CPU | Heap | 10.6 ms | 11.4 ms | — | 14.1 ms | 10.6 ms |
-| rpi5-hailo | GL | DMA | 3.1 ms | 3.8 ms | — | 1.1 ms | — |
-| rpi5-hailo | CPU | Heap | 4.9 ms | 4.1 ms | — | 5.3 ms | 4.9 ms |
-| jetson-orin-nano | GL | PBO | 500 us | 515 us | — | 616 us | — |
-| jetson-orin-nano | CPU | Heap | 3.2 ms | 3.5 ms | — | 4.5 ms | 3.2 ms |
-| iq9075-evk | GL | DMA | 2.3 ms | 2.7 ms | — | 2.6 ms | — |
-| iq9075-evk | CPU | Heap | 7.7 ms | 8.9 ms | — | 8.6 ms | 7.4 ms |
-| x86-desktop | GL | PBO | 96 us | 137 us | — | 115 us | — |
-| x86-desktop | CPU | Heap | 879 us | 892 us | — | 747 us | 884 us |
-| mbp-m2-max | CPU | Heap | 1.5 ms | 1.7 ms | — | 1.3 ms | 1.5 ms |
+| imx8mp-frdm | G2D | DMA | 3.1 ms | 4.0 ms | — | 4.4 ms | — |
+| imx8mp-frdm | GL | DMA | 8.5 ms | 9.8 ms | 5.9 ms | 3.4 ms | — |
+| imx8mp-frdm | CPU | Heap | 7.0 ms | 7.9 ms | 9.8 ms | 7.6 ms | 7.2 ms |
+| imx8mp-evk | G2D | DMA | 3.3 ms | 4.0 ms | — | 4.2 ms | — |
+| imx8mp-evk | GL | DMA | 8.4 ms | 9.8 ms | 6.3 ms | 3.8 ms | — |
+| imx8mp-evk | CPU | Heap | 7.1 ms | 7.9 ms | 9.7 ms | 7.6 ms | 7.2 ms |
+| imx95-pro | G2D | DMA | 3.4 ms | 3.3 ms | — | 3.3 ms | — |
+| imx95-pro | GL | DMA | 1.1 ms | 1.5 ms | 1.7 ms | 836 us | — |
+| imx95-pro | CPU | Heap | 5.1 ms | 6.0 ms | 6.8 ms | 5.6 ms | 5.1 ms |
+| imx95-evk | G2D | DMA | 3.4 ms | 3.4 ms | — | 3.3 ms | — |
+| imx95-evk | GL | DMA | 1.1 ms | 1.5 ms | 1.3 ms | 844 us | — |
+| imx95-evk | CPU | Heap | 5.0 ms | 5.9 ms | 6.8 ms | 5.6 ms | 5.0 ms |
+| rpi5-hailo | GL | DMA | 1.9 ms | 2.2 ms | 6.9 ms | 1.1 ms | — |
+| rpi5-hailo | CPU | Heap | 4.4 ms | 3.6 ms | 4.6 ms | 4.7 ms | 4.4 ms |
+| jetson-orin-nano | GL | PBO | 422 us | 448 us | 783 us | 582 us | — |
+| jetson-orin-nano | CPU | Heap | 1.3 ms | 1.8 ms | 1.9 ms | 1.5 ms | 1.7 ms |
+| iq9075-evk | GL | DMA | 277 us | 318 us | 424 us | 223 us | — |
+| iq9075-evk | CPU | Heap | 2.9 ms | 4.2 ms | 4.1 ms | 2.9 ms | 3.0 ms |
+| sl1680-luna | GL | DMA | 1.5 ms | 1.8 ms | 2.3 ms | 846 us | — |
+| sl1680-luna | CPU | Heap | 5.2 ms | 4.8 ms | 6.3 ms | 6.0 ms | 5.1 ms |
+| rk3588-cm3588 | GL | DMA | 384 us | 415 us | 691 us | 304 us | — |
+| rk3588-cm3588 | CPU | Heap | 2.6 ms | 2.9 ms | 3.4 ms | 2.6 ms | 2.6 ms |
+| mt8390-tungsten | GL | DMA | 933 us | 890 us | 1.4 ms | 997 us | — |
+| mt8390-tungsten | CPU | Heap | 3.3 ms | 4.1 ms | 4.4 ms | 3.5 ms | 3.2 ms |
+| x86-desktop | GL | PBO | 75 us | 118 us | 132 us | 103 us | — |
+| x86-desktop | CPU | Heap | 414 us | 327 us | 778 us | 371 us | 415 us |
+| mbp-m2-max | CPU | Heap | 1.5 ms | 1.7 ms | 2.0 ms | 1.3 ms | 1.5 ms |
 
 **4K → 640×640:**
 
 | Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
 |----------|---------|--------|-----------|----------|-----------|
-| imx8mp-frdm | G2D | DMA | 5.2 ms | 6.1 ms | 6.8 ms |
-| imx8mp-frdm | GL | DMA | 3.7 ms | 12.2 ms | 10.1 ms |
-| imx8mp-frdm | CPU | Heap | 40.8 ms | 37.4 ms | 41.1 ms |
-| imx8mp-evk | G2D | DMA | 4.8 ms | 5.9 ms | 6.9 ms |
-| imx8mp-evk | GL | DMA | 3.7 ms | 12.2 ms | 10.0 ms |
-| imx8mp-evk | CPU | Heap | 41.2 ms | 37.8 ms | 41.2 ms |
-| imx95-frdm | G2D | DMA | 15.9 ms | 16.3 ms | 13.2 ms |
-| imx95-frdm | GL | DMA | 1.5 ms | 2.9 ms | 2.2 ms |
-| imx95-frdm | CPU | Heap | 33.1 ms | 31.1 ms | 50.6 ms |
-| imx95-evk | G2D | DMA | 13.8 ms | 16.3 ms | 13.2 ms |
-| imx95-evk | GL | DMA | 1.5 ms | 2.9 ms | 2.1 ms |
-| imx95-evk | CPU | Heap | 32.3 ms | 30.8 ms | 47.0 ms |
-| rpi5-hailo | GL | DMA | 11.4 ms | 12.2 ms | 4.6 ms |
-| rpi5-hailo | CPU | Heap | 14.3 ms | 12.3 ms | 15.4 ms |
-| jetson-orin-nano | GL | PBO | 962 us | 980 us | 1.4 ms |
-| jetson-orin-nano | CPU | Heap | 11.4 ms | 11.1 ms | 14.4 ms |
-| iq9075-evk | GL | DMA | 2.6 ms | 2.7 ms | 2.4 ms |
-| iq9075-evk | CPU | Heap | 12.8 ms | 13.3 ms | 14.5 ms |
-| x86-desktop | GL | PBO | 164 us | 212 us | 219 us |
-| x86-desktop | CPU | Heap | 4.2 ms | 3.7 ms | 3.9 ms |
+| imx8mp-frdm | G2D | DMA | 4.5 ms | 5.3 ms | 6.0 ms |
+| imx8mp-frdm | GL | DMA | 8.1 ms | 9.8 ms | 4.7 ms |
+| imx8mp-frdm | CPU | Heap | 16.1 ms | 16.1 ms | 18.6 ms |
+| imx8mp-evk | G2D | DMA | 4.9 ms | 5.6 ms | 6.7 ms |
+| imx8mp-evk | GL | DMA | 8.4 ms | 10.1 ms | 5.0 ms |
+| imx8mp-evk | CPU | Heap | 16.2 ms | 16.2 ms | 18.4 ms |
+| imx95-pro | G2D | DMA | 12.2 ms | 12.2 ms | 11.8 ms |
+| imx95-pro | GL | DMA | 1.1 ms | 1.5 ms | 1.2 ms |
+| imx95-pro | CPU | Heap | 12.9 ms | 11.7 ms | 15.2 ms |
+| imx95-evk | G2D | DMA | 12.2 ms | 12.3 ms | 11.9 ms |
+| imx95-evk | GL | DMA | 1.1 ms | 1.5 ms | 1.1 ms |
+| imx95-evk | CPU | Heap | 12.7 ms | 11.6 ms | 15.0 ms |
+| rpi5-hailo | GL | DMA | 5.9 ms | 6.3 ms | 4.6 ms |
+| rpi5-hailo | CPU | Heap | 12.4 ms | 10.5 ms | 12.9 ms |
+| jetson-orin-nano | GL | PBO | 698 us | 720 us | 1.3 ms |
+| jetson-orin-nano | CPU | Heap | 3.3 ms | 3.4 ms | 3.9 ms |
+| iq9075-evk | GL | DMA | 373 us | 414 us | 276 us |
+| iq9075-evk | CPU | Heap | 6.1 ms | 6.6 ms | 5.9 ms |
+| sl1680-luna | GL | DMA | 1.6 ms | 1.9 ms | 1.5 ms |
+| sl1680-luna | CPU | Heap | 11.9 ms | 9.7 ms | 19.9 ms |
+| rk3588-cm3588 | GL | DMA | 584 us | 609 us | 455 us |
+| rk3588-cm3588 | CPU | Heap | 7.0 ms | 6.7 ms | 6.6 ms |
+| mt8390-tungsten | GL | DMA | 1.1 ms | 1.2 ms | 1.3 ms |
+| mt8390-tungsten | CPU | Heap | 8.5 ms | 8.4 ms | 8.9 ms |
+| x86-desktop | GL | PBO | 114 us | 157 us | 214 us |
+| x86-desktop | CPU | Heap | 3.3 ms | 2.5 ms | 3.4 ms |
 | mbp-m2-max | CPU | Heap | 4.6 ms | 4.4 ms | 3.7 ms |
 
 ### Format Conversion (Same Size, No Resize)
 
-**Data collected:** November 3, 2026, from the same `pipeline-*` runs as the letterbox tables. The RGBA→BGRA and RGBA→GREY cells are `image_benchmark` sentinels for same-size drift.
+**Data collected:** December 30, 2026, from the same `pipeline-*` runs as the letterbox tables. Sources are 1080p, except the last column, whose source is 640×480.
 
-**1080p → 1080p:**
+**Same-size conversion:**
 
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY |
-|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|
-| imx8mp-frdm | G2D | DMA | 6.8 ms | 11.4 ms | 6.3 ms | — | — | — |
-| imx8mp-frdm | GL | DMA | 8.0 ms | 49.2 ms | 7.2 ms | 24.7 ms | 8.1 ms | 12.1 ms |
-| imx8mp-frdm | CPU | Heap | 13.2 ms | 11.7 ms | 14.2 ms | 13.8 ms | 30.9 ms | 10.2 ms |
-| imx8mp-evk | G2D | DMA | 7.4 ms | 11.6 ms | 6.9 ms | — | — | — |
-| imx8mp-evk | GL | DMA | 8.1 ms | 49.4 ms | 6.9 ms | 25.0 ms | 8.2 ms | 11.9 ms |
-| imx8mp-evk | CPU | Heap | 13.6 ms | 11.9 ms | 14.4 ms | 14.5 ms | 31.4 ms | 10.4 ms |
-| imx95-frdm | G2D | DMA | 4.6 ms | 4.3 ms | 4.5 ms | — | — | — |
-| imx95-frdm | GL | DMA | 3.6 ms | 5.8 ms | 3.2 ms | 2.3 ms | 2.8 ms | 3.9 ms |
-| imx95-frdm | CPU | Heap | 12.3 ms | 10.5 ms | 17.3 ms | 11.2 ms | 24.9 ms | 9.0 ms |
-| imx95-evk | G2D | DMA | 4.6 ms | 4.3 ms | 4.5 ms | — | — | — |
-| imx95-evk | GL | DMA | 2.3 ms | 5.8 ms | 3.2 ms | 1.9 ms | 1.9 ms | 3.9 ms |
-| imx95-evk | CPU | Heap | 12.4 ms | 10.9 ms | 16.8 ms | 11.3 ms | 24.2 ms | 8.9 ms |
-| rpi5-hailo | GL | DMA | 7.0 ms | 9.0 ms | 4.4 ms | 4.9 ms | 5.0 ms | 6.7 ms |
-| rpi5-hailo | CPU | Heap | 6.1 ms | 4.7 ms | 6.9 ms | 6.0 ms | 12.0 ms | 2.4 ms |
-| jetson-orin-nano | GL | PBO | 1.0 ms | 1.4 ms | 1.1 ms | 1.1 ms | 5.5 ms | 1.2 ms |
-| jetson-orin-nano | CPU | Heap | 2.3 ms | 2.0 ms | 3.1 ms | 693 us | 2.7 ms | 1.1 ms |
-| iq9075-evk | GL | DMA | 2.7 ms | 3.1 ms | 2.6 ms | 2.7 ms | 2.6 ms | 3.1 ms |
-| iq9075-evk | CPU | Heap | 2.5 ms | 2.2 ms | 3.1 ms | 1.4 ms | 3.6 ms | 1.5 ms |
-| x86-desktop | GL | PBO | 137 us | 278 us | 143 us | 135 us | 2.6 ms | 164 us |
-| x86-desktop | CPU | Heap | 570 us | 549 us | 416 us | 288 us | 928 us | 264 us |
-| mbp-m2-max | GL | IOSurface | 409 us | — | — | — | — | — |
-| mbp-m2-max | CPU | Heap | 541 us | 496 us | 329 us | 141 us | 784 us | 314 us |
+| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
+|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
+| imx8mp-frdm | G2D | DMA | 6.4 ms | 11.1 ms | 6.3 ms | — | 4.1 ms | — | — | — |
+| imx8mp-frdm | GL | DMA | 11.7 ms | 21.2 ms | 8.2 ms | 24.4 ms | 6.6 ms | 11.3 ms | — | — |
+| imx8mp-frdm | CPU | Heap | 2.9 ms | 2.8 ms | 3.8 ms | 4.0 ms | 5.8 ms | 2.6 ms | 2.7 ms | 437 us |
+| imx8mp-evk | G2D | DMA | 6.4 ms | 10.8 ms | 6.6 ms | — | 4.5 ms | — | — | — |
+| imx8mp-evk | GL | DMA | 11.9 ms | 21.3 ms | 8.6 ms | 24.9 ms | 6.6 ms | 11.8 ms | — | — |
+| imx8mp-evk | CPU | Heap | 2.9 ms | 2.6 ms | 3.7 ms | 4.1 ms | 5.9 ms | 2.6 ms | 2.8 ms | 445 us |
+| imx95-pro | G2D | DMA | 3.6 ms | 3.4 ms | 3.5 ms | — | 3.9 ms | — | — | — |
+| imx95-pro | GL | DMA | 1.7 ms | 3.1 ms | 2.3 ms | 1.6 ms | 1.6 ms | 2.9 ms | 4.4 ms | 1.1 ms |
+| imx95-pro | CPU | Heap | 2.2 ms | 1.9 ms | 2.9 ms | 2.6 ms | 3.4 ms | 1.8 ms | 1.9 ms | 426 us |
+| imx95-evk | G2D | DMA | 3.6 ms | 3.4 ms | 3.5 ms | — | 3.9 ms | — | — | — |
+| imx95-evk | GL | DMA | 1.6 ms | 3.1 ms | 2.4 ms | 1.5 ms | 1.6 ms | 3.1 ms | 4.4 ms | 1.1 ms |
+| imx95-evk | CPU | Heap | 2.1 ms | 1.8 ms | 2.8 ms | 2.6 ms | 3.4 ms | 1.8 ms | 1.9 ms | 420 us |
+| rpi5-hailo | GL | DMA | 4.1 ms | 5.7 ms | 3.8 ms | 4.9 ms | 4.9 ms | 6.6 ms | 7.2 ms | 1.1 ms |
+| rpi5-hailo | CPU | Heap | 4.2 ms | 3.2 ms | 5.4 ms | 2.4 ms | 2.6 ms | 2.2 ms | 3.8 ms | 316 us |
+| jetson-orin-nano | GL | PBO | 931 us | 1.3 ms | 1.1 ms | 1.1 ms | 1.4 ms | 1.2 ms | — | — |
+| jetson-orin-nano | CPU | Heap | 450 us | 387 us | 563 us | 694 us | 873 us | 254 us | 167 us | 35 us |
+| iq9075-evk | GL | DMA | 443 us | 558 us | 430 us | 476 us | 515 us | 645 us | 731 us | 285 us |
+| iq9075-evk | CPU | Heap | 1.4 ms | 1.2 ms | 1.7 ms | 1.2 ms | 1.3 ms | 1.1 ms | 683 us | 143 us |
+| sl1680-luna | GL | DMA | 2.9 ms | 4.1 ms | 2.5 ms | 3.1 ms | 3.5 ms | 3.8 ms | 6.4 ms | 1.4 ms |
+| sl1680-luna | CPU | Heap | 1.7 ms | 1.3 ms | 2.1 ms | 1.4 ms | 1.7 ms | 1.6 ms | 2.0 ms | 224 us |
+| rk3588-cm3588 | GL | DMA | 733 us | 855 us | 673 us | 821 us | 878 us | 741 us | 963 us | 368 us |
+| rk3588-cm3588 | CPU | Heap | 1.7 ms | 1.0 ms | 1.2 ms | 996 us | 1.2 ms | 996 us | 1.0 ms | 183 us |
+| mt8390-tungsten | GL | DMA | 1.4 ms | 1.9 ms | 1.5 ms | 1.2 ms | 1.5 ms | 1.9 ms | 2.3 ms | 907 us |
+| mt8390-tungsten | CPU | Heap | 1.5 ms | 1.3 ms | 2.4 ms | 1.2 ms | 1.5 ms | 1.1 ms | 990 us | 143 us |
+| x86-desktop | GL | PBO | 122 us | 267 us | 138 us | 131 us | 320 us | 160 us | — | — |
+| x86-desktop | CPU | Heap | 82 us | 79 us | 64 us | 295 us | 405 us | 45 us | 125 us | 33 us |
+| mbp-m2-max | GL | IOSurface | 409 us | — | — | — | — | — | — | — |
+| mbp-m2-max | CPU | Heap | 541 us | 496 us | 329 us | 141 us | 784 us | 314 us | — | — |
 
-The imx8mp GL YUYV→RGB cells (49.2 ms on imx8mp-frdm, 49.4 ms on imx8mp-evk) are the Vivante two-pass packed-RGB path (GL has no 3-byte render format); G2D does the same conversion in 11.4–11.6 ms. imx95 GL YUYV→RGB reads 5.8 ms on both boards.
+The imx8mp GL YUYV→RGB cells (21.2 ms on imx8mp-frdm, 21.3 ms on imx8mp-evk) are the Vivante two-pass packed-RGB path (GL has no 3-byte render format); G2D does the same conversion in 10.8–11.1 ms. imx95 GL YUYV→RGB reads 3.1 ms.
 
 The mbp-m2-max GL row is the older capture (Known Gap #17) and measures only YUYV→RGBA; its other cells are not measured. On that pair GL is **1.3×** faster than the CPU at 1080p (409 vs 541 µs), and (see the 4K convert below) **4.8×** at 3840×2160 (458 µs vs 2.2 ms), because the GPU path is essentially bandwidth-bound while CPU scales with pixel count.
 
@@ -1702,28 +1795,34 @@ The mbp-m2-max GL row is the older capture (Known Gap #17) and measures only YUY
 
 ### Decoder Post-Processing
 
-**Data collected:** November 3, 2026 (`decoder` case, branch build). All of it runs on the CPU, because the decoder is not GPU-accelerated. The next section compares these cells with `main`.
+**Data collected:** December 30, 2026 (`decoder` case). All of it runs on the CPU, because the decoder is not GPU-accelerated. The branch-vs-`main` tables in the next section are the November 3, 2026 study and do not come from this capture.
 
 **YOLOv8 Detection (84×8400, 80 classes):**
 
 | Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
 |----------|-----------|-------------|-------------|----------|------------|
-| imx8mp-frdm | i8 (quant) | 280 us | 253 us | 14 us | 2.9 ms |
-| imx8mp-frdm | f32 | 841 us | — | — | — |
-| imx8mp-evk | i8 (quant) | 290 us | 259 us | 14 us | 2.9 ms |
-| imx8mp-evk | f32 | 869 us | — | — | — |
-| imx95-frdm | i8 (quant) | 227 us | 195 us | 13 us | 2.7 ms |
-| imx95-frdm | f32 | 588 us | — | — | — |
-| imx95-evk | i8 (quant) | 214 us | 176 us | 13 us | 2.6 ms |
-| imx95-evk | f32 | 502 us | — | — | — |
-| rpi5-hailo | i8 (quant) | 23 us | 22 us | 3.0 us | 1.3 ms |
-| rpi5-hailo | f32 | 277 us | — | — | — |
-| jetson-orin-nano | i8 (quant) | 68 us | 40 us | 4.0 us | 1.6 ms |
-| jetson-orin-nano | f32 | 98 us | — | — | — |
-| iq9075-evk | i8 (quant) | 47 us | 34 us | 3.0 us | 1.1 ms |
-| iq9075-evk | f32 | 136 us | — | — | — |
-| x86-desktop | i8 (quant) | 281 us | 282 us | 2.0 us | 592 us |
-| x86-desktop | f32 | 58 us | — | — | — |
+| imx8mp-frdm | i8 (quant) | 272 us | 247 us | 13 us | 3.3 ms |
+| imx8mp-frdm | f32 | 783 us | — | — | — |
+| imx8mp-evk | i8 (quant) | 282 us | 250 us | 13 us | 3.3 ms |
+| imx8mp-evk | f32 | 675 us | — | — | — |
+| imx95-pro | i8 (quant) | 206 us | 167 us | 12 us | 2.6 ms |
+| imx95-pro | f32 | 486 us | — | — | — |
+| imx95-evk | i8 (quant) | 204 us | 166 us | 12 us | 2.5 ms |
+| imx95-evk | f32 | 499 us | — | — | — |
+| rpi5-hailo | i8 (quant) | 22 us | 20 us | 3.0 us | 1.3 ms |
+| rpi5-hailo | f32 | 285 us | — | — | — |
+| jetson-orin-nano | i8 (quant) | 32 us | 33 us | 3.0 us | 1.6 ms |
+| jetson-orin-nano | f32 | 80 us | — | — | — |
+| iq9075-evk | i8 (quant) | 25 us | 22 us | 2.0 us | 1.1 ms |
+| iq9075-evk | f32 | 71 us | — | — | — |
+| sl1680-luna | i8 (quant) | 186 us | 82 us | 10 us | 2.0 ms |
+| sl1680-luna | f32 | 725 us | — | — | — |
+| rk3588-cm3588 | i8 (quant) | 42 us | 38 us | 3.0 us | 1.2 ms |
+| rk3588-cm3588 | f32 | 199 us | — | — | — |
+| mt8390-tungsten | i8 (quant) | 56 us | 60 us | 3.0 us | 1.3 ms |
+| mt8390-tungsten | f32 | 229 us | — | — | — |
+| x86-desktop | i8 (quant) | 368 us | 357 us | 2.0 us | 590 us |
+| x86-desktop | f32 | 54 us | — | — | — |
 | mbp-m2-max | i8 (quant) | 29 us | 25 us | 2.0 us | 376 us |
 | mbp-m2-max | f32 | 221 us | — | — | — |
 
@@ -1731,41 +1830,115 @@ The mbp-m2-max GL row is the older capture (Known Gap #17) and measures only YUY
 
 | Platform | Data Type | Masks Decode |
 |----------|-----------|-------------|
-| imx8mp-frdm | i8 (quant) | 705 us |
-| imx8mp-frdm | f32 | 1.5 ms |
-| imx8mp-evk | i8 (quant) | 673 us |
-| imx8mp-evk | f32 | 1.5 ms |
-| imx95-frdm | i8 (quant) | 667 us |
-| imx95-frdm | f32 | 1.6 ms |
-| imx95-evk | i8 (quant) | 589 us |
-| imx95-evk | f32 | 1.4 ms |
-| rpi5-hailo | i8 (quant) | 98 us |
-| rpi5-hailo | f32 | 577 us |
-| jetson-orin-nano | i8 (quant) | 121 us |
-| jetson-orin-nano | f32 | 235 us |
-| iq9075-evk | i8 (quant) | 129 us |
-| iq9075-evk | f32 | 314 us |
-| x86-desktop | i8 (quant) | 405 us |
-| x86-desktop | f32 | 437 us |
+| imx8mp-frdm | i8 (quant) | 663 us |
+| imx8mp-frdm | f32 | 1.6 ms |
+| imx8mp-evk | i8 (quant) | 697 us |
+| imx8mp-evk | f32 | 1.6 ms |
+| imx95-pro | i8 (quant) | 605 us |
+| imx95-pro | f32 | 1.3 ms |
+| imx95-evk | i8 (quant) | 610 us |
+| imx95-evk | f32 | 1.2 ms |
+| rpi5-hailo | i8 (quant) | 93 us |
+| rpi5-hailo | f32 | 553 us |
+| jetson-orin-nano | i8 (quant) | 116 us |
+| jetson-orin-nano | f32 | 216 us |
+| iq9075-evk | i8 (quant) | 109 us |
+| iq9075-evk | f32 | 247 us |
+| sl1680-luna | i8 (quant) | 459 us |
+| sl1680-luna | f32 | 1.1 ms |
+| rk3588-cm3588 | i8 (quant) | 123 us |
+| rk3588-cm3588 | f32 | 455 us |
+| mt8390-tungsten | i8 (quant) | 109 us |
+| mt8390-tungsten | f32 | 1.4 ms |
+| x86-desktop | i8 (quant) | 475 us |
+| x86-desktop | f32 | 689 us |
 | mbp-m2-max | i8 (quant) | 246 us |
 | mbp-m2-max | f32 | 413 us |
 
 ### Decoder NEON Tiers and `edgefirst-kernels`
-
-**Data collected:** November 3, 2026. The `edgefirst-kernels` branch is compared with `main` at 8a898def, both as fat-LTO bench bundles (`scripts/on-target-bundle.sh bench aarch64|x86_64`). x86-desktop and rpi5-hailo are re-measured on the final decoder code: 5 interleaved main/branch rounds of the full `decoder_benchmark` on each, and on rpi5-hailo 9 further rounds of the semantic section, with the arm order rotated each round, which supply its `semantic/*` cells. The other boards run the same NEON decoder code; each ran 3 interleaved main/branch rounds of the full `decoder_benchmark`, and any section with a cell more than 2% slower got a further 6–12 interleaved rounds of that section. The tables report the median, across rounds, of each run's median; the rounds column says how many rounds each case has. For the kernels, the tables report the median of 3 `kernels_benchmark` runs of the branch (`main` has no `kernels_benchmark`).
 
 The decoder's post-processing kernels (softmax, sigmoid, DFL, dist2bbox, NMS, the mask dot products and dequantize) are in the `edgefirst-kernels` crate. Each kernel picks its instruction set at run time from `CpuFeatures::probe()`, which reads the CPU's FP16 (`fphp`/`asimdhp`) and dot-product (`asimddp`) support:
 
 | Platform | CPU | `/proc/cpuinfo` SIMD flags | Tier (`CpuFeatures::tier()`) | What the kernels use |
 |---|---|---|---|---|
 | imx8mp-frdm, imx8mp-evk | Cortex-A53 | `asimd` | `neon` | baseline NEON; f16 outputs are narrowed from f32 |
-| imx95-frdm, imx95-evk | Cortex-A55 | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | FP16 arithmetic for f16 outputs, `sdot` for the 8-bit mask dot product, baseline NEON elsewhere |
+| imx95-frdm, imx95-pro, imx95-evk | Cortex-A55 | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | FP16 arithmetic for f16 outputs, `sdot` for the 8-bit mask dot product, baseline NEON elsewhere |
 | rpi5-hailo | Cortex-A76 | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | as Cortex-A55 |
 | jetson-orin-nano | Cortex-A78AE | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | as Cortex-A55 |
 | iq9075-evk | Cortex-A78C | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | as Cortex-A55 |
+| sl1680-luna | Cortex-A73 | `asimd` | `neon` | as Cortex-A53 |
+| rk3588-cm3588 | Cortex-A76 + Cortex-A55 | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | as Cortex-A55 |
+| mt8390-tungsten | Cortex-A78 + Cortex-A55 | `asimd fphp asimdhp asimddp` | `neon_dotprod` (FP16 also detected) | as Cortex-A55 |
 | x86-desktop | Core i9-11900K | — | `scalar` | the portable code |
 
 `EDGEFIRST_KERNELS_FORCE_TIER` (kernels plans) and `EDGEFIRST_DECODER_FORCE_KERNEL` (decoder) each accept `scalar`, `neon`, `neon_fp16` or `neon_dotprod`. If the CPU lacks the forced tier, that is an error and not a fallback. A forced `neon_fp16` or `neon_dotprod` enables only that tier's own feature, so the `kernels_benchmark` tier columns separate the FP16 gain from the dot-product gain. An unforced run uses both features, which is what the best-NEON column below approximates.
+
+#### Kernel tiers on the December 30, 2026 capture
+
+**Data collected:** December 30, 2026, one `kernels_benchmark` run per board from the build described in the scope note at the top of this file. The kernel tables in the change study below are the November 3 medians of three runs. These two tables repeat their summary rows from the current code, add sl1680-luna, rk3588-cm3588 and mt8390-tungsten, and carry imx95-pro in place of imx95-frdm. The Cortex-A73 of sl1680-luna has no dot-product tier, so its 8-bit mask cells hold one value.
+
+**`edgefirst-kernels`: best NEON tier vs the scalar tier, same binary:**
+
+| Kernel case | imx8mp-frdm (A53) | imx8mp-evk (A53) | imx95-pro (A55) | imx95-evk (A55) | rpi5-hailo (A76) | jetson-orin-nano (A78AE) | iq9075-evk (A78C) | sl1680-luna (A73) | rk3588-cm3588 (A76+A55) | mt8390-tungsten (A78+A55) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `softmax_i8/1x2x400x400/contiguous` | 8.4× | 8.5× | 10.0× | 10.0× | 7.1× | 6.9× | 7.0× | 6.8× | 7.1× | 6.9× |
+| `softmax_i8/1x2x1008x1008/contiguous` | 8.8× | 8.7× | 10.8× | 10.8× | 7.8× | 8.0× | 7.8× | 7.2× | 7.7× | 8.0× |
+| `softmax_i8/1x2x1008x1008/threads2` | 7.7× | 7.7× | 9.4× | 9.4× | 6.7× | 7.3× | 6.7× | 5.9× | 7.8× | 7.4× |
+| `softmax_i16/1x2x400x400/contiguous` | 3.6× | 3.6× | 3.8× | 3.8× | 3.1× | 2.4× | 2.4× | 3.4× | 3.1× | 2.4× |
+| `softmax_i16/1x2x1008x1008/contiguous` | 3.6× | 3.6× | 3.8× | 3.8× | 3.1× | 2.4× | 2.4× | 3.5× | 3.1× | 2.5× |
+| `sigmoid/1x80x8400/i8_i8` | 2.3× | 2.2× | 2.0× | 2.0× | 2.7× | 2.7× | 2.8× | 1.3× | 2.7× | 2.8× |
+| `sigmoid/1x10x21168/i8_f32` | 5.3× | 5.3× | 6.1× | 6.2× | 4.1× | 3.4× | 3.5× | 3.1× | 4.1× | 3.7× |
+| `sigmoid/1x80x8400/i16_i16_pot` | 7.3× | 7.3× | 7.4× | 7.5× | 8.4× | 9.3× | 9.3× | 7.8× | 8.2× | 9.3× |
+| `sigmoid/1x80x8400/i16_i16_reference` | 3.6× | 3.6× | 3.4× | 3.5× | 2.8× | 3.0× | 3.0× | 3.4× | 2.8× | 3.2× |
+| `sigmoid/1x80x8400/i16_f16` | 7.0× | 7.0× | 8.7× | 8.6× | 7.0× | 5.6× | 5.8× | 4.5× | 7.1× | 6.1× |
+| `sigmoid/1x80x8400/i8_f16` | 6.5× | 6.5× | 8.7× | 8.7× | 6.9× | 5.2× | 5.5× | 3.9× | 6.9× | 5.7× |
+| `sigmoid/1x80x8400/i8_u8` | 4.7× | 4.7× | 5.3× | 5.3× | 3.8× | 3.2× | 3.4× | 2.9× | 3.8× | 3.5× |
+| `sigmoid/1x80x8400/f32_f32` | 5.7× | 5.7× | 6.5× | 6.4× | 5.1× | 4.2× | 4.5× | 3.3× | 5.1× | 4.6× |
+| `sigmoid/1x80x8400/f32_f16` | 7.2× | 7.2× | 8.9× | 9.0× | 8.0× | 6.6× | 6.8× | 4.4× | 8.2× | 7.2× |
+| `sigmoid/1x80x8400/f16_f16` | 8.3× | 8.3× | 13.6× | 13.2× | 11.8× | 9.9× | 10.3× | 5.1× | 11.9× | 10.8× |
+| `sigmoid/1x80x8400/f16_f32` | 6.7× | 6.6× | 7.4× | 7.2× | 5.6× | 4.5× | 4.7× | 4.0× | 5.6× | 4.9× |
+| `dfl_box/8400/i8_f32_anchor_major` | 7.0× | 7.0× | 6.8× | 7.0× | 6.2× | 6.9× | 6.9× | 5.0× | 6.2× | 6.9× |
+| `dfl_box/8400/i8_f32_channel_major` | 2.8× | 2.8× | 2.6× | 2.6× | 2.6× | 3.0× | 3.0× | 2.3× | 2.6× | 2.9× |
+| `dfl_box/8400/i8_f16_anchor_major` | 7.2× | 7.3× | 7.1× | 7.3× | 6.3× | 6.8× | 6.9× | 5.3× | 6.3× | 7.2× |
+| `dfl_box/8400/i8_f16_channel_major` | 2.9× | 2.9× | 2.7× | 2.7× | 2.7× | 3.0× | 3.0× | 2.4× | 2.6× | 3.4× |
+| `dfl_box/8400/i8_i8_anchor_major` | 7.0× | 7.0× | 6.7× | 6.7× | 6.0× | 6.7× | 6.7× | 4.9× | 6.0× | 7.0× |
+| `dfl_box/8400/i8_i8_channel_major` | 2.8× | 2.8× | 2.6× | 2.6× | 2.6× | 3.0× | 3.0× | 2.3× | 2.6× | 3.2× |
+| `dfl_box/21168/i8_f32_anchor_major` | 6.7× | 6.6× | 6.9× | 7.1× | 6.2× | 6.9× | 6.9× | 5.0× | 6.2× | 6.9× |
+| `dfl_box/21168/i8_f32_channel_major` | 2.7× | 2.7× | 2.4× | 2.4× | 2.6× | 3.0× | 3.0× | 2.2× | 2.5× | 3.4× |
+| `dfl_box/21168/i8_i8_anchor_major` | 6.7× | 6.7× | 6.7× | 6.7× | 6.0× | 6.6× | 6.6× | 4.8× | 6.0× | 6.7× |
+| `dfl_box/21168/i8_i8_channel_major` | 2.7× | 2.7× | 2.4× | 2.4× | 2.5× | 3.0× | 3.0× | 2.2× | 2.5× | 3.0× |
+| `dfl_box/8400/i16_f32_anchor_major` | 2.3× | 2.3× | 3.3× | 3.3× | 2.8× | 2.2× | 2.3× | 1.4× | 2.8× | 2.4× |
+| `dfl_box/8400/f32_f32_anchor_major` | 2.3× | 2.3× | 2.6× | 2.6× | 2.5× | 2.0× | 2.1× | 1.4× | 2.5× | 1.8× |
+| `dfl_box/8400/i16_f16_anchor_major` | 2.3× | 2.3× | 4.2× | 4.2× | 3.9× | 3.2× | 3.3× | 1.4× | 4.0× | 3.4× |
+| `dfl_box/8400/f32_f16_anchor_major` | 2.3× | 2.3× | 4.3× | 4.4× | 4.0× | 3.2× | 3.3× | 1.4× | 4.1× | 3.5× |
+| `dfl/8400/reg_max_8/i8_f32` | 4.7× | 4.5× | 4.8× | 4.8× | 4.4× | 4.6× | 4.7× | 4.0× | 4.4× | 4.5× |
+| `dfl/8400/reg_max_8/i8_f16` | 5.0× | 5.0× | 4.8× | 4.8× | 4.4× | 4.7× | 4.7× | 4.2× | 4.4× | 4.7× |
+| `dist2bbox/21168/i8_f32_anchor_major` | 1.0× | 1.1× | 1.1× | 1.1× | 1.0× | 1.0× | 1.0× | 1.2× | 1.0× | 1.0× |
+| `dist2bbox/21168/i8_f32_channel_major` | 1.0× | 1.0× | 1.1× | 1.0× | 1.0× | 1.0× | 1.0× | 1.1× | 1.0× | 0.9× |
+| `dist2bbox/21168/i8_i8_anchor_major` | 1.2× | 1.2× | 1.2× | 1.2× | 1.3× | 1.3× | 1.3× | 1.5× | 1.3× | 1.3× |
+| `dist2bbox/21168/i8_i8_channel_major` | 1.1× | 1.1× | 1.1× | 1.1× | 1.2× | 1.2× | 1.2× | 1.2× | 1.1× | 1.2× |
+| `dist2bbox/21168/f32_f32_anchor_major` | 1.4× | 1.5× | 1.8× | 1.8× | 1.4× | 1.4× | 1.4× | 1.5× | 1.4× | 1.5× |
+| `dist2bbox/21168/f32_f16_anchor_major` | 5.7× | 5.7× | 4.7× | 5.0× | 5.7× | 4.4× | 4.5× | 7.6× | 5.6× | 4.4× |
+| `dist2bbox/21168/i8_f16_anchor_major` | 6.9× | 7.2× | 4.2× | 4.2× | 4.0× | 3.1× | 3.4× | 6.3× | 4.0× | 3.0× |
+| `mask/sigmoid_u8/160x160` | 4.0× | 4.0× | 4.4× | 4.4× | 2.7× | 2.1× | 2.4× | 2.5× | 2.8× | 2.1× |
+
+**Mask dot products (`neon` / `neon_dotprod`; the dot-product tier applies to the 8-bit kernel only):**
+
+| Mask kernel (160×160 protos, 32 channels) | imx8mp-frdm (A53) | imx8mp-evk (A53) | imx95-pro (A55) | imx95-evk (A55) | rpi5-hailo (A76) | jetson-orin-nano (A78AE) | iq9075-evk (A78C) | sl1680-luna (A73) | rk3588-cm3588 (A76+A55) | mt8390-tungsten (A78+A55) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `mask/dot8_i8_i8/160x160x32/zm0` | 377 us | 382 us | 351 us / 254 us | 350 us / 253 us | 80 us / 43 us | 88 us / 41 us | 64 us / 30 us | 152 us | 83 us / 45 us | 80 us / 37 us |
+| `mask/dot8_i8_i8/160x160x32/zm20` | 379 us | 385 us | 355 us / 257 us | 355 us / 256 us | 80 us / 44 us | 89 us / 41 us | 65 us / 30 us | 153 us | 84 us / 46 us | 81 us / 37 us |
+| `mask/dot_wide_i16_i8/160x160x32` | 800 us | 800 us | 782 us | 783 us | 254 us | 297 us | 217 us | 382 us | 266 us | 271 us |
+| `mask/dot_f32_f32/160x160x32` | 1.1 ms | 1.1 ms | 1.8 ms | 1.8 ms | 150 us | 148 us | 116 us | 411 us | 166 us | 143 us |
+| `mask/dot_f32_f16/160x160x32` | 1.1 ms | 1.1 ms | 982 us | 982 us | 273 us | 288 us | 209 us | 652 us | 280 us | 302 us |
+| `mask/dot_f32_f16/hot4x160x32` | 1.0 ms | 1.0 ms | 956 us | 953 us | 273 us | 288 us | 209 us | 650 us | 286 us | 302 us |
+| `mask/dot_f32_f32/hot4x160x32` | 790 us | 779 us | 755 us | 753 us | 125 us | 139 us | 95 us | 389 us | 131 us | 130 us |
+
+#### Decoder NEON change study (November 3, 2026)
+
+The figures below compare the NEON kernel implementation with the decoder it replaced, as measured on November 3, 2026.
+
+**Data collected:** November 3, 2026. The `edgefirst-kernels` branch is compared with `main` at 8a898def, both as fat-LTO bench bundles (`scripts/on-target-bundle.sh bench aarch64|x86_64`). x86-desktop and rpi5-hailo are re-measured on the final decoder code: 5 interleaved main/branch rounds of the full `decoder_benchmark` on each, and on rpi5-hailo 9 further rounds of the semantic section, with the arm order rotated each round, which supply its `semantic/*` cells. The other boards run the same NEON decoder code; each ran 3 interleaved main/branch rounds of the full `decoder_benchmark`, and any section with a cell more than 2% slower got a further 6–12 interleaved rounds of that section. The tables report the median, across rounds, of each run's median; the rounds column says how many rounds each case has. For the kernels, the tables report the median of 3 `kernels_benchmark` runs of the branch (`main` has no `kernels_benchmark`).
 
 **Decoder, branch vs `main` (Δ = branch median vs `main` median; negative is faster):**
 
@@ -2905,62 +3078,80 @@ done
 
 ### Mask Rendering
 
-**Data collected:** November 3, 2026, from `mask-opengl`, `mask-cpu`, and the unforced `mask-auto` run for the Auto column, at n=100 per cell. The mbp-m2-max rows are its older committed capture.
+**Data collected:** December 30, 2026, from `mask-opengl`, `mask-cpu`, and the unforced `mask-auto` run for the Auto column, at n=100 per cell. The mbp-m2-max rows are its older committed capture.
+
+In this table `draw_proto_masks` is the call forced to the backend in the Compute column, and `hybrid_materialize_and_draw` uses a materialization private to the benchmark; the unforced library call is in the comparison below.
 
 **640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
 
 | Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
 |----------|---------|--------|-------------------------------|------------------------|---------------------------|
-| imx8mp-frdm | GL | DMA | 3.9 ms | 289 ms | 7.7 ms |
-| imx8mp-frdm | CPU | Heap | 5.5 ms | 73.2 ms | 8.5 ms |
-| imx8mp-evk | GL | DMA | 4.3 ms | 289 ms | 8.4 ms |
-| imx8mp-evk | CPU | Heap | 5.5 ms | 73.3 ms | 8.6 ms |
-| imx95-frdm | GL | DMA | 1.1 ms | 22.2 ms | 4.7 ms |
-| imx95-frdm | CPU | Heap | 5.8 ms | 72.4 ms | 8.6 ms |
-| imx95-evk | GL | DMA | 1.1 ms | 21.8 ms | 4.5 ms |
-| imx95-evk | CPU | Heap | 5.8 ms | 72.3 ms | 8.6 ms |
-| rpi5-hailo | GL | DMA | 1.3 ms | 7.5 ms | 2.3 ms |
-| rpi5-hailo | CPU | Heap | 1.0 ms | 19.2 ms | 2.0 ms |
-| jetson-orin-nano | GL | PBO | 417 us | 2.1 ms | 1.3 ms |
-| jetson-orin-nano | CPU | Heap | 588 us | 20.5 ms | 1.4 ms |
-| iq9075-evk | GL | DMA | 1.4 ms | 4.6 ms | 4.3 ms |
-| iq9075-evk | CPU | Heap | 878 us | 15.4 ms | 1.4 ms |
-| x86-desktop | GL | PBO | 102 us | 663 us | 552 us |
-| x86-desktop | CPU | Heap | 405 us | 10.3 ms | 822 us |
+| imx8mp-frdm | GL | DMA | 3.5 ms | 76.9 ms | 7.1 ms |
+| imx8mp-frdm | CPU | Heap | 3.9 ms | 8.1 ms | 6.8 ms |
+| imx8mp-evk | GL | DMA | 3.7 ms | 76.5 ms | 7.8 ms |
+| imx8mp-evk | CPU | Heap | 3.9 ms | 8.4 ms | 6.9 ms |
+| imx95-pro | GL | DMA | 670 us | 4.7 ms | 3.7 ms |
+| imx95-pro | CPU | Heap | 3.8 ms | 5.7 ms | 6.7 ms |
+| imx95-evk | GL | DMA | 690 us | 4.8 ms | 3.6 ms |
+| imx95-evk | CPU | Heap | 3.8 ms | 5.7 ms | 6.5 ms |
+| rpi5-hailo | GL | DMA | 1.3 ms | 2.9 ms | 2.1 ms |
+| rpi5-hailo | CPU | Heap | 987 us | 2.9 ms | 1.8 ms |
+| jetson-orin-nano | GL | PBO | 390 us | 1.3 ms | 1.2 ms |
+| jetson-orin-nano | CPU | Heap | 588 us | 2.2 ms | 1.4 ms |
+| iq9075-evk | GL | DMA | 280 us | 794 us | 1.7 ms |
+| iq9075-evk | CPU | Heap | 628 us | 1.5 ms | 1.3 ms |
+| sl1680-luna | GL | DMA | 1.8 ms | 7.9 ms | 5.5 ms |
+| sl1680-luna | CPU | Heap | 1.5 ms | 5.7 ms | 3.6 ms |
+| rk3588-cm3588 | GL | DMA | 275 us | 1.4 ms | 1.2 ms |
+| rk3588-cm3588 | CPU | Heap | 879 us | 2.7 ms | 1.6 ms |
+| mt8390-tungsten | GL | DMA | 913 us | 3.1 ms | 3.7 ms |
+| mt8390-tungsten | CPU | Heap | 721 us | 3.1 ms | 1.4 ms |
+| x86-desktop | GL | PBO | 93 us | 331 us | 532 us |
+| x86-desktop | CPU | Heap | 403 us | 1.3 ms | 785 us |
 | mbp-m2-max | CPU | Heap | 215 us | 6.9 ms | 419 us |
 
 **Hybrid Path Comparison (CPU materialize + GL overlay vs fused GPU):**
 
-The hybrid path decodes masks on CPU (`materialize_segmentations`) then overlays via GL (`draw_decoded_masks`). This is faster than fused GPU `draw_proto_masks` on all tested platforms — dramatically so on Vivante, whose fragment scheduling falls off a cliff on the per-quad sigmoid work (see the eager-materialize guidance in `crates/image/ARCHITECTURE.md`). The auto-selection in `ImageProcessor::draw_proto_masks()` prefers the hybrid path when both CPU and OpenGL backends are available.
+`Auto draw_proto_masks` is the unforced library call, which materializes the masks on the CPU and overlays them with GL. `Full GPU` is the same call forced to the OpenGL backend, which runs the fused GL shader. `Speedup` is the fused GL time divided by the Auto time. `Hybrid benchmark cell` times `hybrid_materialize_and_draw`, which materializes with a scalar f32 function private to `mask_benchmark` and then calls `draw_decoded_masks`; it is not the library's path.
+
+Auto reads lower than the fused GL path on every board measured: 19× and 22× on imx8mp-frdm and imx8mp-evk (where the Vivante GPU is slow at the per-fragment sigmoid work; see the eager-materialize guidance in `crates/image/ARCHITECTURE.md`), 4.0× on imx95-pro, 4.2× on imx95-evk, 3.6× on sl1680-luna, 3.2× on mt8390-tungsten, 2.6× on rk3588-cm3588, 2.3× on iq9075-evk, 2.2× on rpi5-hailo, 2.0× on jetson-orin-nano and 1.1× on x86-desktop (307 us against 331 us). `ImageProcessor::draw_proto_masks()` takes this hybrid CPU and GL path when both backends are available, so no backend needs to be forced to get these figures. Auto also reads lower than the hybrid benchmark cell on every board.
 
 The `materialize_masks()` API exposes the CPU materialization step as a first-class operation, enabling a three-stage pipeline (`decode_proto` → `materialize_masks` → `draw_decoded_masks`) where users can inspect, export, or fork the intermediate masks for analytics before rendering. Mask values are continuous sigmoid confidence (u8 0-255), not binary thresholded.
 
-| Platform | Full GPU (GL draw_proto_masks) | Hybrid (GL) | Speedup | Auto draw_proto_masks |
-|----------|-------------------------------|-------------|---------|----------------------|
-| imx8mp-frdm | 289 ms | 7.7 ms | **37.4×** | 4.6 ms |
-| imx8mp-evk | 289 ms | 8.4 ms | **34.6×** | 4.5 ms |
-| imx95-frdm | 22.2 ms | 4.7 ms | **4.7×** | 1.7 ms |
-| imx95-evk | 21.8 ms | 4.5 ms | **4.9×** | 1.8 ms |
-| rpi5-hailo | 7.5 ms | 2.3 ms | **3.3×** | 1.3 ms |
-| jetson-orin-nano | 2.1 ms | 1.3 ms | **1.7×** | 477 us |
-| iq9075-evk | 4.6 ms | 4.3 ms | **1.1×** | 412 us |
-| x86-desktop | 663 us | 552 us | **1.2×** | 307 us |
+| Platform | Full GPU (GL draw_proto_masks) | Auto draw_proto_masks | Speedup | Hybrid benchmark cell (GL) |
+|----------|-------------------------------|----------------------|---------|---------------------------|
+| imx8mp-frdm | 76.9 ms | 4.0 ms | **19.0×** | 7.1 ms |
+| imx8mp-evk | 76.5 ms | 3.5 ms | **21.8×** | 7.8 ms |
+| imx95-pro | 4.7 ms | 1.2 ms | **4.0×** | 3.7 ms |
+| imx95-evk | 4.8 ms | 1.1 ms | **4.2×** | 3.6 ms |
+| rpi5-hailo | 2.9 ms | 1.3 ms | **2.2×** | 2.1 ms |
+| jetson-orin-nano | 1.3 ms | 633 us | **2.0×** | 1.2 ms |
+| iq9075-evk | 794 us | 338 us | **2.3×** | 1.7 ms |
+| sl1680-luna | 7.9 ms | 2.2 ms | **3.6×** | 5.5 ms |
+| rk3588-cm3588 | 1.4 ms | 528 us | **2.6×** | 1.2 ms |
+| mt8390-tungsten | 3.1 ms | 987 us | **3.2×** | 3.7 ms |
+| x86-desktop | 331 us | 307 us | **1.1×** | 532 us |
 
 **Mask Decode Cost (CPU-only, measured in mask_benchmark):**
 
 | Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
 |----------|-------------------------------|-------------------------------------------|
-| imx8mp-frdm | 806 us | 4.0 ms |
-| imx8mp-evk | 886 us | 4.1 ms |
-| imx95-frdm | 552 us | 3.5 ms |
-| imx95-evk | 511 us | 4.1 ms |
-| rpi5-hailo | 198 us | 1.1 ms |
-| jetson-orin-nano | 161 us | 995 us |
-| iq9075-evk | 281 us | 2.7 ms |
-| x86-desktop | 326 us | 714 us |
+| imx8mp-frdm | 771 us | 4.0 ms |
+| imx8mp-evk | 764 us | 4.0 ms |
+| imx95-pro | 446 us | 3.2 ms |
+| imx95-evk | 461 us | 3.2 ms |
+| rpi5-hailo | 157 us | 1.0 ms |
+| jetson-orin-nano | 121 us | 972 us |
+| iq9075-evk | 219 us | 1.7 ms |
+| sl1680-luna | 543 us | 2.8 ms |
+| rk3588-cm3588 | 114 us | 861 us |
+| mt8390-tungsten | 132 us | 943 us |
+| x86-desktop | 374 us | 774 us |
 | mbp-m2-max | 48 us | 245 us |
 
 ### materialize_masks Batched-GEMM Optimisation
+
+**Data collected:** April 23, 2026.
 
 `ImageProcessor::materialize_masks` previously ran a per-detection scalar
 kernel (per-pixel bilinear sample + K-wide dot + sigmoid). The validation
@@ -3028,6 +3219,8 @@ with the env-gated `EDGEFIRST_LEGACY_MATERIALIZE=1` toggle.
 
 ### NumPy Interop Fast-Path
 
+**Data collected:** no later than April 30, 2026.
+
 `Tensor.from_numpy()` (and the implicit numpy → HAL conversions used by
 `Decoder.decode_proto()` and friends) selects one of three paths in
 `copy_numpy_to_tensor_dyn` (`crates/python-common/src/tensor.rs:339`) based on
@@ -3066,162 +3259,9 @@ manual workaround) in `tests/test_tensor.py`.
 
 ---
 
-### Synaptics SL1680 (`sl1680-luna`)
-
-**Data collected:** December 8, 2026, one run of `scripts/on-target-bench.sh` on one board at n=100 per cell, `schedutil` governor, HAL 0.42.0 with the SL1680 support in this release. These rows come from a newer HAL than the November 3 tables above, so compare them with those tables only loosely; the next fleet capture folds this board into them. GL rows force the GL backend.
-
-#### Buffer Infrastructure
-
-##### Allocation Latency
-
-| Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
-|----------|--------|---------------|-----------------|---------------|
-| sl1680-luna | MEM | 510 us | 1.0 ms | 3.7 ms |
-| sl1680-luna | SHM | 1.3 ms | 2.9 ms | 11.9 ms |
-| sl1680-luna | DMA | 865 us | 1.6 ms | 6.2 ms |
-
-##### Map/Unmap Latency
-
-| Platform | Buffer | 720p | 1080p | 4K |
-|----------|--------|------|-------|-----|
-| sl1680-luna | MEM | 1.0 us | 1.0 us | 1.0 us |
-| sl1680-luna | SHM | 12 us | 12 us | 12 us |
-| sl1680-luna | DMA | 15 us | 15 us | 15 us |
-
-#### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
-
-**1080p → 640×640:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
-|----------|---------|--------|-----------|----------|-----------|-----------|-----------|
-| sl1680-luna | GL | DMA | 1.5 ms | 1.8 ms | — | 842 us | — |
-| sl1680-luna | CPU | Heap | 11.0 ms | 11.7 ms | — | 10.7 ms | 11.1 ms |
-
-**4K → 640×640:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
-|----------|---------|--------|-----------|----------|-----------|
-| sl1680-luna | GL | DMA | 1.6 ms | 2.0 ms | 1.5 ms |
-| sl1680-luna | CPU | Heap | 32.2 ms | 30.6 ms | 29.3 ms |
-
-#### Format Conversion (Same Size, No Resize)
-
-**Same-size conversion:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
-|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
-| sl1680-luna | GL | DMA | 2.9 ms | 4.0 ms | 2.5 ms | 3.2 ms | 3.7 ms | 3.8 ms | 6.7 ms | 1.6 ms |
-| sl1680-luna | CPU | Heap | 12.2 ms | 10.4 ms | 12.5 ms | 12.3 ms | 26.1 ms | 9.0 ms | 7.8 ms | 1.1 ms |
-
-#### Decoder Post-Processing
-
-**YOLOv8 Detection (84×8400, 80 classes):**
-
-| Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
-|----------|-----------|-------------|-------------|----------|------------|
-| sl1680-luna | i8 (quant) | 80 us | 72 us | 11 us | 3.9 ms |
-| sl1680-luna | f32 | 666 us | — | — | — |
-
-**YOLOv8 Segmentation (mask coefficient → pixel decode):**
-
-| Platform | Data Type | Masks Decode |
-|----------|-----------|-------------|
-| sl1680-luna | i8 (quant) | 462 us |
-| sl1680-luna | f32 | 1.3 ms |
-
-#### Mask Rendering
-
-**640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
-
-| Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
-|----------|---------|--------|-------------------------------|------------------------|---------------------------|
-| sl1680-luna | GL | DMA | 2.0 ms | 22.9 ms | 4.2 ms |
-| sl1680-luna | CPU | Heap | 3.5 ms | 39.5 ms | 7.2 ms |
-
-**Mask Decode Cost (CPU-only, measured in mask_benchmark):**
-
-| Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
-|----------|-------------------------------|-------------------------------------------|
-| sl1680-luna | 548 us | 2.5 ms |
-
-### Rockchip RK3588 (`rk3588-cm3588`)
-
-**Data collected:** December 16, 2026, one run of `scripts/on-target-bench.sh` through `hardware-bench.yml` on one board at n=100 per cell, `conservative` CPU governor, HAL main ahead of 0.43.0. These rows come from a newer HAL than the November 3 tables above, so compare them with those tables only loosely; the next fleet capture folds this board into them. GL rows force the GL backend.
-
-#### Buffer Infrastructure
-
-##### Allocation Latency
-
-| Platform | Buffer | 720p (3.5 MB) | 1080p (7.9 MB) | 4K (31.6 MB) |
-|----------|--------|---------------|-----------------|---------------|
-| rk3588-cm3588 | MEM | 570 us | 983 us | 1.2 ms |
-| rk3588-cm3588 | SHM | 773 us | 1.8 ms | 7.7 ms |
-| rk3588-cm3588 | DMA | 304 us | 707 us | 2.7 ms |
-
-##### Map/Unmap Latency
-
-| Platform | Buffer | 720p | 1080p | 4K |
-|----------|--------|------|-------|-----|
-| rk3588-cm3588 | SHM | 4.0 us | 4.0 us | 4.0 us |
-| rk3588-cm3588 | DMA | 172 us | 367 us | 1.4 ms |
-
-#### Image Preprocessing: Letterbox Pipeline (Camera → Model Input)
-
-**1080p → 640×640:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |
-|----------|---------|--------|-----------|----------|-----------|-----------|-----------|
-| rk3588-cm3588 | GL | DMA | 573 us | 566 us | — | 525 us | — |
-| rk3588-cm3588 | CPU | Heap | 8.9 ms | 8.1 ms | — | 15.7 ms | 13.6 ms |
-
-**4K → 640×640:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA |
-|----------|---------|--------|-----------|----------|-----------|
-| rk3588-cm3588 | GL | DMA | 1.6 ms | 962 us | 743 us |
-| rk3588-cm3588 | CPU | Heap | 21.8 ms | 18.9 ms | 24.1 ms |
-
-#### Format Conversion (Same Size, No Resize)
-
-**Same-size conversion:**
-
-| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | NV12→RGBA | RGB→RGBA | RGBA→BGRA | RGBA→GREY | YUYV→NV12 | YUYV→NV12 (640×480) |
-|----------|---------|--------|-----------|----------|-----------|----------|-----------|-----------|-----------|-------------------|
-| rk3588-cm3588 | GL | DMA | 2.3 ms | 1.9 ms | 1.3 ms | 1.3 ms | 1.2 ms | 1.4 ms | 1.5 ms | 695 us |
-| rk3588-cm3588 | CPU | Heap | 2.6 ms | 2.3 ms | 3.1 ms | 1.4 ms | 3.9 ms | 2.0 ms | 1.2 ms | 217 us |
-
-#### Decoder Post-Processing
-
-**YOLOv8 Detection (84×8400, 80 classes):**
-
-| Platform | Data Type | Decode + NMS | Decode Only | NMS Only | Dequantize |
-|----------|-----------|-------------|-------------|----------|------------|
-| rk3588-cm3588 | i8 (quant) | 124 us | 107 us | 14 us | 1.5 ms |
-| rk3588-cm3588 | f32 | 568 us | — | — | — |
-
-**YOLOv8 Segmentation (mask coefficient → pixel decode):**
-
-| Platform | Data Type | Masks Decode |
-|----------|-----------|-------------|
-| rk3588-cm3588 | i8 (quant) | 149 us |
-| rk3588-cm3588 | f32 | 638 us |
-
-#### Mask Rendering
-
-**640×640 RGBA destination, ~2 detections (YOLOv8n-seg):**
-
-| Platform | Compute | Buffer | draw_decoded_masks (pre-decoded) | draw_proto_masks (fused) | hybrid_materialize_and_draw |
-|----------|---------|--------|-------------------------------|------------------------|---------------------------|
-| rk3588-cm3588 | GL | DMA | 891 us | 11.8 ms | 3.9 ms |
-| rk3588-cm3588 | CPU | Heap | 1.1 ms | 20.1 ms | 2.5 ms |
-
-**Mask Decode Cost (CPU-only, measured in mask_benchmark):**
-
-| Platform | Proto Decode (NMS+coefficients) | Full Materialize (NMS+coefficients+pixels) |
-|----------|-------------------------------|-------------------------------------------|
-| rk3588-cm3588 | 404 us | 3.5 ms |
-
 ## C API Preprocessing Benchmark (`bench_preproc`)
+
+**Data collected:** March 23, 2026.
 
 This section documents results from the C API preprocessing benchmark, which measures end-to-end `ef_image_processor_convert()` latency as seen by a C caller — including EGL/DMA-buf import, GPU dispatch, readback, and any tensor lifecycle overhead.
 
@@ -3324,6 +3364,8 @@ Key averages for the most common format paths (1080p → 640×640 letterbox):
 
 ### Tensor Reuse Impact
 
+**Data collected:** March 23, 2026.
+
 Recreating the output tensor on every frame forces a new DMA-buf allocation, a new `EGLImage` import, and a new `GL_TEXTURE_EXTERNAL_OES` binding for that buffer. On EGLImage-based platforms (DMA-buf path), this cache miss dominates — the raw GPU work for the conversion itself is not the bottleneck.
 
 | Platform | Reuse avg | Recreate avg | Penalty | Buffer pool avg | Pool vs. reuse |
@@ -3381,71 +3423,62 @@ letterbox resize into a 640×640 model-input tensor.
 **Source:** `crates/image/examples/pipeline_demo.rs`,
 `crates/image/benches/decode_pipeline_benchmark.rs`
 
-**Key design:** All tensors are allocated once during init. After warmup, the
-hot loop performs **zero heap allocations** — verified via `strace` filtering
-for `brk` and `MAP_ANONYMOUS` mmap calls during the `HOT LOOP START/END`
-markers.
+**Key design:** All tensors are allocated once during init. After warmup, the hot loop performs **zero heap allocations**. This was verified on May 17, 2026 (see below) via `strace` filtering for `brk` and `MAP_ANONYMOUS` mmap calls during the `HOT LOOP START/END` markers.
 
-**Memory modes:**
-- **DMA-BUF** (imx8mp, imx95, rpi5): tensors backed by Linux DMA-heap for
-  zero-copy EGL image import. Verified zero heap allocations on all three.
-- **CPU/Heap** (x86, orin-nano): tensors backed by standard heap allocation
-  with CPU-only convert path. Verified zero allocations.
+**Memory modes:** input and output tensors come from `ImageProcessor::create_image`. The input tensor is DMA-BUF on the i.MX boards, rpi5-hailo, iq9075-evk, sl1680-luna, rk3588-cm3588 and mt8390-tungsten, and PBO on jetson-orin-nano and x86-desktop. The NV12 cells decode with V4L2 on imx95-pro, imx95-evk and mt8390-tungsten and on the CPU elsewhere; the fused-RGB cells decode on the CPU on every board.
 
-### Results (collected 2026-05-17)
+### Results (collected 2026-12-30)
 
-All times are median over 100 iterations after 10× warmup per combination.
+Medians over 100 iterations after 10× warmup per combination, from the `decode_pipeline` case of the December 30, 2026 capture. Decode, Convert and Total are three separately timed cells (`pipeline_decode`, `pipeline_convert`, `pipeline_full`) with the decoder writing native NV12; Total is not the sum of the other two. Fused-RGB total is `rgb_pipeline_full`, the same pipeline with the decoder writing packed RGB. The convert runs on the backend the processor selects.
 
-#### imx8mp-frdm (Cortex-A53, Vivante GC7000UL, DMA-BUF)
+| Platform | Image | Output | Decode | Convert | Total | Fused-RGB total |
+|----------|-------|--------|-------:|--------:|------:|----------------:|
+| imx8mp-frdm | zidane 1280×720 | HWC | 6,643 µs | 5,582 µs | 12,544 µs | 17,244 µs |
+| imx8mp-frdm | giraffe 640×640 | HWC | 6,461 µs | 5,675 µs | 12,475 µs | 15,350 µs |
+| imx8mp-frdm | zidane 1280×720 | CHW (planar) | 6,662 µs | 7,109 µs | 14,126 µs | 18,919 µs |
+| imx8mp-frdm | giraffe 640×640 | CHW (planar) | 6,454 µs | 6,804 µs | 13,664 µs | 17,455 µs |
+| imx8mp-evk | zidane 1280×720 | HWC | 6,665 µs | 5,801 µs | 12,907 µs | 17,302 µs |
+| imx8mp-evk | giraffe 640×640 | HWC | 6,477 µs | 5,656 µs | 12,665 µs | 15,349 µs |
+| imx8mp-evk | zidane 1280×720 | CHW (planar) | 6,718 µs | 6,841 µs | 14,252 µs | 18,738 µs |
+| imx8mp-evk | giraffe 640×640 | CHW (planar) | 6,468 µs | 6,505 µs | 13,788 µs | 16,964 µs |
+| imx95-pro | zidane 1280×720 | HWC | 2,837 µs | 1,037 µs | 4,047 µs | 8,653 µs |
+| imx95-pro | giraffe 640×640 | HWC | 1,420 µs | 1,163 µs | 2,736 µs | 7,662 µs |
+| imx95-pro | zidane 1280×720 | CHW (planar) | 2,834 µs | 1,438 µs | 4,425 µs | 9,155 µs |
+| imx95-pro | giraffe 640×640 | CHW (planar) | 1,422 µs | 1,647 µs | 3,282 µs | 8,128 µs |
+| imx95-evk | zidane 1280×720 | HWC | 2,834 µs | 1,011 µs | 4,010 µs | 8,666 µs |
+| imx95-evk | giraffe 640×640 | HWC | 1,425 µs | 1,156 µs | 2,719 µs | 7,624 µs |
+| imx95-evk | zidane 1280×720 | CHW (planar) | 2,834 µs | 1,412 µs | 4,423 µs | 9,064 µs |
+| imx95-evk | giraffe 640×640 | CHW (planar) | 1,426 µs | 1,602 µs | 3,248 µs | 8,106 µs |
+| rpi5-hailo | zidane 1280×720 | HWC | 2,054 µs | 1,135 µs | 3,220 µs | 4,703 µs |
+| rpi5-hailo | giraffe 640×640 | HWC | 2,123 µs | 1,227 µs | 3,364 µs | 4,247 µs |
+| rpi5-hailo | zidane 1280×720 | CHW (planar) | 2,057 µs | 1,916 µs | 3,999 µs | 5,506 µs |
+| rpi5-hailo | giraffe 640×640 | CHW (planar) | 2,112 µs | 2,010 µs | 4,132 µs | 5,024 µs |
+| jetson-orin-nano | zidane 1280×720 | HWC | 2,549 µs | 630 µs | 3,611 µs | 4,088 µs |
+| jetson-orin-nano | giraffe 640×640 | HWC | 2,746 µs | 429 µs | 3,348 µs | 3,853 µs |
+| jetson-orin-nano | zidane 1280×720 | CHW (planar) | 2,660 µs | 793 µs | 3,641 µs | 4,464 µs |
+| jetson-orin-nano | giraffe 640×640 | CHW (planar) | 2,754 µs | 758 µs | 3,683 µs | 4,212 µs |
+| iq9075-evk | zidane 1280×720 | HWC | 1,944 µs | 264 µs | 2,781 µs | 3,605 µs |
+| iq9075-evk | giraffe 640×640 | HWC | 2,144 µs | 232 µs | 2,944 µs | 3,398 µs |
+| iq9075-evk | zidane 1280×720 | CHW (planar) | 1,945 µs | 321 µs | 2,843 µs | 3,723 µs |
+| iq9075-evk | giraffe 640×640 | CHW (planar) | 2,145 µs | 289 µs | 2,990 µs | 3,507 µs |
+| sl1680-luna | zidane 1280×720 | HWC | 3,739 µs | 1,277 µs | 5,307 µs | 6,563 µs |
+| sl1680-luna | giraffe 640×640 | HWC | 3,905 µs | 1,130 µs | 5,296 µs | 5,859 µs |
+| sl1680-luna | zidane 1280×720 | CHW (planar) | 3,752 µs | 1,425 µs | 5,414 µs | 7,038 µs |
+| sl1680-luna | giraffe 640×640 | CHW (planar) | 3,931 µs | 1,375 µs | 5,556 µs | 6,418 µs |
+| rk3588-cm3588 | zidane 1280×720 | HWC | 2,143 µs | 384 µs | 2,492 µs | 3,293 µs |
+| rk3588-cm3588 | giraffe 640×640 | HWC | 2,276 µs | 357 µs | 2,601 µs | 2,956 µs |
+| rk3588-cm3588 | zidane 1280×720 | CHW (planar) | 2,149 µs | 413 µs | 2,530 µs | 3,341 µs |
+| rk3588-cm3588 | giraffe 640×640 | CHW (planar) | 2,281 µs | 389 µs | 2,634 µs | 2,996 µs |
+| mt8390-tungsten | zidane 1280×720 | HWC | 1,848 µs | 757 µs | 3,118 µs | 4,199 µs |
+| mt8390-tungsten | giraffe 640×640 | HWC | 1,306 µs | 885 µs | 2,572 µs | 3,784 µs |
+| mt8390-tungsten | zidane 1280×720 | CHW (planar) | 1,770 µs | 1,061 µs | 3,307 µs | 4,297 µs |
+| mt8390-tungsten | giraffe 640×640 | CHW (planar) | 1,306 µs | 1,170 µs | 2,816 µs | 3,931 µs |
+| x86-desktop | zidane 1280×720 | HWC | 973 µs | 137 µs | 1,250 µs | 1,530 µs |
+| x86-desktop | giraffe 640×640 | HWC | 1,140 µs | 113 µs | 1,365 µs | 1,626 µs |
+| x86-desktop | zidane 1280×720 | CHW (planar) | 980 µs | 144 µs | 1,344 µs | 1,565 µs |
+| x86-desktop | giraffe 640×640 | CHW (planar) | 1,138 µs | 132 µs | 1,487 µs | 1,667 µs |
 
-| Image | Output | Decode | Convert | Total |
-|-------|--------|-------:|--------:|------:|
-| zidane 1280×720 | HWC (stride=1920) | 16,723 µs | 6,465 µs | 23,188 µs |
-| giraffe 640×640 | HWC (stride=1920) | 14,220 µs | 3,468 µs | 17,688 µs |
-| zidane 1280×720 | CHW (planar) | 16,680 µs | 7,435 µs | 24,115 µs |
-| giraffe 640×640 | CHW (planar) | 14,223 µs | 4,264 µs | 18,487 µs |
-
-#### imx95-frdm (Cortex-A55, Mali GPU, DMA-BUF)
-
-| Image | Output | Decode | Convert | Total |
-|-------|--------|-------:|--------:|------:|
-| zidane 1280×720 | HWC (stride=1920) | 16,130 µs | 5,598 µs | 21,728 µs |
-| giraffe 640×640 | HWC (stride=1920) | 13,624 µs | 3,308 µs | 16,932 µs |
-| zidane 1280×720 | CHW (planar) | 16,137 µs | 6,344 µs | 22,481 µs |
-| giraffe 640×640 | CHW (planar) | 13,692 µs | 3,649 µs | 17,341 µs |
-
-#### rpi5-hailo (Cortex-A76, VideoCore V3D, DMA-BUF)
-
-| Image | Output | Decode | Convert | Total |
-|-------|--------|-------:|--------:|------:|
-| zidane 1280×720 | HWC (stride=1920) | 4,620 µs | 2,283 µs | 6,903 µs |
-| giraffe 640×640 | HWC (stride=1920) | 4,307 µs | 848 µs | 5,155 µs |
-| zidane 1280×720 | CHW (planar) | 4,599 µs | 3,235 µs | 7,834 µs |
-| giraffe 640×640 | CHW (planar) | 4,332 µs | 1,302 µs | 5,634 µs |
-
-#### orin-nano (Cortex-A78AE, GL/PBO)
-
-| Image | Output | Decode | Convert | Total |
-|-------|--------|-------:|--------:|------:|
-| zidane 1280×720 | HWC (stride=1920) | 6,438 µs | 1,008 µs | 7,446 µs |
-| giraffe 640×640 | HWC (stride=1920) | 6,108 µs | 630 µs | 6,738 µs |
-| zidane 1280×720 | CHW (planar) | 6,478 µs | 1,576 µs | 8,054 µs |
-| giraffe 640×640 | CHW (planar) | 6,112 µs | 447 µs | 6,559 µs |
-
-GL/PBO path now works after fixing a PBO deadlock in `setup_renderbuffer_non_dma`
-(the GL thread called `dst.map()` which re-entered the GL thread channel). Convert
-times improved ~36% vs CPU-only (1,008 µs vs 1,578 µs for zidane HWC).
-
-#### x86-desktop (Ryzen, CPU-only)
-
-| Image | Output | Decode | Convert | Total |
-|-------|--------|-------:|--------:|------:|
-| zidane 1280×720 | HWC (stride=1920) | 1,922 µs | 546 µs | 2,468 µs |
-| giraffe 640×640 | HWC (stride=1920) | 1,704 µs | 39 µs | 1,743 µs |
-| zidane 1280×720 | CHW (planar) | 1,876 µs | 696 µs | 2,572 µs |
-| giraffe 640×640 | CHW (planar) | 1,766 µs | 231 µs | 1,997 µs |
-
-### Zero-Allocation Verification
+### Zero-Allocation Verification (2026-05-17)
 
 | Platform | Memory | Heap allocs in hot loop | Notes |
 |----------|--------|------------------------:|-------|
@@ -3460,13 +3493,9 @@ allocation.
 
 ### Cross-Platform Analysis
 
-- **Decode performance scales with CPU**: A76 (rpi5) is ~3.5× faster than
-  A53 (imx8mp), matching the expected IPC and clock frequency difference.
-  Orin A78AE falls between. x86 SSE2/SSE4.1 is fastest at ~1.9ms for 720p.
-- **DMA-BUF convert benefits**: On DMA-BUF platforms the convert step uses
-  zero-copy EGL image import — the GPU reads directly from the DMA-BUF
-  without any CPU-side copy. This is most visible on rpi5 where HWC convert
-  is only 848µs for 640×640.
+- **Decode time depends on the board.** The 720p decode to NV12 (HWC cell) reads 6.6–6.7 ms on the Cortex-A53 boards, 3.7 ms on sl1680-luna, 2.8 ms on the i.MX 95 boards (which have the mxc-jpeg hardware decoder, see [§ Hardware decoders](#hardware-decoders)), 1.8–2.5 ms on rpi5-hailo, jetson-orin-nano, iq9075-evk, rk3588-cm3588 and mt8390-tungsten, and 1.0 ms on x86-desktop.
+- **Total against Decode plus Convert.** The 720p HWC Total reads within 6% of the sum of its two stages on the i.MX boards, rpi5-hailo, sl1680-luna and rk3588-cm3588, and 13–26% above it on x86-desktop, jetson-orin-nano, mt8390-tungsten and iq9075-evk. The largest gap is on iq9075-evk, 2.8 ms against 1.9 ms and 0.3 ms.
+- **Fused RGB decode costs more end to end than native NV12** in every cell of the table, most in proportion on the i.MX 95 boards (8.7 ms against 4.0 ms for 720p HWC).
 - **Strided input overhead**: The strided decode (1280-wide tensor for
   640-wide images) adds no measurable overhead to convert — the GPU shader
   reads only the valid region via `src_rect`.
@@ -3477,77 +3506,74 @@ allocation.
 
 ### Missing Platforms
 
-1. **maivin** — Primary production target (Torizon 7, same SoC as imx8mp-frdm).
-   Pending Torizon image with benchmark tooling.
+1. **maivin** — Primary production target (Torizon 7, same SoC as imx8mp-frdm). Pending Torizon image with benchmark tooling.
 
-2. **jetson-orin-nano** — CPU and GL benchmarks collected. Tegra has no `/dev/dma_heap` and no DMA-buf import, so YUYV/NV12 sources are PBOs and the GL backend converts them on the GPU: the 4K YUYV→RGBA letterbox to 640×640 reads 962 µs, against 11.4 ms on the CPU. For the same reason the tensor tables have no Jetson DMA rows.
+2. **imx95-frdm** — Older captures only; imx95-pro is the FRDM i.MX 95 board measured on December 30, 2026.
 
 ### Missing Buffer Strategy Coverage
 
-3. **No forced Sync (memcpy) benchmarks** — No benchmark of the Sync fallback (`glTexImage2D`/`glReadPixels` memcpy) to quantify the overhead of non-zero-copy GPU upload/readback.
+3. **No forced Sync (memcpy) benchmarks** — No benchmark of the Sync fallback (`glTexImage2D`/`glReadPixels` memcpy) to quantify the overhead of non-zero-copy GPU upload/readback. Linux Memcpy Throughput is not published either.
+
+<!-- -->
+
+6. **No PBO captures on DMA-buf platforms** — This file does not compare DMA-buf with PBO on any board.
 
 ### Known Performance Issues
 
 The driver, OS and hardware bugs and slow paths the HAL works around are in [ISSUES.md](ISSUES.md). The items here link their issue where they have one.
 
-4. ~~**rpi5-hailo 4K DMA-buf allocation fails**~~ — Resolved: the board reserves 64 MB of CMA, and a DMA-buf allocation CMA could not fit used to fail instead of trying the system heap, so 4K frames (16.6 MB YUYV) fell back to a PBO, which the GL backend then refused for YUV. Allocation now takes the system heap when CMA is full, and V3D imports it zero-copy: the GL pipeline benchmark measures every cell the other boards do.
-
-<!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/305 -->
-5. ~~**x86-desktop OpenGL cannot import YUV textures**~~ — Resolved for YUYV and NV12: on the NVIDIA PBO transfer backend they are uploaded from the PBO or host memory and converted by the same shaders as an import. VYUY remains CPU-only.
-
-6. **imx95-frdm GL letterbox and mask rendering on DMA-buf** — GL on imx95-frdm uses true DMA-buf import. The 1080p→640×640 YUYV→RGBA letterbox reads 1.2 ms on GL DMA-buf and 3.8 ms on G2D, and fused mask rendering (`draw_proto_masks`) reads 22.2 ms on GL. This file has no imx95-frdm PBO capture, so DMA-buf vs PBO is not measured here.
-
-7. ~~**BGRA framebuffer CPU byte-swap overhead**~~ — Resolved: the GL backend renders a BGRA destination into a BGRA texture and reads it back as BGRA, with no CPU swap, where the driver reads that format. The RGBA→BGRA cells of the 1080p same-size table predate this.
-
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/301 -->
 8. **NV12→planar GPU hang on Vivante GC7000UL** — A galcore bug hangs the GPU when an NV12 import is drawn straight to planar RGB. The HAL never issues that single-pass draw: NV12, NV16 and NV24 to planar render through an RGBA intermediate on every GPU (see [crates/image/ARCHITECTURE.md § NV12/NV16/NV24 → PlanarRgb two-pass render](crates/image/ARCHITECTURE.md#nv12nv16nv24--planarrgb-two-pass-render)). See [#301](https://github.com/EdgeFirstAI/hal/issues/301).
 
 <!-- known-issue: https://github.com/EdgeFirstAI/hal/issues/343 -->
-9. **rpi5-hailo GL planar at 4K is slow** — YUYV→8BPS/8BPS_i8 at 4K takes ~102ms on Mesa V3D GL, while CPU handles it in ~24ms. NV12→planar at 4K is ~26ms on GL. The bottleneck appears to be in Mesa V3D's MRT path when combined with high-resolution YUYV texture sampling. See [#343](https://github.com/EdgeFirstAI/hal/issues/343).
+9. **rpi5-hailo GL planar at 4K is slow** — A 4K YUYV→8BPS letterbox to 640×640 takes 33.5 ms on Mesa V3D GL, against 11.4 ms on the CPU. The same letterbox from NV12 reads 5.8 ms on GL. These cells are in `pipeline-opengl.json` and `pipeline-cpu.json`; the 4K table has no planar column. The bottleneck appears to be in Mesa V3D's MRT path when combined with high-resolution YUYV texture sampling. See [#343](https://github.com/EdgeFirstAI/hal/issues/343).
 
-10. **imx8mp-frdm GL packed RGB uses two-pass approach** — Vivante GC7000UL OpenGL does not support packed RGB output natively; the two-pass packed RGB packing shader renders to an RGBA intermediate then packs to RGB using a dedicated shader. This two-pass approach is enabled and is slower than G2D's hardware blitter for packed RGB output on Vivante: on imx8mp-frdm the 1080p YUYV→RGB letterbox to 640×640 reads 11.1 ms on GL against 4.6 ms on G2D (2.4×), and the same-size 1080p YUYV→RGB convert reads 49.2 ms against 11.4 ms (4.3×).
+10. **i.MX 8M Plus GL packed RGB uses two passes** — Vivante GC7000UL OpenGL does not support packed RGB output natively, so the shader renders to an RGBA intermediate and then packs to RGB. On imx8mp-frdm the 1080p YUYV→RGB letterbox to 640×640 reads 9.8 ms on GL against 4.0 ms on G2D, and the same-size 1080p YUYV→RGB convert reads 21.2 ms against 11.1 ms on G2D and 2.8 ms on the CPU.
 
-11. **rpi5-hailo GL packed RGB uses two-pass approach** — Same as imx8mp-frdm: Mesa V3D uses the two-pass packed RGB packing shader (RGBA intermediate then dedicated RGB packing shader). Now enabled but may be slower than CPU for some conversions on VideoCore.
+11. **rpi5-hailo GL packed RGB uses two passes** — Mesa V3D renders to an RGBA intermediate and then packs. A 1080p YUYV→RGB letterbox is faster on GL (2.2 ms) than on the CPU (3.6 ms); the same-size 1080p convert is slower (5.7 ms against 3.2 ms).
+
+<!-- -->
+
+18. **i.MX 8M Plus GL is slower than G2D, and in places slower than the CPU, on resampled YUYV** — Median GL / G2D / CPU times to RGBA across the two i.MX 8M Plus boards:
+
+    | YUYV source → destination | GL | G2D | CPU |
+    |---------------------------|----|-----|-----|
+    | 1080p → 640×640 letterbox | 8.4–8.5 ms | 3.1–3.3 ms | 7.0–7.1 ms |
+    | 720p → 640×640 letterbox | 8.1–8.4 ms | 2.3–2.8 ms | 5.5–5.6 ms |
+    | 4K → 640×640 letterbox | 8.1–8.4 ms | 4.5–4.9 ms | 16.1–16.2 ms |
+    | 1080p → 1280×720 | 17.1–17.3 ms | 5.7–5.8 ms | 13.1–13.4 ms |
+    | 4K → 1280×720 | 27.2 ms | 10.2–10.4 ms | 22.7–23.1 ms |
+    | 4K → 1280×1280 letterbox | 28.1–28.4 ms | 11.5–11.6 ms | 23.9–24.1 ms |
+
+    For an NV12 720p source letterboxed to 640×640, GL reads 3.7–3.8 ms, G2D 2.6–2.7 ms and the CPU 5.6–5.7 ms. `ConvertMode::Fast` changes the GL route for some BT.601 limited-range YUYV downscales and is not measured in this file.
+
+19. **GL is slower than the CPU for many same-size conversions** — In every measured column on imx8mp-frdm, imx8mp-evk, jetson-orin-nano and sl1680-luna (for example 1080p YUYV→RGB on imx8mp-frdm: 21.2 ms on GL, 2.8 ms on the CPU), in six of eight columns on rpi5-hailo and four of six on x86-desktop, and for some destinations on the other boards. See [§ Format Conversion](#format-conversion-same-size-no-resize).
+
+20. **Forced GL mask rendering is slow on Vivante and PowerVR** — `draw_proto_masks` forced to GL reads 76.5–76.9 ms on the i.MX 8M Plus against 8.1–8.4 ms on the CPU; the unforced call reads 3.5–4.0 ms. On sl1680-luna GL is slower than the CPU in all three columns of the mask table.
 
 ### Missing Format Coverage
 
-12. **No same-size convert benchmark for desktop Linux + Mesa x86_64 GL path** —
-    The matrix has GL letterbox for that platform but no same-size convert
-    column; the few rows are absorbed into the i.MX comparison.
+12. **No Mesa x86_64 GL capture** — x86-desktop uses the NVIDIA driver.
 
-13. **No NV16 benchmarks** — NV16 (4:2:2 semi-planar) CPU conversion exists but G2D/GL paths and benchmarks are missing.
+13. **No NV16 or NV24 cells in the published tables.**
+
+<!-- -->
+
+21. **Features without published numbers** — `ConvertMode::Fast`, MM21 sources, F16 and F32 destinations, channel-first int8 protos, 1080p → 720p resize and 1280×1280 model inputs.
 
 ### Missing Scenarios
 
 14. **No PBO tensor allocation benchmarks** — Tensor allocation benchmarks cover Mem, SHM, and DMA but not PBO (which requires GL context).
 
-15. ~~**No end-to-end pipeline benchmark**~~ — Resolved: `decode_pipeline_benchmark` and `pipeline_demo` cover the decode → letterbox convert pipeline. Full camera → inference → mask render cycle benchmark still pending.
+15. **No full camera → inference → mask render benchmark.**
 
-16. ~~**Orin Nano GL/PBO pipeline hangs during warmup**~~ — Resolved: PBO deadlock in `setup_renderbuffer_non_dma` fixed by routing PBO destinations through `setup_renderbuffer_from_pbo` which avoids re-entering the GL thread channel. GL/PBO results now collected.
+<!-- -->
 
-17. **mbp-m2-max GL rows are a stale capture, not a code limit** — This gap used
-    to describe a real backend limitation: the standalone `MacosGlProcessor`
-    shipped one fragment shader (BT.709 YUYV→RGBA, limited range) and returned
-    `NotImplemented`/`NotSupported` for everything else. That backend is gone.
-    Since 0.25.0 macOS drives the same `GLProcessorThreaded` engine as Linux
-    through the ANGLE platform seam (`crates/image/src/gl/platform/macos.rs`)
-    and inherits the engine's full conversion matrix — every format pair,
-    resize, letterbox, rotation, flip, int8, masks.
+17. **mbp-m2-max rows are an older capture** — The GL rows were collected before the shared GL engine and cover only same-size YUYV→RGBA; blank cells mean not measured, not unsupported.
 
-    What has *not* happened is a re-collection: the macOS GL tables below still
-    show only `convert/1920x1080/YUYV->RGBA` and `convert/3840x2160/YUYV->RGBA`,
-    with the rest of the pipeline table identical to the CPU-only column. The
-    numbers that are there are valid; the blanks now mean "not measured", not
-    "not supported". Re-running the mbp-m2-max matrix would close this.
+<!-- -->
 
-    One trap survives from the old text and is worth keeping: a new IOSurface
-    format needs a FourCC + bytes-per-element mapping in
-    `tensor::iosurface::image_fourcc_and_bpe` *and* a matching
-    `EGL_TEXTURE_INTERNAL_FORMAT_ANGLE` entry in
-    `image::gl::iosurface_import::ImageLayout::gl_internal_format`. Get those
-    out of step and ANGLE validates the pairing at
-    `eglCreatePbufferFromClientBuffer` time and returns a bare
-    `EGL_BAD_ATTRIBUTE` that says nothing about which side is wrong.
+22. **One unpinned run per board** — Cells on rk3588-cm3588, mt8390-tungsten and iq9075-evk can vary severalfold between runs; see the scope note.
 
 ---
 
@@ -3555,11 +3581,12 @@ The driver, OS and hardware bugs and slow paths the HAL works around are in [ISS
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 3.19 | 2026-12-30 | Fleet capture of fat-LTO bench bundles of the HAL development tree following 0.42.1, containing every change listed under Unreleased in CHANGELOG.md except the OpenGL re-import of a re-tagged YUV buffer, with the `performance` CPU governor on imx8mp-frdm, imx8mp-evk, imx95-pro, imx95-evk, rpi5-hailo, jetson-orin-nano, iq9075-evk, sl1680-luna, rk3588-cm3588, mt8390-tungsten and x86-desktop. Regenerated the Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering, decode pipeline and NV conversion-path tables. sl1680-luna, rk3588-cm3588 and mt8390-tungsten are in the fleet tables, imx95-pro replaces imx95-frdm, and the single-board SL1680 and RK3588 sections are removed. The letterbox planar column is filled from the 8BPS cells, and the mask comparison reports fused GL against the unforced `draw_proto_masks` call. Added Target Platforms entries for imx95-pro and mt8390-tungsten, updated the software versions of the measured boards, added kernel tier tables for ten ARM boards, YUYV→NV12 columns, a table of contents and capture dates for older sections, and revised the scope note, table prose and Known Gaps. |
 | 3.18 | 2026-12-16 | Added the rk3588-cm3588 Target Platforms entry and a Rockchip RK3588 results section from a single-board capture (Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering); added rk3588-cm3588 to the table generator's board lists. |
 | 3.17 | 2026-12-08 | Added the sl1680-luna Target Platforms entry and a Synaptics SL1680 results section from a single-board capture (Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing, Mask Rendering); added sl1680-luna to the table generator's board lists. |
 | 3.16 | 2026-11-03 | Fleet re-collection on the `edgefirst-kernels` branch (fat LTO) across imx8mp-frdm, imx8mp-evk, imx95-frdm, imx95-evk, rpi5-hailo, jetson-orin-nano, iq9075-evk and x86-desktop. The Buffer Infrastructure, Letterbox, Format Conversion, Decoder Post-Processing and Mask Rendering tables were regenerated from that JSON. Added Target Platforms entries for imx8mp-evk, imx95-evk and iq9075-evk, and refreshed the OS, BSP, RAM and GPU-driver entries of the existing boards from the boards themselves. New section, Decoder NEON Tiers and `edgefirst-kernels`, covering the CPU tier per board, a branch-vs-`main` decoder table and `kernels_benchmark` tables per board. Added `kernels_benchmark` to Benchmark Binaries. |
 | 3.15 | 2026-08-15 | Response to this round's review: standardize accuracy measurement on TurboJPEG `islow` and remove `djpeg` from the measurement path. Blocking: `djpeg` retired entirely — `stb_bench`/`wuffs_bench` gained a `--parity` mode (dlopen'd `islow`, no CLI, shared via `cbench.h`) replacing the old ad hoc "measured against djpeg" doc-comment claims with real, reproducible, in-process numbers across all six corpora (stb: max&#124;Δ&#124; 3, mean 0.012–0.058; Wuffs: bit-exact on every corpus); `rgb_parity` generalized (`--engine edgefirst-accurate&#124;edgefirst-fast&#124;zune&#124;image&#124;turbo-ifast`, `--reference matched&#124;accurate`, `--yplane`) so `islow` is the single accuracy reference for every arm, `islow` never measured against itself. New Table A (conformance, matched filter class) / Table B (accuracy cost, always vs accurate `islow`) close the two previously-unmeasured coverage gaps the review flagged: EdgeFirst's 4:4:4 direct-write RGB path (52.0 dB vs `islow`, isolated to colour-conversion rounding — no chroma resampling involved on a 4:4:4 source, so this also reframes the box-upsample path's ~51 dB figure as mostly a colour-conversion cost, not a chroma-upsample one) and EdgeFirst's native YUV/Y-plane path (57.3 dB, tighter than RGB as expected with colour conversion removed). Confirmed decisions: zune-jpeg and the `image` crate both stay as separate arms (measured wrapper overhead 5.3–22.7% across all six boards, exceeding round-to-round spread on five of six); `make-coco-yuv420.sh`'s corpus-generation `djpeg&#124;cjpeg` use is out of scope (one-time, not a measurement path). **Fast-class matched sweep completed**: extended from 3 boards × 2 corpora to all 6 boards × 3 native-4:2:0 corpora — confirms the single loss cell (`imx8mp-frdm`/CLIC 4:2:0, 0.96×) and, newly measured, its recovery on the DRI corpus (1.09×), exactly the outcome predicted but not yet checked in v3.14. `orin-nano` reachable directly again (missing `libturbojpeg`, fixed via `apt install libturbojpeg0-dev`) — no longer needs the stand-in unit; re-confirmed within noise against the existing published board table. Full AWS Batch 30-job matrix re-run (fresh instances, same image, no codec change) — re-confirms the published cloud table within measurement noise on every spot-checked cell. Medium: qualified "no loss cell" inline (one clause: "against turbo's default configuration"); reframed the in-order/out-of-order discussion as two distinct mechanisms (in-order-ARM headroom; x86's mature SIMD closing the gap from the comparator's side) rather than one axis with an exception; added an explicit RGB quoting rule (matched tables, not the fancy-upsample ones, are what claims should cite) alongside the existing IDCT one. |
-| 3.14 | 2026-08-14 | Response to `docs/BENCHMARKS_JPEG_REVIEW_v3.13.md` — the pre-tag release checklist. Blocking: built a pixel-parity harness (`benchmarks/modules/rgb_parity`, dlopen-linked against libjpeg-turbo) comparing EdgeFirst's box-upsample RGB against turbo `TJFLAG_FASTUPSAMPLE`, including a phase-shift diagnostic (does a ±1px shift ever score better than zero-shift, the direct signature of a replication-phase bug); across all four local native-4:2:0 corpora, 0 images out of 720 total show a shift beating zero-shift, and worst-case PSNR is 51.2–51.3 dB (max|Δ| 3) — the phase is confirmed correct, closing the item as measured rather than assumed. Also fixed: `set_output_format(Some(Rgb))` on a source that is neither 4:4:4-equivalent nor native 4:2:0 (4:2:2, 4:1:1, greyscale) now returns `CodecError::UnsupportedFormat` instead of silently substituting the native NV12/NV16/Grey format — closes a real silent-substitution gap the review identified (item #3), covered by a new integration test. Added `expand_row_2x`/`write_rgb_rows_420` unit tests at `1×1`, odd×even, even×odd, and odd×odd (item #2). Added `ChromaUpsample` (`#[non_exhaustive]`, `Box` only for now) and `ImageDecoder::set_chroma_upsample` so a future fancy-upsample mode is an additive enum variant, not a breaking API change (item #4). Added direct (non-dispatch) parity tests for the SSE4.1 and NEON fused-RGB block kernels — the prior test only ever exercised whichever tier the CI/dev host's own CPU happened to select (item #5). Measurement gating the tag: re-ran the fast-class RGB comparison against matched `ifast + TJFLAG_FASTUPSAMPLE` (item #6, 3 boards × 2 corpora, targeted at where the accurate class already showed a loss) — found a real loss cell on `imx8mp-frdm`/CLIC 4:2:0 (**0.96×**, non-overlapping round spreads), the largest matched-comparator loss either accuracy class has shown; the same in-order-core effect already accepted for the accurate class, published as-is rather than treated as a pre-tag blocker, per the review's own "publish as-is" option. |
+| 3.14 | 2026-08-14 | Response to `docs/BENCHMARKS_JPEG_REVIEW_v3.13.md` — the pre-tag release checklist. Blocking: built a pixel-parity harness (`benchmarks/modules/rgb_parity`, dlopen-linked against libjpeg-turbo) comparing EdgeFirst's box-upsample RGB against turbo `TJFLAG_FASTUPSAMPLE`, including a phase-shift diagnostic (does a ±1px shift ever score better than zero-shift, the direct signature of a replication-phase bug); across all four local native-4:2:0 corpora, 0 images out of 720 total show a shift beating zero-shift, and worst-case PSNR is 51.2–51.3 dB (max\|Δ\| 3) — the phase is confirmed correct, closing the item as measured rather than assumed. Also fixed: `set_output_format(Some(Rgb))` on a source that is neither 4:4:4-equivalent nor native 4:2:0 (4:2:2, 4:1:1, greyscale) now returns `CodecError::UnsupportedFormat` instead of silently substituting the native NV12/NV16/Grey format — closes a real silent-substitution gap the review identified (item #3), covered by a new integration test. Added `expand_row_2x`/`write_rgb_rows_420` unit tests at `1×1`, odd×even, even×odd, and odd×odd (item #2). Added `ChromaUpsample` (`#[non_exhaustive]`, `Box` only for now) and `ImageDecoder::set_chroma_upsample` so a future fancy-upsample mode is an additive enum variant, not a breaking API change (item #4). Added direct (non-dispatch) parity tests for the SSE4.1 and NEON fused-RGB block kernels — the prior test only ever exercised whichever tier the CI/dev host's own CPU happened to select (item #5). Measurement gating the tag: re-ran the fast-class RGB comparison against matched `ifast + TJFLAG_FASTUPSAMPLE` (item #6, 3 boards × 2 corpora, targeted at where the accurate class already showed a loss) — found a real loss cell on `imx8mp-frdm`/CLIC 4:2:0 (**0.96×**, non-overlapping round spreads), the largest matched-comparator loss either accuracy class has shown; the same in-order-core effect already accepted for the accurate class, published as-is rather than treated as a pre-tag blocker, per the review's own "publish as-is" option. |
 | 3.13 | 2026-08-14 | Response to `docs/BENCHMARKS_JPEG_REVIEW_v3.12.md`. Blocking: added the matched-accuracy-class turbo comparison the review asked for — a `TJFLAG_FASTUPSAMPLE` (box/nearest-neighbour, same IDCT accuracy class) column alongside every RGB-arm `islow`/fancy-upsample table, boards and AWS. This surfaces a real, previously-hidden result: on the two in-order cores (A53, A55), EdgeFirst's RGB lead over turbo collapses to near-parity or a narrow **loss** (0.97×–0.98×) on two of three native-4:2:0 corpora once turbo's own box upsample is the comparison, though EdgeFirst stays ahead on the DRI corpus on those same boards and on every out-of-order core (boards and all five AWS queues) throughout. High: resolved the turbo-version "confound" the review flagged (packaged-turbo-version appeared correlated with EdgeFirst's lead size) by source-building libjpeg-turbo 3.1.2 and A/B-testing it same-host, same-kernel against the packaged build via a new `EDGEFIRST_TURBOJPEG_LIB` override — on 4 physical boards plus an AWS Graviton4 control, the source build is within measurement noise of packaged turbo everywhere (largest delta 2.7%, on the one board already close to target version); documented the better-supported explanation (in-order vs out-of-order core class, consistent with this project's existing JPEG entropy-decode tier-gating). Medium: added a macOS QoS scheduling hint (`pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)`, advisory-only — macOS has no accessible core-affinity API) plus a 5-round default (up from 3) to the mbp-m2-max local runner, cutting its worst observed cross-round spread from 7.7% to 6.6% (7.0%→2.9% on the specific arm the review flagged); re-captured mbp-m2-max's full six-corpus sweep under the new protocol. Also: added container/build provenance capture (compiler, rustc, packaged-turbo package+version, base-image OS release) to every AWS Batch job's output, confirming the container's packaged turbo (2.1.5-2, Debian bookworm) is a distinct dimension from the AL2023 EC2 host AMI the review asked to disambiguate. |
 | 3.12 | 2026-08-14 | Response to the v3.11 pre-publication review (`docs/BENCHMARKS_JPEG_REVIEW_v3.11.md`). Blocking: v0.22.1 `Image Codec Decode` JPEG rows marked superseded in place; nvJPEG June-vs-August conclusions reconciled (pre-optimization CPU baseline / single fixture vs corpus / full `load_image` vs decode-only); the "two releases behind" banner scoped to the GL/preprocessing matrix only. High: implemented the fused native-4:2:0→RGB decode path (`write_rgb_rows_420`, box chroma upsample) that was the one previously-unmeasured cell a libjpeg-turbo-literate reader would expect EdgeFirst to lose on — it wins everywhere instead, including a fast-class sweep with no loss cell; measured zune's `neon` feature is genuinely engaged (1.16–1.20× A/B on rpi5-hailo, not inferred from a features table); measured Wuffs' RGB row is on its 3-byte swizzle slow path (1.52–1.59× behind its native 4-byte output); published per-board libjpeg-turbo version/package-source/compiler table (none of the five original hosts actually run turbo 3.2+). Medium: added a Max-spread column to the headline table (and corrected the "sub-1%" prose it was previously not measuring); unified ratio (not percentage) framing throughout with YUV/RGB labels; quantified the zune greyscale-skip asymmetry at exactly zero images in the n=200 sample; ran a second independently-launched AWS instance per queue (bounds instance-bin variance at ≤0.6% on 4/5 queues, confirms a real ~7% effect on the m7i queue that barely moves the published ratio); added `mbp-m2-max` to the eight-arm sweep (largest accurate-class lead of any board, 1.41×). Follow-up same revision: rebuilt and pushed the multi-arch `edgefirst-hal-jpeg-bench` container against the fused-RGB codec and re-ran the full 30-job AWS Batch matrix (5 queues × 6 corpora, not just the val2017 headline) — EdgeFirst fastest in every cloud cell, YUV and RGB, on every corpus; the prior revision's m7i cross-corpus DRI anomaly does not reproduce on a fresh, all-corpora capture (every queue now shows a physically sensible positive DRI penalty). |
 | 3.11 | 2026-08-13 | JPEG decode section re-captured and expanded for publication: eight arms (stb_image and Wuffs added, both pixel-parity-verified against djpeg accurate — Wuffs bit-exact, stb ±3 LSB), median-of-3-interleaved-rounds protocol with per-round spread, mean, and nonparametric 95% median CIs, identical strided image selection for every arm, and per-host build/run provenance. New sections: control corpora (val2017-yuv420 / lossless val2017-dri / CLIC 2025 4:2:0+4:4:4+DRI — the zune-vs-turbo gap is shown to be general, not corpus-driven, and the DRI claim is measured), AWS cloud baselines (Graviton2/3/4, Sapphire Rapids, Genoa — EdgeFirst fastest in every cell, largest leads on Graviton), hardware decoders (i.MX 95 V4L2 decode-only + full-res NV*→RGB second pass via CPU/GL with decode/convert split; Orin nvJPEG scoped as shared-CUDA-core GPU_HYBRID), and build & run provenance. Headline: accurate beats turbo `islow` everywhere (+12.9% A53 … +27.7% A78AE; 1.43–1.54× on Graviton). |

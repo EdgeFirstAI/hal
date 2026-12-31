@@ -35,6 +35,7 @@ fn _image(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<image::PyFit>()?;
     m.add_class::<image::PyNormalizationPreset>()?;
     m.add_class::<image::PyInterpolation>()?;
+    m.add_class::<image::PyConvertMode>()?;
     m.add_class::<image::PyPadSpace>()?;
     m.add_class::<image::PyContentRegion>()?;
     m.add_class::<image::PyConvertOptions>()?;

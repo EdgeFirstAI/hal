@@ -1958,10 +1958,31 @@ impl PyImageProcessor {
         Ok(())
     }
 
-    /// Set how ``convert`` trades accuracy for speed: ``"accurate"`` (the
-    /// default) or ``"fast"``, or the integer code 0 or 1. Under ``"fast"`` a
-    /// backend may take a faster route whose result stays within a few 8-bit
-    /// levels of the accurate one. ``EDGEFIRST_CONVERT_MODE`` overrides it.
+    /// Set how ``convert`` trades accuracy for speed.
+    ///
+    /// Under ``"accurate"`` (the default) a convert takes only routes the
+    /// library classes as accurate. Under ``"fast"`` it may also take a
+    /// faster route whose output differs from the accurate route's by at
+    /// most six 8-bit levels per channel. Which routes sit behind ``"fast"``
+    /// depends on the backend and the GPU. At present there is one: the
+    /// OpenGL backend on a Vivante GPU draws a zero-copy YUYV source that is
+    /// BT.601 limited range through the driver's YUV sampler when the
+    /// convert downscales under bilinear interpolation.
+    ///
+    /// The ``EDGEFIRST_CONVERT_MODE`` environment variable (``accurate`` or
+    /// ``fast``, in any case), read when the processor is created, takes
+    /// precedence: when it names a mode, this call keeps that mode. A
+    /// processor without OpenGL ignores the call.
+    ///
+    /// Args:
+    ///     mode: A :class:`ConvertMode`, its name (``"accurate"``,
+    ///         ``"fast"``) or its integer code.
+    ///
+    /// Raises:
+    ///     ValueError: If ``mode`` is an unknown name or code.
+    ///     TypeError: If ``mode`` is not a name, an enum member or an
+    ///         integer.
+    ///     RuntimeError: If the backend cannot apply the mode.
     #[pyo3(signature = (mode))]
     pub fn set_convert_mode(&mut self, mode: &Bound<'_, PyAny>) -> Result<()> {
         let mode = convert_mode_from_py(mode)?;
@@ -1970,6 +1991,19 @@ impl PyImageProcessor {
             .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
             .set_convert_mode(mode)?;
         Ok(())
+    }
+
+    /// The mode ``convert`` runs under: the one ``EDGEFIRST_CONVERT_MODE``
+    /// names, else the last one :meth:`set_convert_mode` set, else
+    /// ``ConvertMode.Accurate``. A processor without OpenGL returns
+    /// ``ConvertMode.Accurate``.
+    pub fn convert_mode(&self) -> Result<PyConvertMode> {
+        let mode = self
+            .0
+            .lock()
+            .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
+            .convert_mode();
+        Ok(mode.into())
     }
 
     /// Set how ``convert`` resamples when it resizes, for converts whose
@@ -2222,6 +2256,46 @@ const _: () = {
 impl PyInterpolation {
     fn __hash__(&self) -> isize {
         *self as isize
+    }
+}
+
+/// How a convert trades accuracy for speed.
+#[pyclass(
+    name = "ConvertMode",
+    eq,
+    eq_int,
+    from_py_object,
+    module = "edgefirst.image"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PyConvertMode {
+    /// A convert takes only routes the library classes as accurate (the
+    /// default).
+    Accurate = 0,
+    /// A convert may also take a faster route whose output differs from the
+    /// accurate route's by at most six 8-bit levels per channel.
+    Fast = 1,
+}
+
+const _: () = {
+    assert!(PyConvertMode::Accurate as u32 == image::ConvertMode::Accurate.code());
+    assert!(PyConvertMode::Fast as u32 == image::ConvertMode::Fast.code());
+};
+
+#[py_guard]
+#[pymethods]
+impl PyConvertMode {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
+impl From<image::ConvertMode> for PyConvertMode {
+    fn from(val: image::ConvertMode) -> Self {
+        match val {
+            image::ConvertMode::Accurate => PyConvertMode::Accurate,
+            image::ConvertMode::Fast => PyConvertMode::Fast,
+        }
     }
 }
 

@@ -273,6 +273,7 @@ def test_colorimetry_hash_is_still_objects_identity_default():
         ("decoder", "DimName", ("Batch", "Height")),
         ("image", "NormalizationPreset", ("Unsigned", "Signed")),
         ("image", "Interpolation", ("Bilinear", "Nearest")),
+        ("image", "ConvertMode", ("Accurate", "Fast")),
         ("image", "PadSpace", ("Pixel", "Normalized")),
         ("image", "EglDisplayKind", ("Gbm", "Default")),
         ("image", "Rotation", ("Rotate0", "Clockwise90")),

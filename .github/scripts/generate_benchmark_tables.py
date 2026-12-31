@@ -59,17 +59,19 @@ def gen_map_table(data_dir: Path):
 
 def gen_letterbox_1080p(data_dir: Path):
     print("\n**1080p → 640×640:**\n")
-    print("| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPi | NV12→RGBA | VYUY→RGBA |")
+    print("| Platform | Compute | Buffer | YUYV→RGBA | YUYV→RGB | YUYV→8BPS | NV12→RGBA | VYUY→RGBA |")
     print("|----------|---------|--------|-----------|----------|-----------|-----------|-----------|")
 
     for platform, compute, buf, jf in PIPELINE_CONFIGS:
         data = load_json(data_dir, platform, jf)
         yuyv_rgba = get_bench(data, "letterbox/1920x1080/YUYV->640x640/RGBA")
         yuyv_rgb = get_bench(data, "letterbox/1920x1080/YUYV->640x640/RGB")
-        yuyv_8bpi = get_bench(data, "letterbox/1920x1080/YUYV->640x640/8BPi")
+        yuyv_8bps = get_bench(data, "letterbox/1920x1080/YUYV->640x640/8BPS")
         nv12_rgba = get_bench(data, "letterbox/1920x1080/NV12->640x640/RGBA")
         vyuy_rgba = get_bench(data, "letterbox/1920x1080/VYUY->640x640/RGBA")
-        print(f"| {platform} | {compute} | {buf} | {fmt_us(yuyv_rgba)} | {fmt_us(yuyv_rgb)} | {fmt_us(yuyv_8bpi)} | {fmt_us(nv12_rgba)} | {fmt_us(vyuy_rgba)} |")
+        if all(v is None for v in (yuyv_rgba, yuyv_rgb, yuyv_8bps, nv12_rgba, vyuy_rgba)):
+            continue
+        print(f"| {platform} | {compute} | {buf} | {fmt_us(yuyv_rgba)} | {fmt_us(yuyv_rgb)} | {fmt_us(yuyv_8bps)} | {fmt_us(nv12_rgba)} | {fmt_us(vyuy_rgba)} |")
 
 
 def gen_letterbox_4k(data_dir: Path):
@@ -82,6 +84,8 @@ def gen_letterbox_4k(data_dir: Path):
         yuyv_rgba = get_bench(data, "letterbox/3840x2160/YUYV->640x640/RGBA")
         yuyv_rgb = get_bench(data, "letterbox/3840x2160/YUYV->640x640/RGB")
         nv12_rgba = get_bench(data, "letterbox/3840x2160/NV12->640x640/RGBA")
+        if all(v is None for v in (yuyv_rgba, yuyv_rgb, nv12_rgba)):
+            continue
         print(f"| {platform} | {compute} | {buf} | {fmt_us(yuyv_rgba)} | {fmt_us(yuyv_rgb)} | {fmt_us(nv12_rgba)} |")
 
 
@@ -164,15 +168,17 @@ def gen_mask_table(data_dir: Path):
         dm = get_bench(data, "draw_decoded_masks")
         dmp = get_bench(data, "draw_proto_masks")
         hybrid = get_bench(data, "hybrid_materialize_and_draw")
+        if all(v is None for v in (dm, dmp, hybrid)):
+            continue
         print(f"| {platform} | {compute} | {buf} | {fmt_us(dm)} | {fmt_us(dmp)} | {fmt_us(hybrid)} |")
 
 
 def gen_hybrid_comparison_table(data_dir: Path):
     """Generate hybrid path comparison table (CPU materialize + GL overlay vs fused GPU)."""
     print("\n**Hybrid Path Comparison (CPU materialize + GL overlay vs fused GPU):**\n")
-    print("The hybrid path decodes masks on CPU (`materialize_segmentations`) then overlays via GL (`draw_decoded_masks`). This is faster than fused GPU `draw_proto_masks` on all tested platforms. The auto-selection in `ImageProcessor::draw_proto_masks()` now prefers the hybrid path when both CPU and OpenGL backends are available.\n")
-    print("| Platform | Full GPU (GL draw_proto_masks) | Hybrid (GL) | Speedup | Auto draw_proto_masks |")
-    print("|----------|-------------------------------|-------------|---------|----------------------|")
+    print("`Auto draw_proto_masks` is the unforced library call, which materializes the masks on the CPU and overlays them with GL. `Full GPU` is the same call forced to the OpenGL backend, which runs the fused GL shader. `Speedup` is the fused GL time divided by the Auto time. `Hybrid benchmark cell` times `hybrid_materialize_and_draw`, which materializes with a scalar f32 function private to `mask_benchmark` and then calls `draw_decoded_masks`; it is not the library's path.\n")
+    print("| Platform | Full GPU (GL draw_proto_masks) | Auto draw_proto_masks | Speedup | Hybrid benchmark cell (GL) |")
+    print("|----------|-------------------------------|----------------------|---------|---------------------------|")
 
     for platform in PLATFORMS:
         gl_data = load_json(data_dir, platform, "mask-opengl")
@@ -181,10 +187,10 @@ def gen_hybrid_comparison_table(data_dir: Path):
         gpu_fused = get_bench(gl_data, "draw_proto_masks")
         hybrid = get_bench(gl_data, "hybrid_materialize_and_draw")
         auto_data = load_json(data_dir, platform, "mask-auto")
-        auto_val = get_bench(auto_data, "draw_proto_masks") if auto_data else hybrid
-        if gpu_fused is not None and hybrid is not None and hybrid > 0:
-            speedup = gpu_fused / hybrid
-            print(f"| {platform} | {fmt_us(gpu_fused)} | {fmt_us(hybrid)} | **{speedup:.1f}×** | {fmt_us(auto_val)} |")
+        auto_val = get_bench(auto_data, "draw_proto_masks")
+        if gpu_fused is not None and auto_val is not None and auto_val > 0:
+            speedup = gpu_fused / auto_val
+            print(f"| {platform} | {fmt_us(gpu_fused)} | {fmt_us(auto_val)} | **{speedup:.1f}×** | {fmt_us(hybrid)} |")
 
 
 # ============================================================================

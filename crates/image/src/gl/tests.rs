@@ -10106,9 +10106,39 @@ mod gl_tests {
         });
     }
 
+    /// `EDGEFIRST_CONVERT_MODE` keeps its mode when the setter names another;
+    /// without it the setter's mode is the one in effect.
+    #[test]
+    fn the_environment_convert_mode_outranks_the_setter() {
+        use crate::ConvertMode::{Accurate, Fast};
+        if !is_opengl_available() {
+            crate::test_support::report_skip(&format!("{} - OpenGL not available", function!()));
+            return;
+        }
+        for pin in [Fast, Accurate] {
+            let mut pinned =
+                GLProcessorThreaded::with_env(None, None, gl_env(|e| e.convert_mode = Some(pin)))
+                    .unwrap();
+            assert_eq!(pinned.convert_mode(), pin);
+            for mode in [Accurate, Fast] {
+                pinned.set_convert_mode(mode).unwrap();
+                assert_eq!(pinned.convert_mode(), pin, "{pin:?} pinned, {mode:?} set");
+            }
+        }
+        let mut unpinned =
+            GLProcessorThreaded::with_env(None, None, gl_env(|e| e.convert_mode = None)).unwrap();
+        assert_eq!(unpinned.convert_mode(), Accurate);
+        for mode in [Fast, Accurate] {
+            unpinned.set_convert_mode(mode).unwrap();
+            assert_eq!(unpinned.convert_mode(), mode);
+        }
+    }
+
     /// Under `ConvertMode::Fast`, a bilinear downscale of a BT.601
     /// limited-range YUYV frame stays within 6 levels of the CPU convert, and
     /// a BT.709 one and an unscaled one write what the accurate mode writes.
+    /// A processor whose environment names the fast mode writes what the fast
+    /// mode writes after the setter names the accurate one.
     #[test]
     #[cfg(target_os = "linux")]
     fn fast_convert_mode_stays_within_six_levels_of_the_cpu() {
@@ -10124,6 +10154,15 @@ mod gl_tests {
         let mut accurate = GLProcessorThreaded::new(None).unwrap();
         let mut fast = GLProcessorThreaded::new(None).unwrap();
         fast.set_convert_mode(crate::ConvertMode::Fast).unwrap();
+        let mut pinned = GLProcessorThreaded::with_env(
+            None,
+            None,
+            gl_env(|e| e.convert_mode = Some(crate::ConvertMode::Fast)),
+        )
+        .unwrap();
+        pinned
+            .set_convert_mode(crate::ConvertMode::Accurate)
+            .unwrap();
         let image = |(w, h): (usize, usize)| {
             TensorDyn::image(
                 w,
@@ -10152,10 +10191,19 @@ mod gl_tests {
             CPUProcessor::new().convert(&src, &mut want, None).unwrap();
             accurate.convert(&src, &mut a, None).unwrap();
             fast.convert(&src, &mut b, None).unwrap();
-            let (want, a, b) = (
+            let mut c = image(size);
+            pinned.convert(&src, &mut c, None).unwrap();
+            let (want, a, b, c) = (
                 tight_image_bytes(&want),
                 tight_image_bytes(&a),
                 tight_image_bytes(&b),
+                tight_image_bytes(&c),
+            );
+            assert!(
+                b == c,
+                "{encoding:?} {}x{}: the pinned fast mode differs from the set one",
+                size.0,
+                size.1
             );
             let max = b
                 .chunks_exact(4)

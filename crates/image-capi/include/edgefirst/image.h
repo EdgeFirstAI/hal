@@ -156,7 +156,8 @@ typedef uint32_t ef_color_mode;
 
 /**
  * How a convert trades accuracy for speed, for
- * `ef_image_processor_set_convert_mode`.
+ * `ef_image_processor_set_convert_mode` and
+ * `ef_image_processor_convert_mode`.
  */
 enum ef_convert_mode
 #if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
@@ -164,12 +165,12 @@ enum ef_convert_mode
 #endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
  {
   /**
-   * Every backend takes its most accurate route.
+   * A convert takes only routes the library classes as accurate.
    */
   EF_CONVERT_MODE_ACCURATE = 0,
   /**
-   * A backend may take a faster route within a few 8-bit levels of the
-   * accurate one.
+   * A convert may also take a faster route whose output differs from the
+   * accurate route's by at most six 8-bit levels per channel.
    */
   EF_CONVERT_MODE_FAST = 1,
 };
@@ -178,6 +179,37 @@ enum ef_convert_mode
 typedef enum ef_convert_mode ef_convert_mode;
 #else
 typedef uint32_t ef_convert_mode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * How int8 proto textures are sampled when masks are drawn, for
+ * `ef_image_processor_set_int8_interpolation`.
+ */
+enum ef_int8_interpolation
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * The nearest texel.
+   */
+  EF_INT8_INTERPOLATION_NEAREST = 0,
+  /**
+   * Four neighbouring texels with bilinear weights computed in the shader.
+   */
+  EF_INT8_INTERPOLATION_BILINEAR = 1,
+  /**
+   * A dequantizing pass into a float texture, then a linearly filtered
+   * pass.
+   */
+  EF_INT8_INTERPOLATION_TWO_PASS = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ef_int8_interpolation ef_int8_interpolation;
+#else
+typedef uint32_t ef_int8_interpolation;
 #endif // __STDC_VERSION__ >= 202311L
 #endif // __cplusplus
 
@@ -743,9 +775,11 @@ int ef_convert_options_content_region(const ef_convert_options *o,
  *
  * The processor keeps the intermediate buffers its converts need and
  * reuses them; `ef_image_processor_release_buffers` frees them. With the
- * OpenGL backend, a processor that has converted to more than four packed
- * RGB destination sizes since that release can take longer to convert a
- * destination that shares a larger intermediate texture.
+ * OpenGL backend, a processor that has converted to more than four
+ * destination sizes through its intermediate textures (packed RGB and NV12
+ * destinations, and the two-pass routes to planar, grey and float
+ * destinations) since that release can take longer to convert a destination
+ * that shares a larger intermediate texture.
  *
  * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
  * options that cannot apply to `dst` (such as a normalization on an
@@ -888,15 +922,20 @@ int ef_image_processor_set_interpolation(ef_image_processor *p, uint32_t mode);
 /**
  * Set how `ef_image_processor_convert` trades accuracy for speed.
  *
- * `mode` is an `EF_CONVERT_MODE_*` code: `EF_CONVERT_MODE_ACCURATE` (the
- * default) or `EF_CONVERT_MODE_FAST`, under which a backend may take a
- * faster route whose result stays within a few 8-bit levels of the accurate
- * one. With the OpenGL backend on a Vivante GPU, the fast mode draws a
- * zero-copy YUYV source that is BT.601 limited range through the driver's
- * YUV sampler when the convert downscales under bilinear interpolation; every
- * other convert is unchanged. The `EDGEFIRST_CONVERT_MODE` environment
- * variable (`accurate` | `fast`), read when the processor is created,
- * overrides it.
+ * `mode` is an `EF_CONVERT_MODE_*` code. Under `EF_CONVERT_MODE_ACCURATE`
+ * (the default) a convert takes only routes the library classes as
+ * accurate. Under `EF_CONVERT_MODE_FAST` it may also take a faster route
+ * whose output differs from the accurate route's by at most six 8-bit
+ * levels per channel. Which routes sit behind the fast mode depends on the
+ * backend and the GPU. At present there is one: the OpenGL backend on a
+ * Vivante GPU draws a zero-copy YUYV source that is BT.601 limited range
+ * through the driver's YUV sampler when the convert downscales under
+ * bilinear interpolation.
+ *
+ * The `EDGEFIRST_CONVERT_MODE` environment variable (`accurate` | `fast`,
+ * in any case), read when the processor is created, takes precedence: when
+ * it names a mode, this call keeps that mode. A processor without OpenGL
+ * ignores the call.
  *
  * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
  * unknown mode, `EIO` when a backend cannot apply the mode or on an
@@ -906,6 +945,45 @@ int ef_image_processor_set_interpolation(ef_image_processor *p, uint32_t mode);
  * `p` must be `NULL` or a live processor.
  */
 int ef_image_processor_set_convert_mode(ef_image_processor *p, uint32_t mode);
+
+/**
+ * Get the mode `ef_image_processor_convert` runs under.
+ *
+ * `*mode_out` receives an `EF_CONVERT_MODE_*` code: the mode the
+ * `EDGEFIRST_CONVERT_MODE` environment variable names, else the last one
+ * `ef_image_processor_set_convert_mode` set, else
+ * `EF_CONVERT_MODE_ACCURATE`. A processor without OpenGL reports
+ * `EF_CONVERT_MODE_ACCURATE`.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or a
+ * `NULL` `mode_out`, `EIO` on an internal error. `*mode_out` is unchanged
+ * on failure.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live processor; `mode_out` `NULL` or writable.
+ */
+int ef_image_processor_convert_mode(const ef_image_processor *p, uint32_t *mode_out);
+
+/**
+ * Set how int8 proto textures are sampled when the OpenGL backend draws
+ * quantized (int8) proto segmentation masks.
+ *
+ * `mode` is an `EF_INT8_INTERPOLATION_*` code:
+ * `EF_INT8_INTERPOLATION_NEAREST`, `EF_INT8_INTERPOLATION_BILINEAR` or
+ * `EF_INT8_INTERPOLATION_TWO_PASS`. A processor starts with two-pass on
+ * Broadcom V3D, PowerVR and Mali GPUs and with bilinear on every other. A
+ * processor without OpenGL ignores the call.
+ *
+ * Platforms: Linux, macOS, iOS, Android, Windows.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+ * unknown mode, `ENOTSUP` off the platforms above, `EIO` when the backend
+ * cannot apply the mode or on an internal error.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live processor.
+ */
+int ef_image_processor_set_int8_interpolation(ef_image_processor *p, uint32_t mode);
 
 /**
  * Flush any queued GPU work and wait for it.

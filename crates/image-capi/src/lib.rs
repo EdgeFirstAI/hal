@@ -452,6 +452,8 @@ mod tests {
             "ef_convert_options_from_spec",
             "ef_convert_options_set_interpolation",
             "ef_image_processor_set_convert_mode",
+            "ef_image_processor_convert_mode",
+            "ef_image_processor_set_int8_interpolation",
             "ef_convert_options_content_region",
         ] {
             assert!(h.contains(sym), "image.h must declare `{sym}`");
