@@ -120,9 +120,9 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bitflags"
-version = "2.13.3"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "bumpalo"
@@ -379,22 +379,22 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "edgefirst-alloc-fault"
-version = "0.42.1"
+version = "0.43.0"
 
 [[package]]
 name = "edgefirst-bench"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "edgefirst-build-support"
-version = "0.42.1"
+version = "0.43.0"
 
 [[package]]
 name = "edgefirst-codec"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "dma-heap",
  "edgefirst-alloc-fault",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-decoder"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "argminmax",
  "edgefirst-alloc-fault",
@@ -452,11 +452,11 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-decoder-abi"
-version = "0.42.1"
+version = "0.43.0"
 
 [[package]]
 name = "edgefirst-egl"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "libc",
  "libloading",
@@ -487,14 +487,14 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-gl"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "gl_generator",
 ]
 
 [[package]]
 name = "edgefirst-image"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "crc32fast",
  "ctor",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-kernels"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-alloc-fault",
  "edgefirst-bench",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-py-guard"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-codec"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-common"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-alloc-fault",
  "edgefirst-build-support",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-decoder"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-image"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-kernels"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-tensor"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-python-tracker"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-build-support",
  "edgefirst-py-guard",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tensor"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "ctor",
  "dma-heap",
@@ -700,18 +700,18 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tensor-abi"
-version = "0.42.1"
+version = "0.43.0"
 
 [[package]]
 name = "edgefirst-tensor-ffi"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-tensor-abi",
 ]
 
 [[package]]
 name = "edgefirst-test-env"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "ctor",
  "dma-heap",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tracker"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-alloc-fault",
  "edgefirst-bench",
@@ -815,7 +815,7 @@ dependencies = [
  "image",
  "num-traits",
  "rayon",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -973,7 +973,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gpu-probe"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "edgefirst-bench",
  "edgefirst-egl",
@@ -1077,7 +1077,7 @@ dependencies = [
  "image",
  "itertools 0.14.0",
  "rayon",
- "thiserror 2.0.27",
+ "thiserror 2.0.28",
 ]
 
 [[package]]
@@ -1173,9 +1173,9 @@ checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"
-version = "0.3.108"
+version = "0.3.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
+checksum = "a1480b4ad6df5021934febb2496e2df2c0eaf8e9ae156d6abdf92aea7f95a111"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -2073,11 +2073,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
+checksum = "4dc5c747d4823c24c0773989248e657999da4f3e6eba09d54d797c5f3f74dced"
 dependencies = [
- "thiserror-impl 2.0.27",
+ "thiserror-impl 2.0.28",
 ]
 
 [[package]]
@@ -2093,9 +2093,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.27"
+version = "2.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
+checksum = "285a655135c72c8fd80c76908cedb9aeff76faef0b3dc113efee16578a50aa0d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2244,9 +2244,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
-version = "1.30.0"
+version = "1.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
+checksum = "d565c3f46bc4b62bdbff868a5e8625e36af4ec6e6f1d95e4a0a224166335fdb7"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2273,9 +2273,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
+checksum = "45cc1476b9a4c61ec1b19912bdf1ccd03c8a8e4484e12ee90bc00f2cff4c3cbb"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -2285,9 +2285,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
+checksum = "442b7d8178db108ec5dda5f8e685c98e3b424dd1117af8e63273b572d6e8234c"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -2295,9 +2295,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
+checksum = "5ba427587579bf98179c14059d8e1d2e5812770a37f20a65aeda29b9df624922"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -2308,9 +2308,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.131"
+version = "0.2.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
+checksum = "c9813275f14911f6a1794500ec1287dae4bfc2943f50e85aa6b1e9db1af7ed60"
 dependencies = [
  "unicode-ident",
 ]

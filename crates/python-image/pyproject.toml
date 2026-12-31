@@ -27,7 +27,7 @@ classifiers = [
 ]
 dependencies = [
     "numpy",
-    "edgefirst-tensor ~= 0.42.1",
+    "edgefirst-tensor ~= 0.43.0",
 ]
 
 [project.urls]
