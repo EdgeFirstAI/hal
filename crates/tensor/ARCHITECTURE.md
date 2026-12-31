@@ -186,12 +186,14 @@ Each backend provides its own map type implementing `TensorMapTrait<T>`:
 
 | Tensor | Map | Mechanism |
 |--------|-----|-----------|
-| `DmaTensor<T>` | `DmaMap<T>` | `mmap` + `DMA_BUF_IOCTL_SYNC` for cache coherency |
+| `DmaTensor<T>` | `DmaMap<T>` | One `mmap` held by the tensor, used by one live map at a time, + `DMA_BUF_IOCTL_SYNC` around each map for cache coherency |
 | `IoSurfaceTensor<T>` | `IoSurfaceMap<T>` | `IOSurfaceLock`/`Unlock`; `CpuAccess::Read` takes `kIOSurfaceLockReadOnly` and skips the unlock flush |
 | `AHardwareBufferTensor<T>` | `AHardwareBufferMap<T>` | `AHardwareBuffer_lock` replaying the allocation's CPU usage values, masked to the requested direction |
 | `ShmTensor<T>` | `ShmMap<T>` | `mmap`/`munmap` on the POSIX shared memory fd |
 | `MemTensor<T>` | `MemMap<T>` | Direct raw pointer into `Vec<T>` (no syscall) |
 | `PboTensor<T>` | `PboMap<T>` | GL thread `glMapBufferRange` / `glUnmapBuffer` via channel |
+
+**The DMA-BUF mapping is kept.** A `DmaTensor` maps its whole buffer on the first CPU map (`DmaTensor::host_mapping`) and holds that mapping until the tensor is dropped. One live map at a time uses the kept mapping: a map takes it when no other live map of the tensor holds it and gives it back when it is dropped, so maps taken one after another share it and only the first takes the page faults of a new mapping. A map made while another map of the same tensor is live gets a mapping of its own, unmapped when it is dropped, so two live maps of one tensor never share an address. Each map issues `DMA_BUF_SYNC_START` when it is created and the matching `DMA_BUF_SYNC_END` when it is dropped, in the direction of its `CpuAccess`. A tensor made by `try_clone` and a view each keep their own mapping. Every mapping is created under the shared side of the CPU mapping guard. `Tensor::pin_host` makes a separate mapping with no sync bracket.
 
 `TensorMap<T>` implements `Deref<Target=[T]>` and `DerefMut`. With the
 `ndarray` feature enabled, `TensorMapTrait` also provides `view()` /

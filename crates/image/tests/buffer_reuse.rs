@@ -332,11 +332,11 @@ fn cpu_buffer_bytes_match_the_held_images() {
             "{name}: {bytes} bytes for a {image}-byte image"
         );
     }
-    // The resampler holds at least the 640-row intermediate of the columns
-    // it reads at three bytes per pixel.
-    assert!(held("resizer") >= 1900 * 640 * 3);
+    // The resampler, or the resize rows on unequal cores, holds at least the
+    // 640-row intermediate of the columns read at three bytes per pixel.
+    assert!(held("resizer") + held("resize_rows") >= 1900 * 640 * 3);
     for s in &stats {
-        if !["convert_tmp", "convert_tmp2", "resizer"].contains(&s.name) {
+        if !["convert_tmp", "convert_tmp2", "resizer", "resize_rows"].contains(&s.name) {
             assert_eq!(s.bytes, 0, "{} holds bytes", s.name);
         }
     }

@@ -102,6 +102,7 @@ impl<'a> HostPin<'a> {
 /// Owner of an `mmap` whose lifetime is independent of any map guard. Shared by
 /// every fd-backed backend (DMA-BUF, SHM).
 #[cfg(all(unix, not(edgefirst_tensor_dynamic)))]
+#[derive(Debug)]
 pub(crate) struct MmapOwner {
     ptr: std::ptr::NonNull<std::ffi::c_void>,
     len: usize,

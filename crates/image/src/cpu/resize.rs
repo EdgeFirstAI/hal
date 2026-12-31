@@ -3,11 +3,153 @@
 
 use crate::{Error, Flip, FunctionTimer, Rect, ResolvedCrop, Result, Rotation};
 use edgefirst_tensor::{PixelFormat, Tensor, TensorMapTrait, TensorTrait};
-use ndarray::{ArrayView3, ArrayViewMut3, Axis};
+use ndarray::{ArrayView3, ArrayViewMut3};
 use rayon::iter::IndexedParallelIterator;
 
 use super::{tensor_row_stride, CPUProcessor};
 use edgefirst_tensor::scratch::{BufferCounters, ScratchVec};
+
+/// Pixels at and above which a flip or rotation copies its rows in parallel.
+const PARALLEL_WALK_PIXELS: usize = 1 << 17;
+
+/// Destination rows a quarter-turn copy fills together.
+const WALK_TILE_ROWS: usize = 8;
+
+/// Maps destination pixel `(y, x)` of a flip or rotation to source pixel `origin + y * row_step + x * col_step`.
+#[derive(Debug, Clone, Copy)]
+struct PixelWalk {
+    origin: isize,
+    row_step: isize,
+    col_step: isize,
+    rows: usize,
+    cols: usize,
+}
+
+impl PixelWalk {
+    /// Reverses the order of the rows.
+    fn invert_rows(&mut self) {
+        self.origin += (self.rows as isize - 1) * self.row_step;
+        self.row_step = -self.row_step;
+    }
+
+    /// Reverses the order of the columns.
+    fn invert_cols(&mut self) {
+        self.origin += (self.cols as isize - 1) * self.col_step;
+        self.col_step = -self.col_step;
+    }
+
+    /// Exchanges rows and columns.
+    fn transpose(&mut self) {
+        std::mem::swap(&mut self.row_step, &mut self.col_step);
+        std::mem::swap(&mut self.rows, &mut self.cols);
+    }
+
+    /// Source pixel index of destination `(y, x)`.
+    fn at(&self, y: usize, x: usize) -> usize {
+        (self.origin + y as isize * self.row_step + x as isize * self.col_step) as usize
+    }
+
+    /// Runs `f(first_row, band)` over bands of `tile` destination rows, in parallel for a large image.
+    fn bands(
+        &self,
+        dst: &mut [u8],
+        dst_stride: usize,
+        tile: usize,
+        f: impl Fn(usize, &mut [u8]) + Sync,
+    ) {
+        use rayon::{iter::ParallelIterator, prelude::ParallelSliceMut};
+        let rows = self.rows;
+        let run = |(band, out): (usize, &mut [u8])| {
+            if band * tile < rows {
+                f(band * tile, out);
+            }
+        };
+        if self.rows * self.cols < PARALLEL_WALK_PIXELS || rayon::current_num_threads() < 2 {
+            dst.chunks_mut(dst_stride * tile).enumerate().for_each(run);
+        } else {
+            dst.par_chunks_mut(dst_stride * tile)
+                .enumerate()
+                .for_each(run);
+        }
+    }
+
+    /// Copies `N`-byte pixels from `src` into `dst`, whose rows are `dst_stride` bytes apart.
+    fn copy<const N: usize>(&self, src: &[u8], dst: &mut [u8], dst_stride: usize) {
+        let (src, _) = src.as_chunks::<N>();
+        match self.col_step {
+            1 => self.bands(dst, dst_stride, 1, |y, out| self.copy_row(src, y, out)),
+            -1 => self.bands(dst, dst_stride, 1, |y, out| {
+                self.copy_row_reversed(src, y, out)
+            }),
+            _ => self.bands(dst, dst_stride, WALK_TILE_ROWS, |y, out| {
+                self.copy_quarter_turn_tile(src, y, out, dst_stride)
+            }),
+        }
+    }
+
+    /// Copies destination row `y`, whose pixels are consecutive in `src`, into `out`.
+    #[inline(always)]
+    fn copy_row<const N: usize>(&self, src: &[[u8; N]], y: usize, out: &mut [u8]) {
+        let first = self.at(y, 0);
+        let (out, _) = out.as_chunks_mut::<N>();
+        if let (Some(out), Some(line)) =
+            (out.get_mut(..self.cols), src.get(first..first + self.cols))
+        {
+            out.copy_from_slice(line);
+        }
+    }
+
+    /// Copies destination row `y`, whose pixels are consecutive in `src` in reverse order, into `out`.
+    #[inline(always)]
+    fn copy_row_reversed<const N: usize>(&self, src: &[[u8; N]], y: usize, out: &mut [u8]) {
+        let last = self.at(y, self.cols - 1);
+        let (out, _) = out.as_chunks_mut::<N>();
+        if let (Some(out), Some(line)) = (out.get_mut(..self.cols), src.get(last..last + self.cols))
+        {
+            for (d, s) in out.iter_mut().zip(line.iter().rev()) {
+                *d = *s;
+            }
+        }
+    }
+
+    /// Copies the tile of destination rows from `y` of a quarter turn into `out`, whose rows are `dst_stride` bytes apart.
+    #[inline(always)]
+    fn copy_quarter_turn_tile<const N: usize>(
+        &self,
+        src: &[[u8; N]],
+        y: usize,
+        out: &mut [u8],
+        dst_stride: usize,
+    ) {
+        let tile = WALK_TILE_ROWS.min(self.rows - y);
+        let ascending = self.row_step > 0;
+        for x in 0..self.cols {
+            let low = self.at(y, x).min(self.at(y + tile - 1, x));
+            let Some(run) = src.get(low..low + tile) else {
+                return;
+            };
+            for (r, row) in out.chunks_mut(dst_stride).take(tile).enumerate() {
+                let pixel = if ascending { run[r] } else { run[tile - 1 - r] };
+                if let Some(d) = row.get_mut(x * N..x * N + N) {
+                    d.copy_from_slice(&pixel);
+                }
+            }
+        }
+    }
+
+    /// Copies `pixel`-byte pixels from `src` into `dst`, whose rows are `dst_stride` bytes apart.
+    fn copy_any(&self, src: &[u8], dst: &mut [u8], dst_stride: usize, pixel: usize) {
+        let cols = self.cols;
+        self.bands(dst, dst_stride, 1, |y, out| {
+            for (x, d) in out.chunks_exact_mut(pixel).take(cols).enumerate() {
+                let at = self.at(y, x) * pixel;
+                if let Some(s) = src.get(at..at + pixel) {
+                    d.copy_from_slice(s);
+                }
+            }
+        });
+    }
+}
 
 /// The reach of `filter`'s kernel in source pixels at unit scale, or `None`
 /// for a filter that is not modelled.
@@ -201,16 +343,497 @@ impl ResizeEnvelope {
     }
 }
 
-/// The bytes of intermediate buffer the resampler retains, as last recorded.
-fn held_buffers(counters: &BufferCounters) -> usize {
-    counters.stats("").bytes
-}
-
 /// Records the resampler's retained buffers in `counters` when they changed.
 fn record_resizer_buffers(resizer: &fast_image_resize::Resizer, counters: &mut BufferCounters) {
     let held = resizer.size_of_internal_buffers();
     if held != counters.stats("").bytes {
         counters.record_allocation(held);
+    }
+}
+
+/// Destination pixels at and above which a two-axis bilinear resize on CPUs of unequal capacity runs in bands.
+const PARALLEL_RESIZE_PIXELS: usize = 1 << 16;
+
+/// Groups of rows the horizontal pass of a resize that runs in bands hands to the resampler.
+const RESIZE_ROW_GROUPS: usize = 4;
+
+/// Pixels in one band of the vertical pass of a resize that runs in bands.
+const RESIZE_BAND_PIXELS: usize = 1 << 14;
+
+/// Source positions and weights of one output sample of the bilinear resampler.
+#[derive(Debug, Clone, Copy, Default)]
+struct Taps {
+    start: usize,
+    size: usize,
+    weights: [f64; 3],
+}
+
+/// One output sample's source position and fixed-point weights.
+#[derive(Debug, Clone, Copy, Default)]
+struct FixedTaps {
+    start: usize,
+    size: usize,
+    weights: [i32; 3],
+}
+
+impl FixedTaps {
+    /// These taps without the zero weights at either end.
+    fn without_zero_ends(mut self) -> Self {
+        while self.size > 0 && self.weights[self.size - 1] == 0 {
+            self.size -= 1;
+        }
+        while self.size > 0 && self.weights[0] == 0 {
+            self.weights.rotate_left(1);
+            self.start += 1;
+            self.size -= 1;
+        }
+        self
+    }
+}
+
+/// The resampler's bilinear taps for output sample `out` of an axis of `in_size` samples read from `in0` at `scale` sources per output, or `None` when they span more than three sources.
+fn bilinear_tap(in_size: usize, in0: f64, scale: f64, out: usize) -> Option<Taps> {
+    let in_center = in0 + (out as f64 + 0.5) * scale;
+    let min = (in_center - 1.0).floor().max(0.0) as usize;
+    let max = (in_center + 1.0).ceil().min(in_size as f64) as usize;
+    let center = in_center - 0.5;
+    let mut tap = Taps {
+        start: min,
+        ..Taps::default()
+    };
+    let mut sum = 0.0f64;
+    for x in min..max {
+        let distance = (x as f64 - center).abs();
+        let weight = if distance < 1.0 { 1.0 - distance } else { 0.0 };
+        if x == tap.start && weight == 0.0 {
+            tap.start += 1;
+        } else {
+            *tap.weights.get_mut(tap.size)? = weight;
+            tap.size += 1;
+            sum += weight;
+        }
+    }
+    let pushed = tap.size;
+    while tap.size > 0 && tap.weights[tap.size - 1] == 0.0 {
+        tap.size -= 1;
+    }
+    if sum != 0.0 {
+        for weight in &mut tap.weights[..pushed] {
+            *weight /= sum;
+        }
+    }
+    Some(tap)
+}
+
+/// What the resampler's bilinear taps for `out_size` samples over `in0..in1` of an axis of `in_size` samples span.
+#[derive(Debug, Clone, Copy)]
+struct TapSpan {
+    /// Sources per output sample.
+    scale: f64,
+    /// First source any tap reads.
+    first: usize,
+    /// One past the last source any tap reads.
+    end: usize,
+    /// Bits of the fixed-point weights.
+    precision: u32,
+}
+
+/// The span of the taps of an axis, or `None` for an axis the resampler does not resample with three-source taps.
+fn bilinear_span(in_size: usize, in0: f64, in1: f64, out_size: usize) -> Option<TapSpan> {
+    if in_size == 0 || out_size == 0 {
+        return None;
+    }
+    let scale = (in1 - in0) / out_size as f64;
+    if scale <= 0.0 || scale.is_nan() {
+        return None;
+    }
+    let (mut first, mut end, mut max_weight) = (usize::MAX, 0usize, 0.0f64);
+    for out in 0..out_size {
+        let tap = bilinear_tap(in_size, in0, scale, out)?;
+        first = first.min(tap.start);
+        end = end.max(tap.start + tap.size);
+        for weight in tap.weights {
+            if weight > max_weight {
+                max_weight = weight;
+            }
+        }
+    }
+    let mut precision = 0u32;
+    for current in 0..22u32 {
+        precision = current;
+        let next = (max_weight * (1i32 << (precision + 1)) as f64).round() as i32;
+        if next >= (1 << 15) {
+            break;
+        }
+    }
+    (precision > 0 && first < end).then_some(TapSpan {
+        scale,
+        first,
+        end,
+        precision,
+    })
+}
+
+/// The source columns `first..end` a resize holds for its horizontal pass: the crop's columns and those the taps `across` read.
+fn held_columns(span: ResizeSpan, across: &TapSpan) -> (usize, usize) {
+    (
+        across.first.min(span.left),
+        across.end.max(span.left + span.crop.0),
+    )
+}
+
+/// Whether the fixed-point horizontal taps of `span`, computed over only the columns `first..end`, are those computed over the whole source width, moved by `first`.
+fn narrowed_taps_match(span: ResizeSpan, across: &TapSpan, (first, end): (usize, usize)) -> bool {
+    let left = span.left as f64;
+    let narrowed_left = (span.left - first) as f64;
+    let narrowed = bilinear_span(
+        end - first,
+        narrowed_left,
+        narrowed_left + span.crop.0 as f64,
+        span.dst.0,
+    );
+    let Some(narrowed) = narrowed.filter(|n| n.precision == across.precision) else {
+        return false;
+    };
+    (0..span.dst.0).all(|out| {
+        let whole = bilinear_tap(span.src_w, left, across.scale, out);
+        let moved = bilinear_tap(end - first, narrowed_left, narrowed.scale, out);
+        let (Some(whole), Some(moved)) = (whole, moved) else {
+            return false;
+        };
+        let whole = fixed_taps(&whole, across.precision).without_zero_ends();
+        let moved = fixed_taps(&moved, across.precision).without_zero_ends();
+        whole.start == moved.start + first
+            && whole.size == moved.size
+            && whole.weights[..whole.size] == moved.weights[..moved.size]
+    })
+}
+
+/// The resampler's fixed-point form of `taps` at `precision` bits.
+fn fixed_taps(taps: &Taps, precision: u32) -> FixedTaps {
+    let scale = (1i32 << precision) as f64;
+    FixedTaps {
+        start: taps.start,
+        size: taps.size,
+        weights: taps.weights.map(|w| ((w * scale).round() as i16) as i32),
+    }
+}
+
+/// Writes into `out` the vertical resample of the bytes from `offset` of the `src` rows of `row_bytes` bytes that `taps` names.
+fn blend_rows(
+    out: &mut [u8],
+    src: &[u8],
+    row_bytes: usize,
+    offset: usize,
+    taps: &FixedTaps,
+    precision: u32,
+) {
+    let initial = 1i32 << (precision - 1);
+    let row = |i: usize| {
+        let at = (taps.start + i) * row_bytes + offset;
+        src.get(at..at + out.len())
+    };
+    let clip = |v: i32| (v >> precision).clamp(0, 255) as u8;
+    let [k0, k1, k2] = taps.weights;
+    match taps.size {
+        1 => {
+            let Some(a) = row(0) else { return };
+            for (o, &a) in out.iter_mut().zip(a) {
+                *o = clip(initial + k0 * a as i32);
+            }
+        }
+        2 => {
+            let (Some(a), Some(b)) = (row(0), row(1)) else {
+                return;
+            };
+            for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                *o = clip(initial + k0 * a as i32 + k1 * b as i32);
+            }
+        }
+        3 => {
+            let (Some(a), Some(b), Some(c)) = (row(0), row(1), row(2)) else {
+                return;
+            };
+            for (((o, &a), &b), &c) in out.iter_mut().zip(a).zip(b).zip(c) {
+                *o = clip(initial + k0 * a as i32 + k1 * b as i32 + k2 * c as i32);
+            }
+        }
+        _ => out.fill(clip(initial)),
+    }
+}
+
+/// The resampler, its counters and the buffers one resize uses.
+struct Resampler<'a> {
+    resizer: &'a mut fast_image_resize::Resizer,
+    counters: &'a mut BufferCounters,
+    envelope: &'a mut ResizeEnvelope,
+    rows: &'a mut ScratchVec<u8>,
+    uneven_cores: bool,
+}
+
+impl Resampler<'_> {
+    /// Resamples the crop of `src_view` that `options` and `span` name, whose first row is `top`, into `rect` of the tight `width` x `height` image `buf`.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        self,
+        src_view: &fast_image_resize::images::ImageRef<'_>,
+        src: &[u8],
+        top: usize,
+        buf: &mut [u8],
+        (width, height): (usize, usize),
+        rect: Rect,
+        span: ResizeSpan,
+        options: &fast_image_resize::ResizeOptions,
+    ) -> Result<()> {
+        let src_h = src_view.height() as usize;
+        let pixel_type = src_view.pixel_type();
+        let banded = self.uneven_cores && {
+            self.envelope.reserve(span, usize::MAX, options.algorithm)?;
+            Self::in_bands(
+                self.rows, src, src_h, top, buf, width, rect, span, options, pixel_type,
+            )?
+        };
+        if !banded {
+            let mut image = fast_image_resize::images::Image::from_slice_u8(
+                width as u32,
+                height as u32,
+                buf,
+                pixel_type,
+            )?;
+            let mut cropped = fast_image_resize::images::CroppedImageMut::new(
+                &mut image,
+                rect.left as u32,
+                rect.top as u32,
+                rect.width as u32,
+                rect.height as u32,
+            )?;
+            self.envelope.reserve(
+                span,
+                self.resizer.size_of_internal_buffers(),
+                options.algorithm,
+            )?;
+            // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
+            self.resizer.resize(src_view, &mut cropped, options)?;
+        }
+        self.counters.record_use();
+        record_resizer_buffers(self.resizer, self.counters);
+        Ok(())
+    }
+
+    /// Runs a two-axis bilinear resize with the resampler's arithmetic, a large one in row bands across the thread pool; `Ok(false)` when the resize is not one of those.
+    #[allow(clippy::too_many_arguments)]
+    fn in_bands(
+        rows: &mut ScratchVec<u8>,
+        src: &[u8],
+        src_h: usize,
+        top: usize,
+        buf: &mut [u8],
+        width: usize,
+        rect: Rect,
+        span: ResizeSpan,
+        options: &fast_image_resize::ResizeOptions,
+        pixel_type: fast_image_resize::PixelType,
+    ) -> Result<bool> {
+        let Some(plan) = BandPlan::new(src, src_h, top, buf.len(), width, rect, span, options)?
+        else {
+            return Ok(false);
+        };
+        let Some(region) = buf.get_mut(plan.region.clone()) else {
+            return Ok(false);
+        };
+        let rows = rows.get(super::alloc_len(&[span.dst.1, plan.row_bytes])?)?;
+        let threads = rayon::current_num_threads();
+        let parallel =
+            threads > 1 && span.dst.0.saturating_mul(span.dst.1) >= PARALLEL_RESIZE_PIXELS;
+        plan.blend(src, rows, parallel);
+        plan.resample_across(
+            rows,
+            region,
+            options,
+            pixel_type,
+            parallel.then_some(threads),
+        )?;
+        Ok(true)
+    }
+}
+
+/// The geometry of one two-axis bilinear resize that runs as a vertical pass into intermediate rows and a horizontal pass out of them.
+struct BandPlan {
+    /// The resize.
+    span: ResizeSpan,
+    /// First source row of the crop.
+    top: usize,
+    /// Rows of the source.
+    src_h: usize,
+    /// Width in pixels of the image the destination rows belong to.
+    width: usize,
+    /// First destination column written.
+    out_left: usize,
+    /// Bytes of the destination rows written.
+    region: std::ops::Range<usize>,
+    /// First source column held in the intermediate rows.
+    first: usize,
+    /// Columns held in the intermediate rows.
+    columns: usize,
+    /// Bytes in one intermediate row.
+    row_bytes: usize,
+    /// The vertical taps.
+    down: TapSpan,
+}
+
+impl BandPlan {
+    /// The plan of the resize `span` names, or `None` when it is not a two-axis bilinear resize that fits its buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        src: &[u8],
+        src_h: usize,
+        top: usize,
+        buf_len: usize,
+        width: usize,
+        rect: Rect,
+        span: ResizeSpan,
+        options: &fast_image_resize::ResizeOptions,
+    ) -> Result<Option<Self>> {
+        use fast_image_resize::{FilterType, ResizeAlg};
+        let ResizeSpan {
+            src_w,
+            left,
+            crop: (crop_w, crop_h),
+            dst: (out_w, out_h),
+            pixel,
+        } = span;
+        let bilinear = matches!(
+            options.algorithm,
+            ResizeAlg::Interpolation(FilterType::Bilinear)
+        );
+        if !bilinear
+            || crop_w == out_w
+            || crop_h == out_h
+            || (out_w, out_h) != (rect.width, rect.height)
+            || pixel == 0
+        {
+            return Ok(None);
+        }
+        let dst_stride = super::alloc_len(&[width, pixel])?;
+        let region = rect.top.saturating_mul(dst_stride)
+            ..super::alloc_len(&[rect.top.saturating_add(out_h), dst_stride])?;
+        let fits = left.checked_add(crop_w).is_some_and(|end| end <= src_w)
+            && top.checked_add(crop_h).is_some_and(|end| end <= src_h)
+            && rect.left.checked_add(out_w).is_some_and(|end| end <= width)
+            && src.len() >= super::alloc_len(&[src_h, src_w, pixel])?
+            && region.end <= buf_len;
+        let across = bilinear_span(src_w, left as f64, left as f64 + crop_w as f64, out_w);
+        let down = bilinear_span(src_h, top as f64, top as f64 + crop_h as f64, out_h);
+        let (Some(across), Some(down)) = (across, down) else {
+            return Ok(None);
+        };
+        if !fits || across.end > src_w || down.end > src_h {
+            return Ok(None);
+        }
+        let held = held_columns(span, &across);
+        let narrow = held != (0, src_w) && narrowed_taps_match(span, &across, held);
+        let (first, columns) = if narrow {
+            (held.0, held.1 - held.0)
+        } else {
+            (0, src_w)
+        };
+        Ok(Some(BandPlan {
+            span,
+            top,
+            src_h,
+            width,
+            out_left: rect.left,
+            region,
+            first,
+            columns,
+            row_bytes: super::alloc_len(&[columns, pixel])?,
+            down,
+        }))
+    }
+
+    /// Writes the vertical resample of the held columns of `src` into `rows`, in bands across the thread pool when `parallel` is set.
+    fn blend(&self, src: &[u8], rows: &mut [u8], parallel: bool) {
+        use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+        use rayon::slice::ParallelSliceMut;
+
+        let src_row_bytes = self.span.src_w * self.span.pixel;
+        let offset = self.first * self.span.pixel;
+        let band = RESIZE_BAND_PIXELS.div_ceil(self.columns.max(1)).max(1);
+        let blend = |(index, out): (usize, &mut [u8])| {
+            for (line, y) in out.chunks_mut(self.row_bytes).zip(index * band..) {
+                if let Some(taps) = bilinear_tap(self.src_h, self.top as f64, self.down.scale, y) {
+                    let taps = fixed_taps(&taps, self.down.precision);
+                    blend_rows(line, src, src_row_bytes, offset, &taps, self.down.precision);
+                }
+            }
+        };
+        if parallel {
+            rows.par_chunks_mut(band * self.row_bytes)
+                .enumerate()
+                .for_each(blend);
+        } else {
+            rows.chunks_mut(band * self.row_bytes)
+                .enumerate()
+                .for_each(blend);
+        }
+    }
+
+    /// Resamples `rows` across into `region`: in row groups across a pool of `threads` threads, or in one call when `threads` is `None`.
+    fn resample_across(
+        &self,
+        rows: &[u8],
+        region: &mut [u8],
+        options: &fast_image_resize::ResizeOptions,
+        pixel_type: fast_image_resize::PixelType,
+        threads: Option<usize>,
+    ) -> Result<()> {
+        use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+        use rayon::slice::{ParallelSlice, ParallelSliceMut};
+
+        let ResizeSpan {
+            left,
+            crop: (crop_w, _),
+            dst: (out_w, out_h),
+            pixel,
+            ..
+        } = self.span;
+        let dst_stride = self.width * pixel;
+        let resample = |resizer: &mut fast_image_resize::Resizer,
+                        (from, to): (&[u8], &mut [u8])| {
+            let lines = (from.len() / self.row_bytes) as u32;
+            let from = fast_image_resize::images::ImageRef::new(
+                self.columns as u32,
+                lines,
+                from,
+                pixel_type,
+            )?;
+            let mut image = fast_image_resize::images::Image::from_slice_u8(
+                self.width as u32,
+                lines,
+                to,
+                pixel_type,
+            )?;
+            let mut cropped = fast_image_resize::images::CroppedImageMut::new(
+                &mut image,
+                self.out_left as u32,
+                0,
+                out_w as u32,
+                lines,
+            )?;
+            let across = options.crop((left - self.first) as f64, 0.0, crop_w as f64, lines as f64);
+            // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
+            resizer.resize(&from, &mut cropped, &across)?;
+            Ok::<(), Error>(())
+        };
+        let Some(threads) = threads else {
+            return resample(&mut fast_image_resize::Resizer::new(), (rows, region));
+        };
+        let band = out_h
+            .div_ceil(RESIZE_ROW_GROUPS)
+            .next_multiple_of(threads * 4);
+        rows.par_chunks(band * self.row_bytes)
+            .zip(region.par_chunks_mut(band * dst_stride))
+            .try_for_each_init(fast_image_resize::Resizer::new, resample)
     }
 }
 
@@ -235,46 +858,54 @@ impl CPUProcessor {
                 "flip/rotate: a {dst_stride}-byte row stride is shorter than a {dst_w}-pixel row of {dst_c} bytes per pixel"
             )));
         }
-        let mut dst_view = ArrayViewMut3::from_shape(
+        ArrayViewMut3::from_shape(
             (dst_h, dst_w, dst_c).strides((dst_stride, dst_c, 1)),
-            dst_map,
+            &mut *dst_map,
         )?;
-        let mut src_view = match rotation {
-            Rotation::None | Rotation::Rotate180 => {
-                ArrayView3::from_shape((dst_h, dst_w, dst_c), src_map)?
-            }
-            Rotation::Clockwise90 | Rotation::CounterClockwise90 => {
-                ArrayView3::from_shape((dst_w, dst_h, dst_c), src_map)?
-            }
+        let (src_h, src_w) = match rotation {
+            Rotation::None | Rotation::Rotate180 => (dst_h, dst_w),
+            Rotation::Clockwise90 | Rotation::CounterClockwise90 => (dst_w, dst_h),
         };
-
-        match flip {
-            Flip::None => {}
-            Flip::Vertical => {
-                src_view.invert_axis(Axis(0));
-            }
-            Flip::Horizontal => {
-                src_view.invert_axis(Axis(1));
-            }
+        ArrayView3::from_shape((src_h, src_w, dst_c), src_map)?;
+        if dst_h == 0 || dst_w == 0 || dst_c == 0 {
+            return Ok(());
         }
 
+        let mut walk = PixelWalk {
+            origin: 0,
+            row_step: src_w as isize,
+            col_step: 1,
+            rows: src_h,
+            cols: src_w,
+        };
+        match flip {
+            Flip::None => {}
+            Flip::Vertical => walk.invert_rows(),
+            Flip::Horizontal => walk.invert_cols(),
+        }
         match rotation {
             Rotation::None => {}
             Rotation::Clockwise90 => {
-                src_view.swap_axes(0, 1);
-                src_view.invert_axis(Axis(1));
+                walk.transpose();
+                walk.invert_cols();
             }
             Rotation::Rotate180 => {
-                src_view.invert_axis(Axis(0));
-                src_view.invert_axis(Axis(1));
+                walk.invert_rows();
+                walk.invert_cols();
             }
             Rotation::CounterClockwise90 => {
-                src_view.swap_axes(0, 1);
-                src_view.invert_axis(Axis(0));
+                walk.transpose();
+                walk.invert_rows();
             }
         }
 
-        dst_view.assign(&src_view);
+        match dst_c {
+            4 => walk.copy::<4>(src_map, dst_map, dst_stride),
+            3 => walk.copy::<3>(src_map, dst_map, dst_stride),
+            2 => walk.copy::<2>(src_map, dst_map, dst_stride),
+            1 => walk.copy::<1>(src_map, dst_map, dst_stride),
+            _ => walk.copy_any(src_map, dst_map, dst_stride, dst_c),
+        }
 
         Ok(())
     }
@@ -414,6 +1045,7 @@ impl CPUProcessor {
             pixel: channels,
         };
 
+        let src_top = crop.src_rect.map_or(0, |r| r.top);
         let needs_resize = src_w != dst_w
             || src_h != dst_h
             || !Self::covers(crop.src_rect, src_w, src_h)
@@ -434,13 +1066,16 @@ impl CPUProcessor {
                     // A padded destination (a pitch-aligned DMA tensor, a narrow `view()`) resizes through a tight scratch.
                     if dst_rs != tight_dst_stride {
                         Self::resize_into_padded_dst(
-                            (
-                                &mut self.resizer,
-                                &mut self.resizer_counters,
-                                &mut self.resizer_envelope,
-                            ),
+                            Resampler {
+                                resizer: &mut self.resizer,
+                                counters: &mut self.resizer_counters,
+                                envelope: &mut self.resizer_envelope,
+                                rows: &mut self.resize_rows,
+                                uneven_cores: self.uneven_cores,
+                            },
                             &mut self.resize_dst_destride_scratch,
                             &src_view,
+                            (src_for_proc, src_top),
                             &mut dst_map,
                             (dst_w, dst_h, dst_rs, channels),
                             (dst_rect, span),
@@ -448,30 +1083,23 @@ impl CPUProcessor {
                             keeps_outside,
                         )?;
                     } else {
-                        let mut dst_view = fast_image_resize::images::Image::from_slice_u8(
-                            dst_w as u32,
-                            dst_h as u32,
+                        Resampler {
+                            resizer: &mut self.resizer,
+                            counters: &mut self.resizer_counters,
+                            envelope: &mut self.resizer_envelope,
+                            rows: &mut self.resize_rows,
+                            uneven_cores: self.uneven_cores,
+                        }
+                        .run(
+                            &src_view,
+                            src_for_proc,
+                            src_top,
                             &mut dst_map,
-                            src_type,
-                        )?;
-
-                        let mut dst_view = fast_image_resize::images::CroppedImageMut::new(
-                            &mut dst_view,
-                            dst_rect.left as u32,
-                            dst_rect.top as u32,
-                            dst_rect.width as u32,
-                            dst_rect.height as u32,
-                        )?;
-
-                        self.resizer_envelope.reserve(
+                            (dst_w, dst_h),
+                            dst_rect,
                             span,
-                            held_buffers(&self.resizer_counters),
-                            self.options.algorithm,
+                            &options,
                         )?;
-                        self.resizer_counters.record_use();
-                        // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
-                        self.resizer.resize(&src_view, &mut dst_view, &options)?;
-                        record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     }
                 }
                 (Rotation::Clockwise90, _) | (Rotation::CounterClockwise90, _) => {
@@ -480,30 +1108,23 @@ impl CPUProcessor {
                         (dst_h, dst_w, channels),
                         dst_rect,
                     )?;
-                    let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
-                        dst_h as u32,
-                        dst_w as u32,
+                    Resampler {
+                        resizer: &mut self.resizer,
+                        counters: &mut self.resizer_counters,
+                        envelope: &mut self.resizer_envelope,
+                        rows: &mut self.resize_rows,
+                        uneven_cores: self.uneven_cores,
+                    }
+                    .run(
+                        &src_view,
+                        src_for_proc,
+                        src_top,
                         tmp,
-                        src_type,
-                    )?;
-
-                    let mut tmp_view = fast_image_resize::images::CroppedImageMut::new(
-                        &mut tmp_view,
-                        dst_rect.left as u32,
-                        dst_rect.top as u32,
-                        dst_rect.width as u32,
-                        dst_rect.height as u32,
-                    )?;
-
-                    self.resizer_envelope.reserve(
+                        (dst_h, dst_w),
+                        dst_rect,
                         span,
-                        held_buffers(&self.resizer_counters),
-                        self.options.algorithm,
+                        &options,
                     )?;
-                    self.resizer_counters.record_use();
-                    // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
-                    self.resizer.resize(&src_view, &mut tmp_view, &options)?;
-                    record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     Self::flip_rotate_ndarray_pf(
                         tmp,
                         &mut dst_map,
@@ -521,30 +1142,23 @@ impl CPUProcessor {
                         (dst_w, dst_h, channels),
                         dst_rect,
                     )?;
-                    let mut tmp_view = fast_image_resize::images::Image::from_slice_u8(
-                        dst_w as u32,
-                        dst_h as u32,
+                    Resampler {
+                        resizer: &mut self.resizer,
+                        counters: &mut self.resizer_counters,
+                        envelope: &mut self.resizer_envelope,
+                        rows: &mut self.resize_rows,
+                        uneven_cores: self.uneven_cores,
+                    }
+                    .run(
+                        &src_view,
+                        src_for_proc,
+                        src_top,
                         tmp,
-                        src_type,
-                    )?;
-
-                    let mut tmp_view = fast_image_resize::images::CroppedImageMut::new(
-                        &mut tmp_view,
-                        dst_rect.left as u32,
-                        dst_rect.top as u32,
-                        dst_rect.width as u32,
-                        dst_rect.height as u32,
-                    )?;
-
-                    self.resizer_envelope.reserve(
+                        (dst_w, dst_h),
+                        dst_rect,
                         span,
-                        held_buffers(&self.resizer_counters),
-                        self.options.algorithm,
+                        &options,
                     )?;
-                    self.resizer_counters.record_use();
-                    // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
-                    self.resizer.resize(&src_view, &mut tmp_view, &options)?;
-                    record_resizer_buffers(&self.resizer, &mut self.resizer_counters);
                     Self::flip_rotate_ndarray_pf(
                         tmp,
                         &mut dst_map,
@@ -583,13 +1197,10 @@ impl CPUProcessor {
     /// scratch starts zeroed.
     #[allow(clippy::too_many_arguments)]
     fn resize_into_padded_dst(
-        (resizer, counters, envelope): (
-            &mut fast_image_resize::Resizer,
-            &mut BufferCounters,
-            &mut ResizeEnvelope,
-        ),
+        resampler: Resampler<'_>,
         scratch: &mut ScratchVec<u8>,
         src_view: &fast_image_resize::images::ImageRef<'_>,
+        (src, src_top): (&[u8], usize),
         dst_map: &mut [u8],
         (dst_w, dst_h, dst_rs, channels): (usize, usize, usize, usize),
         (dst_rect, span): (Rect, ResizeSpan),
@@ -606,24 +1217,16 @@ impl CPUProcessor {
         } else {
             scratch.fill(0);
         }
-        let mut image = fast_image_resize::images::Image::from_slice_u8(
-            dst_w as u32,
-            dst_h as u32,
+        resampler.run(
+            src_view,
+            src,
+            src_top,
             scratch,
-            src_view.pixel_type(),
+            (dst_w, dst_h),
+            dst_rect,
+            span,
+            options,
         )?;
-        let mut cropped = fast_image_resize::images::CroppedImageMut::new(
-            &mut image,
-            dst_rect.left as u32,
-            dst_rect.top as u32,
-            dst_rect.width as u32,
-            dst_rect.height as u32,
-        )?;
-        envelope.reserve(span, held_buffers(counters), options.algorithm)?;
-        counters.record_use();
-        // ABORT: the resampler's coefficient tables, reserved only when they exceed an earlier bound, and its per-chunk allocations abort if they fail.
-        resizer.resize(src_view, &mut cropped, options)?;
-        record_resizer_buffers(resizer, counters);
         for row in 0..dst_h {
             dst_map[row * dst_rs..row * dst_rs + tight]
                 .copy_from_slice(&scratch[row * tight..(row + 1) * tight]);

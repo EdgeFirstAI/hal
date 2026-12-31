@@ -271,14 +271,51 @@ fn resizer_regrowth_after_a_warm_up_reports_allocation_failure() {
         .convert(&src, &mut dst, Some(full))
         .expect("warm-up");
     let offset = ConvertOptions::new().source(Some(Region::new(1, 1, 1919, 1079)));
+    let before = allocations(&processor);
     let refused = {
         let _armed = fail_allocations_from(THRESHOLD);
         processor.convert(&src, &mut dst, Some(offset))
     };
-    assert_allocation_failed(refused, "offset crop after the full frame");
+    // A convert that grows no buffer succeeds.
+    if refused.is_ok() {
+        assert_eq!(allocations(&processor), before);
+    } else {
+        assert_allocation_failed(refused, "offset crop after the full frame");
+    }
     processor
         .convert(&src, &mut dst, Some(offset))
         .expect("disarmed offset crop");
+}
+
+/// A convert refused while it grows a buffer frees no buffer the warm-up allocated, and the warmed convert then allocates nothing.
+#[test]
+fn a_refused_regrowth_keeps_the_warmed_buffers() {
+    let _serial = serial();
+    let mut processor = cpu_processor();
+    let src = image(1920, 1080, PixelFormat::Rgba);
+    let mut warm = image(640, 640, PixelFormat::Rgba);
+    let mut larger = image(1280, 1280, PixelFormat::Rgba);
+    processor.convert(&src, &mut warm, None).expect("warm-up");
+    let held = |p: &ImageProcessor| -> Vec<(&'static str, usize)> {
+        let stats = p.buffer_stats().expect("stats");
+        stats.iter().map(|s| (s.name, s.bytes)).collect()
+    };
+    let before = held(&processor);
+    let refused = {
+        let _armed = fail_allocations_from(THRESHOLD);
+        processor.convert(&src, &mut larger, None)
+    };
+    assert_allocation_failed(refused, "larger destination after the warm-up");
+    for ((name, was), (_, now)) in before.iter().zip(held(&processor)) {
+        assert!(now >= *was, "{name} held {was} bytes and holds {now}");
+    }
+    let counts = (allocations(&processor), failed_allocations());
+    let again = {
+        let _armed = fail_allocations_from(THRESHOLD);
+        processor.convert(&src, &mut warm, None)
+    };
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!((allocations(&processor), failed_allocations()), counts);
 }
 
 /// Summed allocation counts of every retained buffer.
