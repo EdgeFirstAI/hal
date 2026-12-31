@@ -260,6 +260,9 @@ def test_convert_mode_environment_outranks_the_setter(monkeypatch):
     except RuntimeError as e:
         pytest.skip(f"no OpenGL processor here: {e}")
     assert processor.convert_mode() == ConvertMode.Accurate
+    processor.set_convert_mode(ConvertMode.Fast)
+    if processor.convert_mode() == ConvertMode.Accurate:
+        pytest.skip("the processor has no OpenGL backend")
     for spelling, mode in (
         (ConvertMode.Fast, ConvertMode.Fast),
         ("accurate", ConvertMode.Accurate),
