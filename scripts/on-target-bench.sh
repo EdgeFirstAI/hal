@@ -106,7 +106,8 @@ for p in /sys/devices/system/cpu/cpufreq/policy*; do
   g="$(cat "${p}/scaling_governor")"
   [[ "${g}" == performance ]] || slow_governors+=("$(basename "${p}")=${g}")
 done
-for d in /sys/class/devfreq/*gpu* /sys/class/devfreq/*kgsl-3d0; do
+for d in /sys/class/devfreq/*; do
+  case "${d##*/}" in *gpu* | *mali* | *kgsl-3d0) ;; *) continue ;; esac
   [[ -r "${d}/governor" ]] || continue
   g="$(cat "${d}/governor")"
   [[ "${g}" == performance ]] && continue
