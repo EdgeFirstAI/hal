@@ -155,6 +155,33 @@ typedef uint32_t ef_color_mode;
 #endif // __cplusplus
 
 /**
+ * How a convert trades accuracy for speed, for
+ * `ef_image_processor_set_convert_mode`.
+ */
+enum ef_convert_mode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : uint32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  /**
+   * Every backend takes its most accurate route.
+   */
+  EF_CONVERT_MODE_ACCURATE = 0,
+  /**
+   * A backend may take a faster route within a few 8-bit levels of the
+   * accurate one.
+   */
+  EF_CONVERT_MODE_FAST = 1,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum ef_convert_mode ef_convert_mode;
+#else
+typedef uint32_t ef_convert_mode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * The backend `ef_image_processor_new_with_backend` forces.
  */
 enum ef_compute_backend
@@ -714,13 +741,11 @@ int ef_convert_options_content_region(const ef_convert_options *o,
  * `src` and `dst` may come from any EdgeFirst library. `options` may be
  * `NULL` for the defaults.
  *
- * The processor keeps the intermediate buffers its converts need, each
- * grown to the largest width and height requested of it and then reused;
- * `ef_image_processor_release_buffers` frees them. With the OpenGL backend,
- * a packed RGB destination smaller on either axis than the largest packed
- * RGB destination converted since that release can take slightly longer to
- * convert; a processor that converts to a single destination size does
- * not incur it.
+ * The processor keeps the intermediate buffers its converts need and
+ * reuses them; `ef_image_processor_release_buffers` frees them. With the
+ * OpenGL backend, a processor that has converted to more than four packed
+ * RGB destination sizes since that release can take longer to convert a
+ * destination that shares a larger intermediate texture.
  *
  * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` argument,
  * options that cannot apply to `dst` (such as a normalization on an
@@ -859,6 +884,28 @@ int ef_image_processor_set_box_line_width(ef_image_processor *p, uint32_t width)
  * `p` must be `NULL` or a live processor.
  */
 int ef_image_processor_set_interpolation(ef_image_processor *p, uint32_t mode);
+
+/**
+ * Set how `ef_image_processor_convert` trades accuracy for speed.
+ *
+ * `mode` is an `EF_CONVERT_MODE_*` code: `EF_CONVERT_MODE_ACCURATE` (the
+ * default) or `EF_CONVERT_MODE_FAST`, under which a backend may take a
+ * faster route whose result stays within a few 8-bit levels of the accurate
+ * one. With the OpenGL backend on a Vivante GPU, the fast mode draws a
+ * zero-copy YUYV source that is BT.601 limited range through the driver's
+ * YUV sampler when the convert downscales under bilinear interpolation; every
+ * other convert is unchanged. The `EDGEFIRST_CONVERT_MODE` environment
+ * variable (`accurate` | `fast`), read when the processor is created,
+ * overrides it.
+ *
+ * @return 0, or -1 with `errno` set: `EINVAL` for a `NULL` processor or an
+ * unknown mode, `EIO` when a backend cannot apply the mode or on an
+ * internal error.
+ *
+ * # Safety
+ * `p` must be `NULL` or a live processor.
+ */
+int ef_image_processor_set_convert_mode(ef_image_processor *p, uint32_t mode);
 
 /**
  * Flush any queued GPU work and wait for it.

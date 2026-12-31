@@ -12,6 +12,10 @@ const HELD_US: i32 = 0;
 const RELEASED_US: i32 = 2_000_000_000;
 /// Environment override: `on` or `off`.
 const ENV: &str = "EDGEFIRST_GL_CPU_LATENCY";
+/// Environment override of [`spin_wait`]: `on` or `off`.
+const SPIN_ENV: &str = "EDGEFIRST_GL_SPIN_WAIT";
+/// How long a polling wait polls before it blocks.
+pub(super) const SPIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
 // known-issue: https://github.com/EdgeFirstAI/hal/issues/341
 /// Path of the kernel's CPU latency request device.
 #[cfg(target_os = "linux")]
@@ -19,8 +23,8 @@ const PATH: &str = "/dev/cpu_dma_latency";
 /// What running without the request costs, and how to restore it.
 const WITHOUT_REQUEST: &str =
     "GPU operations run with extra latency while idle CPU cores wake to relay \
-     each completion; grant this process write access to /dev/cpu_dma_latency for optimal \
-     performance (HAL README: Qualcomm Adreno on Linux)";
+     each completion unless waits poll; grant this process write access to \
+     /dev/cpu_dma_latency (HAL README: Qualcomm Adreno on Linux)";
 
 /// A reference-counted latency request written to `sink`: the held value
 /// when the first holder arrives, the released value when the last leaves.
@@ -110,6 +114,32 @@ impl Drop for CpuLatencyHold {
     }
 }
 
+/// Whether the request can be held, opening the device on first use.
+fn available() -> bool {
+    let mut device = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*device, Device::Unopened) {
+        *device = open();
+    }
+    matches!(*device, Device::Open(_))
+}
+
+/// Whether waits for GPU completion poll instead of sleeping:
+/// `EDGEFIRST_GL_SPIN_WAIT` (`on` or `off`), otherwise on Linux when `qos`
+/// is set, the request is enabled and it cannot be held.
+pub(super) fn spin_wait(qos: bool) -> bool {
+    let default = spin_default(cfg!(target_os = "linux"), qos, || {
+        enabled(qos) && !available()
+    });
+    parse(std::env::var(SPIN_ENV).ok().as_deref(), default)
+}
+
+/// Whether waits poll when `EDGEFIRST_GL_SPIN_WAIT` does not say: on Linux
+/// (`linux`) with `qos` set, when `request_unheld` reports that the request
+/// is enabled and cannot be held.
+fn spin_default(linux: bool, qos: bool, request_unheld: impl FnOnce() -> bool) -> bool {
+    linux && qos && request_unheld()
+}
+
 /// Whether GL operations hold the request: `EDGEFIRST_GL_CPU_LATENCY`
 /// (`on` or `off`), otherwise `default`.
 pub(super) fn enabled(default: bool) -> bool {
@@ -127,6 +157,14 @@ fn parse(value: Option<&str>, default: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_poll_by_default_only_on_linux_with_an_unheld_request() {
+        assert!(spin_default(true, true, || true));
+        assert!(!spin_default(true, true, || false));
+        assert!(!spin_default(true, false, || true));
+        assert!(!spin_default(false, true, || true));
+    }
 
     fn values(bytes: &[u8]) -> Vec<i32> {
         bytes

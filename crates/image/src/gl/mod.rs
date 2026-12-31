@@ -221,12 +221,14 @@ impl TransferBackend {
     }
 }
 
-/// Interpolation mode for int8 proto textures.
+/// Interpolation mode for int8 proto textures. A processor starts with
+/// [`TwoPass`](Self::TwoPass) on Broadcom V3D, PowerVR and Mali GPUs and with
+/// [`Bilinear`](Self::Bilinear) on every other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Int8InterpolationMode {
     /// texelFetch at nearest texel.
     Nearest,
-    /// texelFetch × 4 neighbors with shader-computed bilinear weights (default).
+    /// texelFetch × 4 neighbors with shader-computed bilinear weights.
     Bilinear,
     /// Two-pass: dequant int8→f16 FBO, then the f16 shader with GL_LINEAR.
     TwoPass,

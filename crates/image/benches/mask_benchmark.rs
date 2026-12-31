@@ -777,8 +777,6 @@ fn bench_draw_proto_masks_gl_dtypes(suite: &mut BenchSuite) {
                     &proto_i8_nchw_n,
                 );
             }
-            // Restore the default mode.
-            let _ = proc.set_int8_interpolation_mode(Int8InterpolationMode::Bilinear);
         }
         #[cfg(not(all(target_os = "linux", feature = "opengl")))]
         run_cell(

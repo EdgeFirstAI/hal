@@ -83,9 +83,9 @@ pub struct ConvertStats {
 /// the chroma plane's byte offset in its buffer.
 ///
 /// A destination is keyed on the geometry and offset of the import
-/// `dst_import` resolves: every sibling `view()`/`batch()` sub-region of one
-/// buffer shares a single key. A source is keyed by its own geometry and
-/// `plane_offset`.
+/// `dst_import` resolves: sibling `view()`/`batch()` sub-regions that import
+/// their parent share a single key, and one that imports its own rows has
+/// its own. A source is keyed by its own geometry and `plane_offset`.
 ///
 /// `width` / `height` / `row_stride` / `format` are the geometry the import
 /// was made with (the import's, for a destination with a band).
@@ -103,6 +103,12 @@ pub(super) struct BufferImportKey {
     pub(super) row_stride: usize,
     pub(super) format: PixelFormat,
     pub(super) packed_surface: Option<PackedSurface>,
+    /// The matrix and range a YUV source import declares; `None` for any
+    /// other import.
+    pub(super) yuv_hints: Option<(
+        Option<edgefirst_tensor::ColorEncoding>,
+        Option<edgefirst_tensor::ColorRange>,
+    )>,
 }
 
 /// Format and size of the surface a packed destination import covers.
@@ -150,6 +156,10 @@ impl BufferImportKey {
             row_stride,
             format,
             packed_surface: None,
+            yuv_hints: (!for_dst && format.is_yuv()).then(|| {
+                let cm = crate::colorimetry::resolve_colorimetry(img.colorimetry(), img.height());
+                (cm.encoding, cm.range)
+            }),
         }
     }
 
@@ -403,7 +413,49 @@ mod tests {
             row_stride,
             format,
             packed_surface: None,
+            yuv_hints: None,
         }
+    }
+
+    #[test]
+    fn a_yuv_source_key_carries_its_matrix_and_range() {
+        use edgefirst_tensor::{
+            ColorEncoding, ColorRange, Colorimetry, CpuAccess, Tensor, TensorMemory,
+        };
+        let image = |format| {
+            Tensor::<u8>::image(
+                64,
+                64,
+                format,
+                Some(TensorMemory::Mem),
+                CpuAccess::ReadWrite,
+            )
+            .unwrap()
+        };
+        let tag = |encoding, range| Colorimetry {
+            space: None,
+            transfer: None,
+            encoding: Some(encoding),
+            range: Some(range),
+        };
+        let mut yuyv = image(PixelFormat::Yuyv);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt601, ColorRange::Limited)));
+        let bt601 = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt709, ColorRange::Limited)));
+        let bt709 = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        yuyv.set_colorimetry(Some(tag(ColorEncoding::Bt709, ColorRange::Full)));
+        let full = BufferImportKey::from_tensor(&yuyv, PixelFormat::Yuyv, false);
+        assert_ne!(bt601, bt709);
+        assert_ne!(bt709, full);
+
+        let mut rgba = image(PixelFormat::Rgba);
+        let plain = BufferImportKey::from_tensor(&rgba, PixelFormat::Rgba, false);
+        rgba.set_colorimetry(Some(tag(ColorEncoding::Bt601, ColorRange::Limited)));
+        assert_eq!(
+            plain,
+            BufferImportKey::from_tensor(&rgba, PixelFormat::Rgba, false)
+        );
+        assert_eq!(plain.yuv_hints, None);
     }
 
     #[test]
@@ -598,6 +650,13 @@ mod tests {
             ka.plane_offset, 0,
             "a dst view contributes no offset to the key"
         );
+        // Views of whole rows import those rows and key apart on Linux.
+        let top = parent.view(Region::new(0, 0, 64, 32)).unwrap();
+        let bottom = parent.view(Region::new(0, 32, 64, 32)).unwrap();
+        let kt = BufferImportKey::from_tensor(&top, PixelFormat::Rgba, true);
+        let kb = BufferImportKey::from_tensor(&bottom, PixelFormat::Rgba, true);
+        assert_eq!(kt != kb, cfg!(target_os = "linux"));
+        assert_eq!(kb.height == 32, cfg!(target_os = "linux"));
         assert_eq!((ka.width, ka.height), (64, 64), "keyed on parent geometry");
 
         // Sources (`for_dst = false`) key on their own region.

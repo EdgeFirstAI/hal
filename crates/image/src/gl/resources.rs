@@ -25,7 +25,7 @@ pub(super) fn texture_bytes(
         gl::R8 | gl::R8I | gl::RED => 1,
         gl::RG8 | gl::RG => 2,
         gl::RGB8 | gl::RGB => 3,
-        gl::RGBA8 | gl::RGBA | gl::R32F | gl::R32I | super::processor::BGRA_EXT => 4,
+        gl::RGBA8 | gl::RGBA | gl::RGBA8I | gl::R32F | gl::R32I | super::processor::BGRA_EXT => 4,
         gl::RGBA16F => 8,
         gl::RGBA32F => 16,
         other => {
@@ -313,6 +313,195 @@ impl Drop for Texture {
     }
 }
 
+/// Size and format of a pooled texture's storage; the default holds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct PoolSpec {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    /// `(internal_format, client_format, type)` of the storage.
+    pub(super) format: (i32, u32, u32),
+}
+
+impl PoolSpec {
+    fn texels(self) -> usize {
+        self.width.saturating_mul(self.height)
+    }
+
+    /// Whether storage of this spec holds a `want` request.
+    fn holds(self, want: PoolSpec) -> bool {
+        self.format == want.format && self.width >= want.width && self.height >= want.height
+    }
+
+    /// Whether this spec holds no storage.
+    pub(super) fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+/// What a [`TexturePool`] does for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoolChoice {
+    /// Render into the selected texture as it is.
+    Keep,
+    /// Select parked texture `index` and render into it as it is.
+    Select(usize),
+    /// Allocate the selected texture, which holds no storage.
+    Allocate,
+    /// Park the selected texture and allocate a new one.
+    ParkAndAllocate,
+    /// Select parked texture `index` and reallocate it.
+    Reallocate(usize),
+}
+
+/// The choice for a `want` request against the `selected` spec and the
+/// `parked` specs, least recently selected first.
+///
+/// The smallest held texture that holds the request within
+/// [`TexturePool::SLACK`] times its texels is used as it is. Otherwise a
+/// texture of the request's size is allocated while fewer than
+/// [`TexturePool::LIMIT`] are held; with that many held, the smallest held
+/// texture that holds the request is used, or the least recently selected
+/// one is reallocated when none does.
+pub(super) fn pool_choice(want: PoolSpec, selected: PoolSpec, parked: &[PoolSpec]) -> PoolChoice {
+    let close =
+        |spec: PoolSpec| spec.holds(want) && spec.texels() / TexturePool::SLACK <= want.texels();
+    let smallest = |keep: &dyn Fn(PoolSpec) -> bool| {
+        std::iter::once((None, selected))
+            .chain(parked.iter().enumerate().map(|(i, &spec)| (Some(i), spec)))
+            .filter(|&(_, spec)| !spec.is_empty() && keep(spec))
+            .min_by_key(|&(_, spec)| spec.texels())
+            .map(|(slot, _)| slot)
+    };
+    let choose = |slot: Option<usize>| slot.map_or(PoolChoice::Keep, PoolChoice::Select);
+    if let Some(slot) = smallest(&close) {
+        choose(slot)
+    } else if selected.is_empty() {
+        PoolChoice::Allocate
+    } else if 1 + parked.len() < TexturePool::LIMIT {
+        PoolChoice::ParkAndAllocate
+    } else if let Some(slot) = smallest(&|spec| spec.holds(want)) {
+        choose(slot)
+    } else if parked.is_empty() {
+        PoolChoice::Allocate
+    } else {
+        PoolChoice::Reallocate(0)
+    }
+}
+
+/// A pooled texture that the latest request did not select.
+struct ParkedTexture {
+    texture: Texture,
+    spec: PoolSpec,
+    bytes: usize,
+}
+
+/// Render-target textures of one kind, each allocated at the size and format
+/// of a request: the selected one, which the latest request renders into,
+/// and the others, least recently selected first.
+pub(super) struct TexturePool {
+    selected: Texture,
+    spec: PoolSpec,
+    bytes: usize,
+    parked: Vec<ParkedTexture>,
+}
+
+impl TexturePool {
+    /// The most textures a pool holds.
+    pub(super) const LIMIT: usize = 4;
+    /// How many times the texels of a request a held texture may have and
+    /// still be used ahead of allocating one of the request's size.
+    pub(super) const SLACK: usize = 2;
+
+    pub(super) fn new() -> Self {
+        Self {
+            selected: Texture::new(),
+            spec: PoolSpec::default(),
+            bytes: 0,
+            parked: Vec::new(),
+        }
+    }
+
+    /// The GL name of the selected texture.
+    pub(super) fn id(&self) -> u32 {
+        self.selected.id
+    }
+
+    /// The storage of the selected texture.
+    pub(super) fn spec(&self) -> PoolSpec {
+        self.spec
+    }
+
+    /// Selects the texture a `want` request renders into, per
+    /// [`pool_choice`]. Returns whether the caller must allocate the
+    /// selected texture's storage and report it with [`Self::stored`].
+    pub(super) fn select(&mut self, want: PoolSpec) -> bool {
+        let mut parked = [PoolSpec::default(); Self::LIMIT];
+        let count = self.parked.len().min(Self::LIMIT);
+        for (slot, held) in parked.iter_mut().zip(&self.parked) {
+            *slot = held.spec;
+        }
+        match pool_choice(want, self.spec, &parked[..count]) {
+            PoolChoice::Keep => false,
+            PoolChoice::Select(index) => {
+                self.swap_in(index);
+                false
+            }
+            PoolChoice::Allocate => true,
+            PoolChoice::ParkAndAllocate => {
+                self.parked.push(ParkedTexture {
+                    texture: std::mem::take(&mut self.selected),
+                    spec: std::mem::take(&mut self.spec),
+                    bytes: std::mem::take(&mut self.bytes),
+                });
+                true
+            }
+            PoolChoice::Reallocate(index) => {
+                self.swap_in(index);
+                true
+            }
+        }
+    }
+
+    /// Makes parked texture `index` the selected one and parks the one it
+    /// replaces as the most recently selected.
+    fn swap_in(&mut self, index: usize) {
+        if index >= self.parked.len() {
+            return;
+        }
+        let mut parked = self.parked.remove(index);
+        std::mem::swap(&mut self.selected, &mut parked.texture);
+        std::mem::swap(&mut self.spec, &mut parked.spec);
+        std::mem::swap(&mut self.bytes, &mut parked.bytes);
+        self.parked.push(parked);
+    }
+
+    /// Records that the selected texture now holds `bytes` of storage of
+    /// `spec`. Returns the bytes every texture of the pool holds.
+    pub(super) fn stored(&mut self, spec: PoolSpec, bytes: usize) -> usize {
+        self.spec = spec;
+        self.bytes = bytes;
+        self.parked
+            .iter()
+            .fold(bytes, |sum, p| sum.saturating_add(p.bytes))
+    }
+
+    /// Deletes every texture; the selected one is replaced by a new one
+    /// without storage.
+    pub(super) fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    /// The GL names of the textures with storage, the selected one first.
+    #[cfg(test)]
+    pub(super) fn ids(&self) -> Vec<u32> {
+        std::iter::once((self.selected.id, self.spec))
+            .chain(self.parked.iter().map(|p| (p.texture.id, p.spec)))
+            .filter(|&(_, spec)| !spec.is_empty())
+            .map(|(id, _)| id)
+            .collect()
+    }
+}
+
 pub(super) struct Buffer {
     pub(super) id: u32,
     pub(super) buffer_index: u32,
@@ -585,5 +774,86 @@ impl LazyProgram<()> {
         unit: i32,
     ) -> Self {
         Self::new(fragment, move |program| program.load_uniform_1i(name, unit))
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::{pool_choice, PoolChoice, PoolSpec};
+
+    const RGBA: (i32, u32, u32) = (1, 1, 1);
+    const RED: (i32, u32, u32) = (2, 2, 2);
+
+    fn spec(width: usize, height: usize, format: (i32, u32, u32)) -> PoolSpec {
+        PoolSpec {
+            width,
+            height,
+            format,
+        }
+    }
+
+    #[test]
+    fn an_empty_pool_allocates_its_selected_texture() {
+        let want = spec(640, 640, RGBA);
+        assert_eq!(
+            pool_choice(want, PoolSpec::default(), &[]),
+            PoolChoice::Allocate
+        );
+    }
+
+    #[test]
+    fn a_request_reuses_the_smallest_texture_within_the_slack() {
+        let want = spec(640, 480, RGBA);
+        assert_eq!(
+            pool_choice(want, spec(640, 640, RGBA), &[]),
+            PoolChoice::Keep
+        );
+        assert_eq!(
+            pool_choice(
+                want,
+                spec(1920, 1080, RGBA),
+                &[spec(800, 600, RGBA), spec(640, 640, RGBA)]
+            ),
+            PoolChoice::Select(1)
+        );
+    }
+
+    #[test]
+    fn a_request_far_below_the_held_textures_gets_its_own() {
+        let want = spec(640, 640, RGBA);
+        assert_eq!(
+            pool_choice(want, spec(3840, 2160, RGBA), &[spec(1920, 1080, RGBA)]),
+            PoolChoice::ParkAndAllocate
+        );
+    }
+
+    #[test]
+    fn another_format_is_not_reused() {
+        let want = spec(640, 640, RED);
+        assert_eq!(
+            pool_choice(want, spec(640, 640, RGBA), &[]),
+            PoolChoice::ParkAndAllocate
+        );
+    }
+
+    #[test]
+    fn a_full_pool_shares_the_smallest_fit_or_replaces_the_oldest() {
+        let held = [
+            spec(1920, 1080, RGBA),
+            spec(320, 320, RGBA),
+            spec(1280, 720, RGBA),
+        ];
+        assert_eq!(
+            pool_choice(spec(160, 120, RGBA), spec(640, 640, RGBA), &held),
+            PoolChoice::Select(1)
+        );
+        assert_eq!(
+            pool_choice(spec(2560, 1440, RGBA), spec(640, 640, RGBA), &held),
+            PoolChoice::Reallocate(0)
+        );
+        assert_eq!(
+            pool_choice(spec(600, 600, RGBA), spec(640, 640, RGBA), &held),
+            PoolChoice::Keep
+        );
     }
 }

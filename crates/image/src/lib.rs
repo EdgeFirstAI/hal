@@ -436,6 +436,21 @@ edgefirst_tensor::ef_vocabulary! {
     pub mod color_mode_code;
 }
 
+edgefirst_tensor::ef_vocabulary! {
+    /// How a convert trades accuracy for speed.
+    #[derive(Default)]
+    pub enum ConvertMode {
+        /// Every backend takes its most accurate route. Default.
+        #[default]
+        Accurate = 0, "accurate", ACCURATE,
+        /// A backend may take a faster route whose result stays within a few
+        /// 8-bit levels of the accurate one.
+        Fast = 1, "fast", FAST,
+    }
+    #[doc(hidden)]
+    pub mod convert_mode_code;
+}
+
 impl ColorMode {
     /// Return the palette index for a detection given its loop index and label.
     #[inline]
@@ -894,11 +909,11 @@ pub trait ImageProcessorTrait {
     /// another remains in the chain;
     /// [`ImageProcessor::convert_fallback_count`] counts those.
     ///
-    /// Intermediate buffers are kept between calls and only grow (see
-    /// [`ImageProcessor`]). With the OpenGL backend, a packed `Rgb`
-    /// destination smaller on either axis than the largest packed `Rgb`
-    /// destination converted since [`ImageProcessor::release_buffers`] can
-    /// take slightly longer to convert.
+    /// Intermediate buffers are kept between calls (see [`ImageProcessor`]).
+    /// With the OpenGL backend, a processor that has converted to more than
+    /// four packed `Rgb` destination sizes since
+    /// [`ImageProcessor::release_buffers`] can take longer to convert a
+    /// destination that shares a larger intermediate texture.
     fn convert(
         &mut self,
         src: &TensorDyn,
@@ -1020,10 +1035,10 @@ pub trait ImageProcessorTrait {
     ///
     /// A caller renders `N` tiles into one batched destination by looping
     /// `convert_deferred(&src[n], &mut dst.batch(n)?, …)` and then calling
-    /// [`flush`](Self::flush) once. On the OpenGL backend every deferred
-    /// convert into sibling views of one buffer shares a single EGLImage import
-    /// and skips the per-tile `glFinish`; `flush` then issues a single GPU
-    /// sync. The result of a deferred convert is not safe to read on the CPU
+    /// [`flush`](Self::flush) once. On the OpenGL backend a deferred convert
+    /// skips the per-tile `glFinish`; `flush` then issues a single GPU sync.
+    /// On Linux each view of whole rows is imported on its own, and other
+    /// sibling views of one buffer share a single import of it. The result of a deferred convert is not safe to read on the CPU
     /// (or map via CUDA) until `flush` returns.
     ///
     /// The default implementation calls [`convert`](Self::convert): each call
@@ -1382,13 +1397,13 @@ pub(crate) fn float_pbo_eligible(dtype: DType, support: RenderDtypeSupport) -> b
 /// frees them.
 ///
 /// The OpenGL backend renders a packed `Rgb` destination through an
-/// intermediate texture held at the largest width and height of the packed
-/// `Rgb` destinations converted so far. A convert whose destination is
-/// smaller than that texture on either axis can take slightly longer than one
-/// into a texture of its own size. A processor that converts to a single
-/// destination size, such as a model's input size, keeps the texture at that
-/// size. After converts to other sizes, [`Self::release_buffers`] followed by
-/// one convert sizes the texture to the new destination.
+/// intermediate texture. It keeps up to four of them, each allocated at the
+/// size of a destination, and a convert takes the smallest one that holds
+/// its destination with at most twice the destination's texels. A processor
+/// that converts to more destination sizes than that shares a larger texture
+/// among the rest, and a convert into a shared texture can take longer than
+/// one into a texture of its own size. [`Self::release_buffers`] frees them
+/// all.
 #[derive(Debug)]
 pub struct ImageProcessor {
     /// CPU-based image converter as a fallback. This is only None if the
@@ -2290,6 +2305,38 @@ impl ImageProcessor {
             (None, None) => self.interpolation,
         };
         options.with_interpolation(Some(mode))
+    }
+
+    /// Sets how `convert()` trades accuracy for speed (see [`ConvertMode`])
+    /// on the OpenGL backend. No-op if OpenGL is not available.
+    ///
+    /// Under [`ConvertMode::Fast`] the OpenGL backend on a Vivante GPU draws
+    /// a zero-copy YUYV source tagged, or resolved by its height, as BT.601
+    /// limited range through the driver's YUV sampler when the convert
+    /// downscales under bilinear interpolation. Every other convert is
+    /// unchanged. The `EDGEFIRST_CONVERT_MODE` environment variable
+    /// (`accurate` | `fast`), read when the processor is created, takes
+    /// precedence over this call.
+    ///
+    /// # Errors
+    ///
+    /// The OpenGL worker's error when it cannot take the setting.
+    pub fn set_convert_mode(&mut self, mode: ConvertMode) -> Result<()> {
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "windows"
+            ),
+            feature = "opengl"
+        ))]
+        if let Some(ref mut gl) = self.opengl {
+            gl.set_convert_mode(mode)?;
+        }
+        let _ = mode;
+        Ok(())
     }
 
     /// Sets the interpolation mode for int8 proto textures on the OpenGL

@@ -987,6 +987,7 @@ vocab_from_py!(
 vocab_from_py!(fit_from_py, image::FitMode, "fit");
 vocab_from_py!(interpolation_from_py, image::Interpolation, "interpolation");
 vocab_from_py!(pad_space_from_py, image::PadSpace, "pad space");
+vocab_from_py!(convert_mode_from_py, image::ConvertMode, "convert mode");
 vocab_from_py!(preset_from_py, image::NormalizationPreset, "normalization");
 
 #[pyclass(name = "ImageProcessor", module = "edgefirst.image")]
@@ -1928,7 +1929,8 @@ impl PyImageProcessor {
 
     /// Sets the interpolation mode for int8 proto textures.
     ///
-    /// Accepts "nearest", "bilinear", or "twopass". Default is "bilinear".
+    /// Accepts "nearest", "bilinear", or "twopass". The default is "twopass"
+    /// on Broadcom V3D, PowerVR and Mali GPUs and "bilinear" on every other.
     /// Only affects rendering of quantized (int8) proto segmentation masks.
     #[cfg(any(
         target_os = "linux",
@@ -1953,6 +1955,20 @@ impl PyImageProcessor {
             .lock()
             .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
             .set_int8_interpolation_mode(mode)?;
+        Ok(())
+    }
+
+    /// Set how ``convert`` trades accuracy for speed: ``"accurate"`` (the
+    /// default) or ``"fast"``, or the integer code 0 or 1. Under ``"fast"`` a
+    /// backend may take a faster route whose result stays within a few 8-bit
+    /// levels of the accurate one. ``EDGEFIRST_CONVERT_MODE`` overrides it.
+    #[pyo3(signature = (mode))]
+    pub fn set_convert_mode(&mut self, mode: &Bound<'_, PyAny>) -> Result<()> {
+        let mode = convert_mode_from_py(mode)?;
+        self.0
+            .lock()
+            .map_err(|_| Error::InvalidArg("ImageProcessor lock poisoned".to_string()))?
+            .set_convert_mode(mode)?;
         Ok(())
     }
 

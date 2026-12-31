@@ -59,6 +59,8 @@ pub(crate) struct PlatformCaps {
     pub(crate) has_bgra: bool,
     /// Whether GL operations hold a CPU wake-latency request by default.
     pub(crate) cpu_latency_qos: bool,
+    /// Whether waits for GPU completion poll before they block.
+    pub(crate) spin_wait: bool,
     /// Whether an uploaded NV source goes into freshly created luma and
     /// chroma textures on every upload.
     pub(crate) recreates_uploaded_nv_textures: bool,

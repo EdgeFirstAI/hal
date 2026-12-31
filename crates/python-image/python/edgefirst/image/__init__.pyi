@@ -453,13 +453,13 @@ class ImageProcessor:
     them.
 
     The OpenGL backend renders a packed RGB destination through an
-    intermediate texture held at the largest width and height of the packed
-    RGB destinations converted so far. A convert whose destination is smaller
-    than that texture on either axis can take slightly longer than one into a
-    texture of its own size. A processor that converts to a single
-    destination size, such as a model's input size, keeps the texture at that
-    size. After converts to other sizes, :meth:`release_buffers` followed by
-    one convert sizes the texture to the new destination.
+    intermediate texture. It keeps up to four of them, each allocated at the
+    size of a destination, and a convert takes the smallest one that holds
+    its destination with at most twice the destination's texels. A processor
+    that converts to more destination sizes than that shares a larger texture
+    among the rest, and a convert into a shared texture can take longer than
+    one into a texture of its own size. :meth:`release_buffers` frees them
+    all.
     """
 
     def __init__(
@@ -749,11 +749,11 @@ class ImageProcessor:
         On Windows the destination's ``gpu_completion()`` reflects this
         convert afterwards.
 
-        Intermediate buffers are kept between calls and only grow (see
-        :class:`ImageProcessor`). With the OpenGL backend, a packed RGB
-        destination smaller on either axis than the largest packed RGB
-        destination converted since :meth:`release_buffers` can take
-        slightly longer to convert.
+        Intermediate buffers are kept between calls (see
+        :class:`ImageProcessor`). With the OpenGL backend, a processor that
+        has converted to more than four packed RGB destination sizes since
+        :meth:`release_buffers` can take longer to convert a destination
+        that shares a larger intermediate texture.
 
         Raises:
             PermissionError: If a tensor's declared CPU access does not cover
@@ -1098,10 +1098,26 @@ class ImageProcessor:
             mode: Interpolation mode.
         """
 
+    def set_convert_mode(self, mode: str | int) -> None:
+        """Sets how convert() trades accuracy for speed.
+
+        Accepts "accurate" (the default) or "fast", or the integer code 0 or
+        1. Under "fast" a backend may take a faster route whose result stays
+        within a few 8-bit levels of the accurate one: with the OpenGL backend
+        on a Vivante GPU, a zero-copy YUYV source that is BT.601 limited range
+        is drawn through the driver's YUV sampler when the convert downscales
+        under bilinear interpolation. Every other convert is unchanged. The
+        EDGEFIRST_CONVERT_MODE environment variable overrides it.
+
+        Args:
+            mode: Convert mode.
+        """
+
     def set_int8_interpolation(self, mode: str) -> None:
         """Sets the interpolation mode for int8 proto textures.
 
-        Accepts "nearest", "bilinear", or "twopass". Default is "bilinear".
+        Accepts "nearest", "bilinear", or "twopass". The default is "twopass"
+        on Broadcom V3D, PowerVR and Mali GPUs and "bilinear" on every other.
         Only affects rendering of quantized (int8) proto segmentation masks.
         A no-op where no OpenGL backend is available.
 

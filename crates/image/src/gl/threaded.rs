@@ -77,6 +77,11 @@ enum GLProcessorMessage {
         Int8InterpolationMode,
         tokio::sync::oneshot::Sender<Result<(), Error>>,
     ),
+    /// Set how converts trade accuracy for speed (`ConvertMode`).
+    SetConvertMode(
+        crate::ConvertMode,
+        tokio::sync::oneshot::Sender<Result<(), Error>>,
+    ),
     /// Set how resizing converts resample (`Interpolation`).
     SetInterpolation(
         crate::Interpolation,
@@ -511,6 +516,9 @@ fn reject_poisoned_message(msg: GLProcessorMessage) {
         GLProcessorMessage::SetInterpolation(_, resp) => {
             let _ = resp.send(Err(poison_err));
         }
+        GLProcessorMessage::SetConvertMode(_, resp) => {
+            let _ = resp.send(Err(poison_err));
+        }
         GLProcessorMessage::SetSoftDeclines(_, resp) => {
             let _ = resp.send(Err(poison_err));
         }
@@ -826,6 +834,13 @@ fn handle_gl_message(
                 Ok(())
             }));
             reply_caught(result, resp, poisoned, "SetInterpolation");
+        }
+        GLProcessorMessage::SetConvertMode(mode, resp) => {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                gl_converter.set_convert_mode(mode);
+                Ok(())
+            }));
+            reply_caught(result, resp, poisoned, "SetConvertMode");
         }
         GLProcessorMessage::SetInt8Interpolation(mode, resp) => {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1223,6 +1238,30 @@ impl GLProcessorThreaded {
     }
 }
 
+/// The worker dropped a reply channel without answering.
+#[derive(Debug, PartialEq, Eq)]
+struct ReplyLost;
+
+/// Waits for a worker's reply. With `spin`, polls without sleeping for up to
+/// [`SPIN_BUDGET`](super::cpu_latency::SPIN_BUDGET) before it blocks.
+///
+/// # Errors
+///
+/// `ReplyLost` when the sender is dropped without a reply.
+fn recv_reply<T>(mut recv: tokio::sync::oneshot::Receiver<T>, spin: bool) -> Result<T, ReplyLost> {
+    if spin {
+        let start = std::time::Instant::now();
+        while start.elapsed() < super::cpu_latency::SPIN_BUDGET {
+            match recv.try_recv() {
+                Ok(reply) => return Ok(reply),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Err(ReplyLost),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+    }
+    recv.blocking_recv().map_err(|_| ReplyLost)
+}
+
 impl ImageProcessorTrait for GLProcessorThreaded {
     fn convert(
         &mut self,
@@ -1250,7 +1289,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })??;
         crate::colorimetry::tag_yuv_destination(dst);
@@ -1283,7 +1322,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1296,7 +1335,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
             .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
             .blocking_send(GLProcessorMessage::Flush(err_send))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1336,7 +1375,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1376,7 +1415,7 @@ impl ImageProcessorTrait for GLProcessorThreaded {
                 err_send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        recv_reply(err_recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1495,7 +1534,7 @@ impl GLProcessorThreaded {
                 send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        recv.blocking_recv().map_err(|_| {
+        recv_reply(recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })?
     }
@@ -1577,6 +1616,19 @@ impl GLProcessorThreaded {
         })?
     }
 
+    /// Sets how converts trade accuracy for speed.
+    pub fn set_convert_mode(&mut self, mode: crate::ConvertMode) -> Result<(), crate::Error> {
+        let (err_send, err_recv) = tokio::sync::oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
+            .blocking_send(GLProcessorMessage::SetConvertMode(mode, err_send))
+            .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
+        err_recv.blocking_recv().map_err(|_| {
+            Error::Internal("GL converter error messaging closed without update".to_string())
+        })?
+    }
+
     /// Sets the interpolation mode for int8 proto textures.
     pub fn set_int8_interpolation_mode(
         &mut self,
@@ -1649,7 +1701,7 @@ impl GLProcessorThreaded {
                 send,
             ))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        let fence = recv.blocking_recv().map_err(|_| {
+        let fence = recv_reply(recv, self.caps.spin_wait).map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
         })??;
         crate::colorimetry::tag_yuv_destination(dst);
@@ -1673,14 +1725,16 @@ impl GLProcessorThreaded {
     /// attributed to backend `"opengl"`: one entry per buffer, including
     /// released ones with `bytes` 0.
     ///
-    /// The YUYV staging image, the intermediate texture and the render
-    /// targets of Mem, PBO and float destinations grow to the largest width
-    /// and the largest height a convert has requested of them, and are reused
-    /// for any request within both; a render target whose format changes is
-    /// reallocated at the requested size. Source upload, proto and mask
-    /// textures are reallocated when their dimensions change and reused
-    /// otherwise; on Adreno the NV source textures are recreated for every
-    /// upload.
+    /// The YUYV staging image and the render targets of Mem, PBO and float
+    /// destinations grow to the largest width and the largest height a
+    /// convert has requested of them, and are reused for any request within
+    /// both; a render target whose format changes is reallocated at the
+    /// requested size. `packed_rgb_intermediate` counts up to four
+    /// intermediate textures, each allocated at the size of a destination and
+    /// reused for a destination it holds within twice the destination's
+    /// texels. Source upload, proto and mask textures are reallocated when
+    /// their dimensions change and reused otherwise; on Adreno the NV source
+    /// textures are recreated for every upload.
     ///
     /// To pre-allocate, the caller warms each convert path up with converts
     /// of the largest frame, of a crop offset one pixel from the frame origin
@@ -1940,6 +1994,43 @@ impl Drop for GLProcessorThreaded {
 mod tests {
     use super::{pbo_elem_count, pbo_shape, GLProcessorThreaded, GlPboOps};
     use edgefirst_tensor::{PixelFormat, TensorTrait};
+
+    #[test]
+    fn a_dropped_reply_sender_is_an_error_in_both_wait_modes() {
+        for spin in [false, true] {
+            let (send, recv) = tokio::sync::oneshot::channel::<u32>();
+            drop(send);
+            assert_eq!(super::recv_reply(recv, spin), Err(super::ReplyLost));
+        }
+    }
+
+    #[test]
+    fn a_reply_sender_dropped_while_polling_is_an_error() {
+        let (send, recv) = tokio::sync::oneshot::channel::<u32>();
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            drop(send);
+        });
+        assert_eq!(super::recv_reply(recv, true), Err(super::ReplyLost));
+        dropper.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_arrives_before_and_after_the_polling_budget() {
+        for spin in [false, true] {
+            let (send, recv) = tokio::sync::oneshot::channel();
+            send.send(7u32).unwrap();
+            assert_eq!(super::recv_reply(recv, spin), Ok(7));
+
+            let (send, recv) = tokio::sync::oneshot::channel();
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(crate::opengl_headless::cpu_latency::SPIN_BUDGET * 5);
+                send.send(9u32).unwrap();
+            });
+            assert_eq!(super::recv_reply(recv, spin), Ok(9));
+            late.join().unwrap();
+        }
+    }
 
     #[test]
     fn elem_count_per_format() {

@@ -162,6 +162,43 @@ pub(super) unsafe fn finish_via_fence() {
     }
 }
 
+/// Complete every previously-issued GL command: poll a fence without
+/// sleeping for up to [`SPIN_BUDGET`](super::super::cpu_latency::SPIN_BUDGET),
+/// then run `wait` when the fence has not signaled or cannot be created.
+///
+/// # Safety
+/// Must be called on the thread owning the current GL context; `wait` must
+/// be safe to call there.
+pub(super) unsafe fn finish_polling(wait: unsafe fn()) {
+    unsafe {
+        let sync = edgefirst_gl::gl::FenceSync(edgefirst_gl::gl::SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if sync.is_null() {
+            wait();
+            return;
+        }
+        edgefirst_gl::gl::Flush();
+        let start = std::time::Instant::now();
+        let done = loop {
+            let status = edgefirst_gl::gl::ClientWaitSync(sync, 0, 0);
+            if status == edgefirst_gl::gl::ALREADY_SIGNALED
+                || status == edgefirst_gl::gl::CONDITION_SATISFIED
+            {
+                break true;
+            }
+            if status == edgefirst_gl::gl::WAIT_FAILED
+                || start.elapsed() >= super::super::cpu_latency::SPIN_BUDGET
+            {
+                break false;
+            }
+            std::hint::spin_loop();
+        };
+        edgefirst_gl::gl::DeleteSync(sync);
+        if !done {
+            wait();
+        }
+    }
+}
+
 impl GLProcessorST {
     /// `glReadPixels` the packed float render target into the destination PBO,
     /// placing each destination row at its own pitch.
