@@ -93,6 +93,7 @@ CASES = [
     (img.Rotation, "EF_ROTATION", {"Rotate0": "NONE"}, set()),
     (img.Flip, "EF_FLIP", {"NoFlip": "NONE"}, set()),
     (img.ColorMode, "EF_COLOR_MODE", {}, set()),
+    (img.ConvertMode, "EF_CONVERT_MODE", {}, set()),
     (img.Fit, "EF_FIT", {}, set()),
     (img.LetterboxPlacement, "EF_LETTERBOX_PLACEMENT", {}, set()),
     (img.NormalizationPreset, "EF_NORMALIZATION", {}, set()),

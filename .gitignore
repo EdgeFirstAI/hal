@@ -53,6 +53,8 @@ env.sh
 /benchmarks/iq*/
 /benchmarks/jetson*/
 /benchmarks/sl1680*/
+/benchmarks/rk*/
+/benchmarks/mt*/
 /benchmarks/maivin/
 /benchmarks/*.json
 /benchmarks/*.txt

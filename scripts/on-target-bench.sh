@@ -20,9 +20,13 @@
 #
 # Each case writes <case>.json (the harness's --json output) and <case>.txt.
 # system.txt records the CPU, governors, GPU clocks and temperatures.
-# Governors are read, never changed. summary.json lists every case's exit
-# status and wall time. Exits non-zero if any case failed or its binary is
-# missing.
+# Governors are read, never changed. A warning is printed before the first
+# case and after the last, and listed in system.txt as governor_warning, for:
+# a cpufreq policy not on performance; a GPU devfreq device that offers
+# performance, is on another governor and has min_freq below max_freq; an
+# Adreno GPU not on performance whose min_pwrlevel is not 0. summary.json lists every
+# case's exit status and wall time. Exits non-zero if any case failed or its
+# binary is missing.
 
 set -uo pipefail
 
@@ -96,6 +100,36 @@ done
   [[ -f "${BUNDLE}/MANIFEST" ]] && sed 's/^/bundle./' "${BUNDLE}/MANIFEST"
 } > "${RESULTS}/system.txt" 2>/dev/null
 
+slow_governors=()
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+  [[ -r "${p}/scaling_governor" ]] || continue
+  g="$(cat "${p}/scaling_governor")"
+  [[ "${g}" == performance ]] || slow_governors+=("$(basename "${p}")=${g}")
+done
+for d in /sys/class/devfreq/*gpu* /sys/class/devfreq/*kgsl-3d0; do
+  [[ -r "${d}/governor" ]] || continue
+  g="$(cat "${d}/governor")"
+  [[ "${g}" == performance ]] && continue
+  [[ "$(cat "${d}/min_freq" 2>/dev/null)" == "$(cat "${d}/max_freq" 2>/dev/null)" ]] && continue
+  if [[ "${d}" == *kgsl-3d0 ]]; then
+    [[ "$(cat /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null)" == 0 ]] && continue
+  else
+    grep -qw performance "${d}/available_governors" 2>/dev/null || continue
+  fi
+  slow_governors+=("$(basename "${d}")=${g}")
+done
+warn_governors() {
+  [[ ${#slow_governors[@]} -gt 0 ]] || return 0
+  {
+    echo "############################################################"
+    echo "# WARNING: CPU or GPU governor is not performance: ${slow_governors[*]}"
+    echo "# These results are not comparable with BENCHMARKS.md."
+    echo "############################################################"
+  } >&2
+}
+[[ ${#slow_governors[@]} -eq 0 ]] || echo "governor_warning=${slow_governors[*]}" >> "${RESULTS}/system.txt"
+warn_governors
+
 status=0
 records=()
 for c in "${CASES[@]}"; do
@@ -121,6 +155,8 @@ for c in "${CASES[@]}"; do
   [[ ${rc} -eq 0 ]] || status=1
   sleep 5
 done
+
+warn_governors
 
 if [[ ${#records[@]} -eq 0 ]]; then
   echo "error: CASES='${SELECT}' matched no case" >&2

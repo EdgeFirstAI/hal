@@ -266,6 +266,22 @@ InterpolationArg: TypeAlias = Interpolation | str | int
 """An :class:`Interpolation`, its name (``"bilinear"``, ``"nearest"``,
 ``"bicubic"``, ``"area"``) or its integer code."""
 
+class ConvertMode(enum.Enum):
+    """How a convert trades accuracy for speed. The integer values are the C
+    ``EF_CONVERT_MODE_*`` codes; the names (``"accurate"``, ``"fast"``) are
+    accepted wherever a convert mode is."""
+
+    Accurate: ConvertMode
+    """A convert takes only routes the library classes as accurate (the
+    default)."""
+    Fast: ConvertMode
+    """A convert may also take a faster route whose output differs from the
+    accurate route's by at most six 8-bit levels per channel."""
+
+ConvertModeArg: TypeAlias = ConvertMode | str | int
+"""A :class:`ConvertMode`, its name (``"accurate"``, ``"fast"``) or its
+integer code."""
+
 class PadSpace(enum.Enum):
     """The space a letterbox pad value is expressed in. The integer values
     are the C ``EF_PAD_SPACE_*`` codes."""
@@ -449,17 +465,18 @@ class ImageProcessor:
 
     A processor keeps the intermediate buffers its converts need. Each grows
     to the largest width and the largest height requested of it and is then
-    reused; :meth:`buffer_stats` lists them and :meth:`release_buffers` frees
-    them.
+    reused, except the OpenGL intermediate textures described below;
+    :meth:`buffer_stats` lists them and :meth:`release_buffers` frees them.
 
-    The OpenGL backend renders a packed RGB destination through an
-    intermediate texture. It keeps up to four of them, each allocated at the
-    size of a destination, and a convert takes the smallest one that holds
-    its destination with at most twice the destination's texels. A processor
-    that converts to more destination sizes than that shares a larger texture
-    among the rest, and a convert into a shared texture can take longer than
-    one into a texture of its own size. :meth:`release_buffers` frees them
-    all.
+    The OpenGL backend renders through an intermediate texture when it
+    converts to a packed RGB or an NV12 destination, and on its two-pass
+    routes to planar, grey and float destinations. It keeps up to four of
+    them, each allocated at the size of a destination, and a convert takes the
+    smallest one that holds its destination with at most twice the
+    destination's texels. A processor that converts to more destination sizes
+    than that through these routes shares a larger texture among the rest,
+    and a convert into a shared texture can take longer than one into a
+    texture of its own size. :meth:`release_buffers` frees them all.
     """
 
     def __init__(
@@ -751,9 +768,9 @@ class ImageProcessor:
 
         Intermediate buffers are kept between calls (see
         :class:`ImageProcessor`). With the OpenGL backend, a processor that
-        has converted to more than four packed RGB destination sizes since
-        :meth:`release_buffers` can take longer to convert a destination
-        that shares a larger intermediate texture.
+        has converted to more than four destination sizes through its
+        intermediate textures since :meth:`release_buffers` can take longer
+        to convert a destination that shares a larger intermediate texture.
 
         Raises:
             PermissionError: If a tensor's declared CPU access does not cover
@@ -1098,19 +1115,39 @@ class ImageProcessor:
             mode: Interpolation mode.
         """
 
-    def set_convert_mode(self, mode: str | int) -> None:
+    def set_convert_mode(self, mode: ConvertModeArg) -> None:
         """Sets how convert() trades accuracy for speed.
 
-        Accepts "accurate" (the default) or "fast", or the integer code 0 or
-        1. Under "fast" a backend may take a faster route whose result stays
-        within a few 8-bit levels of the accurate one: with the OpenGL backend
-        on a Vivante GPU, a zero-copy YUYV source that is BT.601 limited range
-        is drawn through the driver's YUV sampler when the convert downscales
-        under bilinear interpolation. Every other convert is unchanged. The
-        EDGEFIRST_CONVERT_MODE environment variable overrides it.
+        Under "accurate" (the default) a convert takes only routes the
+        library classes as accurate. Under "fast" it may also take a faster
+        route whose output differs from the accurate route's by at most six
+        8-bit levels per channel. Which routes sit behind "fast" depends on
+        the backend and the GPU. At present there is one: the OpenGL backend
+        on a Vivante GPU draws a zero-copy YUYV source that is BT.601 limited
+        range through the driver's YUV sampler when the convert downscales
+        under bilinear interpolation.
+
+        The EDGEFIRST_CONVERT_MODE environment variable ("accurate" or
+        "fast", in any case), read when the processor is created, takes
+        precedence: when it names a mode, this call keeps that mode. A
+        processor without OpenGL ignores the call.
 
         Args:
-            mode: Convert mode.
+            mode: A :class:`ConvertMode`, its name ("accurate", "fast") or
+                its integer code.
+
+        Raises:
+            ValueError: If ``mode`` is an unknown name or code.
+            TypeError: If ``mode`` is not a name, an enum member or an
+                integer.
+            RuntimeError: If the backend cannot apply the mode.
+        """
+
+    def convert_mode(self) -> ConvertMode:
+        """The mode convert() runs under: the one the EDGEFIRST_CONVERT_MODE
+        environment variable names, else the last one
+        :meth:`set_convert_mode` set, else ``ConvertMode.Accurate``. A
+        processor without OpenGL returns ``ConvertMode.Accurate``.
         """
 
     def set_int8_interpolation(self, mode: str) -> None:

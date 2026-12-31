@@ -438,13 +438,19 @@ edgefirst_tensor::ef_vocabulary! {
 
 edgefirst_tensor::ef_vocabulary! {
     /// How a convert trades accuracy for speed.
+    ///
+    /// Which routes sit behind [`Fast`](Self::Fast) depends on the backend
+    /// and the GPU. At present there is one: the OpenGL backend on a Vivante
+    /// GPU draws a bilinear downscale of a zero-copy BT.601 limited-range
+    /// YUYV source through the driver's YUV sampler. A processor without
+    /// OpenGL has none.
     #[derive(Default)]
     pub enum ConvertMode {
-        /// Every backend takes its most accurate route. Default.
+        /// A convert takes only routes the HAL classes as accurate. Default.
         #[default]
         Accurate = 0, "accurate", ACCURATE,
-        /// A backend may take a faster route whose result stays within a few
-        /// 8-bit levels of the accurate one.
+        /// A convert may also take a faster route whose output differs from
+        /// the accurate route's by at most six 8-bit levels per channel.
         Fast = 1, "fast", FAST,
     }
     #[doc(hidden)]
@@ -911,7 +917,7 @@ pub trait ImageProcessorTrait {
     ///
     /// Intermediate buffers are kept between calls (see [`ImageProcessor`]).
     /// With the OpenGL backend, a processor that has converted to more than
-    /// four packed `Rgb` destination sizes since
+    /// four destination sizes through its intermediate textures since
     /// [`ImageProcessor::release_buffers`] can take longer to convert a
     /// destination that shares a larger intermediate texture.
     fn convert(
@@ -1393,17 +1399,19 @@ pub(crate) fn float_pbo_eligible(dtype: DType, support: RenderDtypeSupport) -> b
 ///
 /// A processor keeps the intermediate buffers its converts need. Each grows
 /// to the largest width and the largest height requested of it and is then
-/// reused; [`Self::buffer_stats`] lists them and [`Self::release_buffers`]
-/// frees them.
+/// reused, except the OpenGL intermediate textures described below;
+/// [`Self::buffer_stats`] lists them and [`Self::release_buffers`] frees
+/// them.
 ///
-/// The OpenGL backend renders a packed `Rgb` destination through an
-/// intermediate texture. It keeps up to four of them, each allocated at the
-/// size of a destination, and a convert takes the smallest one that holds
-/// its destination with at most twice the destination's texels. A processor
-/// that converts to more destination sizes than that shares a larger texture
-/// among the rest, and a convert into a shared texture can take longer than
-/// one into a texture of its own size. [`Self::release_buffers`] frees them
-/// all.
+/// The OpenGL backend renders through an intermediate texture when it
+/// converts to a packed `Rgb` or an NV12 destination, and on its two-pass
+/// routes to planar, grey and float destinations. It keeps up to four of
+/// them, each allocated at the size of a destination, and a convert takes the
+/// smallest one that holds its destination with at most twice the
+/// destination's texels. A processor that converts to more destination sizes
+/// than that through these routes shares a larger texture among the rest,
+/// and a convert into a shared texture can take longer than one into a
+/// texture of its own size. [`Self::release_buffers`] frees them all.
 #[derive(Debug)]
 pub struct ImageProcessor {
     /// CPU-based image converter as a fallback. This is only None if the
@@ -1501,6 +1509,9 @@ impl ImageProcessor {
     ///
     /// A buffer grows to the largest width and the largest height a convert
     /// path has requested of it, and is reused for any request within both.
+    /// The OpenGL intermediate textures (`packed_rgb_intermediate`) are
+    /// instead allocated per destination size, up to four at a time (see
+    /// [`ImageProcessor`]).
     /// To pre-allocate, the caller warms each convert path up with converts
     /// at the largest destination size of the largest frame, of a crop offset
     /// one pixel from the frame origin and one pixel short of the frame on
@@ -1508,9 +1519,11 @@ impl ImageProcessor {
     /// full-width band and of a full-height column (for a `W`x`H` frame,
     /// (1, 1, `W`-1, `H`-1), (8, 8, `W`-16, `H`-16), (0, 8, `W`, `H`-16) and
     /// (8, 0, `W`-16, `H`)), and once with a destination the size of the
-    /// source; later converts of that frame size and smaller crops then grow
-    /// no retained buffer and reserve nothing, while the CPU resampler still
-    /// builds its coefficient tables on each call.
+    /// source, and runs a route through the OpenGL intermediate textures once
+    /// more at each further destination size it uses; later converts of that
+    /// frame size and smaller crops then grow no retained buffer and reserve
+    /// nothing, while the CPU resampler still builds its coefficient tables
+    /// on each call.
     ///
     /// # Errors
     ///
@@ -2307,16 +2320,22 @@ impl ImageProcessor {
         options.with_interpolation(Some(mode))
     }
 
-    /// Sets how `convert()` trades accuracy for speed (see [`ConvertMode`])
-    /// on the OpenGL backend. No-op if OpenGL is not available.
+    /// Sets how `convert()` trades accuracy for speed (see [`ConvertMode`]).
     ///
-    /// Under [`ConvertMode::Fast`] the OpenGL backend on a Vivante GPU draws
-    /// a zero-copy YUYV source tagged, or resolved by its height, as BT.601
-    /// limited range through the driver's YUV sampler when the convert
-    /// downscales under bilinear interpolation. Every other convert is
-    /// unchanged. The `EDGEFIRST_CONVERT_MODE` environment variable
-    /// (`accurate` | `fast`), read when the processor is created, takes
-    /// precedence over this call.
+    /// Under [`ConvertMode::Accurate`], the default, a convert takes only
+    /// routes the HAL classes as accurate. Under [`ConvertMode::Fast`] it may
+    /// also take a faster route whose output differs from the accurate
+    /// route's by at most six 8-bit levels per channel. Which routes sit behind
+    /// `Fast` depends on the backend and the GPU. At present there is one:
+    /// the OpenGL backend on a Vivante GPU draws a zero-copy YUYV source
+    /// tagged, or resolved by its height, as BT.601 limited range through the
+    /// driver's YUV sampler when the convert downscales under bilinear
+    /// interpolation.
+    ///
+    /// The `EDGEFIRST_CONVERT_MODE` environment variable (`accurate` |
+    /// `fast`, in any case), read when the processor is created, takes
+    /// precedence: when it names a mode, this call keeps that mode. A
+    /// processor without OpenGL ignores the call.
     ///
     /// # Errors
     ///
@@ -2339,8 +2358,36 @@ impl ImageProcessor {
         Ok(())
     }
 
+    /// The mode the processor's converts run under: the one
+    /// `EDGEFIRST_CONVERT_MODE` names, else the last one
+    /// [`Self::set_convert_mode`] set, else [`ConvertMode::Accurate`]. A
+    /// processor without OpenGL returns [`ConvertMode::Accurate`].
+    pub fn convert_mode(&self) -> ConvertMode {
+        #[cfg(all(
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "android",
+                target_os = "windows"
+            ),
+            feature = "opengl"
+        ))]
+        if let Some(gl) = self.opengl.as_ref() {
+            return gl.convert_mode();
+        }
+        ConvertMode::Accurate
+    }
+
     /// Sets the interpolation mode for int8 proto textures on the OpenGL
-    /// backend. No-op if OpenGL is not available.
+    /// backend. A processor starts with
+    /// [`TwoPass`](Int8InterpolationMode::TwoPass) on Broadcom V3D, PowerVR
+    /// and Mali GPUs and with [`Bilinear`](Int8InterpolationMode::Bilinear)
+    /// on every other. No-op if OpenGL is not available.
+    ///
+    /// # Errors
+    ///
+    /// The OpenGL worker's error when it cannot take the setting.
     #[cfg(all(
         any(
             target_os = "linux",
@@ -13589,6 +13636,58 @@ mod image_tests {
 
         let mut p = cpu_only(Some("bilinear"));
         assert_eq!(resize(&mut p, Some(model_a)), bilinear, "the env pin wins");
+    }
+
+    /// A processor without OpenGL reports the accurate convert mode whatever the setter names.
+    #[test]
+    fn test_convert_mode_without_opengl_is_accurate() {
+        let mut p = ImageProcessor::with_config_env(
+            ImageProcessorConfig {
+                backend: ComputeBackend::Cpu,
+                ..Default::default()
+            },
+            &ProcessorEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(p.convert_mode(), ConvertMode::Accurate);
+        for mode in [ConvertMode::Fast, ConvertMode::Accurate] {
+            p.set_convert_mode(mode).unwrap();
+            assert_eq!(p.convert_mode(), ConvertMode::Accurate);
+        }
+    }
+
+    /// A processor with OpenGL reports the convert mode the setter names.
+    #[test]
+    #[cfg(feature = "opengl")]
+    fn test_convert_mode_reports_the_mode_set() {
+        if std::env::var_os("EDGEFIRST_CONVERT_MODE").is_some() {
+            crate::test_support::report_skip(&format!(
+                "{} — EDGEFIRST_CONVERT_MODE is set",
+                function!()
+            ));
+            return;
+        }
+        let mut p = match ImageProcessor::with_config_env(
+            ImageProcessorConfig {
+                backend: ComputeBackend::OpenGl,
+                ..Default::default()
+            },
+            &ProcessorEnv::default(),
+        ) {
+            Ok(p) if p.opengl.is_some() => p,
+            _ => {
+                crate::test_support::report_skip(&format!(
+                    "{} — GL backend unavailable",
+                    function!()
+                ));
+                return;
+            }
+        };
+        assert_eq!(p.convert_mode(), ConvertMode::Accurate);
+        for mode in [ConvertMode::Fast, ConvertMode::Accurate] {
+            p.set_convert_mode(mode).unwrap();
+            assert_eq!(p.convert_mode(), mode);
+        }
     }
 
     /// The threaded GL worker honours a per-convert interpolation and keeps the processor's otherwise.

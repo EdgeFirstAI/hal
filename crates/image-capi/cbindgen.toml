@@ -124,6 +124,7 @@ include = [
   "EfFlip",
   "EfColorMode",
   "EfConvertMode",
+  "EfInt8Interpolation",
   "EfComputeBackend",
   "EfNormalization",
 ]
@@ -146,6 +147,7 @@ include = [
 "EfFlip" = "ef_flip"
 "EfColorMode" = "ef_color_mode"
 "EfConvertMode" = "ef_convert_mode"
+"EfInt8Interpolation" = "ef_int8_interpolation"
 "EfFit" = "ef_fit"
 "EfComputeBackend" = "ef_compute_backend"
 "EfLetterboxPlacement" = "ef_letterbox_placement"

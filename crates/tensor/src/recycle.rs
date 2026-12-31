@@ -19,11 +19,12 @@ struct Kept {
 
 /// Keeps the buffers of dropped tensors for the tensors it makes next.
 ///
-/// A tensor from [`tensor_from_slice`](Self::tensor_from_slice) owns its buffer until it is
-/// dropped; the buffer then returns to the recycler, which keeps at most two and frees them
-/// when it is dropped. A tensor that outlives its recycler frees its own buffer. Clones share
-/// the kept buffers. On the dynamic tensor backend every tensor is allocated and nothing is
-/// kept.
+/// A tensor from [`tensor_from_slice`](Self::tensor_from_slice) or
+/// [`tensor_zeroed`](Self::tensor_zeroed) owns its buffer until it is dropped; the buffer then
+/// returns to the recycler, which keeps at most two and frees them when it is dropped. A
+/// request larger than every held buffer frees the smallest held one and allocates a new
+/// buffer. A tensor that outlives its recycler frees its own buffer. Clones share the kept
+/// buffers. On the dynamic tensor backend every tensor is allocated and nothing is kept.
 #[derive(Debug, Clone, Default)]
 pub struct TensorRecycler {
     kept: Arc<Kept>,
@@ -51,7 +52,7 @@ impl TensorRecycler {
     }
 
     /// A host-memory tensor of `shape` holding a copy of `values`, in a held buffer when one
-    /// is large enough.
+    /// is large enough. Its buffer returns to the recycler when the tensor is dropped.
     ///
     /// # Errors
     ///
@@ -78,7 +79,7 @@ impl TensorRecycler {
     }
 
     /// A host-memory tensor of `shape` with every element zero, in a held buffer when one is
-    /// large enough.
+    /// large enough. Its buffer returns to the recycler when the tensor is dropped.
     ///
     /// # Errors
     ///

@@ -12,6 +12,7 @@ from edgefirst.codec import ImageInfo, decode_file_into, decode_into
 from edgefirst.decoder import Decoder
 from edgefirst.image import (
     ColorMode,
+    ConvertMode,
     Flip,
     ImageProcessor,
     NormalizationPreset,
@@ -232,6 +233,46 @@ def test_interpolation(monkeypatch):
 
     monkeypatch.setenv("EDGEFIRST_INTERPOLATION", "nearest")
     assert blended(resize(ImageProcessor(interpolation="bilinear"))) == 0
+
+
+def test_convert_mode_without_opengl(monkeypatch):
+    monkeypatch.delenv("EDGEFIRST_CONVERT_MODE", raising=False)
+    monkeypatch.setenv("EDGEFIRST_FORCE_BACKEND", "cpu")
+    processor = ImageProcessor()
+    assert processor.convert_mode() == ConvertMode.Accurate
+    for spelling in (ConvertMode.Fast, "fast", 1, ConvertMode.Accurate, "accurate", 0):
+        processor.set_convert_mode(spelling)
+        assert processor.convert_mode() == ConvertMode.Accurate
+    with pytest.raises(ValueError, match="unknown convert mode"):
+        processor.set_convert_mode("fastest")
+    with pytest.raises(ValueError, match="unknown convert mode"):
+        processor.set_convert_mode(2)
+    with pytest.raises(TypeError):
+        processor.set_convert_mode(1.5j)
+    assert [int(ConvertMode.Accurate), int(ConvertMode.Fast)] == [0, 1]
+
+
+def test_convert_mode_environment_outranks_the_setter(monkeypatch):
+    monkeypatch.setenv("EDGEFIRST_FORCE_BACKEND", "opengl")
+    monkeypatch.delenv("EDGEFIRST_CONVERT_MODE", raising=False)
+    try:
+        processor = ImageProcessor()
+    except RuntimeError as e:
+        pytest.skip(f"no OpenGL processor here: {e}")
+    assert processor.convert_mode() == ConvertMode.Accurate
+    for spelling, mode in (
+        (ConvertMode.Fast, ConvertMode.Fast),
+        ("accurate", ConvertMode.Accurate),
+        (1, ConvertMode.Fast),
+    ):
+        processor.set_convert_mode(spelling)
+        assert processor.convert_mode() == mode
+
+    monkeypatch.setenv("EDGEFIRST_CONVERT_MODE", "FAST")
+    pinned = ImageProcessor()
+    assert pinned.convert_mode() == ConvertMode.Fast
+    pinned.set_convert_mode(ConvertMode.Accurate)
+    assert pinned.convert_mode() == ConvertMode.Fast
 
 
 def test_rgba_to_rgb():

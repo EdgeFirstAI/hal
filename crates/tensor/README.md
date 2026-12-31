@@ -56,7 +56,8 @@ the allocation then fails instead of falling back.
 - **Explicit memory selection** — with no memory type, `new()` and the image
   constructors allocate host memory; DMA-BUF and SHM are used only when requested
 - **Zero-copy sharing** — share tensors between processes via file descriptors
-- **Memory mapping** — CPU access with the direction declared up front
+- **Memory mapping** — CPU access with the direction declared up front. A DMA-BUF tensor maps its buffer on the first `map` and keeps that mapping until the tensor is dropped.
+- **Buffer recycling** — `TensorRecycler` hands out host-memory tensors (`tensor_from_slice`, `tensor_zeroed`) whose buffers return to it when the tensors are dropped; it keeps at most two.
 - **ndarray integration** — optional conversion to/from `ndarray::Array`
   (feature: `ndarray`)
 

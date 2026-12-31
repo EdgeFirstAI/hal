@@ -543,7 +543,7 @@ and corpus tooling.
 
 **Key env vars:** `EDGEFIRST_FORCE_BACKEND={cpu,opengl,g2d}`, `EDGEFIRST_FORCE_TRANSFER=pbo`, `EDGEFIRST_KERNELS_FORCE_TIER={scalar,neon,neon_fp16,neon_dotprod}`
 
-**JSON convention:** `benchmarks/<platform>/<name>.json` (platforms: `imx8mp-frdm`, `imx95-frdm`, `rpi5-hailo`, `x86-desktop`)
+**JSON convention:** `benchmarks/<platform>/<name>.json` (one directory per platform ID in BENCHMARKS.md § Target Platforms, such as `imx8mp-frdm`, `imx95-evk`, `rpi5-hailo`, `rk3588-cm3588`, `x86-desktop`)
 
 **Updating tables:** `python3 .github/scripts/generate_benchmark_tables.py --data-dir benchmarks/`
 

@@ -108,6 +108,8 @@ The CPU path (NEON on aarch64) and the GL path apply the mapping; G2D does not, 
 | OpenGL | Linux, macOS/iOS, Android, Windows | GPU | One engine everywhere behind the `GlPlatform` seam: EGL/GBM + DMA-BUF on Linux, ANGLE→Metal + IOSurface on Apple, native EGL + AHardwareBuffer on Android, ANGLE→Direct3D 11 + D3D11 texture transfers on Windows, PBO the fallback where a format has no texture layout (`EDGEFIRST_ANGLE_PATH` for the DLLs; `EDGEFIRST_D3D11_ADAPTER`, alias `EDGEFIRST_ANGLE_ADAPTER`, for the adapter — see the root README § Windows GPU Acceleration) |
 | CPU | All | SIMD (NEON / AVX2, rayon) | Portable fallback, always available |
 
+On the CPU backend, conversions, flip, rotation, resize and mask drawing run on a thread pool whose worker count follows `RAYON_NUM_THREADS` (default: all cores); which pool is used is unspecified and may change.
+
 ## Supported Formats
 
 | Format | Description | Channels |
@@ -144,6 +146,7 @@ Backend selection:
 
 - `EDGEFIRST_FORCE_BACKEND` — Force a single backend: `cpu`, `g2d`, or `opengl`. Disables the fallback chain, and makes the `EDGEFIRST_DISABLE_*` variables inert.
 - `EDGEFIRST_DISABLE_GL` / `EDGEFIRST_DISABLE_G2D` / `EDGEFIRST_DISABLE_CPU` — Set to `1` to drop that backend from the chain.
+- `EDGEFIRST_ALLOW_SOFTWARE_GL` — Set to `1` to run the OpenGL backend on a software renderer, which is otherwise rejected.
 
 Memory and transfer:
 
@@ -158,10 +161,11 @@ Conversion behaviour:
 - `EDGEFIRST_INTERPOLATION` — `bilinear` (default) or `nearest`: how `convert()` resamples when it resizes, overriding `ImageProcessorConfig::interpolation` and every per-convert `ConvertOptions::interpolation`. Read when the processor is created. See [ARCHITECTURE.md § Resampling and source crops](https://github.com/EdgeFirstAI/hal/blob/main/crates/image/ARCHITECTURE.md#resampling-and-source-crops).
 - `EDGEFIRST_NV_CONVERT_PATH` — `auto` (default), `sampler`, or `shader`. Pins the NV12 GPU conversion path for A/B measurement. Vivante refuses `sampler` and uses the shader. On Vivante the GL backend declines a multiplane NV12 or NV16 source (separate luma and chroma planes), whatever this is set to; the conversion falls through to the next backend.
 - `EDGEFIRST_GL_SERIALIZE` — `full` or `lifecycle`. Overrides the per-driver GL serialization policy.
-- `EDGEFIRST_GL_CPU_LATENCY` — `on` or `off`. Whether GL operations hold a CPU wake-latency request on `/dev/cpu_dma_latency` (Linux) while they run; on by default for Adreno. The device must be writable by the process. See [Qualcomm Adreno on Linux](https://github.com/EdgeFirstAI/hal/blob/main/README.md#qualcomm-adreno-on-linux) for granting access without root.
-- `EDGEFIRST_CONVERT_MODE` — `accurate` (default) or `fast`. Whether a backend may take a faster convert route whose result stays within a few 8-bit levels of the accurate one; overrides `ImageProcessor::set_convert_mode`. With OpenGL on a Vivante GPU, `fast` draws a bilinear downscale of a zero-copy BT.601 limited-range YUYV source through the driver's YUV sampler.
-- `EDGEFIRST_GL_SPIN_WAIT` — `on` or `off`. Whether the GL worker and the calling thread poll for a GPU operation's completion for up to 4 ms before they sleep; on by default on Linux for Adreno when the wake-latency request is enabled and the device cannot be written.
+- `EDGEFIRST_GL_CPU_LATENCY` — Exactly `on` or `off` (case-sensitive; any other value is ignored). Read when the processor is created. Whether GL operations hold a CPU wake-latency request on `/dev/cpu_dma_latency` (Linux) while they run; on by default for Adreno. The device must be writable by the process. See [Qualcomm Adreno on Linux](https://github.com/EdgeFirstAI/hal/blob/main/README.md#qualcomm-adreno-on-linux) for granting access without root.
+- `EDGEFIRST_CONVERT_MODE` — `accurate` (default) or `fast`, in any case; an unrecognised value is ignored with a warning. Read when the processor is created. Under `accurate` a convert takes only routes the HAL classes as accurate; under `fast` it may also take a faster route whose output differs from the accurate route's by at most six 8-bit levels per channel. Takes precedence over `ImageProcessor::set_convert_mode`; `ImageProcessor::convert_mode` returns the mode in effect. Which routes sit behind `fast` depends on the backend and the GPU; at present, OpenGL on a Vivante GPU draws a bilinear downscale of a zero-copy BT.601 limited-range YUYV source through the driver's YUV sampler, and a processor without OpenGL has none.
+- `EDGEFIRST_GL_SPIN_WAIT` — Exactly `on` or `off` (case-sensitive; any other value is ignored). Read when the processor is created. Whether the GL worker and the calling thread poll for a GPU operation's completion for up to 4 ms before they sleep; on by default on Linux for Adreno when the wake-latency request is enabled and the device cannot be written.
 - `EDGEFIRST_PROTO_COMPUTE` — Set to `1` to enable the experimental GLES 3.1 compute shader path for proto repack. Requires GLES 3.1 hardware.
+- `RAYON_NUM_THREADS` — Worker count of the thread pool the CPU backend runs on (default: all cores).
 
 ## Segmentation Mask Rendering
 
@@ -255,6 +259,7 @@ processor.draw_decoded_masks(&mut frame, &detections, &masks, MaskOverlay::defau
 |---------|-------------|---------------|
 | int8-nearest | R8I quantized | Nearest neighbor |
 | int8-bilinear | R8I quantized | Manual 4-tap bilinear |
+| int8-two-pass | R8I quantized, dequantized into RGBA16F | Hardware GL_LINEAR after the dequantizing pass |
 | f32 | R32F float | Hardware GL_LINEAR |
 | f16 | R16F half | Hardware GL_LINEAR |
 
@@ -265,6 +270,8 @@ Control quantized proto interpolation quality:
 ```rust,ignore
 processor.set_int8_interpolation_mode(Int8InterpolationMode::Bilinear);
 ```
+
+The modes are `Int8InterpolationMode::Nearest`, `Bilinear` and `TwoPass`. A processor starts with `TwoPass` on Broadcom V3D, PowerVR and Mali GPUs and with `Bilinear` on every other. In C the call is `ef_image_processor_set_int8_interpolation` with an `EF_INT8_INTERPOLATION_*` code, and in Python `ImageProcessor.set_int8_interpolation` with `"nearest"`, `"bilinear"` or `"twopass"`.
 
 See [BENCHMARKS.md](https://github.com/EdgeFirstAI/hal/blob/main/BENCHMARKS.md) for per-platform performance numbers.
 

@@ -80,7 +80,7 @@ enum GLProcessorMessage {
     /// Set how converts trade accuracy for speed (`ConvertMode`).
     SetConvertMode(
         crate::ConvertMode,
-        tokio::sync::oneshot::Sender<Result<(), Error>>,
+        tokio::sync::oneshot::Sender<Result<crate::ConvertMode, Error>>,
     ),
     /// Set how resizing converts resample (`Interpolation`).
     SetInterpolation(
@@ -438,6 +438,8 @@ pub struct GLProcessorThreaded {
     caps: super::platform::PlatformCaps,
     /// Whether GPU-bound messages hold the CPU wake-latency request.
     cpu_latency: bool,
+    /// The convert mode the worker runs under.
+    convert_mode: crate::ConvertMode,
 }
 
 unsafe impl Send for GLProcessorThreaded {}
@@ -837,8 +839,7 @@ fn handle_gl_message(
         }
         GLProcessorMessage::SetConvertMode(mode, resp) => {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                gl_converter.set_convert_mode(mode);
-                Ok(())
+                Ok(gl_converter.set_convert_mode(mode))
             }));
             reply_caught(result, resp, poisoned, "SetConvertMode");
         }
@@ -1187,6 +1188,7 @@ impl GLProcessorThreaded {
         env: GlEnv,
     ) -> Result<Self, Error> {
         let worker_id = NEXT_GL_WORKER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let convert_mode = env.convert_mode.unwrap_or_default();
         let (send, recv) = tokio::sync::mpsc::channel::<GLProcessorMessage>(1);
 
         let (create_ctx_send, create_ctx_recv) = tokio::sync::oneshot::channel();
@@ -1228,6 +1230,7 @@ impl GLProcessorThreaded {
             owned_pbos,
             caps,
             cpu_latency,
+            convert_mode,
         })
     }
 
@@ -1624,9 +1627,16 @@ impl GLProcessorThreaded {
             .ok_or_else(|| Error::Internal("GL processor is shutting down".to_string()))?
             .blocking_send(GLProcessorMessage::SetConvertMode(mode, err_send))
             .map_err(|_| Error::Internal("GL converter thread exited".to_string()))?;
-        err_recv.blocking_recv().map_err(|_| {
+        self.convert_mode = err_recv.blocking_recv().map_err(|_| {
             Error::Internal("GL converter error messaging closed without update".to_string())
-        })?
+        })??;
+        Ok(())
+    }
+
+    /// The mode converts run under: the one `EDGEFIRST_CONVERT_MODE` pins,
+    /// else the last one set, else [`crate::ConvertMode::Accurate`].
+    pub fn convert_mode(&self) -> crate::ConvertMode {
+        self.convert_mode
     }
 
     /// Sets the interpolation mode for int8 proto textures.

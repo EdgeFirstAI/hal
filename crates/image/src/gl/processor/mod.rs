@@ -1640,12 +1640,28 @@ impl GlEnv {
             proto_compute: flag("EDGEFIRST_PROTO_COMPUTE"),
             no_float_linear: flag("EDGEFIRST_GL_NO_FLOAT_LINEAR"),
             nv_convert_path: lookup("EDGEFIRST_NV_CONVERT_PATH"),
-            convert_mode: lookup("EDGEFIRST_CONVERT_MODE")
-                .and_then(|v| crate::ConvertMode::from_str_code(&v.to_ascii_lowercase())),
+            convert_mode: convert_mode_from_env(lookup("EDGEFIRST_CONVERT_MODE").as_deref()),
             #[cfg(test)]
             fail_setup: false,
         }
     }
+}
+
+/// The mode selected by an `EDGEFIRST_CONVERT_MODE` value, if it is a
+/// recognised one. An unrecognised value is logged and ignored.
+fn convert_mode_from_env(value: Option<&str>) -> Option<crate::ConvertMode> {
+    let value = value?.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    let mode = crate::ConvertMode::from_str_code(&value);
+    if mode.is_none() {
+        log::warn!(
+            "EDGEFIRST_CONVERT_MODE={value:?} is not recognised \
+             (expected accurate or fast); ignoring it"
+        );
+    }
+    mode
 }
 
 fn parse_nv_path_pref(value: Option<&str>) -> NvPathPref {
@@ -3267,10 +3283,11 @@ impl GLProcessorST {
     }
 
     /// Sets how converts trade accuracy for speed, unless
-    /// `EDGEFIRST_CONVERT_MODE` pins a mode.
-    pub fn set_convert_mode(&mut self, mode: crate::ConvertMode) {
+    /// `EDGEFIRST_CONVERT_MODE` pins a mode. Returns the mode in effect.
+    pub fn set_convert_mode(&mut self, mode: crate::ConvertMode) -> crate::ConvertMode {
         self.convert_mode = self.env_convert_mode.unwrap_or(mode);
         log::debug!("Convert mode set to {:?}", self.convert_mode);
+        self.convert_mode
     }
 
     /// Sets how resizing converts resample (see [`crate::Interpolation`]).
@@ -12041,6 +12058,29 @@ mod tests {
         assert!(!env.no_float_linear);
         assert_eq!(env.serialize, None);
         assert_eq!(env.nv_convert_path, None);
+    }
+
+    /// `EDGEFIRST_CONVERT_MODE` names a mode in any case, and an unset,
+    /// empty or unrecognised value selects none.
+    #[test]
+    fn convert_mode_values_parse() {
+        use super::convert_mode_from_env;
+        use crate::ConvertMode::{Accurate, Fast};
+        for (value, want) in [
+            (Some("fast"), Some(Fast)),
+            (Some("FAST"), Some(Fast)),
+            (Some(" Accurate "), Some(Accurate)),
+            (Some(""), None),
+            (Some("fastest"), None),
+            (Some("1"), None),
+            (None, None),
+        ] {
+            assert_eq!(convert_mode_from_env(value), want, "{value:?}");
+        }
+        let env = super::GlEnv::from_lookup(|name| {
+            (name == "EDGEFIRST_CONVERT_MODE").then(|| "Fast".to_string())
+        });
+        assert_eq!(env.convert_mode, Some(Fast));
     }
 
     /// The NV path values match case-insensitively, and an unrecognised
